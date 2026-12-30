@@ -26,7 +26,7 @@ mod ungrouped;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
 use crate::ir::{AggOp, AggregateSpec};
@@ -1309,64 +1309,32 @@ pub(crate) fn merge_grouped_workers_into_sink(
     };
 
     let locked_sink = SyncLock::new(LockedSeqSink::new(sink));
-    let run_wave = |parts: &[usize],
-                    part_spilled: bool,
-                    wave_workers: usize|
-     -> Result<(), EngineError> {
-        if parts.is_empty() {
-            return Ok(());
-        }
-        if wave_workers <= 1 {
-            return locked_sink.with(|inner| {
-                for &p in parts {
-                    if cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    merge_one_partition_into_sink(p, part_spilled, 1, &mut inner.seq, inner.sink)?;
-                }
-                Ok(())
-            });
-        }
-        let first_err: SyncLock<Option<EngineError>> = SyncLock::new(None);
-        let (next_idx, aborted) = (AtomicUsize::new(0), AtomicBool::new(false));
-        exec.run_parallel(wave_workers, &|_, _| {
-            let mut shared_sink = SharedSeqSink {
-                locked: &locked_sink,
-            };
-            let mut local_seq = 0u64;
-            loop {
-                if cancel.is_cancelled() || aborted.load(AtomicOrdering::Relaxed) {
-                    break;
-                }
-                let idx = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
-                let Some(&p) = parts.get(idx) else {
-                    break;
-                };
-                if let Err(e) = merge_one_partition_into_sink(
-                    p,
-                    part_spilled,
-                    wave_workers,
-                    &mut local_seq,
-                    &mut shared_sink,
-                ) {
-                    aborted.store(true, AtomicOrdering::Relaxed);
-                    first_err.with(|slot| {
-                        if slot.is_none() {
-                            *slot = Some(e);
-                        }
-                    });
-                    break;
-                }
-            }
-        });
-        if let Some(err) = first_err.into_inner() {
-            return Err(err);
-        }
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        Ok(())
-    };
+    let run_wave =
+        |parts: &[usize], part_spilled: bool, wave_workers: usize| -> Result<(), EngineError> {
+            super::run_work_stealing(
+                parts.len(),
+                wave_workers,
+                exec,
+                cancel,
+                || {
+                    (
+                        SharedSeqSink {
+                            locked: &locked_sink,
+                        },
+                        0u64,
+                    )
+                },
+                |(shared_sink, local_seq), idx| {
+                    merge_one_partition_into_sink(
+                        parts[idx],
+                        part_spilled,
+                        wave_workers,
+                        local_seq,
+                        shared_sink,
+                    )
+                },
+            )
+        };
 
     // Wave 1: merge all unspilled partitions first at full concurrency so their input RAM is
     // freed before any spilled partitions reload from SpillIo.

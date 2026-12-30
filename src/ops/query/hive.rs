@@ -632,29 +632,7 @@ fn cmp_f64_3vl(a: f64, b: f64) -> Option<Ordering> {
 }
 
 fn cmp_i64_f64_exact(i: i64, f: f64) -> Ordering {
-    if f.is_nan() {
-        return Ordering::Greater;
-    }
-    if f >= 9_223_372_036_854_775_808.0 {
-        return Ordering::Less;
-    }
-    if f < -9_223_372_036_854_775_808.0 {
-        return Ordering::Greater;
-    }
-    let fi = f as i64;
-    match i.cmp(&fi) {
-        Ordering::Equal => {
-            let frac = f - (fi as f64);
-            if frac > 0.0 {
-                Ordering::Less
-            } else if frac < 0.0 {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            }
-        }
-        ord => ord,
-    }
+    crate::model::columnar::cmp_i64_f64(i, f).unwrap_or(Ordering::Greater)
 }
 
 fn cmp_scalars_strict(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
@@ -993,38 +971,9 @@ fn encode_variant_value(framed: &[u8]) -> Result<String, String> {
         return Err(String::from("corrupt variant value in partition key"));
     };
     match vr {
-        VariantRef::Null => Ok(String::from(HIVE_DEFAULT_PARTITION)),
-        VariantRef::Bool(true) => Ok(String::from("true")),
-        VariantRef::Bool(false) => Ok(String::from("false")),
-        VariantRef::Int8(n) => Ok(format!("{n}")),
-        VariantRef::Int16(n) => Ok(format!("{n}")),
-        VariantRef::Int32(n) => Ok(format!("{n}")),
-        VariantRef::Int64(n) => Ok(format!("{n}")),
-        VariantRef::Float64(f) => encode_hive_value(&ScalarValue::Float64(f)),
-        VariantRef::Decimal4 { value, scale } => Ok(encode_plain_encoded(&format_decimal_i128(
-            i128::from(value),
-            scale,
-        ))),
-        VariantRef::Decimal8 { value, scale } => Ok(encode_plain_encoded(&format_decimal_i128(
-            i128::from(value),
-            scale,
-        ))),
-        VariantRef::Decimal16 { value, scale } => {
-            Ok(encode_plain_encoded(&format_decimal_i128(value, scale)))
-        }
-        VariantRef::Date32(d) => Ok(format_date32(d)),
-        VariantRef::Timestamp64 { ticks, unit, .. } => {
-            Ok(encode_plain_encoded(&format_timestamp64(ticks, unit)))
-        }
-        VariantRef::Str(bytes) => {
-            let s = core::str::from_utf8(bytes)
-                .map_err(|_| String::from("invalid UTF-8 string inside variant partition key"))?;
-            if s.is_empty() {
-                Ok(String::from(HIVE_DEFAULT_PARTITION))
-            } else {
-                Ok(encode_plain_encoded(s))
-            }
-        }
+        VariantRef::Str(bytes) if core::str::from_utf8(bytes).is_err() => Err(String::from(
+            "invalid UTF-8 string inside variant partition key",
+        )),
         VariantRef::Binary(_) => Err(String::from(
             "binary value inside variant cannot be used as a Hive partition key",
         )),
@@ -1034,6 +983,7 @@ fn encode_variant_value(framed: &[u8]) -> Result<String, String> {
         VariantRef::Object(_) => Err(String::from(
             "nested object value inside variant cannot be used as a Hive partition key",
         )),
+        _ => encode_hive_value(&vr.to_scalar(val, true)),
     }
 }
 

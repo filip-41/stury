@@ -15,6 +15,7 @@ use crate::model::columnar::{
     ValidityBitmap, VariantColumn, VariantMeta, VariantSubtreeEncoder, encode_scalar_into,
     frame_variant_into,
 };
+pub(crate) use crate::model::decimal::fits_decimal_precision;
 use crate::model::wire::{
     decode_be_decimal_i128, encode_be_decimal_minimal, write_uleb128, zigzag_decode_32,
     zigzag_decode_64, zigzag_encode_32, zigzag_encode_64,
@@ -53,20 +54,6 @@ pub(crate) fn encode_decimal_be_minimal(val: i128, out: &mut Vec<u8>) {
 /// Maximum cumulative zero-byte elements permitted across an Avro stream/file
 /// (prevents OOM/CPU-spin bombs on `array<null>`, `array<empty_record>`, or zero-byte root rows).
 pub(crate) const MAX_ZERO_BYTE_ELEMS: usize = 1 << 20;
-
-/// Returns `true` iff `val` fits strictly within a signed decimal of `precision` (`1..=38`) digits.
-pub(crate) fn fits_decimal_precision(val: i128, precision: u8) -> bool {
-    if precision < 38 {
-        let mut limit = 1i128;
-        for _ in 0..precision {
-            limit *= 10;
-        }
-        val > -limit && val < limit
-    } else {
-        const MAX_DEC38: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
-        (-MAX_DEC38..=MAX_DEC38).contains(&val)
-    }
-}
 
 /// Decodes a big-endian two's complement byte slice into `i128`, rejecting values exceeding 128
 /// bits or the declared decimal `precision`.
@@ -733,7 +720,7 @@ impl ColBuilder {
                 .and_then(|n| n.checked_add(extra))
                 .ok_or(AvroError::OutOfMemory)?;
             let mut lease = BudgetLease::new(budget.as_ref());
-            lease.grow(need)?;
+            lease.try_grow_or(need, AvroError::OutOfMemory)?;
             Ok(lease)
         };
         Ok(match (&lt, inner) {

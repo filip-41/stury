@@ -170,6 +170,8 @@ pub struct OutlineEntry {
     pub samples: Vec<String>,
     /// Number of direct children omitted from expansion for this container.
     pub omitted_children: u64,
+    /// Source [`crate::model::TreeTape`] node index for tree outlines (`0` when synthetic or stream-merged).
+    pub node_idx: usize,
 }
 
 /// One column summary in a tabular/columnar outline.

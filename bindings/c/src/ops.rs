@@ -21,9 +21,8 @@ use stury::lang::{CompileErrorKind, css, jsonpath, peg, xpath};
 use stury::model::columnar::{ColumnVector, LogicalType, OwnedBatch, ScalarValue, TimezoneTable};
 use stury::model::write::{FactsPolicy, WriteOptions};
 use stury::ops::query::{
-    ArrowTableSource, AvroTableSource, BatchTableSource, CsvTableSource, LogfmtTableSource,
-    NdjsonTableSource, OrcTableSource, ParquetTableSource, QueryEngine, SheetTableSource,
-    SqRunOptions, StyTableSource, TableSource,
+    BatchTableSource, QueryEngine, SqRunOptions, TableSource,
+    table_source_from_bytes as query_table_source_from_bytes,
 };
 use stury::{CapFlags, DiffOptions, FormatId};
 
@@ -132,123 +131,7 @@ pub fn table_source_from_bytes_with_options(
     fmt: FormatId,
     ro: &ReadOptions,
 ) -> Result<Arc<dyn TableSource>, FfiError> {
-    let syn = |e: &dyn std::fmt::Display| FfiError::new(STURY_ERR_SYNTAX, e.to_string());
-    match fmt {
-        FormatId::Csv | FormatId::Tsv => {
-            let mut opts = stury::formats::csv::CsvOptions::default();
-            if fmt == FormatId::Tsv {
-                opts.delimiter = Some(b'\t');
-            }
-            if let Some(d) = ro.delimiter {
-                opts.delimiter = Some(d);
-            }
-            if let Some(h) = ro.csv_header {
-                opts.has_header = Some(h);
-            }
-            let r = Arc::new(stury::host::OwnedReadAt::from_vec(bytes.to_vec()));
-            Ok(Arc::new(
-                CsvTableSource::from_read_at_with_options(r, opts).map_err(|e| syn(&e))?,
-            ))
-        }
-        FormatId::Ndjson => Ok(Arc::new(
-            NdjsonTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
-        )),
-        FormatId::Rfc7464 => Ok(Arc::new(
-            NdjsonTableSource::from_bytes_with_framing(
-                bytes.to_vec(),
-                stury::formats::json::Framing::Rfc7464,
-            )
-            .map_err(|e| syn(&e))?,
-        )),
-        FormatId::Logfmt => {
-            let mut lo = stury::formats::logfmt::LogfmtOptions::default();
-            if let Some(m) = ro.logfmt_mode {
-                lo.mode = m;
-            }
-            if let Some(d) = ro.duplicates {
-                lo.duplicates = dispatch::duplicates_from_u8(d);
-            }
-            if let Some(d) = ro.max_depth {
-                lo.max_depth = d;
-            }
-            if let Some(n) = ro.max_nodes {
-                lo.max_nodes = n;
-            }
-            let r = Arc::new(stury::host::OwnedReadAt::from_vec(bytes.to_vec()));
-            Ok(Arc::new(
-                LogfmtTableSource::from_read_at_with_options(r, lo).map_err(engine_err_to_ffi)?,
-            ))
-        }
-        FormatId::Parquet => Ok(Arc::new(
-            ParquetTableSource::from_read_at(Arc::new(stury::host::OwnedReadAt::new(Arc::from(
-                bytes,
-            ))))
-            .map_err(|e| syn(&e))?,
-        )),
-        FormatId::Orc => Ok(Arc::new(
-            OrcTableSource::from_read_at(Arc::new(stury::host::OwnedReadAt::new(Arc::from(bytes))))
-                .map_err(|e| syn(&e))?,
-        )),
-        FormatId::ArrowIpc => Ok(Arc::new(
-            ArrowTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
-        )),
-        FormatId::Avro => Ok(Arc::new(
-            AvroTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
-        )),
-        FormatId::Sty => Ok(Arc::new(
-            StyTableSource::from_bytes(bytes.to_vec()).map_err(|e| syn(&e))?,
-        )),
-        FormatId::Sqlite => Ok(Arc::new(
-            stury::ops::query::SqliteTableSource::from_bytes_with_table(
-                bytes.to_vec(),
-                ro.sheet.as_deref(),
-            )
-            .map_err(engine_err_to_ffi)?,
-        )),
-        FormatId::Xlsx | FormatId::Ods => {
-            let mut sro = stury::formats::sheet::SheetReadOptions {
-                evaluate_formulas: ro.eval_formulas,
-                ..stury::formats::sheet::SheetReadOptions::default()
-            };
-            let reader = stury::formats::sheet::SheetReader::open(bytes).map_err(|e| syn(&e))?;
-            if (fmt == FormatId::Xlsx)
-                != (reader.format() == stury::formats::sheet::SheetFormat::Xlsx)
-            {
-                return Err(syn(&"spreadsheet container mismatch"));
-            }
-            if let Some(name) = ro.sheet.as_deref() {
-                let by_name = stury::formats::sheet::SheetSelector::Name(name.to_owned());
-                sro.sheet = if reader.resolve_sheet(&by_name).is_ok() {
-                    by_name
-                } else if let Ok(idx) = name.parse::<usize>() {
-                    stury::formats::sheet::SheetSelector::Index(idx)
-                } else {
-                    by_name
-                };
-            }
-            Ok(Arc::new(
-                SheetTableSource::from_bytes_with_options(bytes, sro).map_err(|e| syn(&e))?,
-            ))
-        }
-        FormatId::Markdown => {
-            let r = Arc::new(stury::host::OwnedReadAt::from_vec(bytes.to_vec()));
-            let res =
-                dispatch::read_markdown_table_read_at(r, ro, false, &InlineExecutor, &NeverCancel)?;
-            let schema = TableSchema::from_pairs(res.names.into_iter().zip(res.schema));
-            Ok(Arc::new(BatchTableSource::new(schema, res.batches)))
-        }
-        other => dispatch::with_doc_tape::<Arc<dyn TableSource>, FfiError>(
-            bytes,
-            other,
-            ro,
-            |tape, _| {
-                Ok(Arc::new(
-                    BatchTableSource::from_tree_tape(tape)
-                        .map_err(|e| FfiError::query(e.to_string()))?,
-                ))
-            },
-        ),
-    }
+    query_table_source_from_bytes(bytes.to_vec(), fmt, ro).map_err(engine_err_to_ffi)
 }
 
 /// Builds a [`TableSource`] for any format supported by stury (tabular native or tree-backed).

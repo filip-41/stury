@@ -70,58 +70,45 @@ pub(super) fn direct_children_of_kind(tree: &CstTree, scope: NodeId, kind: SK) -
         .collect()
 }
 
-/// Zero-allocation (for depth <= 64) preorder search returning the `n`-th descendant matching `pred`.
+/// Iterative preorder walk over descendant nodes of `root` (skipping `SK_SECTION`'s heading
+/// wrapper via `scope_children`), returning early when `visit` yields `true`.
+fn visit_descendants_preorder(tree: &CstTree, root: NodeId, mut visit: impl FnMut(NodeId) -> bool) {
+    let mut stack: Vec<NodeId> = scope_children(tree, root)
+        .iter()
+        .rev()
+        .filter_map(|c| c.as_node())
+        .collect();
+    while let Some(nid) = stack.pop() {
+        if visit(nid) {
+            return;
+        }
+        stack.extend(
+            tree.children_of(nid)
+                .iter()
+                .rev()
+                .filter_map(|c| c.as_node()),
+        );
+    }
+}
+
 pub(super) fn nth_descendant_preorder(
     tree: &CstTree,
     root: NodeId,
     mut n: usize,
     mut pred: impl FnMut(NodeId) -> bool,
 ) -> Option<NodeId> {
-    let start = if is_kind(tree, root, SK_SECTION) {
-        section_body_node(tree, root)?
-    } else {
-        root
-    };
-    let mut inline = [(NodeId::NONE, 0usize); 64];
-    inline[0] = (start, 0);
-    let mut len = 1usize;
-    let mut spill: Vec<(NodeId, usize)> = Vec::new();
-    loop {
-        let (parent, idx) = if !spill.is_empty() {
-            spill.last_mut().unwrap()
-        } else if len > 0 {
-            &mut inline[len - 1]
-        } else {
-            return None;
-        };
-        let kids = tree.children_of(*parent);
-        if *idx >= kids.len() {
-            if !spill.is_empty() {
-                spill.pop();
-            } else {
-                len -= 1;
+    let mut found = None;
+    visit_descendants_preorder(tree, root, |nid| {
+        if pred(nid) {
+            if n == 0 {
+                found = Some(nid);
+                return true;
             }
-            continue;
+            n -= 1;
         }
-        let c = kids[*idx];
-        *idx += 1;
-        if let Some(cn) = c.as_node() {
-            if pred(cn) {
-                if n == 0 {
-                    return Some(cn);
-                }
-                n -= 1;
-            }
-            if !tree.children_of(cn).is_empty() {
-                if spill.is_empty() && len < inline.len() {
-                    inline[len] = (cn, 0);
-                    len += 1;
-                } else {
-                    spill.push((cn, 0));
-                }
-            }
-        }
-    }
+        false
+    });
+    found
 }
 
 #[inline]
@@ -135,21 +122,12 @@ fn collect_descendants_preorder(
     mut pred: impl FnMut(NodeId) -> bool,
 ) -> Vec<NodeId> {
     let mut out = Vec::new();
-    let mut stack: Vec<NodeId> = scope_children(tree, root)
-        .iter()
-        .rev()
-        .filter_map(|c| c.as_node())
-        .collect();
-    while let Some(nid) = stack.pop() {
+    visit_descendants_preorder(tree, root, |nid| {
         if pred(nid) {
             out.push(nid);
         }
-        for c in tree.children_of(nid).iter().rev() {
-            if let Some(cn) = c.as_node() {
-                stack.push(cn);
-            }
-        }
-    }
+        false
+    });
     out
 }
 
@@ -183,15 +161,9 @@ fn compute_all_section_slugs(tree: &CstTree) -> Vec<(NodeId, String, String)> {
     out
 }
 
-fn is_descendant_of(tree: &CstTree, mut node: NodeId, ancestor: NodeId) -> bool {
-    while !node.is_none() {
-        let p = tree.parent_of(node);
-        if p == ancestor {
-            return true;
-        }
-        node = p;
-    }
-    false
+#[inline]
+fn is_descendant_of(tree: &CstTree, node: NodeId, ancestor: NodeId) -> bool {
+    node != ancestor && tree.is_ancestor_of(ancestor, node)
 }
 
 /// Finds a section matching `key` by deduplicated GFM slug or exact/case-insensitive heading title.

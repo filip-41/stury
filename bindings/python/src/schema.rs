@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
-use stury::ops::schema::{EmptyResolver, SchemaDialect, SchemaDoc, SchemaLoadOptions, load_schema};
+use stury::ops::schema::{
+    EmptyResolver, SchemaDialect, SchemaDoc, SchemaLoadOptions, load_schema, sniff_schema_dialect,
+};
 use stury_c::schema::{check_schema_doc, infer_schema_doc};
 
 use crate::convert::{extract_bytes, resolve_format, run_detach_or_cancellable};
@@ -52,93 +54,17 @@ pub struct Schema {
     doc: Arc<SchemaDoc>,
 }
 
-fn skip_leading_bom_ws_and_comments(mut s: &[u8]) -> &[u8] {
-    if let Some(rest) = s.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        s = rest;
-    }
-    loop {
-        s = s.trim_ascii_start();
-        if let Some(rest) = s.strip_prefix(b"<!--") {
-            match rest.windows(3).position(|w| w == b"-->") {
-                Some(pos) => s = &rest[pos + 3..],
-                None => break,
-            }
-        } else if let Some(rest) = s.strip_prefix(b"<?") {
-            match rest.windows(2).position(|w| w == b"?>") {
-                Some(pos) => s = &rest[pos + 2..],
-                None => break,
-            }
-        } else if let Some(mut rest) = s.strip_prefix(b"/*") {
-            let mut depth = 1usize;
-            while depth > 0 {
-                let Some(next) = rest.windows(2).position(|w| w == b"/*" || w == b"*/") else {
-                    rest = b"";
-                    break;
-                };
-                if &rest[next..next + 2] == b"/*" {
-                    depth += 1;
-                } else {
-                    depth -= 1;
-                }
-                rest = &rest[next + 2..];
-            }
-            if depth > 0 {
-                break;
-            }
-            s = rest;
-        } else if let Some(rest) = s.strip_prefix(b"--") {
-            match rest.iter().position(|&b| matches!(b, b'\n' | b'\r')) {
-                Some(pos) => s = &rest[pos + 1..],
-                None => {
-                    s = b"";
-                    break;
-                }
-            }
-        } else {
-            break;
-        }
-    }
-    s
-}
-
 fn resolve_dialect(src: &[u8], format: Option<&str>) -> PyResult<SchemaDialect> {
-    if let Some(name) = format {
-        return match name.to_ascii_lowercase().as_str() {
-            "json" | "jsonschema" | "json-schema" => Ok(SchemaDialect::JsonDraft202012),
-            "ddl" | "sql" | "sqlddl" => Ok(SchemaDialect::SqlDdl),
-            "xsd" | "xml" => Ok(SchemaDialect::Xsd10),
-            "dtd" | "xml-dtd" => Ok(SchemaDialect::XmlDtd),
-            other => Err(SturyError::new_err(format!(
-                "unknown schema dialect `{other}`"
-            ))),
-        };
-    }
-    let trimmed = skip_leading_bom_ws_and_comments(src);
-    if trimmed.starts_with(b"<!") {
-        let upper_prefix: Vec<u8> = trimmed
-            .iter()
-            .take(10)
-            .map(u8::to_ascii_uppercase)
-            .collect();
-        if upper_prefix.starts_with(b"<!DOCTYPE")
-            || upper_prefix.starts_with(b"<!ELEMENT")
-            || upper_prefix.starts_with(b"<!ATTLIST")
-            || upper_prefix.starts_with(b"<!ENTITY")
-            || upper_prefix.starts_with(b"<!NOTATION")
-        {
-            return Ok(SchemaDialect::XmlDtd);
-        }
-    }
-    if trimmed.starts_with(b"<") {
-        Ok(SchemaDialect::Xsd10)
-    } else if trimmed.starts_with(b"{")
-        || trimmed.starts_with(b"true")
-        || trimmed.starts_with(b"false")
-    {
-        Ok(SchemaDialect::JsonDraft202012)
-    } else {
-        Ok(SchemaDialect::SqlDdl)
-    }
+    let Some(name) = format else {
+        return Ok(sniff_schema_dialect(src, None));
+    };
+    SchemaDialect::from_name(name)
+        .or_else(|| match name.trim().to_ascii_lowercase().as_str() {
+            "sqlddl" => Some(SchemaDialect::SqlDdl),
+            "xml" => Some(SchemaDialect::Xsd10),
+            _ => None,
+        })
+        .ok_or_else(|| SturyError::new_err(format!("unknown schema dialect `{name}`")))
 }
 
 /// Compiles a schema source (`json` / JSON Schema, `ddl` / SQL DDL, `xsd` / XML Schema, or `dtd` / XML DTD).

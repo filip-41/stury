@@ -187,7 +187,7 @@ fn child_demand(
                 cn.extend(gs.iter().copied());
             }
             for &a in &spec.aggs {
-                visit_agg_op_cols(a, |c| {
+                a.for_each_col(|c| {
                     cn.insert(c);
                 });
             }
@@ -202,7 +202,7 @@ fn child_demand(
             let mut cn: BTreeSet<usize> = group_by.iter().copied().collect();
             cn.insert(*on_col);
             for (op, _) in aggs {
-                visit_agg_op_cols(*op, |c| {
+                op.for_each_col(|c| {
                     cn.insert(c);
                 });
             }
@@ -294,7 +294,7 @@ fn lower_static_pivots(
     let ni = lower_static_pivots(plan, input, limit)?;
     let has_unsupported_static_agg = aggs
         .iter()
-        .any(|(op, _)| !matches!(op, AggOp::CountStar) && agg_op_col(*op).is_none());
+        .any(|(op, _)| !matches!(op, AggOp::CountStar) && agg_op_single_col(*op).is_none());
     if dynamic || in_values.is_empty() || in_values.len() > limit || has_unsupported_static_agg {
         let piv_node = crate::ir::PlanNode {
             dialect,
@@ -358,14 +358,16 @@ fn lower_static_pivots(
                     AggOp::Count(idx),
                 ),
                 other => {
-                    let c = agg_op_col(other).expect("multi-column aggs bypassed above");
+                    let c = agg_op_single_col(other).expect("multi-column aggs bypassed above");
+                    let mut remapped = other;
+                    remapped.for_each_col_mut(|col| *col = idx);
                     (
                         ex.col(ColId(c as u32)),
                         in_n.output_schema
                             .get(c)
                             .cloned()
                             .unwrap_or(LogicalType::Float64),
-                        replace_agg_col(other, idx),
+                        remapped,
                     )
                 }
             };
@@ -1581,17 +1583,6 @@ fn eliminate_redundant_sorts(
 }
 
 fn pushdown_scan_limits(plan: &mut PlanArena, root: PlanId) -> PlanId {
-    fn count_refs(plan: &PlanArena, id: PlanId, counts: &mut [u32]) {
-        if let Some(c) = counts.get_mut(id.0 as usize) {
-            *c = c.saturating_add(1);
-            if *c > 1 {
-                return;
-            }
-        }
-        if let Some(n) = plan.node(id) {
-            n.op.for_each_child(|ch| count_refs(plan, ch, counts));
-        }
-    }
     fn push(plan: &mut PlanArena, mut id: PlanId, cap: usize, refs: &[u32]) -> bool {
         while refs.get(id.0 as usize).copied().unwrap_or(2) == 1 {
             match plan.node(id).map(|n| &n.op) {
@@ -1641,8 +1632,7 @@ fn pushdown_scan_limits(plan: &mut PlanArena, root: PlanId) -> PlanId {
         }
         id
     }
-    let mut refs = alloc::vec![0u32; plan.len()];
-    count_refs(plan, root, &mut refs);
+    let refs = count_plan_refs(plan, root);
     rewrite(plan, root, &refs)
 }
 
@@ -2518,163 +2508,24 @@ fn prune_unused_scan_columns(plan: &mut PlanArena, root: PlanId, stats: &mut Opt
     root
 }
 
-fn visit_agg_op_cols(op: AggOp, mut f: impl FnMut(usize)) {
-    match op {
-        AggOp::Count(c)
-        | AggOp::CountDistinct(c)
-        | AggOp::Sum(c)
-        | AggOp::SumDistinct(c)
-        | AggOp::Min(c)
-        | AggOp::Max(c)
-        | AggOp::Avg(c)
-        | AggOp::AvgDistinct(c)
-        | AggOp::ApproxCountDistinct(c)
-        | AggOp::ApproxQuantile { col: c, .. }
-        | AggOp::ApproxQuantileRel { col: c, .. }
-        | AggOp::AnyValue(c)
-        | AggOp::BoolAnd(c)
-        | AggOp::BoolOr(c)
-        | AggOp::BitAnd(c)
-        | AggOp::BitOr(c)
-        | AggOp::BitXor(c)
-        | AggOp::StddevSamp(c)
-        | AggOp::StddevPop(c)
-        | AggOp::VarSamp(c)
-        | AggOp::VarPop(c)
-        | AggOp::Median(c)
-        | AggOp::QuantileCont { col: c, .. }
-        | AggOp::QuantileDisc { col: c, .. } => f(c),
-        AggOp::StringAgg { col, sep } => {
-            f(col);
-            f(sep);
-        }
-        AggOp::ArrayAgg { col, filter_col } => {
-            f(col);
-            if let Some(fc) = filter_col {
-                f(fc);
-            }
-        }
-        AggOp::ArgMin {
-            val,
-            ord,
-            filter_col,
-        }
-        | AggOp::ArgMax {
-            val,
-            ord,
-            filter_col,
-        } => {
-            f(val);
-            f(ord);
-            if let Some(fc) = filter_col {
-                f(fc);
-            }
-        }
-        AggOp::CountStar | AggOp::Grouping(_) | AggOp::GroupingOrdered { .. } => {}
-    }
-}
-
-fn agg_op_col(op: AggOp) -> Option<usize> {
-    match op {
-        AggOp::Count(c)
-        | AggOp::CountDistinct(c)
-        | AggOp::Sum(c)
-        | AggOp::SumDistinct(c)
-        | AggOp::Min(c)
-        | AggOp::Max(c)
-        | AggOp::Avg(c)
-        | AggOp::AvgDistinct(c)
-        | AggOp::ApproxCountDistinct(c)
-        | AggOp::ApproxQuantile { col: c, .. }
-        | AggOp::ApproxQuantileRel { col: c, .. }
-        | AggOp::AnyValue(c)
-        | AggOp::BoolAnd(c)
-        | AggOp::BoolOr(c)
-        | AggOp::BitAnd(c)
-        | AggOp::BitOr(c)
-        | AggOp::BitXor(c)
-        | AggOp::StddevSamp(c)
-        | AggOp::StddevPop(c)
-        | AggOp::VarSamp(c)
-        | AggOp::VarPop(c)
-        | AggOp::Median(c)
-        | AggOp::QuantileCont { col: c, .. }
-        | AggOp::QuantileDisc { col: c, .. } => Some(c),
+fn agg_op_single_col(op: AggOp) -> Option<usize> {
+    if matches!(
+        op,
         AggOp::StringAgg { .. }
-        | AggOp::ArrayAgg { .. }
-        | AggOp::ArgMin { .. }
-        | AggOp::ArgMax { .. }
-        | AggOp::CountStar
-        | AggOp::Grouping(_)
-        | AggOp::GroupingOrdered { .. } => None,
+            | AggOp::ArrayAgg { .. }
+            | AggOp::ArgMin { .. }
+            | AggOp::ArgMax { .. }
+    ) {
+        return None;
     }
-}
-
-fn replace_agg_col(op: AggOp, c: usize) -> AggOp {
-    match op {
-        AggOp::Count(_) => AggOp::Count(c),
-        AggOp::CountDistinct(_) => AggOp::CountDistinct(c),
-        AggOp::Sum(_) => AggOp::Sum(c),
-        AggOp::SumDistinct(_) => AggOp::SumDistinct(c),
-        AggOp::Min(_) => AggOp::Min(c),
-        AggOp::Max(_) => AggOp::Max(c),
-        AggOp::Avg(_) => AggOp::Avg(c),
-        AggOp::AvgDistinct(_) => AggOp::AvgDistinct(c),
-        AggOp::ApproxCountDistinct(_) => AggOp::ApproxCountDistinct(c),
-        AggOp::ApproxQuantile { q, .. } => AggOp::ApproxQuantile { col: c, q },
-        AggOp::ApproxQuantileRel { q, alpha, .. } => AggOp::ApproxQuantileRel { col: c, q, alpha },
-        AggOp::AnyValue(_) => AggOp::AnyValue(c),
-        AggOp::BoolAnd(_) => AggOp::BoolAnd(c),
-        AggOp::BoolOr(_) => AggOp::BoolOr(c),
-        AggOp::BitAnd(_) => AggOp::BitAnd(c),
-        AggOp::BitOr(_) => AggOp::BitOr(c),
-        AggOp::BitXor(_) => AggOp::BitXor(c),
-        AggOp::StddevSamp(_) => AggOp::StddevSamp(c),
-        AggOp::StddevPop(_) => AggOp::StddevPop(c),
-        AggOp::VarSamp(_) => AggOp::VarSamp(c),
-        AggOp::VarPop(_) => AggOp::VarPop(c),
-        AggOp::Median(_) => AggOp::Median(c),
-        AggOp::QuantileCont { q, .. } => AggOp::QuantileCont { col: c, q },
-        AggOp::QuantileDisc { q, .. } => AggOp::QuantileDisc { col: c, q },
-        other => other,
-    }
+    let mut found = None;
+    op.for_each_col(|c| found = Some(c));
+    found
 }
 
 #[inline]
 fn remap_col(map: &[Option<usize>], c: usize) -> usize {
     map.get(c).copied().flatten().unwrap_or(0)
-}
-
-fn remap_agg_op(op: AggOp, mut f: impl FnMut(usize) -> usize) -> AggOp {
-    match op {
-        AggOp::StringAgg { col, sep } => AggOp::StringAgg {
-            col: f(col),
-            sep: f(sep),
-        },
-        AggOp::ArrayAgg { col, filter_col } => AggOp::ArrayAgg {
-            col: f(col),
-            filter_col: filter_col.map(&mut f),
-        },
-        AggOp::ArgMin {
-            val,
-            ord,
-            filter_col,
-        } => AggOp::ArgMin {
-            val: f(val),
-            ord: f(ord),
-            filter_col: filter_col.map(&mut f),
-        },
-        AggOp::ArgMax {
-            val,
-            ord,
-            filter_col,
-        } => AggOp::ArgMax {
-            val: f(val),
-            ord: f(ord),
-            filter_col: filter_col.map(&mut f),
-        },
-        other => agg_op_col(other).map_or(other, |c| replace_agg_col(other, f(c))),
-    }
 }
 
 fn remap_agg_spec(spec: &mut AggregateSpec, mut f: impl FnMut(usize) -> usize) {
@@ -2684,7 +2535,7 @@ fn remap_agg_spec(spec: &mut AggregateSpec, mut f: impl FnMut(usize) -> usize) {
     }
     spec.aggs
         .iter_mut()
-        .for_each(|a| *a = remap_agg_op(*a, &mut f));
+        .for_each(|a| a.for_each_col_mut(|c| *c = f(*c)));
 }
 
 #[derive(Clone)]
@@ -2851,7 +2702,7 @@ fn apply_pruning(
                 on_col = remap_col(&map, on_col);
                 group_by.iter_mut().for_each(|g| *g = remap_col(&map, *g));
                 aggs.iter_mut()
-                    .for_each(|(op, _)| *op = remap_agg_op(*op, |c| remap_col(&map, c)));
+                    .for_each(|(op, _)| op.for_each_col_mut(|c| *c = remap_col(&map, *c)));
                 if let Some(n) = plan.node_mut(id) {
                     n.op = PlanOp::Pivot {
                         input,

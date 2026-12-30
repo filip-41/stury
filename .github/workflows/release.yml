@@ -419,16 +419,7 @@ jobs:
           path: build/tools/binaryen
           key: binaryen-version_123-linux-x86_64
       - name: Install Binaryen (wasm-opt)
-        run: |
-          set -euo pipefail
-          if [ ! -x build/tools/binaryen/bin/wasm-opt ]; then
-            mkdir -p build/tools/binaryen
-            curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz" -o build/tools/binaryen.tar.gz
-            echo "e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe  build/tools/binaryen.tar.gz" | sha256sum -c -
-            tar -xzf build/tools/binaryen.tar.gz --strip-components=1 -C build/tools/binaryen
-            rm -f build/tools/binaryen.tar.gz
-          fi
-          echo "$PWD/build/tools/binaryen/bin" >> "$GITHUB_PATH"
+        run: bash tools/install_binaryen.sh
       - name: Build WASI stury.wasm
         env:
           CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS: -C target-feature=+simd128
@@ -486,16 +477,7 @@ jobs:
           path: build/tools/binaryen
           key: binaryen-version_123-linux-x86_64
       - name: Install Binaryen (wasm-opt)
-        run: |
-          set -euo pipefail
-          if [ ! -x build/tools/binaryen/bin/wasm-opt ]; then
-            mkdir -p build/tools/binaryen
-            curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/version_123/binaryen-version_123-x86_64-linux.tar.gz" -o build/tools/binaryen.tar.gz
-            echo "e959f2170af4c20c552e9de3a0253704d6a9d2766e8fdb88e4d6ac4bae9388fe  build/tools/binaryen.tar.gz" | sha256sum -c -
-            tar -xzf build/tools/binaryen.tar.gz --strip-components=1 -C build/tools/binaryen
-            rm -f build/tools/binaryen.tar.gz
-          fi
-          echo "$PWD/build/tools/binaryen/bin" >> "$GITHUB_PATH"
+        run: bash tools/install_binaryen.sh
       - name: Build, optimize, test, and pack @stury/wasm
         working-directory: bindings/wasm
         env:
@@ -552,29 +534,16 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.passed.outputs.ref }}
-      - name: Check bindings/python manifest
-        id: check-py
-        shell: bash
-        run: |
-          if [ -f bindings/python/pyproject.toml ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
       - id: py313
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        if: steps.check-py.outputs.exists == 'true'
         with:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        if: steps.check-py.outputs.exists == 'true'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: steps.check-py.outputs.exists == 'true'
         with:
           key: release-python-${{ matrix.os }}-${{ matrix.target }}
           workspaces: bindings/python
       - name: Build Python wheel (standard abi3-py39)
-        if: steps.check-py.outputs.exists == 'true'
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           working-directory: bindings/python
@@ -583,7 +552,7 @@ jobs:
           args: --release --out dist --find-interpreter
           sccache: "false"
       - name: Build free-threaded cp314t wheel (Linux manylinux)
-        if: steps.check-py.outputs.exists == 'true' && matrix.manylinux != ''
+        if: matrix.manylinux != ''
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           working-directory: bindings/python
@@ -592,7 +561,7 @@ jobs:
           args: --release --out dist -i /opt/python/cp314-cp314t/bin/python
           sccache: "false"
       - name: Fix Linux Docker output ownership
-        if: steps.check-py.outputs.exists == 'true' && matrix.manylinux != ''
+        if: matrix.manylinux != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -601,11 +570,10 @@ jobs:
           done
       - id: py314t
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        if: steps.check-py.outputs.exists == 'true'
         with:
           python-version: "3.14t"
       - name: Build free-threaded cp314t wheel (macOS / Windows)
-        if: steps.check-py.outputs.exists == 'true' && matrix.manylinux == ''
+        if: matrix.manylinux == ''
         uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
         with:
           working-directory: bindings/python
@@ -614,7 +582,6 @@ jobs:
           args: --release --out dist -i ${{ runner.os == 'Windows' && 'python' || steps.py314t.outputs.python-path }}
           sccache: "false"
       - name: Smoke test built Python wheel
-        if: steps.check-py.outputs.exists == 'true'
         shell: bash
         env:
           PY313: ${{ steps.py313.outputs.python-path }}
@@ -648,7 +615,6 @@ jobs:
           [ -n "$py314t" ] || { echo "::error::Missing Python 3.14t interpreter for cp314t wheel smoke test" >&2; exit 1; }
           smoke_test "$py314t" .smoke-venv-314t 1
       - name: Checksum wheels
-        if: steps.check-py.outputs.exists == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -662,7 +628,6 @@ jobs:
             fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.check-py.outputs.exists == 'true'
         with:
           name: python-wheels-${{ matrix.os }}-${{ matrix.target }}
           path: |
@@ -680,25 +645,14 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ needs.passed.outputs.ref }}
-      - name: Check bindings/python manifest
-        id: check-py
-        run: |
-          if [ -f bindings/python/pyproject.toml ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        if: steps.check-py.outputs.exists == 'true'
         with:
           python-version: "3.14"
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        if: steps.check-py.outputs.exists == 'true'
         with:
           toolchain: "1.93.0"
           targets: wasm32-unknown-emscripten
       - name: Build Pyodide wheel
-        if: steps.check-py.outputs.exists == 'true'
         env:
           MATURIN_PEP517_ARGS: --no-default-features
         run: |
@@ -713,7 +667,6 @@ jobs:
           pyodide build bindings/python --outdir wheels-pyodide
           (cd wheels-pyodide && for whl in *.whl; do [ -f "$whl" ] && sha256sum "$whl" > "${whl}.sha256"; done)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        if: steps.check-py.outputs.exists == 'true'
         with:
           name: python-wheels-pyodide
           path: wheels-pyodide/

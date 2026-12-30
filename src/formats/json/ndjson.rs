@@ -9,7 +9,7 @@ use crate::formats::json::parser::{parse_with_gaps, parse_with_tier, validate_nd
 use crate::host::{CancelToken, Executor, SyncLock};
 use crate::io::{RecordFraming, snap_chunk_end as io_snap_chunk_end};
 use crate::kern::{IsaTier, detect_tier, memchr_delim_with_tier};
-use crate::model::{DemandSink, ParseError, ParseErrorKind, ValidateSink};
+use crate::model::{ParseError, ParseErrorKind, ValidateSink};
 
 /// Default target chunk size (`1 MiB`) for parallel NDJSON / RFC 7464 streams.
 pub(super) const DEFAULT_STREAM_CHUNK_SIZE: usize = 1 << 20;
@@ -70,79 +70,13 @@ impl Default for StreamOptions<'_> {
     }
 }
 
-/// Summary counters returned by [`process_stream`] and [`validate_stream`].
+/// Summary counters returned by [`validate_stream`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamStats {
     /// Number of emitted records accepted within [`StreamOptions::limit`].
     pub emitted: u64,
     /// Number of records bypassed by [`PrefilterMode::RelaxedSkip`] in combined chunks.
     pub skipped_prefilter: u64,
-}
-
-/// Per-chunk parser context passed to [`StreamVisitor::visit_record`].
-pub struct JsonChunkCtx<'a, 'src> {
-    gaps: Option<&'a mut MemberGaps>,
-    gap_slice: &'src [u8],
-    chunk_start: usize,
-}
-
-impl<'src> JsonChunkCtx<'_, 'src> {
-    /// Parses `rec` (starting at file offset `rec_lo`) into `sink`, reusing learned schema state
-    /// when `rec` belongs to the current delimited chunk.
-    #[inline]
-    pub fn parse<S: DemandSink>(
-        &mut self,
-        rec: &'src [u8],
-        rec_lo: u64,
-        sink: &mut S,
-        tier: IsaTier,
-        opts: ParseOptions,
-    ) -> Result<u64, ParseError> {
-        if let Some(gaps) = self.gaps.as_deref_mut()
-            && let Some(rel_lo) = usize::try_from(rec_lo)
-                .ok()
-                .and_then(|lo| lo.checked_sub(self.chunk_start))
-            && let Some(rel_hi) = rel_lo.checked_add(rec.len())
-            && rel_hi <= self.gap_slice.len()
-            && core::ptr::eq(self.gap_slice[rel_lo..rel_hi].as_ptr(), rec.as_ptr())
-        {
-            return parse_with_gaps(self.gap_slice, rel_lo, rel_hi, gaps, sink, tier, opts);
-        }
-        parse_with_tier(rec, sink, tier, opts)
-    }
-}
-
-/// Per-chunk visitor for parallel NDJSON, RFC 7464, and concatenated JSON streaming.
-pub trait StreamVisitor<'src>: Sync {
-    /// Per-chunk accumulator produced on worker threads and merged on the calling thread.
-    type ChunkAcc: Send;
-    /// Final output owned by the caller (does not need to be `Send`).
-    type Output;
-
-    /// Creates an empty accumulator for chunk `chunk_seq` covering `chunk_slice` at `chunk_start`.
-    fn new_chunk(
-        &self,
-        chunk_seq: usize,
-        chunk_start: usize,
-        chunk_slice: &'src [u8],
-    ) -> Self::ChunkAcc;
-
-    /// Parses and visits one record slice `rec` starting at file offset `rec_lo`.
-    fn visit_record(
-        &self,
-        acc: &mut Self::ChunkAcc,
-        ctx: &mut JsonChunkCtx<'_, 'src>,
-        rec: &'src [u8],
-        rec_lo: u64,
-        parse_opts: ParseOptions,
-        tier: IsaTier,
-    ) -> Result<(u64, bool), ParseError>;
-
-    /// Trims `acc` to keep only its first `keep` emitted records.
-    fn truncate_chunk(&self, acc: &mut Self::ChunkAcc, keep: usize);
-
-    /// Merges one completed (and possibly truncated) chunk into `out` in document order.
-    fn combine_chunk(&self, out: &mut Self::Output, acc: Self::ChunkAcc);
 }
 
 #[inline(always)]
@@ -302,10 +236,9 @@ pub(crate) fn snap_chunk_end(
     }
 }
 
-struct ChunkOutcome<A> {
+struct ChunkOutcome {
     chunk_seq: usize,
     end_offset: usize,
-    acc: A,
     emitted: u64,
     skipped_prefilter: u64,
     trailing_error: Option<ParseError>,
@@ -342,8 +275,8 @@ impl PrefixTracker {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_delimited_chunk<'src, V: StreamVisitor<'src>>(
-    src: &'src [u8],
+fn validate_delimited_chunk(
+    src: &[u8],
     chunk_seq: usize,
     chunk_start: usize,
     chunk_end: usize,
@@ -354,16 +287,9 @@ fn process_delimited_chunk<'src, V: StreamVisitor<'src>>(
     tier: IsaTier,
     gaps: &mut MemberGaps,
     cancel: &dyn CancelToken,
-    visitor: &V,
-) -> ChunkOutcome<V::ChunkAcc> {
+) -> ChunkOutcome {
     gaps.reset();
     let chunk_slice = &src[chunk_start..chunk_end];
-    let mut acc = visitor.new_chunk(chunk_seq, chunk_start, chunk_slice);
-    let mut ctx = JsonChunkCtx {
-        gaps: Some(gaps),
-        gap_slice: chunk_slice,
-        chunk_start,
-    };
     let (mut emitted, mut skipped_prefilter, mut iters, mut trailing_error) = (0, 0, 0u64, None);
     let (mut pos, is_rs) = (0usize, framing == Framing::Rfc7464);
 
@@ -398,14 +324,21 @@ fn process_delimited_chunk<'src, V: StreamVisitor<'src>>(
             trailing_error = Some(e);
             break;
         }
-        match visitor.visit_record(&mut acc, &mut ctx, rec, abs_s, record_opts, tier) {
-            Ok((_, true)) => {
+        match parse_with_gaps(
+            chunk_slice,
+            rel_s,
+            rel_e,
+            gaps,
+            &mut ValidateSink,
+            tier,
+            record_opts,
+        ) {
+            Ok(_) => {
                 emitted += 1;
                 if limit.is_some_and(|lim| emitted >= lim) {
                     break;
                 }
             }
-            Ok((_, false)) => {}
             Err(mut e) => {
                 e.offset = e.offset.saturating_add(abs_s);
                 trailing_error = Some(e);
@@ -417,28 +350,19 @@ fn process_delimited_chunk<'src, V: StreamVisitor<'src>>(
     ChunkOutcome {
         chunk_seq,
         end_offset: chunk_end,
-        acc,
         emitted,
         skipped_prefilter,
         trailing_error,
     }
 }
 
-fn process_concatenated<'src, V: StreamVisitor<'src>>(
-    src: &'src [u8],
+fn validate_concatenated(
+    src: &[u8],
     start_off: usize,
     opts: StreamOptions<'_>,
     tier: IsaTier,
     cancel: &dyn CancelToken,
-    visitor: &V,
-    out: &mut V::Output,
 ) -> Result<StreamStats, ParseError> {
-    let mut acc = visitor.new_chunk(0, start_off, &src[start_off..]);
-    let mut ctx = JsonChunkCtx {
-        gaps: None,
-        gap_slice: &[],
-        chunk_start: 0,
-    };
     let (mut emitted, mut iters, mut pos) = (0u64, 0u64, start_off);
     let rec_opts = ParseOptions {
         max_depth: opts.parse.max_depth,
@@ -446,47 +370,43 @@ fn process_concatenated<'src, V: StreamVisitor<'src>>(
         allow_trailing: true,
     };
 
-    let err = loop {
+    loop {
         while pos < src.len() && is_ws(src[pos]) {
             pos += 1;
         }
         if pos >= src.len() {
-            break None;
+            return Ok(StreamStats {
+                emitted,
+                skipped_prefilter: 0,
+            });
         }
         if (iters & (CANCEL_CHECK_INTERVAL - 1)) == 0 && cancel.is_cancelled() {
-            break Some(ParseError::new(pos, ParseErrorKind::Cancelled));
+            return Err(ParseError::new(pos, ParseErrorKind::Cancelled));
         }
         iters += 1;
-        match visitor.visit_record(&mut acc, &mut ctx, &src[pos..], pos as u64, rec_opts, tier) {
-            Ok((consumed, did_emit)) => {
+        match parse_with_tier(&src[pos..], &mut ValidateSink, tier, rec_opts) {
+            Ok(consumed) => {
                 let Some(step) = usize::try_from(consumed)
                     .ok()
                     .filter(|&s| s > 0 && s <= src.len() - pos)
                 else {
-                    break Some(ParseError::new(pos, ParseErrorKind::UnexpectedByte));
+                    return Err(ParseError::new(pos, ParseErrorKind::UnexpectedByte));
                 };
                 pos += step;
-                if did_emit {
-                    emitted += 1;
-                    if opts.limit.is_some_and(|lim| emitted >= lim) {
-                        break None;
-                    }
+                emitted += 1;
+                if opts.limit.is_some_and(|lim| emitted >= lim) {
+                    return Ok(StreamStats {
+                        emitted,
+                        skipped_prefilter: 0,
+                    });
                 }
             }
             Err(mut e) => {
                 e.offset = e.offset.saturating_add(pos as u64);
-                break Some(e);
+                return Err(e);
             }
         }
-    };
-    visitor.combine_chunk(out, acc);
-    err.map_or(
-        Ok(StreamStats {
-            emitted,
-            skipped_prefilter: 0,
-        }),
-        Err,
-    )
+    }
 }
 
 const PAR_STREAM_MIN_BYTES: usize = 256 * 1024;
@@ -560,7 +480,7 @@ fn run_wave<A>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_delimited_stream<A: Send, R, C>(
+fn run_delimited_stream<R>(
     src: &[u8],
     framing: Framing,
     start_off: usize,
@@ -569,11 +489,9 @@ fn run_delimited_stream<A: Send, R, C>(
     executor: &dyn Executor,
     cancel: &dyn CancelToken,
     run_chunk: R,
-    mut combine: C,
 ) -> Result<StreamStats, ParseError>
 where
-    R: Fn(usize, usize, usize, Option<u64>, &mut MemberGaps, &mut usize) -> ChunkOutcome<A> + Sync,
-    C: FnMut(A, Option<usize>),
+    R: Fn(usize, usize, usize, Option<u64>, &mut MemberGaps, &mut usize) -> ChunkOutcome + Sync,
 {
     let rem_len = src.len().saturating_sub(start_off);
     let (workers, chunk_size) = wave_chunking(
@@ -583,20 +501,18 @@ where
         1 + usize::from(opts.limit.is_some()),
     );
     let (mut stats, mut covered_end) = (StreamStats::default(), start_off);
-    let mut apply = |chunk: ChunkOutcome<A>, stats: &mut StreamStats, covered: &mut usize| {
+    let apply = |chunk: ChunkOutcome, stats: &mut StreamStats, covered: &mut usize| {
         if let Some(lim) = opts.limit {
             let rem = lim.saturating_sub(stats.emitted);
             if chunk.emitted >= rem {
                 stats.emitted += rem;
                 stats.skipped_prefilter += chunk.skipped_prefilter;
-                combine(chunk.acc, (chunk.emitted > rem).then_some(rem as usize));
                 return Some(Ok(*stats));
             }
         }
         stats.emitted += chunk.emitted;
         stats.skipped_prefilter += chunk.skipped_prefilter;
         *covered = chunk.end_offset;
-        combine(chunk.acc, None);
         chunk.trailing_error.map(Err)
     };
 
@@ -725,111 +641,6 @@ pub(crate) fn per_record_parse_options(opts: StreamOptions<'_>) -> ParseOptions 
         allow_bom: false,
         allow_trailing: false,
     }
-}
-
-/// Processes a framed JSON stream using an explicit [`IsaTier`].
-#[doc(hidden)]
-#[allow(clippy::too_many_arguments)]
-pub fn process_stream_with_tier<'src, V: StreamVisitor<'src>>(
-    src: &'src [u8],
-    framing: Framing,
-    opts: StreamOptions<'_>,
-    tier: IsaTier,
-    executor: &dyn Executor,
-    cancel: &dyn CancelToken,
-    visitor: &V,
-    out: &mut V::Output,
-) -> Result<StreamStats, ParseError> {
-    let tier = tier.clamp_supported();
-    let Some(start_off) = stream_start_offset(src, framing, opts, cancel)? else {
-        return Ok(StreamStats::default());
-    };
-    if framing == Framing::Concatenated {
-        return process_concatenated(src, start_off, opts, tier, cancel, visitor, out);
-    }
-    let record_opts = per_record_parse_options(opts);
-    run_delimited_stream(
-        src,
-        framing,
-        start_off,
-        opts,
-        false,
-        executor,
-        cancel,
-        |chunk_seq, c_start, c_end, limit, gaps, _| {
-            process_delimited_chunk(
-                src,
-                chunk_seq,
-                c_start,
-                c_end,
-                framing,
-                record_opts,
-                limit,
-                opts.prefilter,
-                tier,
-                gaps,
-                cancel,
-                visitor,
-            )
-        },
-        |mut acc, keep| {
-            if let Some(n) = keep {
-                visitor.truncate_chunk(&mut acc, n);
-            }
-            visitor.combine_chunk(out, acc);
-        },
-    )
-}
-
-/// Processes a framed JSON stream (`Ndjson`, `Rfc7464`, or `Concatenated`) via `visitor`.
-#[inline]
-pub fn process_stream<'src, V: StreamVisitor<'src>>(
-    src: &'src [u8],
-    framing: Framing,
-    opts: StreamOptions<'_>,
-    executor: &dyn Executor,
-    cancel: &dyn CancelToken,
-    visitor: &V,
-    out: &mut V::Output,
-) -> Result<StreamStats, ParseError> {
-    process_stream_with_tier(
-        src,
-        framing,
-        opts,
-        detect_tier(),
-        executor,
-        cancel,
-        visitor,
-        out,
-    )
-}
-
-struct ValidateVisitor;
-
-impl<'src> StreamVisitor<'src> for ValidateVisitor {
-    type ChunkAcc = ();
-    type Output = ();
-    #[inline]
-    fn new_chunk(&self, _: usize, _: usize, _: &'src [u8]) {}
-    #[inline]
-    fn visit_record(
-        &self,
-        _: &mut (),
-        ctx: &mut JsonChunkCtx<'_, 'src>,
-        rec: &'src [u8],
-        rec_lo: u64,
-        parse_opts: ParseOptions,
-        tier: IsaTier,
-    ) -> Result<(u64, bool), ParseError> {
-        Ok((
-            ctx.parse(rec, rec_lo, &mut ValidateSink, tier, parse_opts)?,
-            true,
-        ))
-    }
-    #[inline]
-    fn truncate_chunk(&self, _: &mut (), _: usize) {}
-    #[inline]
-    fn combine_chunk(&self, _: &mut (), _: ()) {}
 }
 
 #[inline]
@@ -972,16 +783,19 @@ pub fn validate_stream_with_tier(
     executor: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<StreamStats, ParseError> {
+    let tier = tier.clamp_supported();
+    let Some(start_off) = stream_start_offset(src, framing, opts, cancel)? else {
+        return Ok(StreamStats::default());
+    };
+    if framing == Framing::Concatenated {
+        return validate_concatenated(src, start_off, opts, tier, cancel);
+    }
+    let record_opts = per_record_parse_options(opts);
     let no_prefilter = matches!(
         opts.prefilter,
         PrefilterMode::Strict | PrefilterMode::RelaxedSkip { needles: &[] }
     );
     if framing == Framing::Ndjson && no_prefilter {
-        let tier = tier.clamp_supported();
-        let Some(start_off) = stream_start_offset(src, framing, opts, cancel)? else {
-            return Ok(StreamStats::default());
-        };
-        let record_opts = per_record_parse_options(opts);
         if opts.limit.is_none() {
             return validate_ndjson_unbounded(
                 src,
@@ -1016,24 +830,36 @@ pub fn validate_stream_with_tier(
                 ChunkOutcome {
                     chunk_seq,
                     end_offset: c_end,
-                    acc: (),
                     emitted,
                     skipped_prefilter: 0,
                     trailing_error,
                 }
             },
-            |_, _| {},
         );
     }
-    process_stream_with_tier(
+    run_delimited_stream(
         src,
         framing,
+        start_off,
         opts,
-        tier,
+        false,
         executor,
         cancel,
-        &ValidateVisitor,
-        &mut (),
+        |chunk_seq, c_start, c_end, limit, gaps, _| {
+            validate_delimited_chunk(
+                src,
+                chunk_seq,
+                c_start,
+                c_end,
+                framing,
+                record_opts,
+                limit,
+                opts.prefilter,
+                tier,
+                gaps,
+                cancel,
+            )
+        },
     )
 }
 

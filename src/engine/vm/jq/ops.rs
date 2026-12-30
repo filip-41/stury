@@ -5,11 +5,8 @@ use alloc::string::String;
 use alloc::{vec, vec::Vec};
 use core::cmp::Ordering;
 
-use crate::engine::eval_ops::decimal_to_f64;
 use crate::host::CancelToken;
 use crate::ir::{DialectConfig, ErrorMode, JqBinOp as B, LogicMode, NumMode};
-use crate::model::NodeKind as NK;
-use crate::model::columnar::{VariantRef, decode_variant_framed};
 
 use super::super::exec::{
     cmp_values_jq, cmp_values_jq_with_work, cmp_values_strict, try_add_numbers, unbox_primitive,
@@ -616,85 +613,6 @@ fn try_num_sub_or_mul(
     Ok(None)
 }
 
-fn shallow_jq_hash(h: VH, store: &VmStore<'_>) -> u64 {
-    use crate::model::columnar::hash::{hash_bytes, mix64};
-    let hash_num =
-        |f: f64| mix64((if f == 0.0 { 0.0f64 } else { f }).to_bits() ^ 0x3333_3333_3333_3333);
-    match h.tag() {
-        VT::Null | VT::Absent => 0,
-        VT::Bool => 1 + u64::from(h.as_bool().unwrap_or(false)),
-        VT::Int | VT::UInt | VT::Float | VT::Decimal64 | VT::ArenaDecimal128 | VT::ArenaBigInt => {
-            hash_num(handle_as_f64(h, store).unwrap_or(0.0))
-        }
-        VT::StrInline | VT::StrSpan => hash_bytes(store.str_bytes(&h), 0x4444_4444),
-        VT::BytesInline | VT::BytesSpan => hash_bytes(store.str_bytes(&h), 0x5555_5555),
-        VT::ArenaArr => match arena_kind(h, store) {
-            Some(ASK::Array(v)) => mix64(v.len() as u64 ^ 0x7777_7777),
-            _ => 0x7777_7777,
-        },
-        VT::ArenaObj => match arena_kind(h, store) {
-            Some(ASK::Object(o)) => mix64(o.entries.len() as u64 ^ 0x8888_8888),
-            _ => 0x8888_8888,
-        },
-        VT::TreeNode => {
-            let Some((tid, nidx)) = h.as_tree_node() else {
-                return 0;
-            };
-            let Some(tv) = store.tape_view(tid) else {
-                return 0;
-            };
-            let Some(&node) = tv.nodes.get(nidx as usize) else {
-                return 0;
-            };
-            match node.kind() {
-                Some(NK::Null) | None => 0,
-                Some(NK::False) => 1,
-                Some(NK::True) => 2,
-                Some(NK::Int | NK::Uint | NK::Float | NK::Number | NK::Decimal64) => {
-                    if let Some(sh) = tv.decode_scalar_inline(node) {
-                        hash_num(handle_as_f64(sh, store).unwrap_or(0.0))
-                    } else {
-                        let f = core::str::from_utf8(tv.raw_bytes(node).unwrap_or(b"0"))
-                            .ok()
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .unwrap_or(0.0);
-                        hash_num(f)
-                    }
-                }
-                Some(NK::Bytes) => hash_bytes(tv.raw_bytes(node).unwrap_or(&[]), 0x5555_5555),
-                Some(NK::Array) => mix64(tv.container_len(nidx).unwrap_or(0) as u64 ^ 0x7777_7777),
-                Some(NK::Object) => {
-                    mix64(tv.container_len_jq(nidx as usize).unwrap_or(0) as u64 ^ 0x8888_8888)
-                }
-                Some(NK::Date32 | NK::Timestamp64) => 0x9999_9999,
-                _ => {
-                    let mut tmp = Vec::new();
-                    hash_bytes(tv.key_bytes(node, &mut tmp), 0x4444_4444)
-                }
-            }
-        }
-        VT::VariantRef => {
-            let Some(vref) = decode_variant_framed(store.str_bytes(&h))
-                .and_then(|(m, v)| VariantRef::decode(m, v))
-            else {
-                return 0;
-            };
-            if let Some(sh) = VmStore::decode_inline_variant_prim(vref) {
-                return shallow_jq_hash(sh, store);
-            }
-            match vref {
-                VariantRef::Decimal16 { value, scale } => hash_num(decimal_to_f64(value, scale)),
-                VariantRef::Str(s) => hash_bytes(s, 0x4444_4444),
-                VariantRef::Binary(b) => hash_bytes(b, 0x5555_5555),
-                VariantRef::Array(a) => mix64(a.len() as u64 ^ 0x7777_7777),
-                VariantRef::Object(o) => mix64(o.len() as u64 ^ 0x8888_8888),
-                _ => 0x9999_9999,
-            }
-        }
-        _ => 0x9999_9999,
-    }
-}
-
 fn eval_jq_sub(
     lhs: VH,
     rhs: VH,
@@ -720,7 +638,7 @@ fn eval_jq_sub(
     if use_hash {
         b.iter().for_each(|&y| {
             buckets
-                .entry(shallow_jq_hash(y, store))
+                .entry(super::super::exec::shallow_value_hash(y, store))
                 .or_default()
                 .push(y)
         });
@@ -729,7 +647,7 @@ fn eval_jq_sub(
     'outer: for x in a {
         let cands = if use_hash {
             buckets
-                .get(&shallow_jq_hash(x, store))
+                .get(&super::super::exec::shallow_value_hash(x, store))
                 .map_or(&[][..], Vec::as_slice)
         } else {
             &b

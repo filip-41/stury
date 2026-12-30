@@ -323,86 +323,16 @@ impl ExtractState {
     }
 
     fn visit_expr(&mut self, expr: &SqlExpr) {
-        match &expr.kind {
-            ExprKind::Ident(..)
-            | ExprKind::CompoundIdent(..)
-            | ExprKind::Lit(_)
-            | ExprKind::Interval(_)
-            | ExprKind::Param(_) => {}
-            ExprKind::Unary(_, inner)
-            | ExprKind::Extract(_, inner)
-            | ExprKind::Cast(inner, _, _) => {
-                self.visit_expr(inner);
+        visit_sql_expr(expr, &mut |e| {
+            match &e.kind {
+                ExprKind::Subquery(sub)
+                | ExprKind::Exists(_, sub)
+                | ExprKind::InSubquery(_, sub, _)
+                | ExprKind::Quantified(_, _, _, sub) => self.visit_stmt(sub),
+                _ => {}
             }
-            ExprKind::Binary(_, l, r)
-            | ExprKind::Concat(l, r)
-            | ExprKind::IsDistinctFrom(l, r, _) => {
-                self.visit_expr(l);
-                self.visit_expr(r);
-            }
-            ExprKind::Between(e, lo, hi, _) => {
-                self.visit_expr(e);
-                self.visit_expr(lo);
-                self.visit_expr(hi);
-            }
-            ExprKind::InList(e, items, _) => {
-                self.visit_expr(e);
-                for it in items {
-                    self.visit_expr(it);
-                }
-            }
-            ExprKind::InSubquery(e, sub, _) => {
-                self.visit_expr(e);
-                self.visit_stmt(sub);
-            }
-            ExprKind::PatternPred(_, a, b, esc, _) => {
-                self.visit_expr(a);
-                self.visit_expr(b);
-                if let Some(c) = esc {
-                    self.visit_expr(c);
-                }
-            }
-            ExprKind::Case(operand, arms, els) => {
-                if let Some(op) = operand {
-                    self.visit_expr(op);
-                }
-                for (w, t) in arms {
-                    self.visit_expr(w);
-                    self.visit_expr(t);
-                }
-                if let Some(e) = els {
-                    self.visit_expr(e);
-                }
-            }
-            ExprKind::Call {
-                args, filter, over, ..
-            } => {
-                for a in args {
-                    self.visit_expr(a);
-                }
-                if let Some(f) = filter {
-                    self.visit_expr(f);
-                }
-                if let Some(w) = over {
-                    self.visit_window_clause(w);
-                }
-            }
-            ExprKind::Subquery(sub) | ExprKind::Exists(_, sub) => self.visit_stmt(sub),
-            ExprKind::Quantified(e, _, _, sub) => {
-                self.visit_expr(e);
-                self.visit_stmt(sub);
-            }
-            ExprKind::ListLit(items) => {
-                for it in items {
-                    self.visit_expr(it);
-                }
-            }
-            ExprKind::Embed(_, _, target) => {
-                if let Some(t) = target {
-                    self.visit_expr(t);
-                }
-            }
-        }
+            true
+        });
     }
 }
 

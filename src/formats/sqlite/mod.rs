@@ -347,8 +347,8 @@ impl<R: ReadAt> SqliteReader<R> {
                 table.without_rowid,
             )?)
         };
-        let proj = RowProjection::new(table, projection);
-        Ok(SqliteRowCursor {
+        let proj = Arc::new(RowProjection::new(table, projection));
+        Ok(SqliteRowCursorBase {
             btree,
             table,
             encoding: self.header.text_encoding,
@@ -612,16 +612,23 @@ impl RowProjection {
     }
 }
 
-/// Pull-based streaming cursor yielding projected rows from a SQLite 3 table B-tree.
-pub struct SqliteRowCursor<'a, R: ReadAt> {
-    btree: Option<BtreeCursor<'a, R>>,
-    table: &'a SqliteTableInfo,
+/// Unified pull-based streaming cursor yielding projected rows from a SQLite 3 table B-tree.
+#[doc(hidden)]
+pub struct SqliteRowCursorBase<R: ReadAt, T = Arc<SqliteTableInfo>> {
+    btree: Option<BtreeCursor<R>>,
+    table: T,
     encoding: SqliteEncoding,
-    proj: RowProjection,
+    proj: Arc<RowProjection>,
     entries_scratch: Vec<(usize, u64, usize, usize)>,
 }
 
-impl<R: ReadAt> SqliteRowCursor<'_, R> {
+/// Pull-based streaming cursor yielding projected rows from a SQLite 3 table B-tree.
+pub type SqliteRowCursor<'a, R> = SqliteRowCursorBase<&'a R, &'a SqliteTableInfo>;
+
+/// Owned `'static`-compatible streaming cursor yielding projected rows from a SQLite 3 table.
+pub type OwnedSqliteRowCursor<R> = SqliteRowCursorBase<R, Arc<SqliteTableInfo>>;
+
+impl<R: ReadAt, T: core::borrow::Borrow<SqliteTableInfo>> SqliteRowCursorBase<R, T> {
     /// Decodes and returns the next row in table order, or `Ok(None)` at EOF.
     pub fn next_row(
         &mut self,
@@ -638,21 +645,66 @@ impl<R: ReadAt> SqliteRowCursor<'_, R> {
         };
         decode_table_cell(
             cell,
-            self.table,
+            self.table.borrow(),
             self.encoding,
             &self.proj,
             &mut self.entries_scratch,
         )
     }
-}
 
-/// Owned `'static`-compatible streaming cursor yielding projected rows from a SQLite 3 table.
-pub struct OwnedSqliteRowCursor<R: ReadAt> {
-    btree: Option<OwnedBtreeCursor<R>>,
-    table: Arc<SqliteTableInfo>,
-    encoding: SqliteEncoding,
-    proj: Arc<RowProjection>,
-    entries_scratch: Vec<(usize, u64, usize, usize)>,
+    /// Re-roots this cursor at `root_page` without cloning `table`, rebuilding `proj`, or
+    /// reallocating page/cell pools or visited bitsets.
+    #[allow(dead_code)]
+    pub(crate) fn reset_subtree(&mut self, root_page: u32) -> Result<(), SqliteError> {
+        if let Some(ref mut btree) = self.btree {
+            btree.reset_root(root_page)
+        } else {
+            Err(SqliteError::Corrupt(
+                "cannot reset empty SQLite subtree cursor".into(),
+            ))
+        }
+    }
+
+    /// Consumes this cursor and returns its visited B-tree and overflow page bitsets.
+    #[allow(dead_code)]
+    pub(crate) fn into_sets(self) -> Option<(PageBitset, PageBitset)> {
+        self.btree.map(BtreeCursor::into_sets)
+    }
+
+    /// Fills `builder` with up to `max_rows` rows directly from borrowed B-tree cells,
+    /// eliminating intermediate `Vec<SqliteValue>` and `Vec<Vec<ScalarValue>>` allocations.
+    pub(crate) fn fill_batch(
+        &mut self,
+        builder: &mut SqliteBatchBuilder,
+        max_rows: usize,
+        cancel: &dyn CancelToken,
+    ) -> Result<usize, SqliteError> {
+        if cancel.is_cancelled() {
+            return Err(SqliteError::Cancelled);
+        }
+        let Some(btree) = self.btree.as_mut() else {
+            return Ok(0);
+        };
+        let table = self.table.borrow();
+        let mut count = 0usize;
+        while count < max_rows {
+            if (count & 63) == 0 && cancel.is_cancelled() {
+                return Err(SqliteError::Cancelled);
+            }
+            let Some(cell) = btree.next_cell_ref()? else {
+                break;
+            };
+            builder.push_cell(cell, table, self.encoding, &self.proj)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Approximate bytes retained in the underlying page pool and overflow scratch buffers.
+    #[inline]
+    pub fn retained_bytes(&self) -> usize {
+        self.btree.as_ref().map_or(0, BtreeCursor::retained_bytes)
+    }
 }
 
 impl<R: ReadAt> OwnedSqliteRowCursor<R> {
@@ -686,7 +738,7 @@ impl<R: ReadAt> OwnedSqliteRowCursor<R> {
         let btree = if table.root_page == 0 {
             None
         } else {
-            Some(OwnedBtreeCursor::open(
+            Some(BtreeCursor::open(
                 reader,
                 header,
                 max_pages,
@@ -717,7 +769,7 @@ impl<R: ReadAt> OwnedSqliteRowCursor<R> {
         base_visited: Option<Arc<PageBitset>>,
         base_overflow: Option<Arc<PageBitset>>,
     ) -> Result<Self, SqliteError> {
-        let btree = Some(OwnedBtreeCursor::open_with_base(
+        let btree = Some(BtreeCursor::open_with_base(
             reader,
             header,
             max_pages,
@@ -733,84 +785,6 @@ impl<R: ReadAt> OwnedSqliteRowCursor<R> {
             proj,
             entries_scratch: Vec::new(),
         })
-    }
-
-    /// Re-roots this cursor at `root_page` without cloning `table`, rebuilding `proj`, or
-    /// reallocating page/cell pools or visited bitsets.
-    #[allow(dead_code)]
-    pub(crate) fn reset_subtree(&mut self, root_page: u32) -> Result<(), SqliteError> {
-        if let Some(ref mut btree) = self.btree {
-            btree.reset_root(root_page)
-        } else {
-            Err(SqliteError::Corrupt(
-                "cannot reset empty SQLite subtree cursor".into(),
-            ))
-        }
-    }
-
-    /// Consumes this cursor and returns its visited B-tree and overflow page bitsets.
-    #[allow(dead_code)]
-    pub(crate) fn into_sets(self) -> Option<(PageBitset, PageBitset)> {
-        self.btree.map(OwnedBtreeCursor::into_sets)
-    }
-
-    /// Decodes and returns the next row in table order, or `Ok(None)` at EOF.
-    pub fn next_row(
-        &mut self,
-        cancel: &dyn CancelToken,
-    ) -> Result<Option<Vec<SqliteValue>>, SqliteError> {
-        if cancel.is_cancelled() {
-            return Err(SqliteError::Cancelled);
-        }
-        let Some(btree) = self.btree.as_mut() else {
-            return Ok(None);
-        };
-        let Some(cell) = btree.next_cell_ref()? else {
-            return Ok(None);
-        };
-        decode_table_cell(
-            cell,
-            &self.table,
-            self.encoding,
-            &self.proj,
-            &mut self.entries_scratch,
-        )
-    }
-
-    /// Fills `builder` with up to `max_rows` rows directly from borrowed B-tree cells,
-    /// eliminating intermediate `Vec<SqliteValue>` and `Vec<Vec<ScalarValue>>` allocations.
-    pub(crate) fn fill_batch(
-        &mut self,
-        builder: &mut SqliteBatchBuilder,
-        max_rows: usize,
-        cancel: &dyn CancelToken,
-    ) -> Result<usize, SqliteError> {
-        if cancel.is_cancelled() {
-            return Err(SqliteError::Cancelled);
-        }
-        let Some(btree) = self.btree.as_mut() else {
-            return Ok(0);
-        };
-        let mut count = 0usize;
-        while count < max_rows {
-            if (count & 63) == 0 && cancel.is_cancelled() {
-                return Err(SqliteError::Cancelled);
-            }
-            let Some(cell) = btree.next_cell_ref()? else {
-                break;
-            };
-            builder.push_cell(cell, &self.table, self.encoding, &self.proj)?;
-            count += 1;
-        }
-        Ok(count)
-    }
-
-    /// Approximate bytes retained in the underlying page pool and overflow scratch buffers.
-    #[inline]
-    pub fn retained_bytes(&self) -> usize {
-        self.btree
-            .as_ref()
-            .map_or(0, OwnedBtreeCursor::retained_bytes)
     }
 }
 

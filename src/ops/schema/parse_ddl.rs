@@ -11,8 +11,6 @@ use alloc::vec::Vec;
 
 use crate::lang::sql::lex::{LexBinOp, Tok, Token, tokenize_ddl};
 
-#[cfg(all(test, feature = "fmt-sty"))]
-use super::ir::ArraySpec;
 use super::ir::{
     BinSpec, BinaryEncoding, Decimal128, NodeKind, NodeMeta, NumSpec, ObjectSpec, POW10_U128,
     PropEntry, RegexDialect, SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType,
@@ -1177,87 +1175,6 @@ fn try_lower_check(
     )
 }
 
-#[cfg(all(test, feature = "fmt-sty"))]
-fn from_sty_meta(meta: &crate::formats::sty::StyFileMeta) -> Result<SchemaDoc, SchemaError> {
-    let (names, types) = (meta.column_names(), meta.logical_types());
-    let cols: Vec<(&str, crate::model::columnar::LogicalType)> =
-        names.iter().map(String::as_str).zip(types).collect();
-    from_logical_columns(&cols)
-}
-
-/// Converts a list of `(column_name, LogicalType)` pairs into a compiled [`SchemaDoc`].
-#[cfg(all(test, feature = "fmt-sty"))]
-fn from_logical_columns(
-    cols: &[(&str, crate::model::columnar::LogicalType)],
-) -> Result<SchemaDoc, SchemaError> {
-    let (mut doc, mut obj) = (
-        SchemaDoc::new(SchemaDialect::StyMeta),
-        ObjectSpec::default(),
-    );
-    for (name, ty) in cols {
-        let sid = lower_logical_type(&mut doc, ty)?;
-        let sym = doc.intern(name);
-        obj.props.push(PropEntry {
-            name: sym,
-            schema: sid,
-        });
-    }
-    obj.additional_props = Some(doc.push_false()?);
-    doc.root = doc.push_obj(SchemaType::OBJECT, obj)?;
-    doc.compile()?;
-    Ok(doc)
-}
-
-#[cfg(all(test, feature = "fmt-sty"))]
-fn lower_logical_type(
-    doc: &mut SchemaDoc,
-    ty: &crate::model::columnar::LogicalType,
-) -> Result<SchemaNodeId, SchemaError> {
-    use crate::model::columnar::LogicalType;
-    let opt = |t: SchemaType| t.union(SchemaType::NULL);
-    let si = opt(SchemaType::SEMANTIC_INT);
-    match ty.unwrap_dict() {
-        LogicalType::Null => doc.push_type(SchemaType::NULL),
-        LogicalType::Bool => doc.push_type(opt(SchemaType::BOOL)),
-        LogicalType::Int32 => doc.push_int_range(si, i128::from(i32::MIN), i128::from(i32::MAX)),
-        LogicalType::Int64 => doc.push_int_range(si, i128::from(i64::MIN), i128::from(i64::MAX)),
-        LogicalType::UInt64 => doc.push_int_range(si, 0, i128::from(u64::MAX)),
-        LogicalType::Float64 => doc.push_type(opt(SchemaType::JSON_NUM)),
-        LogicalType::Decimal { precision, scale } => {
-            let s = u8::try_from((*scale).max(0)).unwrap_or(0).min(38);
-            doc.push_num(opt(SchemaType::JSON_NUM), numeric_spec(Some(*precision), s))
-        }
-        LogicalType::Date32 => push_fmt(doc, opt(SchemaType::STRING), StringFormat::Date),
-        LogicalType::Timestamp64 { .. } => {
-            push_fmt(doc, opt(SchemaType::STRING), StringFormat::DateTime)
-        }
-        LogicalType::Utf8 => doc.push_type(opt(SchemaType::STRING)),
-        LogicalType::Binary => doc.push_type(opt(SchemaType::BINARY)),
-        LogicalType::List(elem) => {
-            let elem_id = lower_logical_type(doc, elem)?;
-            doc.push_arr(
-                opt(SchemaType::ARRAY),
-                ArraySpec {
-                    items: Some(elem_id),
-                    ..ArraySpec::default()
-                },
-                0,
-            )
-        }
-        LogicalType::Struct(fields) => {
-            let mut obj = ObjectSpec::default();
-            for (fname, fty) in fields.iter() {
-                let schema = lower_logical_type(doc, fty)?;
-                let name = doc.intern(fname);
-                obj.props.push(PropEntry { name, schema });
-            }
-            obj.additional_props = Some(doc.push_false()?);
-            doc.push_obj(opt(SchemaType::OBJECT), obj)
-        }
-        _ => doc.push_true(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1471,70 +1388,6 @@ mod tests {
             0,
             "surviving column b must not retain PRIMARY_KEY node flag"
         );
-    }
-
-    #[cfg(feature = "fmt-sty")]
-    #[test]
-    fn sty_meta_and_nested_logical_types_convert_to_schema_doc() {
-        use crate::formats::sty::{StyWriteOptions, validate_sty, write_sty_batches};
-        use crate::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
-        use crate::model::columnar::{ColumnData, ColumnVector, LogicalType, VectorBatch};
-        use alloc::boxed::Box;
-        use alloc::sync::Arc;
-
-        let batch = VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
-                ColumnVector::new(
-                    LogicalType::Decimal {
-                        precision: 8,
-                        scale: 2,
-                    },
-                    ColumnData::FlatI32(vec![100, 250]),
-                ),
-            ],
-            2,
-            0,
-        );
-        let bytes = write_sty_batches(
-            &["id", "price"],
-            &[
-                LogicalType::Int64,
-                LogicalType::Decimal {
-                    precision: 8,
-                    scale: 2,
-                },
-            ],
-            core::slice::from_ref(&batch),
-            StyWriteOptions::default().with_uncompressed(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(bytes));
-        let meta = validate_sty(ra, &InlineExecutor, &NeverCancel).unwrap();
-        let doc = from_sty_meta(&meta).unwrap();
-        assert_eq!(doc.dialect, SchemaDialect::StyMeta);
-        assert_eq!(doc.node_tier(doc.root), ExecTier::Tier1Stream);
-
-        let nested = from_logical_columns(&[
-            (
-                "tags",
-                LogicalType::List(Box::new(LogicalType::Dict {
-                    key_bits: 16,
-                    value_type: Box::new(LogicalType::Utf8),
-                })),
-            ),
-            (
-                "meta",
-                LogicalType::Struct(Arc::from([("ok".into(), LogicalType::Bool)])),
-            ),
-        ])
-        .unwrap();
-        let Constraint::Object(obj) = nested.constraint(nested.root) else {
-            panic!("expected Object");
-        };
-        assert_eq!(obj.props.len(), 2);
     }
 
     #[test]

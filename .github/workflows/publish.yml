@@ -85,9 +85,21 @@ jobs:
 
   pypi:
     if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pkg: stury
+            environment: pypi
+            prefix: stury-
+            exclude_wasm: "true"
+          - pkg: stury-cli
+            environment: pypi-cli
+            prefix: stury_cli-
+            exclude_wasm: "false"
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    environment: pypi
+    environment: ${{ matrix.environment }}
     permissions:
       contents: read
       id-token: write
@@ -95,84 +107,47 @@ jobs:
       TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
       REPO: ${{ github.repository }}
       GH_TOKEN: ${{ github.token }}
+      PREFIX: ${{ matrix.prefix }}
+      EXCLUDE_WASM: ${{ matrix.exclude_wasm }}
     steps:
-      - name: Download and verify Python wheels from release
+      - name: Download and verify ${{ matrix.pkg }} wheels from release
         id: wheels
         run: |
           set -euo pipefail
-          wheel_count=$(gh release view "$TAG" -R "$REPO" --json assets \
-            --jq '[.assets[].name | select(startswith("stury-") and endswith(".whl")) | select((contains("pyodide") or contains("emscripten") or contains("wasm32")) | not)] | length')
+          jq_filter="[.assets[].name | select(startswith(\"${PREFIX}\") and endswith(\".whl\"))"
+          if [ "$EXCLUDE_WASM" = "true" ]; then
+            jq_filter+=' | select((contains("pyodide") or contains("emscripten") or contains("wasm32")) | not)'
+          fi
+          jq_filter+='] | length'
+          wheel_count=$(gh release view "$TAG" -R "$REPO" --json assets --jq "$jq_filter")
           if [ "${wheel_count:-0}" -eq 0 ]; then
             echo "has_wheels=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           mkdir -p dist-wheels
-          gh release download "$TAG" -R "$REPO" -p 'stury-*.whl' -p 'stury-*.whl.sha256' -D dist-wheels
-          rm -f dist-wheels/*pyodide*.whl* dist-wheels/*emscripten*.whl* dist-wheels/*wasm32*.whl*
+          gh release download "$TAG" -R "$REPO" -p "${PREFIX}*.whl" -p "${PREFIX}*.whl.sha256" -D dist-wheels
+          if [ "$EXCLUDE_WASM" = "true" ]; then
+            rm -f dist-wheels/*pyodide*.whl* dist-wheels/*emscripten*.whl* dist-wheels/*wasm32*.whl*
+          fi
           shopt -s nullglob
-          whls=(dist-wheels/stury-*.whl)
+          whls=(dist-wheels/${PREFIX}*.whl)
           if [ "${#whls[@]}" -eq 0 ]; then
-            echo "::error::Expected Python wheels for release ${TAG}, but none were downloaded" >&2
+            echo "::error::Expected ${{ matrix.pkg }} wheels for release ${TAG}, but none were downloaded" >&2
             exit 1
           fi
           (
             cd dist-wheels
-            for sha in stury-*.whl.sha256; do
+            for sha in ${PREFIX}*.whl.sha256; do
               [ -f "$sha" ] && sha256sum -c "$sha"
             done
             rm -f -- *.sha256
           )
           echo "has_wheels=true" >> "$GITHUB_OUTPUT"
-      - name: Publish wheels to PyPI (OIDC trusted publishing)
+      - name: Publish ${{ matrix.pkg }} wheels to PyPI (OIDC trusted publishing)
         if: steps.wheels.outputs.has_wheels == 'true'
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist-wheels/
-
-  pypi-cli:
-    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    environment: pypi-cli
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.tag }}
-      REPO: ${{ github.repository }}
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - name: Download and verify stury-cli wheels from release
-        id: cli_wheels
-        run: |
-          set -euo pipefail
-          wheel_count=$(gh release view "$TAG" -R "$REPO" --json assets \
-            --jq '[.assets[].name | select(startswith("stury_cli-") and endswith(".whl"))] | length')
-          if [ "${wheel_count:-0}" -eq 0 ]; then
-            echo "has_wheels=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          mkdir -p dist-cli-wheels
-          gh release download "$TAG" -R "$REPO" -p 'stury_cli-*.whl' -p 'stury_cli-*.whl.sha256' -D dist-cli-wheels
-          shopt -s nullglob
-          whls=(dist-cli-wheels/stury_cli-*.whl)
-          if [ "${#whls[@]}" -eq 0 ]; then
-            echo "::error::Expected stury-cli wheels for release ${TAG}, but none were downloaded" >&2
-            exit 1
-          fi
-          (
-            cd dist-cli-wheels
-            for sha in stury_cli-*.whl.sha256; do
-              [ -f "$sha" ] && sha256sum -c "$sha"
-            done
-            rm -f -- *.sha256
-          )
-          echo "has_wheels=true" >> "$GITHUB_OUTPUT"
-      - name: Publish stury-cli wheels to PyPI (OIDC trusted publishing)
-        if: steps.cli_wheels.outputs.has_wheels == 'true'
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
-        with:
-          packages-dir: dist-cli-wheels/
 
   npm:
     if: github.event_name == 'release' || inputs.tag != ''

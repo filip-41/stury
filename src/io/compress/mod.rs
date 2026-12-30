@@ -1364,6 +1364,54 @@ fn parse_gzip_member_header(src: &[u8]) -> Result<usize, CompressError> {
 }
 
 #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
+#[allow(clippy::too_many_arguments)]
+fn inflate_miniz_member(
+    src: &[u8],
+    in_pos: &mut usize,
+    out: &mut Vec<u8>,
+    total: &mut usize,
+    limit: usize,
+    overflow_err: CompressError,
+    ovf_msg: &'static str,
+    stall_msg: &'static str,
+    fail_msg: &'static str,
+) -> Result<usize, CompressError> {
+    let hard_cap = limit.saturating_add(1);
+    let member_start = *total;
+    let mut member_out = 0usize;
+    let mut decomp = miniz_oxide::inflate::core::DecompressorOxide::new();
+    let flags = miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
+    loop {
+        if *total == out.len() && *total < hard_cap {
+            grow_inc_out(out, *total + 1, 4096, hard_cap)?;
+        }
+        let end = out.len().min(hard_cap);
+        let (status, cons, prod) = miniz_oxide::inflate::core::decompress(
+            &mut decomp,
+            &src[*in_pos..],
+            &mut out[member_start..end],
+            member_out,
+            flags,
+        );
+        *in_pos += cons;
+        member_out = member_out.checked_add(prod).ok_or(Corrupt(ovf_msg))?;
+        *total = total.checked_add(prod).ok_or(Corrupt(ovf_msg))?;
+        if *total > limit {
+            return Err(overflow_err);
+        }
+        match status {
+            miniz_oxide::inflate::TINFLStatus::Done => return Ok(member_out),
+            miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
+                if cons == 0 && prod == 0 {
+                    return Err(Corrupt(stall_msg));
+                }
+            }
+            _ => return Err(Corrupt(fail_msg)),
+        }
+    }
+}
+
+#[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
 fn decompress_gzip_portable(
     src: &[u8],
     out: &mut Vec<u8>,
@@ -1374,55 +1422,27 @@ fn decompress_gzip_portable(
     if src.is_empty() {
         return Err(Corrupt("empty Gzip stream"));
     }
-    let hard_cap = limit.saturating_add(1);
+    let overflow_err = if exact_len {
+        Corrupt("Gzip decompressed length mismatch")
+    } else {
+        OutOfMemory
+    };
     let (mut in_pos, mut total) = (0usize, 0usize);
     let res = (|| -> Result<(), CompressError> {
         while in_pos < src.len() {
-            let hdr_len = parse_gzip_member_header(&src[in_pos..])?;
-            in_pos += hdr_len;
+            in_pos += parse_gzip_member_header(&src[in_pos..])?;
             let member_start = total;
-            let mut member_out = 0usize;
-            let mut decomp = miniz_oxide::inflate::core::DecompressorOxide::new();
-            let flags =
-                miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-            loop {
-                if total == out.len() && total < hard_cap {
-                    grow_inc_out(out, total + 1, 4096, hard_cap)?;
-                }
-                let end = out.len().min(hard_cap);
-                let (status, cons, prod) = miniz_oxide::inflate::core::decompress(
-                    &mut decomp,
-                    &src[in_pos..],
-                    &mut out[member_start..end],
-                    member_out,
-                    flags,
-                );
-                in_pos += cons;
-                let next_member_out = member_out
-                    .checked_add(prod)
-                    .ok_or(Corrupt("Gzip output overflow"))?;
-                let next_total = total
-                    .checked_add(prod)
-                    .ok_or(Corrupt("Gzip output overflow"))?;
-                member_out = next_member_out;
-                total = next_total;
-                if total > limit {
-                    return Err(if exact_len {
-                        Corrupt("Gzip decompressed length mismatch")
-                    } else {
-                        OutOfMemory
-                    });
-                }
-                match status {
-                    miniz_oxide::inflate::TINFLStatus::Done => break,
-                    miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
-                        if cons == 0 && prod == 0 {
-                            return Err(Corrupt("Gzip inflate stalled"));
-                        }
-                    }
-                    _ => return Err(Corrupt("Gzip inflate failed")),
-                }
-            }
+            let member_out = inflate_miniz_member(
+                src,
+                &mut in_pos,
+                out,
+                &mut total,
+                limit,
+                overflow_err,
+                "Gzip output overflow",
+                "Gzip inflate stalled",
+                "Gzip inflate failed",
+            )?;
             let trailer = src
                 .get(in_pos..in_pos + 8)
                 .ok_or(Corrupt("truncated Gzip trailer"))?;
@@ -1536,60 +1556,28 @@ fn decompress_deflate_raw_portable_inner(
     if src.is_empty() {
         return Err(Corrupt("empty deflate stream"));
     }
+    let overflow_err = if overflow_as_corrupt {
+        Corrupt("DEFLATE exceeded declared size")
+    } else {
+        OutOfMemory
+    };
     let (mut in_pos, mut out_pos) = (0usize, 0usize);
-    let hard_cap = max_bytes.saturating_add(1);
-    let res = (|| -> Result<(), CompressError> {
-        let mut decomp = miniz_oxide::inflate::core::DecompressorOxide::new();
-        loop {
-            if out_pos == out.len() && out_pos < hard_cap {
-                grow_inc_out(out, out_pos + 1, 4096, hard_cap)?;
-            }
-            let end = out.len().min(hard_cap);
-            let flags =
-                miniz_oxide::inflate::core::inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-            // Pass the full slice `&mut out[..end]` and cursor `out_pos` so LZ77 back-references
-            // retain full prior output history across chunks.
-            let (status, cons, prod) = miniz_oxide::inflate::core::decompress(
-                &mut decomp,
-                &src[in_pos..],
-                &mut out[..end],
-                out_pos,
-                flags,
-            );
-            in_pos += cons;
-            out_pos = out_pos
-                .checked_add(prod)
-                .ok_or(Corrupt("deflate output overflow"))?;
-            if out_pos > max_bytes {
-                return Err(if overflow_as_corrupt {
-                    Corrupt("DEFLATE exceeded declared size")
-                } else {
-                    OutOfMemory
-                });
-            }
-            match status {
-                miniz_oxide::inflate::TINFLStatus::Done => {
-                    return if in_pos < src.len() {
-                        Err(Corrupt("trailing bytes after deflate stream"))
-                    } else {
-                        Ok(())
-                    };
-                }
-                miniz_oxide::inflate::TINFLStatus::HasMoreOutput => {
-                    if cons == 0 && prod == 0 {
-                        return Err(Corrupt("deflate inflate stalled"));
-                    }
-                }
-                miniz_oxide::inflate::TINFLStatus::NeedsMoreInput
-                | miniz_oxide::inflate::TINFLStatus::Failed
-                | miniz_oxide::inflate::TINFLStatus::BadParam
-                | miniz_oxide::inflate::TINFLStatus::Adler32Mismatch
-                | miniz_oxide::inflate::TINFLStatus::FailedCannotMakeProgress => {
-                    return Err(Corrupt("deflate inflate failed"));
-                }
-            }
-        }
-    })();
+    let res = inflate_miniz_member(
+        src,
+        &mut in_pos,
+        out,
+        &mut out_pos,
+        max_bytes,
+        overflow_err,
+        "deflate output overflow",
+        "deflate inflate stalled",
+        "deflate inflate failed",
+    );
+    let res = match res {
+        Ok(_) if in_pos < src.len() => Err(Corrupt("trailing bytes after deflate stream")),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    };
     out.truncate(out_pos.min(max_bytes));
     res
 }
@@ -3110,10 +3098,191 @@ fn decompress_zstd_stream(
     }
 }
 
+/// Flush control for [`DeflateStreamPump`].
+#[cfg(feature = "io-gzip")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeflateFlushMode {
+    None,
+    #[cfg(feature = "std")]
+    Sync,
+    Finish,
+}
+
+#[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
+struct PortableDeflatePump {
+    comp: alloc::boxed::Box<miniz_oxide::deflate::core::CompressorOxide>,
+    out_buf: Vec<u8>,
+}
+
+#[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
+impl PortableDeflatePump {
+    fn new(level: i32, buf_size: usize) -> Self {
+        let flags = miniz_oxide::deflate::core::create_comp_flags_from_zip_params(
+            level.clamp(0, 9),
+            -15,
+            0,
+        );
+        Self {
+            comp: alloc::boxed::Box::new(miniz_oxide::deflate::core::CompressorOxide::new(flags)),
+            out_buf: alloc::vec![0u8; buf_size],
+        }
+    }
+
+    fn pump_with_in<E>(
+        &mut self,
+        mut input: &[u8],
+        flush: DeflateFlushMode,
+        map_err: impl Fn(&'static str) -> E,
+        mut on_in: impl FnMut(&[u8]),
+        mut on_out: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        use miniz_oxide::{MZFlush, MZStatus};
+        let mz_flush = match flush {
+            DeflateFlushMode::None => MZFlush::None,
+            #[cfg(feature = "std")]
+            DeflateFlushMode::Sync => MZFlush::Sync,
+            DeflateFlushMode::Finish => MZFlush::Finish,
+        };
+        loop {
+            let res = miniz_oxide::deflate::stream::deflate(
+                &mut self.comp,
+                input,
+                &mut self.out_buf,
+                mz_flush,
+            );
+            if res.bytes_consumed > 0 {
+                on_in(&input[..res.bytes_consumed]);
+                input = &input[res.bytes_consumed..];
+            }
+            if res.bytes_written > 0 {
+                on_out(&self.out_buf[..res.bytes_written])?;
+            }
+            match res.status {
+                Ok(MZStatus::StreamEnd) => return Ok(()),
+                Ok(MZStatus::Ok) => {
+                    if flush != DeflateFlushMode::Finish
+                        && input.is_empty()
+                        && res.bytes_written < self.out_buf.len()
+                    {
+                        return Ok(());
+                    }
+                    if res.bytes_consumed == 0 && res.bytes_written == 0 {
+                        return Err(map_err(if flush == DeflateFlushMode::Finish {
+                            "deflate finish stalled"
+                        } else {
+                            "deflate compression stalled"
+                        }));
+                    }
+                }
+                Err(miniz_oxide::MZError::Buf)
+                    if flush != DeflateFlushMode::Finish && input.is_empty() =>
+                {
+                    return Ok(());
+                }
+                Ok(MZStatus::NeedDict) | Err(_) => {
+                    return Err(map_err("deflate compression failed"));
+                }
+            }
+        }
+    }
+}
+
+/// Shared streaming DEFLATE/Gzip compressor pump backed by `zlib-rs` natively and `miniz_oxide`
+/// on WebAssembly / Miri.
+#[cfg(feature = "io-gzip")]
+pub(crate) struct DeflateStreamPump {
+    #[cfg(all(not(target_family = "wasm"), not(miri)))]
+    deflate: zlib_rs::Deflate,
+    #[cfg(all(not(target_family = "wasm"), not(miri)))]
+    out_buf: Vec<u8>,
+    #[cfg(any(target_family = "wasm", miri))]
+    portable: PortableDeflatePump,
+}
+
+#[cfg(feature = "io-gzip")]
+impl DeflateStreamPump {
+    #[allow(dead_code)]
+    pub(crate) fn new_raw(level: i32, buf_size: usize) -> Self {
+        #[cfg(all(not(target_family = "wasm"), not(miri)))]
+        {
+            Self {
+                deflate: zlib_rs::Deflate::new(level.clamp(0, 9), false, 15),
+                out_buf: alloc::vec![0u8; buf_size],
+            }
+        }
+        #[cfg(any(target_family = "wasm", miri))]
+        {
+            Self {
+                portable: PortableDeflatePump::new(level, buf_size),
+            }
+        }
+    }
+
+    #[cfg(all(feature = "std", not(target_family = "wasm"), not(miri)))]
+    fn new_gzip(level: i32, buf_size: usize) -> Self {
+        Self {
+            deflate: zlib_rs::Deflate::new(level.clamp(0, 9), true, 16 + 15),
+            out_buf: alloc::vec![0u8; buf_size],
+        }
+    }
+
+    pub(crate) fn pump<E>(
+        &mut self,
+        #[cfg_attr(any(target_family = "wasm", miri), allow(unused_mut))] mut input: &[u8],
+        flush: DeflateFlushMode,
+        map_err: impl Fn(&'static str) -> E,
+        #[cfg_attr(any(target_family = "wasm", miri), allow(unused_mut))]
+        mut on_out: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        #[cfg(all(not(target_family = "wasm"), not(miri)))]
+        {
+            use zlib_rs::{DeflateFlush, Status};
+            let z_flush = match flush {
+                DeflateFlushMode::None => DeflateFlush::NoFlush,
+                #[cfg(feature = "std")]
+                DeflateFlushMode::Sync => DeflateFlush::SyncFlush,
+                DeflateFlushMode::Finish => DeflateFlush::Finish,
+            };
+            loop {
+                let (bi, bo) = (self.deflate.total_in(), self.deflate.total_out());
+                let status = self
+                    .deflate
+                    .compress(input, &mut self.out_buf, z_flush)
+                    .map_err(|_| map_err("deflate compression failed"))?;
+                let consumed = (self.deflate.total_in() - bi) as usize;
+                let produced = (self.deflate.total_out() - bo) as usize;
+                input = &input[consumed..];
+                if produced > 0 {
+                    on_out(&self.out_buf[..produced])?;
+                }
+                if status == Status::StreamEnd
+                    || (flush != DeflateFlushMode::Finish
+                        && input.is_empty()
+                        && produced < self.out_buf.len())
+                {
+                    return Ok(());
+                }
+                if consumed == 0 && produced == 0 {
+                    return match flush {
+                        DeflateFlushMode::Finish => Err(map_err("deflate finish stalled")),
+                        DeflateFlushMode::None if !input.is_empty() => {
+                            Err(map_err("deflate compression stalled"))
+                        }
+                        _ => Ok(()),
+                    };
+                }
+            }
+        }
+        #[cfg(any(target_family = "wasm", miri))]
+        {
+            self.portable
+                .pump_with_in(input, flush, map_err, |_| {}, on_out)
+        }
+    }
+}
+
 #[cfg(feature = "std")]
 mod writer {
-    #[cfg(feature = "io-gzip")]
-    use alloc::vec;
     use alloc::vec::Vec;
     use core::fmt;
     use std::io::{Error as StdIoError, Result as StdIoResult, Write};
@@ -3222,8 +3391,7 @@ mod writer {
     #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
     struct GzipNativeWriter<W: Write> {
         inner: W,
-        deflate: zlib_rs::Deflate,
-        out_buf: Vec<u8>,
+        pump: super::DeflateStreamPump,
     }
 
     #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
@@ -3231,58 +3399,30 @@ mod writer {
         fn new(inner: W, level: i32) -> Self {
             Self {
                 inner,
-                deflate: zlib_rs::Deflate::new(level.clamp(0, 9), true, 16 + 15),
-                out_buf: vec![0u8; GZIP_OUT_BUF],
+                pump: super::DeflateStreamPump::new_gzip(level, GZIP_OUT_BUF),
             }
         }
 
-        fn drive(&mut self, mut input: &[u8], flush: zlib_rs::DeflateFlush) -> StdIoResult<()> {
-            use zlib_rs::{DeflateFlush, Status};
-            loop {
-                let (bi, bo) = (self.deflate.total_in(), self.deflate.total_out());
-                let status = self
-                    .deflate
-                    .compress(input, &mut self.out_buf, flush)
-                    .map_err(|_| StdIoError::other("gzip compression failed"))?;
-                let consumed = (self.deflate.total_in() - bi) as usize;
-                let produced = (self.deflate.total_out() - bo) as usize;
-                input = &input[consumed..];
-                if produced > 0 {
-                    self.inner.write_all(&self.out_buf[..produced])?;
-                }
-                if status == Status::StreamEnd
-                    || (flush != DeflateFlush::Finish
-                        && input.is_empty()
-                        && produced < self.out_buf.len())
-                {
-                    return Ok(());
-                }
-                if consumed == 0 && produced == 0 {
-                    return match flush {
-                        DeflateFlush::Finish => Err(StdIoError::other("gzip finish stalled")),
-                        DeflateFlush::NoFlush if !input.is_empty() => {
-                            Err(StdIoError::other("gzip compression stalled"))
-                        }
-                        _ => Ok(()),
-                    };
-                }
-            }
+        fn drive(&mut self, input: &[u8], flush: super::DeflateFlushMode) -> StdIoResult<()> {
+            self.pump.pump(input, flush, StdIoError::other, |bytes| {
+                self.inner.write_all(bytes)
+            })
         }
 
         fn write_bytes(&mut self, input: &[u8]) -> StdIoResult<usize> {
             if !input.is_empty() {
-                self.drive(input, zlib_rs::DeflateFlush::NoFlush)?;
+                self.drive(input, super::DeflateFlushMode::None)?;
             }
             Ok(input.len())
         }
 
         fn flush(&mut self) -> StdIoResult<()> {
-            self.drive(&[], zlib_rs::DeflateFlush::SyncFlush)?;
+            self.drive(&[], super::DeflateFlushMode::Sync)?;
             self.inner.flush()
         }
 
         fn finish(mut self) -> StdIoResult<W> {
-            self.drive(&[], zlib_rs::DeflateFlush::Finish)?;
+            self.drive(&[], super::DeflateFlushMode::Finish)?;
             self.inner.flush()?;
             Ok(self.inner)
         }
@@ -3291,98 +3431,58 @@ mod writer {
     #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
     pub(super) struct GzipPortableWriter<W: Write> {
         inner: W,
-        comp: alloc::boxed::Box<miniz_oxide::deflate::core::CompressorOxide>,
+        pump: super::PortableDeflatePump,
         crc: crate::io::checksum::Crc32,
         total_in: u32,
         header_written: bool,
-        out_buf: Vec<u8>,
     }
 
     #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
     impl<W: Write> GzipPortableWriter<W> {
         pub(super) fn new(inner: W, level: i32) -> Self {
-            let flags = miniz_oxide::deflate::core::create_comp_flags_from_zip_params(
-                level.clamp(0, 9),
-                -15,
-                0,
-            );
             Self {
                 inner,
-                comp: alloc::boxed::Box::new(miniz_oxide::deflate::core::CompressorOxide::new(
-                    flags,
-                )),
+                pump: super::PortableDeflatePump::new(level, GZIP_OUT_BUF),
                 crc: crate::io::checksum::Crc32::new(),
                 total_in: 0,
                 header_written: false,
-                out_buf: vec![0u8; GZIP_OUT_BUF],
             }
         }
 
-        fn drive(&mut self, mut input: &[u8], flush: miniz_oxide::MZFlush) -> StdIoResult<()> {
-            use miniz_oxide::{MZFlush, MZStatus};
+        fn drive(&mut self, input: &[u8], flush: super::DeflateFlushMode) -> StdIoResult<()> {
             if !self.header_written {
                 self.inner
                     .write_all(&[0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255])?;
                 self.header_written = true;
             }
-            loop {
-                let res = miniz_oxide::deflate::stream::deflate(
-                    &mut self.comp,
-                    input,
-                    &mut self.out_buf,
-                    flush,
-                );
-                if res.bytes_consumed > 0 {
-                    self.crc.update(&input[..res.bytes_consumed]);
-                    self.total_in = self.total_in.wrapping_add(res.bytes_consumed as u32);
-                    input = &input[res.bytes_consumed..];
-                }
-                if res.bytes_written > 0 {
-                    self.inner.write_all(&self.out_buf[..res.bytes_written])?;
-                }
-                match res.status {
-                    Ok(MZStatus::StreamEnd) => return Ok(()),
-                    Ok(MZStatus::Ok) => {
-                        if !matches!(flush, MZFlush::Finish)
-                            && input.is_empty()
-                            && res.bytes_written < self.out_buf.len()
-                        {
-                            return Ok(());
-                        }
-                        if res.bytes_consumed == 0 && res.bytes_written == 0 {
-                            return Err(StdIoError::other(if matches!(flush, MZFlush::Finish) {
-                                "gzip finish stalled"
-                            } else {
-                                "gzip compression stalled"
-                            }));
-                        }
-                    }
-                    Err(miniz_oxide::MZError::Buf)
-                        if !matches!(flush, MZFlush::Finish) && input.is_empty() =>
-                    {
-                        return Ok(());
-                    }
-                    Ok(MZStatus::NeedDict) | Err(_) => {
-                        return Err(StdIoError::other("gzip compression failed"));
-                    }
-                }
-            }
+            let crc = &mut self.crc;
+            let total_in = &mut self.total_in;
+            self.pump.pump_with_in(
+                input,
+                flush,
+                StdIoError::other,
+                |consumed| {
+                    crc.update(consumed);
+                    *total_in = total_in.wrapping_add(consumed.len() as u32);
+                },
+                |bytes| self.inner.write_all(bytes),
+            )
         }
 
         pub(super) fn write_bytes(&mut self, input: &[u8]) -> StdIoResult<usize> {
             if !input.is_empty() {
-                self.drive(input, miniz_oxide::MZFlush::None)?;
+                self.drive(input, super::DeflateFlushMode::None)?;
             }
             Ok(input.len())
         }
 
         pub(super) fn flush(&mut self) -> StdIoResult<()> {
-            self.drive(&[], miniz_oxide::MZFlush::Sync)?;
+            self.drive(&[], super::DeflateFlushMode::Sync)?;
             self.inner.flush()
         }
 
         pub(super) fn finish(mut self) -> StdIoResult<W> {
-            self.drive(&[], miniz_oxide::MZFlush::Finish)?;
+            self.drive(&[], super::DeflateFlushMode::Finish)?;
             let mut trailer = [0u8; 8];
             trailer[..4].copy_from_slice(&self.crc.finalize().to_le_bytes());
             trailer[4..8].copy_from_slice(&self.total_in.to_le_bytes());

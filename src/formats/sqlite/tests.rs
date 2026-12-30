@@ -951,16 +951,6 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
         }
     }
 
-    impl ReadAt for &NonSliceReader {
-        fn len(&self) -> u64 {
-            (**self).len()
-        }
-
-        fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
-            (**self).read_exact_at(offset, dst)
-        }
-    }
-
     // 1. Small DB (4 pages x 512 B = 2 KiB): slab resizes only to `avail` (2 KiB), not 128 KiB,
     //    and sequential leaf reads hit the slab without extra `read_exact_at` calls.
     let ps = 512usize;

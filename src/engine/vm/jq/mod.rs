@@ -24,6 +24,7 @@ use super::store::{MAX_JSON_DEPTH, VmStore};
 use super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueHandle, ValueTag as VT};
 
 pub(crate) use builtins::{BuiltinEnv, BuiltinOutcome, eval_native_builtin_id};
+pub(in crate::engine::vm) use builtins::{array_child_handles, flatten_array_into};
 pub use convert::handle_to_scalar;
 pub(crate) use convert::handle_to_scalar_checked;
 pub(crate) use facts::{apply_with_facts, canonical_fact_name, eval_fact_step};

@@ -4,18 +4,15 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use stury::engine::MorselSource;
 use stury::engine::auto::{
-    CaptureBackendKind, CompiledRegex, GrokRegistry, PACKRAT_TABLE_BYTES, PegBatchOptions,
-    PegBatchSource, PegEngine, PegError, PegLimits, PegScratch, RegexBackendKind, RegexCache,
-    RegexError, RegexOptions, RegexScratch, SourceLoc, compile_iregexp, is_valid_iregexp,
-    offset_to_line_col,
+    CaptureBackendKind, CompiledRegex, PACKRAT_TABLE_BYTES, PegBatchOptions, PegEngine, PegError,
+    PegLimits, PegScratch, RegexBackendKind, RegexCache, RegexError, RegexOptions, RegexScratch,
+    SourceLoc, compile_iregexp, is_valid_iregexp, offset_to_line_col,
 };
-use stury::host::NeverCancel;
-use stury::ir::auto::{CoerceKind, GrokError, PegInstr};
+use stury::ir::auto::PegInstr;
 use stury::lang::CompileErrorKind;
 use stury::lang::peg::{self, PegCompileOptions};
-use stury::model::columnar::{ColumnData, LogicalType, TimeUnit, VectorBatch};
+use stury::model::columnar::{ColumnData, LogicalType, TimeUnit};
 use stury::model::{NodeIdx, NodeKind, NodeRole, TreeTape};
 
 // ===========================================================================
@@ -205,50 +202,6 @@ fn iregexp_rfc9485_validation_and_matching() {
 }
 
 #[test]
-fn grok_builtin_custom_cycle_and_depth_caps() {
-    let mut reg = GrokRegistry::new();
-    let grok = reg
-        .compile(
-            "%{TIMESTAMP_ISO8601:ts:timestamp} %{LOGLEVEL:lvl} %{IPV4:ip} %{INT:status:int} %{URIPATH:path}",
-            &RegexOptions::default(),
-        )
-        .expect("compile Grok");
-    assert_eq!(grok.captures.len(), 5);
-    assert_eq!(grok.captures[0].coerce, CoerceKind::Timestamp);
-    assert_eq!(grok.captures[3].coerce, CoerceKind::Int);
-
-    let line = b"2026-05-01T12:34:56Z ERROR 192.168.1.42 503 /api/v1/items";
-    let mut rs = grok.regex.new_scratch();
-    let fields = grok.match_fields(line, &mut rs).expect("match Grok line");
-    assert_eq!(fields[0], ("ts", b"2026-05-01T12:34:56Z".as_slice()));
-    assert_eq!(fields[1], ("lvl", b"ERROR".as_slice()));
-    assert_eq!(fields[2], ("ip", b"192.168.1.42".as_slice()));
-    assert_eq!(fields[3], ("status", b"503".as_slice()));
-    assert_eq!(fields[4], ("path", b"/api/v1/items".as_slice()));
-
-    // Custom fragment expansion.
-    reg.add_fragment("SVC", r"[a-z]+-[0-9]+");
-    let custom = reg
-        .compile("svc=%{SVC:service}", &RegexOptions::default())
-        .unwrap();
-    let mut rs2 = custom.regex.new_scratch();
-    let cf = custom.match_fields(b"svc=auth-07", &mut rs2).unwrap();
-    assert_eq!(cf, vec![("service", b"auth-07".as_slice())]);
-
-    // Cycle detection.
-    reg.add_fragment("LOOP_A", "%{LOOP_B}");
-    reg.add_fragment("LOOP_B", "%{LOOP_A}");
-    assert!(matches!(reg.expand("%{LOOP_A}"), Err(GrokError::Cycle(..))));
-
-    // Depth cap.
-    reg.set_max_depth(2);
-    reg.add_fragment("D1", "%{D2}");
-    reg.add_fragment("D2", "%{D3}");
-    reg.add_fragment("D3", "ok");
-    assert!(matches!(reg.expand("%{D1}"), Err(GrokError::DepthExceeded)));
-}
-
-#[test]
 fn regex_for_each_matching_line_differential_parity_and_early_break() {
     fn naive_matching_lines<'a>(re: &CompiledRegex, buf: &'a [u8]) -> Vec<&'a [u8]> {
         let mut sc = re.new_scratch();
@@ -356,11 +309,6 @@ fn regex_for_each_matching_line_differential_parity_and_early_break() {
             assert_eq!(
                 got, want_owned,
                 "for_each_matching_line mismatch for pat={pat:?}, opts={opts:?}, buf={buf:?}"
-            );
-            assert_eq!(
-                re.count_matching_lines(buf, &mut sc),
-                want.len(),
-                "count_matching_lines mismatch for pat={pat:?}"
             );
         }
     }
@@ -831,21 +779,6 @@ fn peg_grok_and_typed_captures_into_vector_batch_and_morsel_source() {
     assert_eq!(offsets[0], 0);
     assert_eq!(lines.as_slice(), &[1, 2]);
 
-    // Also verify `PegBatchSource` implements `MorselSource` cleanly!
-    let src = PegBatchSource::new(Arc::clone(&eng), logs, opts);
-    let mut state = src.new_worker_state();
-    let mut out = VectorBatch::new_with_schema(src.schema(), 16);
-    let mut total_rows = 0usize;
-    while let Some(mut morsel) = src.claim_morsel() {
-        while src
-            .next_batch(&mut morsel, &mut state, &mut out, &NeverCancel)
-            .unwrap()
-        {
-            total_rows += out.raw_len;
-        }
-    }
-    assert_eq!(total_rows, 2);
-
     // Verify `compile_with_options` with custom Grok fragment inside `~peg`.
     let mut copts = PegCompileOptions::default();
     copts
@@ -1095,44 +1028,6 @@ fn regex_and_iregexp_full_match_prefix_overlapping_alternations() {
 }
 
 #[test]
-fn peg_batch_source_unique_seq_and_reuse() {
-    let eng = Arc::new(PegEngine::new(peg::compile("r <- id: [0-9]+ :int").unwrap()).unwrap());
-    let mut input = String::new();
-    for i in 0..50 {
-        input.push_str(&format!("{i}\n"));
-    }
-    let opts = PegBatchOptions {
-        batch_size: 8,
-        ..PegBatchOptions::default()
-    };
-    let src = PegBatchSource::new(eng, input.as_bytes(), opts);
-    let mut state = src.new_worker_state();
-    let mut out = VectorBatch::new_with_schema(src.schema(), 8);
-    let mut seqs = Vec::new();
-    let mut total_rows = 0usize;
-    while let Some(mut m) = src.claim_morsel() {
-        while src
-            .next_batch(&mut m, &mut state, &mut out, &NeverCancel)
-            .unwrap()
-        {
-            seqs.push(out.batch_seq);
-            total_rows += out.raw_len;
-        }
-    }
-    assert_eq!(total_rows, 50);
-    assert_eq!(seqs.len(), 7);
-    let mut sorted = seqs.clone();
-    sorted.sort_unstable();
-    sorted.dedup();
-    assert_eq!(
-        sorted.len(),
-        seqs.len(),
-        "batch_seq must be unique per batch"
-    );
-    assert_eq!(seqs, vec![0, 1, 2, 3, 4, 5, 6]);
-}
-
-#[test]
 fn peg_caps_to_tape_well_formed_structures() {
     let mut sc = PegScratch::new();
     for (grammar, inp) in [
@@ -1293,21 +1188,10 @@ fn peg_phase2_diagnostics_consistency_and_packrat_mismatch_linear_time() {
 
 #[test]
 fn grok_capture_validation_in_lex_regex_escapes_and_phase2_limits() {
-    // 1. Grok capture name validation blocks regex injection.
-    let mut reg = GrokRegistry::new();
+    // 1. Grok capture name validation blocks regex injection in `~peg`.
     for bad in ["%{INT:bad-name}", "%{INT:1abc}", "%{INT:a>.*(?P<x}"] {
-        assert!(
-            matches!(reg.expand(bad), Err(GrokError::InvalidCaptureName(..))),
-            "expected InvalidCaptureName for {bad:?}"
-        );
         assert!(peg::compile(&format!("r <- {bad}")).is_err());
     }
-    // `set_max_output_bytes` cap.
-    reg.set_max_output_bytes(8);
-    assert!(matches!(
-        reg.expand("%{IPV4}"),
-        Err(GrokError::OutputLimitExceeded)
-    ));
 
     // 2. Named captures forbidden inside lexical `:=` rules (Grok and `(?<name>...)`).
     assert_eq!(

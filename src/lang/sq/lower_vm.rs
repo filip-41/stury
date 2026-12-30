@@ -3,15 +3,14 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::{vec, vec::Vec};
 
 use crate::ir::{
-    EvalDialect, FACT_ATTR, FrameBound as IrFrameBound, FrameExclude as IrFrameExclude,
-    FrameKind as IrFrameKind, Instr, JqBinOp, JqEmbedSpec, JqFuncMeta, JqProgram, Op, STEP_OPT,
-    SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec, SqPrimType,
-    SqSortDir, SqSpecs, SqStructPat, SqTypeSpec, SqWindowSpec, WindowFrame as IrWindowFrame,
+    AggregateSpec, EvalDialect, FACT_ATTR, Instr, JqBinOp, JqEmbedSpec, JqFuncMeta, JqProgram, Op,
+    STEP_OPT, SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec,
+    SqPrimType, SqSortDir, SqSpecs, SqStructPat, SqTypeSpec, SqWindowSpec,
 };
 use crate::model::columnar::ScalarValue;
 
@@ -24,8 +23,9 @@ pub(crate) fn try_lower_to_vm(
     shapes: &[ShapeDecl],
     input_type: Option<&TypeExpr>,
     std_aliases: &BTreeMap<String, String>,
+    def_returns_seq: &BTreeSet<String>,
 ) -> Option<JqProgram> {
-    let mut c = VmCompiler::new(shapes, std_aliases);
+    let mut c = VmCompiler::new(shapes, std_aliases, def_returns_seq);
 
     // Pre-register all `def` function ids so forward & mutual recursion work cleanly.
     for decl in &prog.decls {
@@ -185,13 +185,18 @@ struct VmCompiler<'a> {
     def_ids: BTreeMap<String, u32>,
     def_meta: BTreeMap<String, DefDecl>,
     std_aliases: &'a BTreeMap<String, String>,
+    def_returns_seq: &'a BTreeSet<String>,
     frames: Vec<Frame>,
     win_slots: BTreeMap<usize, u16>,
     failed: bool,
 }
 
 impl<'a> VmCompiler<'a> {
-    fn new(shapes: &[ShapeDecl], std_aliases: &'a BTreeMap<String, String>) -> Self {
+    fn new(
+        shapes: &[ShapeDecl],
+        std_aliases: &'a BTreeMap<String, String>,
+        def_returns_seq: &'a BTreeSet<String>,
+    ) -> Self {
         let mut sq_specs = SqSpecs::default();
         for sd in shapes {
             let tid = lower_fields(&sd.fields, sd.open, &mut sq_specs.types);
@@ -209,6 +214,7 @@ impl<'a> VmCompiler<'a> {
             def_ids: BTreeMap::new(),
             def_meta: BTreeMap::new(),
             std_aliases,
+            def_returns_seq,
             frames: vec![Frame::new(0)],
             win_slots: BTreeMap::new(),
             failed: false,
@@ -664,46 +670,33 @@ impl<'a> VmCompiler<'a> {
     }
 
     fn is_seq_expr(&self, expr: &Expr) -> bool {
-        self.is_seq_inner(expr, &mut Vec::new())
-    }
-
-    fn is_seq_inner<'b>(&'b self, expr: &'b Expr, vis: &mut Vec<&'b str>) -> bool {
         match &expr.kind {
             ExprKind::ProjectAll(_) | ExprKind::For(_) | ExprKind::Group(_) => true,
             ExprKind::Ident(n) => n == "inputs" || self.is_seq_local(n),
             ExprKind::Field { base, .. }
             | ExprKind::Index { base, .. }
             | ExprKind::Slice { base, .. }
-            | ExprKind::FactStep { base, .. } => self.is_seq_inner(base, vis),
+            | ExprKind::FactStep { base, .. } => self.is_seq_expr(base),
             ExprKind::Call { callee, args } => {
                 if let Some(name) = self.resolve_static_call_name(callee) {
                     if matches!(name.as_str(), "search" | "zip") {
                         return true;
                     }
                     if let Some(dd) = self.def_meta.get(&name) {
-                        if args
-                            .iter()
-                            .enumerate()
-                            .any(|(i, a)| self.is_seq_inner(a, vis) && !def_arg_is_seq(dd, i))
-                        {
-                            return true;
-                        }
-                        if vis.contains(&dd.name.as_str()) {
-                            return false;
-                        }
-                        vis.push(dd.name.as_str());
-                        let r = self.is_seq_inner(&dd.body, vis);
-                        vis.pop();
-                        return r;
+                        return self.def_returns_seq.contains(&dd.name)
+                            || args
+                                .iter()
+                                .enumerate()
+                                .any(|(i, a)| self.is_seq_expr(a) && !def_arg_is_seq(dd, i));
                     }
                     if let Some(sig) = lookup_builtin_sig(&name) {
                         return sig.returns_seq
                             || args.iter().enumerate().any(|(i, a)| {
-                                self.is_seq_inner(a, vis) && !builtin_arg_is_seq(sig.seq_mask, i)
+                                self.is_seq_expr(a) && !builtin_arg_is_seq(sig.seq_mask, i)
                             });
                     }
                 }
-                args.iter().any(|a| self.is_seq_inner(a, vis))
+                args.iter().any(|a| self.is_seq_expr(a))
             }
             _ => false,
         }
@@ -763,7 +756,7 @@ impl<'a> VmCompiler<'a> {
                 let k = intern(&mut self.key_consts, s.clone());
                 self.emit(Instr::new(Op::PushBigInt, k));
             }
-            ExprKind::Lit(lit) => self.k(lit_to_scalar(lit).unwrap()),
+            ExprKind::Lit(lit) => self.k(lit.to_scalar().unwrap()),
             ExprKind::Ident(name) => {
                 if name == "input" {
                     if let Some((h, s)) = self.lookup_local("input") {
@@ -1026,133 +1019,172 @@ impl<'a> VmCompiler<'a> {
         }
     }
 
+    fn compile_stream_fold(
+        &mut self,
+        src: &Expr,
+        init: ScalarValue,
+        breakable: bool,
+        step: impl FnOnce(&mut Self, u16, Option<u16>),
+        finalize: impl FnOnce(&mut Self, u16),
+    ) {
+        let acc = self.acc_init(init);
+        let lbl = breakable.then(|| self.alloc_temp());
+        let j_after = self.begin_fork();
+        let j_lbl = lbl.map(|l| self.op_r(Op::Label, l));
+        self.compile_iter_source(src);
+        let j_skip = self.j_if_absent();
+        step(self, acc, lbl);
+        self.patch_here(j_skip);
+        self.op(Op::Empty);
+        if let Some(jl) = j_lbl {
+            self.patch_here(jl);
+            self.op(Op::Empty);
+        }
+        self.end_fork(j_after);
+        finalize(self, acc);
+    }
+
     fn compile_call(&mut self, callee: &Expr, args: &[Expr]) {
         if let Some(name) = self.resolve_static_call_name(callee) {
-            if name == "first" && args.len() == 1 {
-                let (acc, lbl) = (self.acc_init(ScalarValue::Absent), self.alloc_temp());
-                let j_after = self.begin_fork();
-                let j_lbl = self.op_r(Op::Label, lbl);
-                self.compile_iter_source(&args[0]);
-                let j_skip = self.j_if_absent();
-                self.op_r(Op::AccStep, acc);
-                self.op_r(Op::Break, lbl);
-                self.patch_here(j_skip);
-                self.op(Op::Empty);
-                self.patch_here(j_lbl);
-                self.op(Op::Empty);
-                self.end_fork(j_after);
-                self.op_r(Op::AccLoad, acc);
-                return;
-            }
-            if name == "last" && args.len() == 1 {
-                let acc = self.acc_init(ScalarValue::Absent);
-                let j_after = self.begin_fork();
-                self.compile_iter_source(&args[0]);
-                let j_skip = self.j_if_absent();
-                self.op_r(Op::AccStep, acc);
-                self.patch_here(j_skip);
-                self.op(Op::Empty);
-                self.end_fork(j_after);
-                self.op_r(Op::AccLoad, acc);
-                return;
-            }
-            if name == "count" && args.len() == 1 {
-                let acc = self.acc_init(ScalarValue::Int64(0));
-                let j_after = self.begin_fork();
-                self.compile_iter_source(&args[0]);
-                let j_skip = self.j_if_absent();
-                self.op(Op::Pop);
-                let _ = self.inc_acc(acc);
-                self.patch_here(j_skip);
-                self.op(Op::Empty);
-                self.end_fork(j_after);
-                self.op_r(Op::AccLoad, acc);
-                return;
-            }
-            if name == "sum" && args.len() == 1 {
-                let acc = self.acc_init(ScalarValue::Absent);
-                let j_after = self.begin_fork();
-                self.compile_iter_source(&args[0]);
-                let j_skip = self.j_if_absent();
-                let item = self.store_temp();
-                self.op_r(Op::AccLoad, acc);
-                self.load(item);
-                self.builtin("__sq_sum_step", 2);
-                self.op_r(Op::AccStep, acc);
-                self.patch_here(j_skip);
-                self.op(Op::Empty);
-                self.end_fork(j_after);
-                self.op_r(Op::AccLoad, acc);
-                self.builtin("__sq_sum_fin", 1);
-                return;
-            }
-            if matches!(name.as_str(), "min" | "max") && args.len() == 1 {
-                let acc = self.acc_init(ScalarValue::Null);
-                let j_after = self.begin_fork();
-                self.compile_iter_source(&args[0]);
-                let j_skip = self.j_if_absent();
-                let item = self.store_temp();
-                self.op_r(Op::AccLoad, acc);
-                self.load(item);
-                let step = if name == "min" {
-                    "__sq_min_step"
-                } else {
-                    "__sq_max_step"
-                };
-                self.builtin(step, 2);
-                self.op_r(Op::AccStep, acc);
-                self.patch_here(j_skip);
-                self.op(Op::Empty);
-                self.end_fork(j_after);
-                self.op_r(Op::AccLoad, acc);
-                return;
-            }
-            if matches!(name.as_str(), "avg" | "mean") && args.len() == 1 {
-                let sum_acc = self.acc_init(ScalarValue::Float64(0.0));
-                let cnt_acc = self.acc_init(ScalarValue::Int64(0));
-                let j_after = self.begin_fork();
-                self.compile_iter_source(&args[0]);
-                let j_skip1 = self.j_if_absent();
-                let item = self.store_temp();
-                self.op_r(Op::AccLoad, sum_acc);
-                self.load(item);
-                self.k_str(&name);
-                self.builtin("__sq_avg_step", 3);
-                let j_skip2 = self.j_if_absent();
-                self.op_r(Op::AccStep, sum_acc);
-                let _ = self.inc_acc(cnt_acc);
-                self.patch_here(j_skip1);
-                self.patch_here(j_skip2);
-                self.op(Op::Empty);
-                self.end_fork(j_after);
-                self.op_r(Op::AccLoad, sum_acc);
-                self.op_r(Op::AccLoad, cnt_acc);
-                self.builtin("__sq_avg_fin", 2);
-                return;
-            }
-            if matches!(name.as_str(), "any" | "all") && args.len() == 1 {
-                let is_any = name == "any";
-                let (acc, lbl) = (self.acc_init(ScalarValue::Bool(!is_any)), self.alloc_temp());
-                let j_after = self.begin_fork();
-                let j_lbl = self.op_r(Op::Label, lbl);
-                self.compile_iter_source(&args[0]);
-                let j_skip1 = self.j_if_absent();
-                self.builtin("__sq_bool_elem", 1);
-                if !is_any {
-                    self.op(Op::Not);
+            if args.len() == 1 {
+                let a0 = &args[0];
+                match name.as_str() {
+                    "first" => {
+                        self.compile_stream_fold(
+                            a0,
+                            ScalarValue::Absent,
+                            true,
+                            |c, acc, lbl| {
+                                c.op_r(Op::AccStep, acc);
+                                c.op_r(Op::Break, lbl.unwrap());
+                            },
+                            |c, acc| {
+                                c.op_r(Op::AccLoad, acc);
+                            },
+                        );
+                        return;
+                    }
+                    "last" => {
+                        self.compile_stream_fold(
+                            a0,
+                            ScalarValue::Absent,
+                            false,
+                            |c, acc, _| {
+                                c.op_r(Op::AccStep, acc);
+                            },
+                            |c, acc| {
+                                c.op_r(Op::AccLoad, acc);
+                            },
+                        );
+                        return;
+                    }
+                    "count" => {
+                        self.compile_stream_fold(
+                            a0,
+                            ScalarValue::Int64(0),
+                            false,
+                            |c, acc, _| {
+                                c.op(Op::Pop);
+                                let _ = c.inc_acc(acc);
+                            },
+                            |c, acc| {
+                                c.op_r(Op::AccLoad, acc);
+                            },
+                        );
+                        return;
+                    }
+                    "sum" => {
+                        self.compile_stream_fold(
+                            a0,
+                            ScalarValue::Absent,
+                            false,
+                            |c, acc, _| {
+                                let item = c.store_temp();
+                                c.op_r(Op::AccLoad, acc);
+                                c.load(item);
+                                c.builtin("__sq_sum_step", 2);
+                                c.op_r(Op::AccStep, acc);
+                            },
+                            |c, acc| {
+                                c.op_r(Op::AccLoad, acc);
+                                c.builtin("__sq_sum_fin", 1);
+                            },
+                        );
+                        return;
+                    }
+                    "min" | "max" => {
+                        let step_bi = if name == "min" {
+                            "__sq_min_step"
+                        } else {
+                            "__sq_max_step"
+                        };
+                        self.compile_stream_fold(
+                            a0,
+                            ScalarValue::Null,
+                            false,
+                            |c, acc, _| {
+                                let item = c.store_temp();
+                                c.op_r(Op::AccLoad, acc);
+                                c.load(item);
+                                c.builtin(step_bi, 2);
+                                c.op_r(Op::AccStep, acc);
+                            },
+                            |c, acc| {
+                                c.op_r(Op::AccLoad, acc);
+                            },
+                        );
+                        return;
+                    }
+                    "avg" | "mean" => {
+                        let cnt_acc = self.acc_init(ScalarValue::Int64(0));
+                        self.compile_stream_fold(
+                            a0,
+                            ScalarValue::Float64(0.0),
+                            false,
+                            |c, sum_acc, _| {
+                                let item = c.store_temp();
+                                c.op_r(Op::AccLoad, sum_acc);
+                                c.load(item);
+                                c.k_str(&name);
+                                c.builtin("__sq_avg_step", 3);
+                                let j_skip2 = c.j_if_absent();
+                                c.op_r(Op::AccStep, sum_acc);
+                                let _ = c.inc_acc(cnt_acc);
+                                c.patch_here(j_skip2);
+                            },
+                            |c, sum_acc| {
+                                c.op_r(Op::AccLoad, sum_acc);
+                                c.op_r(Op::AccLoad, cnt_acc);
+                                c.builtin("__sq_avg_fin", 2);
+                            },
+                        );
+                        return;
+                    }
+                    "any" | "all" => {
+                        let is_any = name == "any";
+                        self.compile_stream_fold(
+                            a0,
+                            ScalarValue::Bool(!is_any),
+                            true,
+                            |c, acc, lbl| {
+                                c.builtin("__sq_bool_elem", 1);
+                                if !is_any {
+                                    c.op(Op::Not);
+                                }
+                                let j_skip2 = c.op(Op::JumpIfFalse);
+                                c.k(ScalarValue::Bool(is_any));
+                                c.op_r(Op::AccStep, acc);
+                                c.op_r(Op::Break, lbl.unwrap());
+                                c.patch_here(j_skip2);
+                            },
+                            |c, acc| {
+                                c.op_r(Op::AccLoad, acc);
+                            },
+                        );
+                        return;
+                    }
+                    _ => {}
                 }
-                let j_skip2 = self.op(Op::JumpIfFalse);
-                self.k(ScalarValue::Bool(is_any));
-                self.op_r(Op::AccStep, acc);
-                self.op_r(Op::Break, lbl);
-                self.patch_here(j_skip1);
-                self.patch_here(j_skip2);
-                self.op(Op::Empty);
-                self.patch_here(j_lbl);
-                self.op(Op::Empty);
-                self.end_fork(j_after);
-                self.op_r(Op::AccLoad, acc);
-                return;
             }
             if let Some(&fid) = self.def_ids.get(&name) {
                 let dd = self.def_meta[&name].clone();
@@ -1446,20 +1478,45 @@ impl<'a> VmCompiler<'a> {
         }
         self.in_block(|c| {
             c.iter_rows(rows, &vars);
-            let saved = (!win_fields.is_empty()).then(|| {
-                let s = core::mem::take(&mut c.win_slots);
-                for (sp, wname) in &win_fields {
-                    if let Some((_, slot)) = c.lookup_local(wname) {
-                        c.win_slots.insert(*sp, slot);
-                    }
-                }
-                s
-            });
-            c.compile_for_terminal(&fb.terminal);
-            if let Some(s) = saved {
-                c.win_slots = s;
-            }
+            c.with_win_field_slots(&win_fields, |c| c.compile_for_terminal(&fb.terminal));
         });
+    }
+
+    fn with_win_field_slots(
+        &mut self,
+        win_fields: &[(usize, String)],
+        body: impl FnOnce(&mut Self),
+    ) {
+        let saved = (!win_fields.is_empty()).then(|| {
+            let s = core::mem::take(&mut self.win_slots);
+            for (sp, wname) in win_fields {
+                if let Some((_, slot)) = self.lookup_local(wname) {
+                    self.win_slots.insert(*sp, slot);
+                }
+            }
+            s
+        });
+        body(self);
+        if let Some(s) = saved {
+            self.win_slots = s;
+        }
+    }
+
+    fn emit_left_join_fallback(&mut self, rnames: &[String], emit_match: impl FnOnce(&mut Self)) {
+        let matched = self.acc_init(ScalarValue::Bool(false));
+        let slots: Vec<u16> = rnames.iter().map(|n| self.alloc_local(n.clone())).collect();
+        let j_unm = self.begin_fork();
+        emit_match(self);
+        self.k(ScalarValue::Bool(true));
+        self.op_r(Op::AccStep, matched);
+        let j_done = self.op(Op::Jump);
+        self.end_fork(j_unm);
+        self.select_acc_flag(matched, true);
+        for s in slots {
+            self.k(ScalarValue::Absent);
+            self.store(s);
+        }
+        self.patch_here(j_done);
     }
 
     fn finalize_rows(
@@ -1484,19 +1541,9 @@ impl<'a> VmCompiler<'a> {
     ) {
         if !order_by.is_empty() {
             let keys_s = self.eval_row_array(rows, vars, |c| {
-                let saved = (!win_fields.is_empty()).then(|| {
-                    let s = core::mem::take(&mut c.win_slots);
-                    for (sp, wname) in win_fields {
-                        if let Some((_, slot)) = c.lookup_local(wname) {
-                            c.win_slots.insert(*sp, slot);
-                        }
-                    }
-                    s
+                c.with_win_field_slots(win_fields, |c| {
+                    c.emit_pack_exprs(order_by.iter().map(|ok| &ok.expr));
                 });
-                c.emit_pack_exprs(order_by.iter().map(|ok| &ok.expr));
-                if let Some(s) = saved {
-                    c.win_slots = s;
-                }
             });
             let sid = intern(&mut self.sq_specs.sort_dirs, lower_sort_dirs(order_by));
             self.load(rows);
@@ -1543,21 +1590,9 @@ impl<'a> VmCompiler<'a> {
                 JoinKind::Left => {
                     let mut rnames = Vec::new();
                     collect_pat_names(pat, &mut rnames);
-                    let matched = self.acc_init(ScalarValue::Bool(false));
-                    let slots: Vec<u16> =
-                        rnames.iter().map(|n| self.alloc_local(n.clone())).collect();
-                    let j_unm = self.begin_fork();
-                    self.emit_for_step(pat, source, Some(on));
-                    self.k(ScalarValue::Bool(true));
-                    self.op_r(Op::AccStep, matched);
-                    let j_done = self.op(Op::Jump);
-                    self.end_fork(j_unm);
-                    self.select_acc_flag(matched, true);
-                    for s in slots {
-                        self.k(ScalarValue::Absent);
-                        self.store(s);
-                    }
-                    self.patch_here(j_done);
+                    self.emit_left_join_fallback(&rnames, |c| {
+                        c.emit_for_step(pat, source, Some(on));
+                    });
                 }
                 JoinKind::Semi | JoinKind::Anti => {
                     let matched = self.emit_exists_flag(|c| {
@@ -1591,32 +1626,17 @@ impl<'a> VmCompiler<'a> {
             self.fork_push(acc, |c| {
                 c.in_block(|c| {
                     c.iter_rows(rows, &lvars);
+                    let step_right = |c: &mut Self| {
+                        c.load(r_arr);
+                        c.iter_arr();
+                        let ri = c.store_temp();
+                        c.pat_or_empty(pat, ri);
+                        c.select_expr(on);
+                    };
                     if is_full {
-                        let matched = c.acc_init(ScalarValue::Bool(false));
-                        let slots: Vec<u16> =
-                            rnames.iter().map(|n| c.alloc_local(n.clone())).collect();
-                        let j_unm = c.begin_fork();
-                        c.load(r_arr);
-                        c.iter_arr();
-                        let ri = c.store_temp();
-                        c.pat_or_empty(pat, ri);
-                        c.select_expr(on);
-                        c.k(ScalarValue::Bool(true));
-                        c.op_r(Op::AccStep, matched);
-                        let j_done = c.op(Op::Jump);
-                        c.end_fork(j_unm);
-                        c.select_acc_flag(matched, true);
-                        for s in slots {
-                            c.k(ScalarValue::Absent);
-                            c.store(s);
-                        }
-                        c.patch_here(j_done);
+                        c.emit_left_join_fallback(&rnames, step_right);
                     } else {
-                        c.load(r_arr);
-                        c.iter_arr();
-                        let ri = c.store_temp();
-                        c.pat_or_empty(pat, ri);
-                        c.select_expr(on);
+                        step_right(c);
                     }
                     c.pack_row_obj(vars);
                 });
@@ -2126,18 +2146,6 @@ impl<'a> VmCompiler<'a> {
 // Typed spec lowering & window-extraction helpers
 // ---------------------------------------------------------------------------
 
-fn lit_to_scalar(lit: &Literal) -> Option<ScalarValue> {
-    Some(match lit {
-        Literal::Null => ScalarValue::Null,
-        Literal::Absent => ScalarValue::Absent,
-        Literal::Bool(b) => ScalarValue::Bool(*b),
-        Literal::Int(v) => ScalarValue::Int64(*v),
-        Literal::Float(f) => ScalarValue::Float64(*f),
-        Literal::Str(s) => ScalarValue::Utf8(s.clone()),
-        Literal::BigInt(_) => return None,
-    })
-}
-
 fn binop_to_jq(op: BinOp) -> Option<JqBinOp> {
     Some(match op {
         BinOp::Add => JqBinOp::Add,
@@ -2246,33 +2254,20 @@ fn lower_sort_dirs(order_by: &[OrderKey]) -> Vec<SqSortDir> {
 }
 
 fn lower_window_spec(w: &WindowExpr) -> SqWindowSpec {
-    let bound = |b: FrameBound| match b {
-        FrameBound::UnboundedPreceding => IrFrameBound::UnboundedPreceding,
-        FrameBound::UnboundedFollowing => IrFrameBound::UnboundedFollowing,
-        FrameBound::Preceding(n) => IrFrameBound::Preceding(n),
-        FrameBound::Following(n) => IrFrameBound::Following(n),
-        FrameBound::CurrentRow
-        | FrameBound::PrecedingInterval(_)
-        | FrameBound::FollowingInterval(_) => IrFrameBound::CurrentRow,
+    let norm = |b: FrameBound| match b {
+        FrameBound::PrecedingInterval(_) | FrameBound::FollowingInterval(_) => {
+            FrameBound::CurrentRow
+        }
+        other => other,
     };
     SqWindowSpec {
         func: w.func.clone(),
         dirs: lower_sort_dirs(&w.order_by),
         ignore_nulls: w.ignore_nulls,
-        frame: w.frame.map(|f| IrWindowFrame {
-            kind: match f.kind {
-                FrameKind::Rows => IrFrameKind::Rows,
-                FrameKind::Range => IrFrameKind::Range,
-                FrameKind::Groups => IrFrameKind::Groups,
-            },
-            start: bound(f.start),
-            end: bound(f.end),
-            exclude: match f.exclude {
-                FrameExclude::NoOthers => IrFrameExclude::NoOthers,
-                FrameExclude::CurrentRow => IrFrameExclude::CurrentRow,
-                FrameExclude::Group => IrFrameExclude::Group,
-                FrameExclude::Ties => IrFrameExclude::Ties,
-            },
+        frame: w.frame.map(|f| WindowFrame {
+            start: norm(f.start),
+            end: norm(f.end),
+            ..f
         }),
     }
 }
@@ -2280,19 +2275,14 @@ fn lower_window_spec(w: &WindowExpr) -> SqWindowSpec {
 fn lower_group_spec(by: &GroupByMode) -> (&[GroupKey], SqGroupSpec) {
     let (keys, sets): (&[GroupKey], Vec<Vec<usize>>) = match by {
         GroupByMode::Plain(ks) => (ks, vec![(0..ks.len()).collect()]),
-        GroupByMode::Rollup(ks) => (ks, (0..=ks.len()).rev().map(|k| (0..k).collect()).collect()),
-        GroupByMode::Cube(ks) => {
-            let n = ks.len();
-            let all = (0..(1usize << n))
-                .rev()
-                .map(|m| {
-                    (0..n)
-                        .filter(|&i| (m & (1usize << (n - 1 - i))) != 0)
-                        .collect()
-                })
-                .collect();
-            (ks, all)
-        }
+        GroupByMode::Rollup(ks) => (
+            ks,
+            AggregateSpec::rollup((0..ks.len()).collect(), Vec::new()).grouping_sets,
+        ),
+        GroupByMode::Cube(ks) => (
+            ks,
+            AggregateSpec::cube((0..ks.len()).collect(), Vec::new()).grouping_sets,
+        ),
         GroupByMode::GroupingSets { keys, sets } => (keys, sets.clone()),
     };
     let key_names = keys
@@ -2316,58 +2306,10 @@ fn collect_clause_windows<'e>(cl: &'e ForClause, out: &mut Vec<(usize, &'e Windo
 }
 
 pub(super) fn collect_window_exprs<'e>(e: &'e Expr, out: &mut Vec<(usize, &'e WindowExpr)>) {
-    match &e.kind {
-        ExprKind::Window(w) => out.push((e.span.start, w)),
-        ExprKind::Unary { expr, .. }
-        | ExprKind::ProjectAll(expr)
-        | ExprKind::Field { base: expr, .. }
-        | ExprKind::FactStep { base: expr, .. } => collect_window_exprs(expr, out),
-        ExprKind::Binary { lhs: a, rhs: b, .. }
-        | ExprKind::Index {
-            base: a, index: b, ..
-        } => {
-            collect_window_exprs(a, out);
-            collect_window_exprs(b, out);
-        }
-        ExprKind::If { branches, else_br } => {
-            for (c, b) in branches {
-                collect_window_exprs(c, out);
-                collect_window_exprs(b, out);
-            }
-            if let Some(eb) = else_br {
-                collect_window_exprs(eb, out);
-            }
-        }
-        ExprKind::Array(xs) => {
-            for ArrayItem::Elem(x) | ArrayItem::Spread(x) in xs {
-                collect_window_exprs(x, out);
-            }
-        }
-        ExprKind::Object(xs) => {
-            for it in xs {
-                if let ObjectItem::Computed { key, .. } = it {
-                    collect_window_exprs(key, out);
-                }
-                let (ObjectItem::KeyVal { value, .. }
-                | ObjectItem::Spread(value)
-                | ObjectItem::Computed { value, .. }) = it;
-                collect_window_exprs(value, out);
-            }
-        }
-        ExprKind::Call { callee, args } => {
-            collect_window_exprs(callee, out);
-            for a in args {
-                collect_window_exprs(a, out);
-            }
-        }
-        ExprKind::FStr(parts) => {
-            for p in parts {
-                if let FStrPart::Expr(x) = p {
-                    collect_window_exprs(x, out);
-                }
-            }
-        }
-        _ => {}
+    if let ExprKind::Window(w) = &e.kind {
+        out.push((e.span.start, w));
+    } else {
+        e.for_each_child(&mut |ch| collect_window_exprs(ch, out));
     }
 }
 
@@ -2423,11 +2365,11 @@ fn try_lower_fast_check_for(var: &str, items: &[CheckItem]) -> Option<SqFastChec
         }
         let cond_field = intern_field(lhs)?;
         let rhs_val = match &rhs.kind {
-            ExprKind::Lit(l @ Literal::Int(_)) => lit_to_scalar(l)?,
+            ExprKind::Lit(l @ Literal::Int(_)) => l.to_scalar()?,
             ExprKind::Lit(l @ (Literal::Str(_) | Literal::Bool(_)))
                 if matches!(op, BinOp::Eq | BinOp::Ne) =>
             {
-                lit_to_scalar(l)?
+                l.to_scalar()?
             }
             _ => return None,
         };

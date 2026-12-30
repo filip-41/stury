@@ -387,46 +387,6 @@ impl EditSession {
         fast_json::try_fast_json_commit(raw, ops, opts)
     }
 
-    /// Attempts a zero-CST surgical byte-span patch on HCL2 `raw` bytes for static scalar `Set`
-    /// operations on top-level or nested attribute/block/object/tuple paths, returning
-    /// `Ok(Some(commit))` when applicable or `Ok(None)` when the caller should fall back to
-    /// [`EditSession::parse_encoded`].
-    #[cfg(feature = "fmt-config")]
-    #[doc(hidden)]
-    pub fn try_fast_hcl_commit(
-        raw: &[u8],
-        ops: &[BatchEditOp<'_>],
-        opts: EditOptions,
-    ) -> Result<Option<CommitResult>, EditError> {
-        if ops.is_empty()
-            || opts.verify
-            || (opts.reflow && (opts.indent.is_some() || opts.tab))
-            || opts.target_format.is_some_and(|tf| tf != FormatId::Hcl)
-        {
-            return Ok(None);
-        }
-        let Some(sets) = ops
-            .iter()
-            .map(|op| match op {
-                BatchEditOp::Set { path, value } if !path.is_empty() => Some((*path, value)),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        let Some(res) = crate::formats::hcl::fast_edit(raw, &sets)? else {
-            return Ok(None);
-        };
-        Ok(Some(CommitResult {
-            bytes: res.bytes,
-            edits: res.edits,
-            dropped: FactMask::NONE,
-            unshared: Vec::new(),
-            encoding: res.encoding,
-        }))
-    }
-
     /// Attempts a lossless, zero-CST byte-span edit on HTML5 `raw` bytes for a batch of
     /// [`BatchEditOp`] mutations, preserving 100% of untouched bytes verbatim.
     #[cfg(feature = "fmt-html")]
@@ -2453,13 +2413,9 @@ mod markdown_bridge {
 
     use crate::formats::markdown::cst::{
         FrontmatterInfo, MdTarget, apply_md_delete, apply_md_delete_fact, apply_md_insert,
-        apply_md_set, apply_md_set_fact, frontmatter_body_bytes, frontmatter_info,
-        insert_new_frontmatter, markdown_driver, md_target_node, resolve_md_path,
+        apply_md_set, apply_md_set_fact, frontmatter_body_bytes, frontmatter_format,
+        frontmatter_info, insert_new_frontmatter, markdown_driver, md_target_node, resolve_md_path,
         set_frontmatter_body, set_frontmatter_lang,
-    };
-    #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-    use crate::formats::markdown::cst::{
-        surgical_fm_delete, surgical_fm_has_key, surgical_fm_insert, surgical_fm_set,
     };
     use crate::model::cst::SyntaxKind as SK;
     use crate::model::cst::driver::{
@@ -2488,19 +2444,6 @@ mod markdown_bridge {
         None
     }
 
-    #[inline]
-    fn inner_fm_format(lang: &str) -> Option<FormatId> {
-        match lang {
-            #[cfg(feature = "fmt-yaml")]
-            "yaml" => Some(FormatId::Yaml),
-            #[cfg(feature = "fmt-config")]
-            "toml" => Some(FormatId::Toml),
-            #[cfg(feature = "fmt-json")]
-            "json" => Some(FormatId::Json),
-            _ => None,
-        }
-    }
-
     fn is_yaml_blank_or_comment_only(body: &[u8]) -> bool {
         let Ok(s) = core::str::from_utf8(body) else {
             return false;
@@ -2520,7 +2463,7 @@ mod markdown_bridge {
         op: impl FnOnce(&mut EditSession) -> Result<R, EditError>,
     ) -> Result<Option<(FrontmatterInfo, R)>, EditError> {
         let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
-        let Some(inner_fmt) = inner_fm_format(info.lang) else {
+        let Some(inner_fmt) = frontmatter_format(info.lang) else {
             return Ok(None);
         };
         let policy = session.comment_policy;
@@ -2628,17 +2571,13 @@ mod markdown_bridge {
         arg: T,
         flush_outer_fm: bool,
         fm_op: impl FnOnce(&mut EditSession, &[EditStep<'_>], T) -> Result<(), EditError>,
-        fallback_op: impl FnOnce(&mut CstTree, FrontmatterInfo, &str, T) -> Result<(), EditError>,
         cst_op: impl FnOnce(&mut CstTree, MdTarget, T) -> Result<(), EditError>,
     ) -> Result<(), EditError> {
         if let Some(rest) = fm_subpath(steps) {
             let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
-            if inner_fm_format(info.lang).is_some() {
+            if frontmatter_format(info.lang).is_some() {
                 let _ = run_inner_fm(session, false, true, |s| fm_op(s, rest, arg))?;
                 return Ok(());
-            }
-            if let [EditStep::Key(k)] = rest {
-                return fallback_op(&mut session.tree, info, k, arg);
             }
             return Err(EditError::InvalidTarget);
         }
@@ -2658,16 +2597,6 @@ mod markdown_bridge {
         cst_op(&mut session.tree, target, arg)
     }
 
-    #[inline]
-    fn no_fm_fallback<T>(
-        _: &mut CstTree,
-        _: FrontmatterInfo,
-        _: &str,
-        _: T,
-    ) -> Result<(), EditError> {
-        Err(EditError::InvalidTarget)
-    }
-
     pub(super) fn md_resolve_path(
         session: &mut EditSession,
         steps: &[EditStep<'_>],
@@ -2678,14 +2607,7 @@ mod markdown_bridge {
             {
                 return Ok(ChildId::node(info.fm_node)?);
             }
-            #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-            if let [EditStep::Key(k)] = rest {
-                let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
-                if surgical_fm_has_key(&session.tree, info, k) {
-                    return Ok(ChildId::node(info.fm_node)?);
-                }
-            }
-            return Err(EditError::NotFound);
+            return Err(EditError::InvalidTarget);
         }
         let target = resolve_md_path(&session.tree, steps)?;
         let nid = md_target_node(&session.tree, target)?;
@@ -2703,7 +2625,7 @@ mod markdown_bridge {
             && let ValueSpec::Object(members) = value
         {
             let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
-            if inner_fm_format(info.lang).is_some() {
+            if frontmatter_format(info.lang).is_some() {
                 return session.transaction(|session| {
                     let mut rest_members = Vec::new();
                     for (k, v) in members {
@@ -2749,16 +2671,6 @@ mod markdown_bridge {
             value,
             false,
             |s, rest, v| s.set(EditTarget::Path(rest), v),
-            |tree, info, k, v| {
-                #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-                {
-                    surgical_fm_set(tree, info, k, &v)
-                }
-                #[cfg(all(feature = "fmt-yaml", feature = "fmt-config"))]
-                {
-                    no_fm_fallback(tree, info, k, v)
-                }
-            },
             apply_md_set,
         )
     }
@@ -2779,7 +2691,7 @@ mod markdown_bridge {
                     value: ValueSpec::Object(_),
                 } if key == "frontmatter"
             )
-            && inner_fm_format("yaml").is_some()
+            && frontmatter_format("yaml").is_some()
         {
             let InsertSpec::Member {
                 value: ValueSpec::Object(members),
@@ -2817,7 +2729,7 @@ mod markdown_bridge {
                 )
             {
                 let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
-                if inner_fm_format(info.lang).is_some() {
+                if frontmatter_format(info.lang).is_some() {
                     let _ = run_inner_fm(session, rest.is_empty(), true, |s| {
                         let is_seq = s
                             .resolve(EditTarget::Path(rest))
@@ -2842,13 +2754,6 @@ mod markdown_bridge {
                     })?;
                     return Ok(info.fm_node);
                 }
-                #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-                if rest.is_empty()
-                    && let InsertSpec::Member { key, value } = spec
-                {
-                    surgical_fm_insert(&mut session.tree, info, &key, &value)?;
-                    return Ok(info.fm_node);
-                }
                 return Err(EditError::InvalidTarget);
             }
         }
@@ -2867,17 +2772,6 @@ mod markdown_bridge {
             policy,
             false,
             |s, rest, pol| s.delete_with_policy(EditTarget::Path(rest), pol),
-            |tree, info, k, pol| {
-                #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-                {
-                    let _ = pol;
-                    surgical_fm_delete(tree, info, k)
-                }
-                #[cfg(all(feature = "fmt-yaml", feature = "fmt-config"))]
-                {
-                    no_fm_fallback(tree, info, k, pol)
-                }
-            },
             |tree, target, _| apply_md_delete(tree, target),
         )
     }
@@ -2893,7 +2787,6 @@ mod markdown_bridge {
             new_key,
             false,
             |s, rest, nk| s.rename(EditTarget::Path(rest), nk),
-            no_fm_fallback,
             |tree, target, nk| {
                 let nid = md_target_node(tree, target)?;
                 markdown_driver().rename(tree, ChildId::node(nid)?, nk)
@@ -2912,7 +2805,6 @@ mod markdown_bridge {
             raw,
             false,
             |s, rest, r| s.replace_raw(EditTarget::Path(rest), r),
-            no_fm_fallback,
             |tree, target, r| {
                 let nid = md_target_node(tree, target)?;
                 markdown_driver().replace_raw(tree, ChildId::node(nid)?, r)
@@ -2931,7 +2823,6 @@ mod markdown_bridge {
             fact,
             true,
             |s, rest, f| s.set_fact(EditTarget::Path(rest), f),
-            no_fm_fallback,
             apply_md_set_fact,
         )
     }
@@ -2947,7 +2838,6 @@ mod markdown_bridge {
             selector,
             true,
             |s, rest, sel| s.delete_fact(EditTarget::Path(rest), sel),
-            no_fm_fallback,
             apply_md_delete_fact,
         )
     }
@@ -3131,8 +3021,17 @@ mod markdown_tests {
         assert_eq!(clean.bytes, base.as_bytes());
         assert!(clean.edits.is_empty());
 
-        // 2. RFC 6902 patch across frontmatter, table, task, link, and section.
+        // 2. RFC 6902 patch across frontmatter (when `fmt-yaml` enabled), table, task, link, and section.
+        #[cfg(not(feature = "fmt-yaml"))]
+        assert_eq!(
+            s.set(
+                EditTarget::Path(&[EditStep::Key("frontmatter"), EditStep::Key("title")]),
+                ValueSpec::String(String::from("Guide v2")),
+            ),
+            Err(EditError::InvalidTarget)
+        );
         let ops = vec![
+            #[cfg(feature = "fmt-yaml")]
             crate::ops::diff::DiffOp::Replace {
                 path: String::from("/frontmatter/title"),
                 old_value: None,
@@ -3165,6 +3064,7 @@ mod markdown_tests {
         )
         .expect("patch markdown");
         let patched_s = core::str::from_utf8(&patched.bytes).unwrap();
+        #[cfg(feature = "fmt-yaml")]
         assert!(patched_s.contains("title: Guide v2\n"), "{patched_s}");
         assert!(
             patched_s.contains("See [Docs](https://new.example) for info."),

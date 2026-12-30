@@ -93,19 +93,17 @@ pub(crate) type TriviaPiece = ();
 pub use format::convert_yaml_to_json;
 #[cfg(feature = "cst")]
 pub(crate) use parse::parse_yaml_cst_with_depth_offset;
+#[cfg(test)]
+pub(crate) use parse::validate_yaml_with_depth;
 pub(crate) use parse::validate_yaml_with_depth_schema_dups_and_seed_offset;
 #[cfg(feature = "cst")]
 pub use parse::{parse_yaml_cst, parse_yaml_cst_with_depth};
-pub use parse::{
-    validate_yaml, validate_yaml_with_depth, validate_yaml_with_depth_and_schema,
-    validate_yaml_with_limits, validate_yaml_with_limits_and_schema,
-};
+pub use parse::{validate_yaml, validate_yaml_with_limits, validate_yaml_with_opts};
 pub use project::{
-    DuplicateKeyPolicy, YamlProjectionLimits, for_each_yaml_doc_tape,
-    for_each_yaml_doc_tape_with_limits, for_each_yaml_doc_tape_with_limits_and_schema,
-    for_each_yaml_doc_tape_with_schema, parse_yaml_to_tape, parse_yaml_to_tape_with_depth,
-    parse_yaml_to_tape_with_limits, parse_yaml_to_tape_with_limits_and_schema,
-    parse_yaml_to_tape_with_limits_and_seed, parse_yaml_to_tape_with_schema,
+    DuplicateKeyPolicy, YamlProjectionLimits, YamlReadOptions, for_each_yaml_doc_tape,
+    for_each_yaml_doc_tape_with_opts, parse_yaml_to_tape, parse_yaml_to_tape_with_limits,
+    parse_yaml_to_tape_with_limits_and_seed, parse_yaml_to_tape_with_opts,
+    parse_yaml_to_tape_with_schema,
 };
 pub(crate) use project::{
     YamlErrorInfo, for_each_yaml_doc_tape_with_schema_and_seed_offset,
@@ -114,8 +112,8 @@ pub(crate) use project::{
 #[cfg(feature = "cst")]
 pub use project::{
     project_yaml_document_tape, project_yaml_document_tape_with_limits,
-    project_yaml_document_tape_with_limits_and_schema, project_yaml_document_tape_with_schema,
-    project_yaml_tape, project_yaml_tape_with_policy,
+    project_yaml_document_tape_with_limits_and_schema, project_yaml_document_tape_with_opts,
+    project_yaml_document_tape_with_schema, project_yaml_tape, project_yaml_tape_with_policy,
 };
 pub use scalar::QuotingPolicy;
 #[cfg(feature = "cst")]
@@ -127,7 +125,8 @@ pub use scalar::{
     decode_single_quoted, needs_quoting,
 };
 pub(crate) use scalar::{
-    format_double_quoted, format_yaml_string_bytes, is_valid_yaml_tag, needs_quoting_for_schema,
+    format_double_quoted, format_yaml_string_bytes, is_valid_yaml_anchor_str,
+    is_valid_yaml_comment_str, is_valid_yaml_tag, needs_quoting_for_schema, write_yaml_f64_bytes,
 };
 
 /// YAML 1.2 format adapter providing `Yaml11Safe` quoting, style inheritance, and
@@ -191,7 +190,7 @@ impl YamlCstAdapter {
     }
 
     pub(crate) fn validate_anchor_name(name: &str) -> Result<(), EE> {
-        (!name.is_empty() && name.chars().all(is_yaml_anchor_char))
+        is_valid_yaml_anchor_str(name)
             .then_some(())
             .ok_or(EE::BadName)
     }

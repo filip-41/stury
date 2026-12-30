@@ -7,15 +7,14 @@ pub(crate) mod peg;
 pub(crate) mod regex;
 
 pub use peg::{
-    CapEventKind, CapSlot, PACKRAT_TABLE_BYTES, PegBatchOptions, PegBatchSource, PegEngine,
-    PegError, PegFailure, PegLimits, PegMatch, PegScratch, PegStatus, PegTapeResult, SourceLoc,
-    offset_to_line_col,
+    CapEventKind, CapSlot, PACKRAT_TABLE_BYTES, PegBatchOptions, PegEngine, PegError, PegFailure,
+    PegLimits, PegMatch, PegScratch, PegStatus, PegTapeResult, SourceLoc, offset_to_line_col,
 };
 #[allow(unused_imports)]
 pub(crate) use peg::{PACKRAT_SLOTS_PER_POS, PACKRAT_WINDOW_BYTES};
 pub use regex::{
-    CaptureBackendKind, CompiledGrok, CompiledRegex, GrokRegistry, RegexBackendKind, RegexCache,
-    RegexError, RegexOptions, RegexScratch, compile_iregexp, is_valid_iregexp,
+    CaptureBackendKind, CompiledRegex, RegexBackendKind, RegexCache, RegexError, RegexOptions,
+    RegexScratch, compile_iregexp, is_valid_iregexp,
 };
 #[allow(unused_imports)]
 pub(crate) use regex::{

@@ -1,14 +1,15 @@
 //! Shared conversions between Python objects, raw byte buffers, formats, options, thread pools,
 //! and `stury` values.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PyMemoryView, PySequence,
-    PyString, PyTuple,
+    PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyFrozenSet, PyInt, PyList, PyMemoryView,
+    PySequence, PySet, PyString, PyTuple,
 };
 use stury::formats::dispatch::{ProtoReadOptions, ReadOptions};
 use stury::host::{AtomicCancelToken, Executor, InlineExecutor, ThreadPoolExecutor};
@@ -18,7 +19,8 @@ use stury::{FormatId, ValueSpec};
 use stury_c::ops::scalar_to_json_bytes;
 
 use crate::error::{
-    SturyError, SturyInvalidOptionError, SturySyntaxError, SturyUnsupportedError, ffi_err,
+    SturyError, SturyInvalidOptionError, SturySyntaxError, SturyTypeError, SturyUnsupportedError,
+    ffi_err,
 };
 
 /// Polling interval used to check Python signals (Ctrl-C) during blocking Rust operations.
@@ -616,10 +618,56 @@ fn decimal_py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
     parse_decimal_to_scalar128(&s)
 }
 
+/// Policy flags controlling Python-to-[`ScalarValue`] conversion.
+#[derive(Clone, Copy)]
+pub struct PyScalarOpts {
+    pub allow_inf_nan: bool,
+    pub model_dump: bool,
+    pub max_depth: usize,
+}
+
+impl Default for PyScalarOpts {
+    fn default() -> Self {
+        Self {
+            allow_inf_nan: true,
+            model_dump: false,
+            max_depth: 512,
+        }
+    }
+}
+
+impl PyScalarOpts {
+    pub const fn for_model_dump(allow_inf_nan: bool, max_depth: usize) -> Self {
+        Self {
+            allow_inf_nan,
+            model_dump: true,
+            max_depth,
+        }
+    }
+}
+
 /// Converts a Python object (`None`, `bool`, `int`, `float`, `str`, `bytes`, `bytearray`,
 /// `datetime.datetime`, `datetime.date`, `decimal.Decimal`, `dict`, or `Sequence`) into a
-/// [`ScalarValue`].
+/// [`ScalarValue`] with cycle and depth protection.
 pub fn py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
+    py_to_scalar_with_opts(obj, PyScalarOpts::default())
+}
+
+/// Parameterized Python-to-[`ScalarValue`] converter shared by general bindings and `model_dump`.
+pub fn py_to_scalar_with_opts(obj: &Bound<'_, PyAny>, opts: PyScalarOpts) -> PyResult<ScalarValue> {
+    let mut active = HashSet::new();
+    py_to_scalar_inner(obj, opts, 0, &mut active)
+}
+
+fn py_to_scalar_inner(
+    obj: &Bound<'_, PyAny>,
+    opts: PyScalarOpts,
+    depth: usize,
+    active: &mut HashSet<usize>,
+) -> PyResult<ScalarValue> {
+    if depth > opts.max_depth {
+        return Err(SturyError::new_err("max serialization depth exceeded"));
+    }
     if obj.is_none() {
         return Ok(ScalarValue::Null);
     }
@@ -637,10 +685,22 @@ pub fn py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
         if let Ok(v) = i.extract::<i128>() {
             return Ok(ScalarValue::Int128(v));
         }
-        return Err(SturyError::new_err("integer out of 128-bit range"));
+        return Err(if opts.model_dump {
+            SturyTypeError::new_err(
+                "integer exceeds 128-bit range for non-JSON writer; use format='json' or 'ndjson'",
+            )
+        } else {
+            SturyError::new_err("integer out of 128-bit range")
+        });
     }
     if let Ok(f) = obj.cast::<PyFloat>() {
-        return Ok(ScalarValue::Float64(f.value()));
+        let v = f.value();
+        if !v.is_finite() && !opts.allow_inf_nan {
+            return Err(SturyTypeError::new_err(
+                "non-finite float not allowed when allow_inf_nan=False",
+            ));
+        }
+        return Ok(ScalarValue::Float64(v));
     }
     if let Ok(s) = obj.cast::<PyString>() {
         return Ok(ScalarValue::Utf8(s.to_cow()?.into_owned()));
@@ -652,31 +712,90 @@ pub fn py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
         return Ok(ScalarValue::Binary(ba.to_vec()));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        let mut out = Vec::with_capacity(dict.len());
-        for (k, v) in dict.iter() {
-            let key: String = k.extract()?;
-            out.push((key.into_boxed_str(), py_to_scalar(&v)?));
+        let pid = dict.as_ptr() as usize;
+        if !active.insert(pid) {
+            return Err(SturyError::new_err(
+                "circular reference detected during model serialization",
+            ));
         }
+        let mut out = Vec::with_capacity(dict.len());
+        let res = (|| -> PyResult<()> {
+            for (k, v) in dict.iter() {
+                let key = if opts.model_dump {
+                    k.str()?.to_cow()?.into_owned()
+                } else {
+                    k.extract::<String>()?
+                };
+                out.push((
+                    key.into_boxed_str(),
+                    py_to_scalar_inner(&v, opts, depth + 1, active)?,
+                ));
+            }
+            Ok(())
+        })();
+        active.remove(&pid);
+        res?;
         return Ok(ScalarValue::Struct(out));
     }
-    if let Ok(list) = obj.cast::<PyList>() {
-        let mut out = Vec::with_capacity(list.len());
-        for item in list.iter() {
-            out.push(py_to_scalar(&item)?);
+    if obj.is_instance_of::<PyList>()
+        || obj.is_instance_of::<PyTuple>()
+        || (opts.model_dump
+            && (obj.is_instance_of::<PySet>() || obj.is_instance_of::<PyFrozenSet>()))
+    {
+        let track_cycle = obj.is_instance_of::<PyList>() || obj.is_instance_of::<PySet>();
+        let pid = obj.as_ptr() as usize;
+        if track_cycle && !active.insert(pid) {
+            return Err(SturyError::new_err(
+                "circular reference detected during model serialization",
+            ));
         }
-        return Ok(ScalarValue::List(out));
-    }
-    if let Ok(tup) = obj.cast::<PyTuple>() {
-        let mut out = Vec::with_capacity(tup.len());
-        for item in tup.iter() {
-            out.push(py_to_scalar(&item)?);
+        let mut out = Vec::with_capacity(obj.len().unwrap_or(0));
+        let res = (|| -> PyResult<()> {
+            for item in obj.try_iter()? {
+                out.push(py_to_scalar_inner(&item?, opts, depth + 1, active)?);
+            }
+            Ok(())
+        })();
+        if track_cycle {
+            active.remove(&pid);
         }
+        res?;
         return Ok(ScalarValue::List(out));
     }
 
     let py = obj.py();
+    if opts.model_dump
+        && let Ok(enum_cls) = cached_import(py, &ENUM_CLS, "enum", Some("Enum"))
+        && obj.is_instance(&enum_cls)?
+    {
+        return py_to_scalar_inner(&obj.getattr("value")?, opts, depth + 1, active);
+    }
+    let dec_cls = cached_import(py, &DECIMAL_CLS, "decimal", Some("Decimal"))?;
+    if obj.is_instance(&dec_cls)? {
+        return decimal_py_to_scalar(obj);
+    }
     let dt_mod = cached_import(py, &DATETIME_MOD, "datetime", None)?;
     let datetime_cls = dt_mod.getattr("datetime")?;
+    let date_cls = dt_mod.getattr("date")?;
+    if opts.model_dump {
+        let time_cls = dt_mod.getattr("time")?;
+        if obj.is_instance(&datetime_cls)?
+            || obj.is_instance(&date_cls)?
+            || obj.is_instance(&time_cls)?
+        {
+            return Ok(ScalarValue::Utf8(
+                obj.call_method0("isoformat")?.str()?.to_cow()?.into_owned(),
+            ));
+        }
+        let td_cls = dt_mod.getattr("timedelta")?;
+        if obj.is_instance(&td_cls)? {
+            let secs: f64 = obj.call_method0("total_seconds")?.extract()?;
+            return Ok(ScalarValue::Utf8(crate::model::dump::format_timedelta_iso(
+                secs,
+            )));
+        }
+        return Ok(ScalarValue::Utf8(obj.str()?.to_cow()?.into_owned()));
+    }
     // Check `datetime.datetime` BEFORE `datetime.date` because `datetime` subclasses `date`.
     if obj.is_instance(&datetime_cls)? {
         let tzinfo = obj.getattr("tzinfo")?;
@@ -699,23 +818,34 @@ pub fn py_to_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ScalarValue> {
             tz_id,
         });
     }
-    let date_cls = dt_mod.getattr("date")?;
     if obj.is_instance(&date_cls)? {
         let epoch = date_cls.call1((1970, 1, 1))?;
         let delta = obj.call_method1("__sub__", (epoch,))?;
         let days: i32 = delta.getattr("days")?.extract()?;
         return Ok(ScalarValue::Date32(days));
     }
-    let dec_cls = cached_import(py, &DECIMAL_CLS, "decimal", Some("Decimal"))?;
-    if obj.is_instance(&dec_cls)? {
-        return decimal_py_to_scalar(obj);
-    }
     if let Ok(seq) = obj.cast::<PySequence>() {
+        let pid = seq.as_ptr() as usize;
+        if !active.insert(pid) {
+            return Err(SturyError::new_err(
+                "circular reference detected during model serialization",
+            ));
+        }
         let len = seq.len()?;
         let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            out.push(py_to_scalar(&seq.get_item(i)?)?);
-        }
+        let res = (|| -> PyResult<()> {
+            for i in 0..len {
+                out.push(py_to_scalar_inner(
+                    &seq.get_item(i)?,
+                    opts,
+                    depth + 1,
+                    active,
+                )?);
+            }
+            Ok(())
+        })();
+        active.remove(&pid);
+        res?;
         return Ok(ScalarValue::List(out));
     }
     Err(PyTypeError::new_err(format!(

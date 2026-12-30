@@ -22,7 +22,7 @@ use pyo3::types::{
 use stury::CapFlags;
 use stury::FormatId;
 use stury::formats::dispatch::{make_batch_writer, make_tree_writer};
-use stury::model::columnar::{ColumnVector, LogicalType, ScalarValue, VectorBatch};
+use stury::model::columnar::{ColumnVector, LogicalType, VectorBatch};
 use stury::model::write::WriteOptions;
 
 use super::hooks::{_CompiledModel, _ModelBase};
@@ -30,7 +30,8 @@ use super::plan::StructPlan;
 use super::spec::{SerializerKind, WhenUsed};
 use super::validators::MAX_MODEL_DEPTH;
 use crate::convert::{
-    DATETIME_MOD, DECIMAL_CLS, ENUM_CLS, PURE_PATH_CLS, UUID_CLS, cached_import, parse_format,
+    DATETIME_MOD, DECIMAL_CLS, ENUM_CLS, PURE_PATH_CLS, PyScalarOpts, UUID_CLS, cached_import,
+    parse_format, py_to_scalar_with_opts,
 };
 use crate::error::{SturyError, SturyTypeError, SturyUnsupportedError};
 
@@ -127,7 +128,7 @@ fn identity_fn(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     Ok(obj.bind(py).clone())
 }
 
-fn format_timedelta_iso(secs: f64) -> String {
+pub(crate) fn format_timedelta_iso(secs: f64) -> String {
     if secs == 0.0 {
         String::from("PT0S")
     } else if secs < 0.0 {
@@ -1046,178 +1047,6 @@ fn emit_json_depth(
     )))
 }
 
-/// Converts a Python object to a strict [`ScalarValue`] for non-JSON tree/tabular writers.
-///
-/// Explicitly returns [`SturyTypeError`] if a `Decimal` exceeds 38 digits or an `int` exceeds
-/// 128 bits (rather than silently truncating or invoking unbounded `__format__("f")`).
-fn py_to_strict_scalar(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
-    allow_inf_nan: bool,
-) -> PyResult<ScalarValue> {
-    let mut active = HashSet::new();
-    py_to_strict_scalar_inner(py, obj, allow_inf_nan, 0, &mut active)
-}
-
-fn py_to_strict_scalar_inner(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
-    allow_inf_nan: bool,
-    depth: usize,
-    active: &mut HashSet<usize>,
-) -> PyResult<ScalarValue> {
-    if depth > MAX_MODEL_DEPTH {
-        return Err(SturyError::new_err("max serialization depth exceeded"));
-    }
-    if obj.is_none() {
-        return Ok(ScalarValue::Null);
-    }
-    if let Ok(b) = obj.cast::<PyBool>() {
-        return Ok(ScalarValue::Bool(b.is_true()));
-    }
-    if let Ok(i) = obj.cast::<PyInt>() {
-        if let Ok(v) = i.extract::<i64>() {
-            return Ok(ScalarValue::Int64(v));
-        }
-        if let Ok(v) = i.extract::<u64>() {
-            return Ok(ScalarValue::UInt64(v));
-        }
-        if let Ok(v) = i.extract::<i128>() {
-            return Ok(ScalarValue::Int128(v));
-        }
-        return Err(SturyTypeError::new_err(
-            "integer exceeds 128-bit range for non-JSON writer; use format='json' or 'ndjson'",
-        ));
-    }
-    if let Ok(f) = obj.cast::<PyFloat>() {
-        let v = f.value();
-        if !v.is_finite() && !allow_inf_nan {
-            return Err(SturyTypeError::new_err(
-                "non-finite float not allowed when allow_inf_nan=False",
-            ));
-        }
-        return Ok(ScalarValue::Float64(v));
-    }
-    if let Ok(s) = obj.cast::<PyString>() {
-        return Ok(ScalarValue::Utf8(s.to_cow()?.into_owned()));
-    }
-    if let Ok(b) = obj.cast::<PyBytes>() {
-        return Ok(ScalarValue::Binary(b.as_bytes().to_vec()));
-    }
-    if let Ok(dec_cls) = cached_import(py, &DECIMAL_CLS, "decimal", Some("Decimal"))
-        && obj.is_instance(&dec_cls)?
-    {
-        if !obj.call_method0("is_finite")?.extract::<bool>()? {
-            return Err(SturyTypeError::new_err(
-                "non-finite Decimal cannot be converted for non-JSON writer",
-            ));
-        }
-        // Parse from bounded `str(obj)` (never unbounded `__format__("f")`!).
-        let s = obj.str()?.to_cow()?.into_owned();
-        return crate::convert::parse_decimal_to_scalar128(&s);
-    }
-    if let Ok(dict) = obj.cast::<PyDict>() {
-        let pid = dict.as_ptr() as usize;
-        if !active.insert(pid) {
-            return Err(SturyError::new_err(
-                "circular reference detected during model serialization",
-            ));
-        }
-        let mut fields = Vec::with_capacity(dict.len());
-        let res = (|| -> PyResult<()> {
-            for (k, v) in dict.iter() {
-                let ks = k.str()?.to_cow()?.into_owned();
-                fields.push((
-                    ks.into_boxed_str(),
-                    py_to_strict_scalar_inner(py, &v, allow_inf_nan, depth + 1, active)?,
-                ));
-            }
-            Ok(())
-        })();
-        active.remove(&pid);
-        res?;
-        return Ok(ScalarValue::Struct(fields));
-    }
-    if obj.is_instance_of::<PyList>()
-        || obj.is_instance_of::<PyTuple>()
-        || obj.is_instance_of::<PySet>()
-        || obj.is_instance_of::<PyFrozenSet>()
-    {
-        let track_cycle = obj.is_instance_of::<PyList>() || obj.is_instance_of::<PySet>();
-        let pid = obj.as_ptr() as usize;
-        if track_cycle && !active.insert(pid) {
-            return Err(SturyError::new_err(
-                "circular reference detected during model serialization",
-            ));
-        }
-        let mut items = Vec::with_capacity(obj.len().unwrap_or(0));
-        let res = (|| -> PyResult<()> {
-            macro_rules! push_item {
-                ($it:expr) => {{
-                    items.push(py_to_strict_scalar_inner(
-                        py,
-                        &$it,
-                        allow_inf_nan,
-                        depth + 1,
-                        active,
-                    )?);
-                }};
-            }
-            if let Ok(list) = obj.cast::<PyList>() {
-                for it in list.iter() {
-                    push_item!(it);
-                }
-            } else if let Ok(tup) = obj.cast::<PyTuple>() {
-                for it in tup.iter() {
-                    push_item!(it);
-                }
-            } else if let Ok(set) = obj.cast::<PySet>() {
-                for it in set.iter() {
-                    push_item!(it);
-                }
-            } else if let Ok(fset) = obj.cast::<PyFrozenSet>() {
-                for it in fset.iter() {
-                    push_item!(it);
-                }
-            }
-            Ok(())
-        })();
-        if track_cycle {
-            active.remove(&pid);
-        }
-        res?;
-        return Ok(ScalarValue::List(items));
-    }
-    if let Ok(enum_cls) = cached_import(py, &ENUM_CLS, "enum", Some("Enum"))
-        && obj.is_instance(&enum_cls)?
-    {
-        return py_to_strict_scalar_inner(
-            py,
-            &obj.getattr("value")?,
-            allow_inf_nan,
-            depth + 1,
-            active,
-        );
-    }
-    if let Ok(dt_mod) = cached_import(py, &DATETIME_MOD, "datetime", None) {
-        let dt_cls = dt_mod.getattr("datetime")?;
-        let date_cls = dt_mod.getattr("date")?;
-        let time_cls = dt_mod.getattr("time")?;
-        if obj.is_instance(&dt_cls)? || obj.is_instance(&date_cls)? || obj.is_instance(&time_cls)? {
-            let iso = obj.call_method0("isoformat")?.str()?.to_cow()?.into_owned();
-            return Ok(ScalarValue::Utf8(iso));
-        }
-        let td_cls = dt_mod.getattr("timedelta")?;
-        if obj.is_instance(&td_cls)? {
-            let secs: f64 = obj.call_method0("total_seconds")?.extract()?;
-            return Ok(ScalarValue::Utf8(format_timedelta_iso(secs)));
-        }
-    }
-    // Fallback for uuid/path/other objects.
-    let s = obj.str()?.to_cow()?.into_owned();
-    Ok(ScalarValue::Utf8(s))
-}
-
 /// Serializes a model (or arbitrary dumped value) to bytes in `format`.
 pub fn dump_to_bytes(
     py: Python<'_>,
@@ -1253,9 +1082,6 @@ pub fn dump_to_bytes(
             out.push(b'\n');
             Ok(out)
         }
-        FormatId::Sqlite => Err(SturyUnsupportedError::new_err(
-            "sqlite format is read-only and does not support writing",
-        )),
         other => {
             let dumped = if obj.is_instance_of::<_ModelBase>() {
                 dump_model_to_py(py, obj, opts)?
@@ -1265,8 +1091,9 @@ pub fn dump_to_bytes(
             let caps = other.caps().flags;
             let mut write_opts = WriteOptions::default();
             write_opts.compact = opts.compact;
+            let scalar_opts = PyScalarOpts::for_model_dump(opts.allow_inf_nan, MAX_MODEL_DEPTH);
             if caps.contains(CapFlags::WRITE_TREE) {
-                let scalar = py_to_strict_scalar(py, &dumped, opts.allow_inf_nan)?;
+                let scalar = py_to_scalar_with_opts(&dumped, scalar_opts)?;
                 let mut writer = make_tree_writer(other, write_opts)
                     .map_err(|e| SturyError::new_err(e.to_string()))?;
                 let mut out = Vec::new();
@@ -1290,7 +1117,7 @@ pub fn dump_to_bytes(
                 let mut cols: Vec<ColumnVector<'static>> = Vec::with_capacity(dict.len());
                 for (k, v) in dict.iter() {
                     let name = k.str()?.to_cow()?.into_owned();
-                    let sv = py_to_strict_scalar(py, &v, opts.allow_inf_nan)?;
+                    let sv = py_to_scalar_with_opts(&v, scalar_opts)?;
                     let ty = sv.logical_type();
                     let cv = ColumnVector::try_from_scalars(ty.clone(), &[sv])
                         .ok_or_else(|| SturyTypeError::new_err("failed to build column vector"))?;

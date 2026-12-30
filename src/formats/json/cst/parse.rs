@@ -8,7 +8,8 @@ use alloc::{vec, vec::Vec};
 use super::{JsonDialect, entry_value_node, member_key_token, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::{
-    MAX_RADIX_DIGITS, eol_len, radix_to_decimal, record_token_comments_to_facts,
+    CstTapeProjector, MAX_RADIX_DIGITS, decode_unicode_escape_opts, eol_len, next_utf8_char,
+    parse_hex_u32, radix_to_decimal,
 };
 use crate::model::cst::layout::{DelimitedFlow as DF, EditError as EE};
 use crate::model::cst::source::{SourceBuf, SpanRef};
@@ -19,8 +20,8 @@ use crate::model::cst::tree::{
 use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::{FactKind, FactStyle, TreeFacts};
 use crate::model::{
-    DEFAULT_MAX_DEPTH, DemandSink, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, TreeTape,
-    decode_hex4_bytes, hex_nibble, node_flags as tape_flags, unescape_json_string,
+    DEFAULT_MAX_DEPTH, NodeKind as NK, NodeRole as NR, TreeTape, hex_nibble,
+    node_flags as tape_flags, unescape_json_string,
 };
 
 /// Parses `src` into a lossless [`CstTree`] under `dialect` with [`DEFAULT_MAX_DEPTH`].
@@ -184,22 +185,6 @@ impl JsonStreamLexer {
     }
 }
 
-#[inline]
-fn decode_char_at(b: &[u8], i: usize) -> Option<char> {
-    let first = *b.get(i)?;
-    if first < 0x80 {
-        return Some(first as char);
-    }
-    let w = if first < 0xE0 {
-        2
-    } else if first < 0xF0 {
-        3
-    } else {
-        4
-    };
-    core::str::from_utf8(b.get(i..i + w)?).ok()?.chars().next()
-}
-
 macro_rules! lex_helpers {
     ($($(#[$m:meta])* $vis:vis fn $name:ident($($a:ident : $t:ty),*) -> $r:ty = $b:expr;)*) => {$(
         $(#[$m])* #[inline] $vis fn $name($($a: $t),*) -> $r { $b }
@@ -207,12 +192,11 @@ macro_rules! lex_helpers {
 }
 
 lex_helpers!(
-    fn decode_hex4(s: &[u8]) -> Option<u16> = (s.len() >= 4).then(|| decode_hex4_bytes(s[0], s[1], s[2], s[3])).flatten();
     fn is_json5_line_sep(b: &[u8], i: usize) -> bool = matches!(b[i..], [0xE2, 0x80, 0xA8 | 0xA9, ..]);
     fn skip_while(b: &[u8], start: usize, pred: fn(&u8) -> bool) -> usize = { let mut i = start; while i < b.len() && pred(&b[i]) { i += 1; } i };
     fn is_ident_start_char(ch: char) -> bool = ch.is_ascii_alphabetic() || matches!(ch, '_' | '$') || (!ch.is_ascii() && ch.is_alphabetic());
     fn is_ident_cont_char(ch: char) -> bool = is_ident_start_char(ch) || ch.is_ascii_digit() || matches!(ch, '\u{200C}' | '\u{200D}') || (!ch.is_ascii() && ch.is_alphanumeric());
-    fn is_ident_cont_at(b: &[u8], i: usize) -> bool = b.get(i).is_some_and(|&c| if c.is_ascii() { c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$') } else { decode_char_at(b, i).is_some_and(is_ident_cont_char) });
+    fn is_ident_cont_at(b: &[u8], i: usize) -> bool = b.get(i).is_some_and(|&c| if c.is_ascii() { c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$') } else { next_utf8_char(b, i).is_some_and(is_ident_cont_char) });
     /// Returns `true` if `s` is a valid JSON5 unquoted identifier key.
     #[must_use] pub(crate) fn is_valid_json5_ident(s: &str) -> bool = { let mut chars = s.chars(); chars.next().is_some_and(is_ident_start_char) && chars.all(is_ident_cont_char) };
     #[must_use] pub(crate) fn decode_json_string_or_ident(raw: &[u8], dialect: JsonDialect) -> Option<Vec<u8>> = decode_json_string_or_ident_checked(raw, dialect).ok();
@@ -223,25 +207,7 @@ pub(super) fn decode_u_escape(
     pos: usize,
     pair_surrogate: bool,
 ) -> Result<(char, usize), EE> {
-    let u1 = b
-        .get(pos..pos + 4)
-        .and_then(decode_hex4)
-        .ok_or(EE::SyntaxError)?;
-    if (0xD800..=0xDBFF).contains(&u1) {
-        if pair_surrogate
-            && b.get(pos + 4..pos + 6) == Some(b"\\u")
-            && let Some(u2) = b.get(pos + 6..pos + 10).and_then(decode_hex4)
-            && (0xDC00..=0xDFFF).contains(&u2)
-        {
-            let cp = 0x10000 + (((u32::from(u1) - 0xD800) << 10) | (u32::from(u2) - 0xDC00));
-            return Ok((char::from_u32(cp).ok_or(EE::SyntaxError)?, 10));
-        }
-        return Err(EE::UnspellableValue);
-    }
-    if (0xDC00..=0xDFFF).contains(&u1) {
-        return Err(EE::UnspellableValue);
-    }
-    Ok((char::from_u32(u32::from(u1)).ok_or(EE::SyntaxError)?, 4))
+    decode_unicode_escape_opts(b, pos, pair_surrogate, EE::UnspellableValue)
 }
 
 fn json5_extra_ws_len(b: &[u8], i: usize) -> usize {
@@ -380,9 +346,7 @@ fn scan_string(b: &[u8], start: usize, dialect: JsonDialect) -> Result<(usize, u
             match esc {
                 b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,
                 b'u' if dialect == JsonDialect::Json5 => {
-                    b.get(i + 1..i + 5)
-                        .and_then(decode_hex4)
-                        .ok_or(EE::SyntaxError)?;
+                    parse_hex_u32(b.get(i + 1..).unwrap_or(&[]), 4).ok_or(EE::SyntaxError)?;
                     i += 5;
                 }
                 b'u' => {
@@ -401,7 +365,7 @@ fn scan_string(b: &[u8], start: usize, dialect: JsonDialect) -> Result<(usize, u
                         i += 3
                     }
                     b'0'..=b'9' | b'x' => return Err(EE::SyntaxError),
-                    _ => i += decode_char_at(b, i).ok_or(EE::SyntaxError)?.len_utf8(),
+                    _ => i += next_utf8_char(b, i).ok_or(EE::SyntaxError)?.len_utf8(),
                 },
                 _ => return Err(EE::SyntaxError),
             }
@@ -497,7 +461,7 @@ fn scan_ident(b: &[u8], start: usize) -> Result<usize, EE> {
             }
             6
         } else {
-            let ch = decode_char_at(b, i).ok_or(EE::SyntaxError)?;
+            let ch = next_utf8_char(b, i).ok_or(EE::SyntaxError)?;
             if !ok(ch, first) {
                 break;
             }
@@ -799,7 +763,7 @@ fn decode_json5_string_inner(inner: &[u8]) -> Result<Vec<u8>, EE> {
                 i += 1 + adv;
             }
             _ => {
-                let ch = decode_char_at(inner, i).ok_or(EE::SyntaxError)?;
+                let ch = next_utf8_char(inner, i).ok_or(EE::SyntaxError)?;
                 out.extend_from_slice(ch.encode_utf8(&mut cbuf).as_bytes());
                 i += ch.len_utf8();
             }
@@ -865,60 +829,22 @@ fn json_escaped_inner_is_pure_ascii(inner: &[u8]) -> bool {
 }
 
 struct TapeProjector<'a> {
-    tree: &'a CstTree,
+    p: CstTapeProjector<'a>,
     dialect: JsonDialect,
-    sink: TapeSink<'a>,
-    regs: <TapeSink<'a> as DemandSink>::Regs,
-    facts: TreeFacts,
-    prov: Vec<TapeProvenance>,
     scratch: Vec<u8>,
 }
 
 impl<'a> TapeProjector<'a> {
-    #[inline]
-    fn record_comments(&mut self, tid: TokenId, tape_idx: u32) {
-        if self.tree.token(tid).is_some_and(|t| t.has_comment()) {
-            record_token_comments_to_facts(self.tree, &mut self.facts, tid, tape_idx);
-        }
-    }
-
-    #[inline]
-    fn emit_src_or_bytes(
-        &mut self,
-        use_src: bool,
-        off: u64,
-        bytes: &[u8],
-        nk: NK,
-        role: NR,
-        fl: u16,
-    ) -> SinkAction {
-        let (r, act) = if use_src {
-            self.sink
-                .on_scalar(self.regs, off, bytes.len() as u32, nk, role, fl)
-        } else {
-            self.sink.on_scalar_bytes(self.regs, bytes, nk, role, fl)
-        };
-        self.regs = r;
-        act
-    }
-
-    #[inline]
-    fn emit_scratch(&mut self, nk: NK, role: NR, fl: u16) -> SinkAction {
-        let (r, act) = self
-            .sink
-            .on_scalar_bytes(self.regs, &self.scratch, nk, role, fl);
-        self.regs = r;
-        act
-    }
-
-    fn emit_str(&mut self, tid: TokenId, role: NR, tape_idx: u32) -> Result<SinkAction, EE> {
-        let tok = self.tree.token(tid).ok_or(EE::InvalidTarget)?;
-        let raw = self.tree.token_bytes(tid);
+    fn emit_str(&mut self, tid: TokenId, role: NR, cid: ChildId) -> Result<(), EE> {
+        let ti = self.p.prov.len() as u32;
+        let (tok, raw) = (
+            self.p.tree.token(tid).ok_or(EE::InvalidTarget)?,
+            self.p.tree.token_bytes(tid),
+        );
         if tok.has_flag(TF::SINGLE_QUOTED) {
-            self.facts
-                .push(tape_idx, FactKind::Style(FactStyle::Single));
+            self.p.facts.push(ti, FactKind::Style(FactStyle::Single));
         } else if tok.token_kind() == TK::IDENT {
-            self.facts.push(tape_idx, FactKind::Style(FactStyle::Plain));
+            self.p.facts.push(ti, FactKind::Style(FactStyle::Plain));
         }
         if !tok.span.is_synth()
             && tok.token_kind() == TK::STRING
@@ -935,14 +861,15 @@ impl<'a> TapeProjector<'a> {
             };
             let fl = (if has_bs { tape_flags::NEEDS_DECODE } else { 0 })
                 | (if pure { tape_flags::PURE_ASCII } else { 0 });
-            return Ok(self.emit_src_or_bytes(
-                true,
-                u64::from(tok.span.offset()) + 1,
+            self.p.emit(
+                Some(u64::from(tok.span.offset()) + 1),
                 inner,
                 NK::String,
                 role,
                 fl,
-            ));
+                cid,
+            )?;
+            return Ok(());
         }
         self.scratch.clear();
         self.scratch
@@ -952,18 +879,23 @@ impl<'a> TapeProjector<'a> {
         } else {
             0
         };
-        Ok(self.emit_scratch(NK::String, role, fl))
+        self.p
+            .emit(None, &self.scratch, NK::String, role, fl, cid)?;
+        Ok(())
     }
 
-    fn emit_num(&mut self, tid: TokenId, role: NR, tape_idx: u32) -> Result<SinkAction, EE> {
-        let tok = self.tree.token(tid).ok_or(EE::InvalidTarget)?;
-        let raw = self.tree.token_bytes(tid);
+    fn emit_num(&mut self, tid: TokenId, role: NR, cid: ChildId) -> Result<(), EE> {
+        let ti = self.p.prov.len() as u32;
+        let (tok, raw) = (
+            self.p.tree.token(tid).ok_or(EE::InvalidTarget)?,
+            self.p.tree.token_bytes(tid),
+        );
         let body = raw
             .strip_prefix(b"-")
             .or_else(|| raw.strip_prefix(b"+"))
             .unwrap_or(raw);
         if body.starts_with(b"0x") || body.starts_with(b"0X") {
-            self.facts.push(tape_idx, FactKind::Style(FactStyle::Hex));
+            self.p.facts.push(ti, FactKind::Style(FactStyle::Hex));
         }
         if self.dialect == JsonDialect::Json5 && matches!(body, b"NaN" | b"Infinity") {
             let f = if body == b"NaN" {
@@ -973,11 +905,8 @@ impl<'a> TapeProjector<'a> {
             } else {
                 f64::INFINITY
             };
-            let (r, act) = self
-                .sink
-                .on_typed_scalar(self.regs, f.to_bits(), 0, NK::Float, role, 0);
-            self.regs = r;
-            return Ok(act);
+            self.p.emit_typed(f.to_bits(), 0, NK::Float, role, 0, cid)?;
+            return Ok(());
         }
         self.scratch.clear();
         let norm = normalize_json_number(raw, &mut self.scratch)?;
@@ -998,18 +927,20 @@ impl<'a> TapeProjector<'a> {
         } else {
             0
         };
-        Ok(if !tok.span.is_synth() && !norm {
-            self.emit_src_or_bytes(
-                true,
-                u64::from(tok.span.offset()),
+        if !tok.span.is_synth() && !norm {
+            self.p.emit(
+                Some(u64::from(tok.span.offset())),
                 raw,
                 NK::Number,
                 role,
                 fl,
-            )
+                cid,
+            )?;
         } else {
-            self.emit_scratch(NK::Number, role, fl)
-        })
+            self.p
+                .emit(None, &self.scratch, NK::Number, role, fl, cid)?;
+        }
+        Ok(())
     }
 }
 
@@ -1020,25 +951,13 @@ pub fn project_json_tape(
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
     let dialect = JsonDialect::from_format_id(tree.format()).ok_or(EE::InvalidTarget)?;
     let root_val = root_value_node(tree).ok_or(EE::InvalidTarget)?;
-    let mut sink = TapeSink::new(tree.source().as_bytes());
-    let regs = sink.init_regs();
-    let mut p = TapeProjector {
-        tree,
+    let mut proj = TapeProjector {
+        p: CstTapeProjector::new(tree, tree.nodes().len()),
         dialect,
-        sink,
-        regs,
-        facts: TreeFacts::new(),
-        prov: Vec::with_capacity(tree.nodes().len()),
         scratch: Vec::new(),
     };
-    if let Some(eof) = tree
-        .last_child_token(tree.root())
-        .filter(|&t| tree.is_tok_kind(t, TK::EOF))
-    {
-        p.record_comments(eof, 0);
-    }
     enum Work {
-        Val(NodeId, NR, Option<TokenId>),
+        Val(NodeId, Option<TokenId>),
         Member(NodeId),
         Close(NodeId, NK),
     }
@@ -1046,44 +965,46 @@ pub fn project_json_tape(
         t.and_then(|t| tree.token(t))
             .map_or(0, |t| u64::from(t.span.offset()))
     };
-    let mut stack = vec![Work::Val(root_val, NR::Value, None)];
+    let mut stack = vec![Work::Val(root_val, None)];
     while let Some(item) = stack.pop() {
-        let act = match item {
-            Work::Close(nid, kind) => {
-                let (r, a) = p.sink.on_close(p.regs, tok_off(tree.last_token(nid)), kind);
-                p.regs = r;
-                a
-            }
+        match item {
+            Work::Close(nid, kind) => proj.p.close(tok_off(tree.last_token(nid)), kind)?,
             Work::Member(mn) => {
-                let kt = member_key_token(tree, mn).ok_or(EE::InvalidTarget)?;
-                let vn = entry_value_node(tree, mn).ok_or(EE::InvalidTarget)?;
-                let ki = p.prov.len() as u32;
-                p.record_comments(kt, ki);
+                let (kt, vn, ki) = (
+                    member_key_token(tree, mn).ok_or(EE::InvalidTarget)?,
+                    entry_value_node(tree, mn).ok_or(EE::InvalidTarget)?,
+                    proj.p.prov.len() as u32,
+                );
+                proj.p.comments(kt, ki);
                 if let Some(col) = tree.child_tok(mn, 1) {
-                    p.record_comments(col, ki);
+                    proj.p.comments(col, ki);
                 }
-                let a = p.emit_str(kt, NR::Key, ki)?;
-                p.prov.push(TapeProvenance::Direct(ChildId::token(kt)?));
-                stack.push(Work::Val(vn, NR::Value, DF::item_comma_token(tree, mn)));
-                a
+                proj.emit_str(kt, NR::Key, ChildId::token(kt)?)?;
+                stack.push(Work::Val(vn, DF::item_comma_token(tree, mn)));
             }
-            Work::Val(nid, role, comma_tok) => {
-                let kind = tree.kind_of(nid).ok_or(EE::InvalidTarget)?;
-                let ti = p.prov.len() as u32;
+            Work::Val(nid, comma_tok) => {
+                let (kind, ti) = (
+                    tree.kind_of(nid).ok_or(EE::InvalidTarget)?,
+                    proj.p.prov.len() as u32,
+                );
                 if let Some(ct) = comma_tok {
-                    p.record_comments(ct, ti);
+                    proj.p.comments(ct, ti);
                 }
                 match kind {
                     SK::OBJECT | SK::ARRAY => {
-                        let is_obj = kind == SK::OBJECT;
-                        let nk = if is_obj { NK::Object } else { NK::Array };
+                        let (is_obj, nk) = (
+                            kind == SK::OBJECT,
+                            if kind == SK::OBJECT {
+                                NK::Object
+                            } else {
+                                NK::Array
+                            },
+                        );
                         let (ft, lt) = (tree.first_token(nid), tree.last_token(nid));
                         for t in [ft, lt].into_iter().flatten() {
-                            p.record_comments(t, ti);
+                            proj.p.comments(t, ti);
                         }
-                        let (r, a) = p.sink.on_open(p.regs, tok_off(ft), nk, role);
-                        p.regs = r;
-                        p.prov.push(TapeProvenance::Direct(ChildId::node(nid)?));
+                        proj.p.open(tok_off(ft), nk, ChildId::node(nid)?)?;
                         stack.push(Work::Close(nid, nk));
                         for &c in tree.children_of(nid).iter().rev() {
                             let Some(cn) = c.as_node() else { continue };
@@ -1093,22 +1014,18 @@ pub fn project_json_tape(
                                 && tree.is_kind(cn, SK::ITEM)
                                 && let Some(vn) = entry_value_node(tree, cn)
                             {
-                                stack.push(Work::Val(
-                                    vn,
-                                    NR::Value,
-                                    DF::item_comma_token(tree, cn),
-                                ));
+                                stack.push(Work::Val(vn, DF::item_comma_token(tree, cn)));
                             }
                         }
-                        a
                     }
                     SK::SCALAR => {
                         let tid = tree.first_token(nid).ok_or(EE::InvalidTarget)?;
                         let tok = tree.token(tid).ok_or(EE::InvalidTarget)?;
-                        p.record_comments(tid, ti);
-                        let a = match tok.token_kind() {
-                            TK::STRING | TK::IDENT => p.emit_str(tid, role, ti)?,
-                            TK::NUMBER => p.emit_num(tid, role, ti)?,
+                        let cid = ChildId::node(nid)?;
+                        proj.p.comments(tid, ti);
+                        match tok.token_kind() {
+                            TK::STRING | TK::IDENT => proj.emit_str(tid, NR::Value, cid)?,
+                            TK::NUMBER => proj.emit_num(tid, NR::Value, cid)?,
                             TK::NULL | TK::BOOL => {
                                 let raw = tree.token_bytes(tid);
                                 let nk = match raw {
@@ -1116,38 +1033,26 @@ pub fn project_json_tape(
                                     b"false" => NK::False,
                                     _ => NK::Null,
                                 };
-                                p.emit_src_or_bytes(
-                                    !tok.span.is_synth(),
-                                    u64::from(tok.span.offset()),
+                                proj.p.emit(
+                                    (!tok.span.is_synth()).then(|| u64::from(tok.span.offset())),
                                     raw,
                                     nk,
-                                    role,
+                                    NR::Value,
                                     0,
-                                )
+                                    cid,
+                                )?;
                             }
                             _ => return Err(EE::InvalidTarget),
-                        };
-                        p.prov.push(TapeProvenance::Direct(ChildId::node(nid)?));
-                        a
+                        }
                     }
                     _ => return Err(EE::InvalidTarget),
                 }
             }
-        };
-        if act != SinkAction::Continue {
-            p.sink.finish_regs(p.regs);
-            return Err(EE::InvalidResult);
         }
     }
-    p.sink.finish_regs(p.regs);
     let root_close = tree
         .last_token(root_val)
         .and_then(|t| tree.token(t))
         .map_or(0, |t| t.span.end() as u64);
-    let tape = p.sink.finish(root_close).map_err(|_| EE::InvalidResult)?;
-    let opt_facts = (!p.facts.is_empty()).then(|| {
-        p.facts.finalize();
-        p.facts
-    });
-    Ok((tape, opt_facts, p.prov))
+    proj.p.finish(root_close)
 }

@@ -703,207 +703,6 @@ pub(crate) fn insert_section(
 }
 
 // ---------------------------------------------------------------------------
-// Minimal Surgical Frontmatter Fallback (ONLY when fmt-yaml or fmt-config is disabled)
-// ---------------------------------------------------------------------------
-
-#[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-mod fm_fallback {
-    use super::*;
-    use crate::formats::markdown::cst::FrontmatterInfo;
-    use crate::kern::markdown as kern_md;
-    use crate::model::cst::CstLimitError;
-
-    pub(super) fn format_fm_scalar(lang: &str, value: &ValueSpec) -> Result<String, EditError> {
-        match value {
-            ValueSpec::Null => Ok(String::from(if lang == "toml" { "\"\"" } else { "null" })),
-            ValueSpec::Bool(b) => Ok(String::from(if *b { "true" } else { "false" })),
-            ValueSpec::Int(i) => Ok(format!("{i}")),
-            ValueSpec::Float(f) if f.is_finite() => Ok(format!("{f}")),
-            ValueSpec::String(s) => {
-                let needs_quote = lang == "toml"
-                    || lang == "json"
-                    || s.is_empty()
-                    || s.starts_with([
-                        ' ', '\t', '-', '?', ':', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>',
-                        '\'', '"', '%', '@', '`',
-                    ])
-                    || s.ends_with([' ', '\t', ':'])
-                    || s.contains(['\n', '\r', '#'])
-                    || s.contains(": ")
-                    || matches!(
-                        s.to_ascii_lowercase().as_str(),
-                        "true"
-                            | "false"
-                            | "null"
-                            | "~"
-                            | "yes"
-                            | "no"
-                            | "on"
-                            | "off"
-                            | "---"
-                            | "..."
-                    );
-                if needs_quote {
-                    let mut out = String::with_capacity(s.len() + 2);
-                    out.push('"');
-                    for ch in s.chars() {
-                        match ch {
-                            '"' => out.push_str("\\\""),
-                            '\\' => out.push_str("\\\\"),
-                            '\n' => out.push_str("\\n"),
-                            '\r' => out.push_str("\\r"),
-                            '\t' => out.push_str("\\t"),
-                            c => out.push(c),
-                        }
-                    }
-                    out.push('"');
-                    Ok(out)
-                } else {
-                    Ok(s.clone())
-                }
-            }
-            ValueSpec::Array(items) => {
-                let mut out = String::from("[");
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str(&format_fm_scalar(lang, item)?);
-                }
-                out.push(']');
-                Ok(out)
-            }
-            _ => Err(EditError::UnspellableValue),
-        }
-    }
-
-    fn find_kv_line(body: &str, key: &str, is_toml: bool) -> Option<(usize, usize, usize, usize)> {
-        let sep = if is_toml { b'=' } else { b':' };
-        let bytes = body.as_bytes();
-        let mut pos = 0usize;
-        while pos < bytes.len() {
-            let ls = kern_md::scan_line_end(&bytes[pos..]);
-            let line_end = pos + ls.content_len;
-            let next_pos = pos + ls.total_len;
-            let line = &body[pos..line_end];
-            let trimmed = line.trim_start();
-            if !trimmed.is_empty() && !trimmed.starts_with('#') && !line.starts_with([' ', '\t']) {
-                if is_toml && trimmed.starts_with('[') {
-                    break;
-                }
-                if let Some(sep_rel) = line.as_bytes().iter().position(|&b| b == sep) {
-                    let raw_k = line[..sep_rel].trim();
-                    let unq_k = raw_k
-                        .strip_prefix('"')
-                        .and_then(|s| s.strip_suffix('"'))
-                        .or_else(|| raw_k.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-                        .unwrap_or(raw_k);
-                    if unq_k == key {
-                        let mut vs = pos + sep_rel + 1;
-                        while vs < line_end && matches!(bytes[vs], b' ' | b'\t') {
-                            vs += 1;
-                        }
-                        let mut ve = line_end;
-                        while ve > vs && matches!(bytes[ve - 1], b' ' | b'\t') {
-                            ve -= 1;
-                        }
-                        return Some((pos, next_pos, vs, ve));
-                    }
-                }
-            }
-            if ls.total_len == 0 {
-                break;
-            }
-            pos = next_pos;
-        }
-        None
-    }
-
-    pub(crate) fn surgical_fm_has_key(tree: &CstTree, info: FrontmatterInfo, key: &str) -> bool {
-        if info.lang == "json" {
-            return false;
-        }
-        let body = frontmatter_body_bytes(tree, info);
-        core::str::from_utf8(&body)
-            .is_ok_and(|s| find_kv_line(s, key, info.lang == "toml").is_some())
-    }
-
-    pub(crate) fn surgical_fm_set(
-        tree: &mut CstTree,
-        info: FrontmatterInfo,
-        key: &str,
-        value: &ValueSpec,
-    ) -> Result<(), EditError> {
-        if info.lang == "json" {
-            return Err(EditError::InvalidTarget);
-        }
-        let body = frontmatter_body_bytes(tree, info);
-        let body_str = core::str::from_utf8(&body)
-            .map_err(|_| EditError::Limit(CstLimitError::InvalidUtf8))?;
-        let (_, _, vs, ve) =
-            find_kv_line(body_str, key, info.lang == "toml").ok_or(EditError::NotFound)?;
-        let formatted = format_fm_scalar(info.lang, value)?;
-        let mut next = Vec::with_capacity(body.len() + formatted.len());
-        next.extend_from_slice(&body[..vs]);
-        next.extend_from_slice(formatted.as_bytes());
-        next.extend_from_slice(&body[ve..]);
-        set_frontmatter_body(tree, info, next)
-    }
-
-    pub(crate) fn surgical_fm_insert(
-        tree: &mut CstTree,
-        info: FrontmatterInfo,
-        key: &str,
-        value: &ValueSpec,
-    ) -> Result<(), EditError> {
-        if info.lang == "json" {
-            return Err(EditError::InvalidTarget);
-        }
-        let body = frontmatter_body_bytes(tree, info);
-        let body_str = core::str::from_utf8(&body)
-            .map_err(|_| EditError::Limit(CstLimitError::InvalidUtf8))?;
-        let is_toml = info.lang == "toml";
-        if find_kv_line(body_str, key, is_toml).is_some() {
-            return surgical_fm_set(tree, info, key, value);
-        }
-        let formatted = format_fm_scalar(info.lang, value)?;
-        let mut next = body;
-        if !next.is_empty() && !next.ends_with(b"\n") {
-            next.extend_from_slice(info.eol);
-        }
-        next.extend_from_slice(key.as_bytes());
-        next.extend_from_slice(if is_toml { b" = " } else { b": " });
-        next.extend_from_slice(formatted.as_bytes());
-        next.extend_from_slice(info.eol);
-        set_frontmatter_body(tree, info, next)
-    }
-
-    pub(crate) fn surgical_fm_delete(
-        tree: &mut CstTree,
-        info: FrontmatterInfo,
-        key: &str,
-    ) -> Result<(), EditError> {
-        if info.lang == "json" {
-            return Err(EditError::InvalidTarget);
-        }
-        let body = frontmatter_body_bytes(tree, info);
-        let body_str = core::str::from_utf8(&body)
-            .map_err(|_| EditError::Limit(CstLimitError::InvalidUtf8))?;
-        let (ls, le, _, _) =
-            find_kv_line(body_str, key, info.lang == "toml").ok_or(EditError::NotFound)?;
-        let mut next = Vec::with_capacity(body.len());
-        next.extend_from_slice(&body[..ls]);
-        next.extend_from_slice(&body[le..]);
-        set_frontmatter_body(tree, info, next)
-    }
-}
-
-#[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-pub(crate) use fm_fallback::{
-    surgical_fm_delete, surgical_fm_has_key, surgical_fm_insert, surgical_fm_set,
-};
-
-// ---------------------------------------------------------------------------
 // Deduplicated Attribute & Sibling Array Dispatch
 // ---------------------------------------------------------------------------
 
@@ -1068,21 +867,6 @@ pub(super) fn set_node_value(
             match value {
                 ValueSpec::String(s) | ValueSpec::Raw(s) => {
                     set_frontmatter_body(tree, info, s.into_bytes())
-                }
-                #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-                ValueSpec::Object(members) => {
-                    for (k, v) in members {
-                        if k == "#text" {
-                            set_frontmatter_body(
-                                tree,
-                                info,
-                                value_spec_to_string(&v)?.into_bytes(),
-                            )?;
-                        } else if !k.starts_with('@') {
-                            surgical_fm_insert(tree, info, &k, &v)?;
-                        }
-                    }
-                    Ok(())
                 }
                 _ => Err(EditError::UnspellableValue),
             }
@@ -1588,20 +1372,6 @@ pub(crate) fn apply_md_insert(
                         let body = match value {
                             ValueSpec::String(s) | ValueSpec::Raw(s) => s.as_bytes().to_vec(),
                             ValueSpec::Object(ms) if ms.is_empty() => Vec::new(),
-                            #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-                            ValueSpec::Object(ms) => {
-                                let eol = detect_eol(tree.source().as_bytes());
-                                let mut out = Vec::new();
-                                for (mk, mv) in ms {
-                                    out.extend_from_slice(mk.as_bytes());
-                                    out.extend_from_slice(b": ");
-                                    out.extend_from_slice(
-                                        fm_fallback::format_fm_scalar("yaml", mv)?.as_bytes(),
-                                    );
-                                    out.extend_from_slice(eol);
-                                }
-                                out
-                            }
                             _ => return Err(EditError::UnspellableValue),
                         };
                         insert_new_frontmatter(tree, "yaml", body)
@@ -1609,17 +1379,6 @@ pub(crate) fn apply_md_insert(
                     _ => insert_section(tree, nid, pos, spec),
                 },
                 SK_SECTION => insert_section(tree, nid, pos, spec),
-                #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-                SK_FRONTMATTER => {
-                    let info = frontmatter_info(tree).ok_or(EditError::NotFound)?;
-                    match spec {
-                        InsertSpec::Member { key, value } => {
-                            surgical_fm_insert(tree, info, &key, &value)?;
-                            Ok(info.fm_node)
-                        }
-                        _ => Err(EditError::InvalidTarget),
-                    }
-                }
                 SK_LINK | SK_TASK_CHECK | SK_LIST_ITEM => match spec {
                     InsertSpec::Member { key, value } => {
                         let attr = key.strip_prefix('@').unwrap_or(&key);

@@ -308,21 +308,8 @@ fn parallel_range_chunks<T: Send>(
     exec: &dyn Executor,
     f: impl Fn(usize, usize) -> T + Sync,
 ) -> Vec<T> {
-    let workers = exec.parallelism().min(n_rows / 4_096).max(1);
-    let slots: Vec<SyncLock<Option<T>>> = (0..workers).map(|_| SyncLock::new(None)).collect();
-    exec.run_parallel(workers, &|wid, active| {
-        let active = active.clamp(1, workers);
-        if wid >= active {
-            return;
-        }
-        let chunk_len = n_rows.div_ceil(active);
-        let start = wid.saturating_mul(chunk_len);
-        if start < n_rows {
-            let val = f(start, start.saturating_add(chunk_len).min(n_rows));
-            slots[wid].with(|dst| *dst = Some(val));
-        }
-    });
-    slots.into_iter().filter_map(SyncLock::into_inner).collect()
+    parallel_range_chunks_checked(n_rows, exec, None, |s, e| Ok(f(s, e)))
+        .expect("infallible parallel range chunk closure")
 }
 
 fn parallel_range_chunks_checked<T: Send>(
@@ -1179,53 +1166,14 @@ fn build_dynamic_filter_for_keys(
         return DynamicFilter::build_from_i64(probe_col, keys, seed, cfg, exec);
     }
     let rc0 = spec.right_keys[0];
-    let mut key_hashes = Vec::with_capacity(indexed.len());
-    let (mut min_s, mut max_s): (Option<ScalarValue>, Option<ScalarValue>) = (None, None);
-    let mut has_nan = false;
-    let mut exact = Vec::new();
-    let mut keep_exact = true;
-    let asc = SortKey::asc(0);
+    let mut sum = ScalarDfSummary::new(true, indexed.len());
     for &(_, rid) in indexed {
-        key_hashes.push(store.hash_row_cols(rid, &[rc0], seed));
-        let sc = store.read_scalar_col(rid, rc0);
-        if sc.is_null_or_absent() {
-            continue;
-        }
-        let is_nan = matches!(sc, ScalarValue::Float64(v) if v.is_nan());
-        let already_in_exact = if is_nan { has_nan } else { exact.contains(&sc) };
-        if is_nan {
-            has_nan = true;
-        } else {
-            if min_s
-                .as_ref()
-                .is_none_or(|m| cmp_scalars(&sc, m, &asc, CmpMode::Sql3vl) == Ordering::Less)
-            {
-                min_s = Some(sc.clone());
-            }
-            if max_s
-                .as_ref()
-                .is_none_or(|m| cmp_scalars(&sc, m, &asc, CmpMode::Sql3vl) == Ordering::Greater)
-            {
-                max_s = Some(sc.clone());
-            }
-        }
-        if keep_exact && !already_in_exact {
-            exact.push(sc);
-            if exact.len() > TIER1_MAX_KEYS {
-                keep_exact = false;
-                exact.clear();
-            }
-        }
+        sum.record(
+            store.hash_row_cols(rid, &[rc0], seed),
+            store.read_scalar_col(rid, rc0),
+        );
     }
-    DynamicFilter::build_from_hashes(
-        probe_col,
-        key_hashes,
-        (!has_nan).then_some(min_s.zip(max_s)).flatten(),
-        keep_exact.then_some(exact),
-        seed,
-        cfg,
-        exec,
-    )
+    sum.into_dynamic_filter(probe_col, seed, cfg, exec)
 }
 
 /// Converts a finite IEEE-754 `f64` to an exact `i64` iff it has no fractional part and lies
@@ -1505,68 +1453,102 @@ fn build_inline_radix_or_seq<P: Copy + Send + Sync>(
     Ok((slot_shift, dir, out, df_opt))
 }
 
-#[derive(Default)]
-struct StrDfSummary {
-    min_b: Option<Vec<u8>>,
-    max_b: Option<Vec<u8>>,
-    exact: Vec<Vec<u8>>,
+struct DfBounds<T> {
+    min_v: Option<T>,
+    max_v: Option<T>,
+    exact: Vec<T>,
     keep_exact: bool,
 }
 
-impl StrDfSummary {
+impl<T> DfBounds<T> {
     fn new(enabled: bool) -> Self {
         Self {
-            min_b: None,
-            max_b: None,
+            min_v: None,
+            max_v: None,
             exact: Vec::new(),
             keep_exact: enabled,
         }
     }
 
     #[inline]
-    fn record(&mut self, bytes: &[u8]) {
-        if self.min_b.as_deref().is_none_or(|m| bytes < m) {
-            self.min_b = Some(bytes.to_vec());
-        }
-        if self.max_b.as_deref().is_none_or(|m| bytes > m) {
-            self.max_b = Some(bytes.to_vec());
-        }
-        if self.keep_exact && !self.exact.iter().any(|x| x.as_slice() == bytes) {
+    fn push_exact(&mut self, val: T, eq: impl Fn(&T, &T) -> bool) {
+        if self.keep_exact && !self.exact.iter().any(|x| eq(x, &val)) {
             if self.exact.len() >= TIER1_MAX_KEYS {
                 self.keep_exact = false;
                 self.exact.clear();
             } else {
-                self.exact.push(bytes.to_vec());
+                self.exact.push(val);
             }
         }
     }
 
-    fn merge(&mut self, other: Self) {
-        if let Some(mn) = other.min_b
-            && self.min_b.as_deref().is_none_or(|m| mn.as_slice() < m)
+    fn merge_by(
+        &mut self,
+        other: Self,
+        cmp: impl Fn(&T, &T) -> Ordering,
+        eq: impl Fn(&T, &T) -> bool,
+    ) {
+        if let Some(mn) = other.min_v
+            && self
+                .min_v
+                .as_ref()
+                .is_none_or(|m| cmp(&mn, m) == Ordering::Less)
         {
-            self.min_b = Some(mn);
+            self.min_v = Some(mn);
         }
-        if let Some(mx) = other.max_b
-            && self.max_b.as_deref().is_none_or(|m| mx.as_slice() > m)
+        if let Some(mx) = other.max_v
+            && self
+                .max_v
+                .as_ref()
+                .is_none_or(|m| cmp(&mx, m) == Ordering::Greater)
         {
-            self.max_b = Some(mx);
+            self.max_v = Some(mx);
         }
         if !other.keep_exact {
             self.keep_exact = false;
             self.exact.clear();
         } else if self.keep_exact {
             for v in other.exact {
-                if !self.exact.iter().any(|x| x == &v) {
-                    if self.exact.len() >= TIER1_MAX_KEYS {
-                        self.keep_exact = false;
-                        self.exact.clear();
-                        break;
-                    }
-                    self.exact.push(v);
+                self.push_exact(v, &eq);
+                if !self.keep_exact {
+                    break;
                 }
             }
         }
+    }
+}
+
+struct StrDfSummary(DfBounds<Vec<u8>>);
+
+impl StrDfSummary {
+    fn new(enabled: bool) -> Self {
+        Self(DfBounds::new(enabled))
+    }
+
+    #[inline]
+    fn record(&mut self, bytes: &[u8]) {
+        if self.0.min_v.as_deref().is_none_or(|m| bytes < m) {
+            self.0.min_v = Some(bytes.to_vec());
+        }
+        if self.0.max_v.as_deref().is_none_or(|m| bytes > m) {
+            self.0.max_v = Some(bytes.to_vec());
+        }
+        if self.0.keep_exact && !self.0.exact.iter().any(|x| x.as_slice() == bytes) {
+            if self.0.exact.len() >= TIER1_MAX_KEYS {
+                self.0.keep_exact = false;
+                self.0.exact.clear();
+            } else {
+                self.0.exact.push(bytes.to_vec());
+            }
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.0.merge_by(
+            other.0,
+            |a, b| a.as_slice().cmp(b.as_slice()),
+            PartialEq::eq,
+        );
     }
 
     fn into_dynamic_filter(
@@ -1591,23 +1573,22 @@ impl StrDfSummary {
             }
         };
         let bounds = self
-            .min_b
-            .zip(self.max_b)
+            .0
+            .min_v
+            .zip(self.0.max_v)
             .map(|(a, b)| (to_scalar(a), to_scalar(b)));
         let exact = self
+            .0
             .keep_exact
-            .then(|| self.exact.into_iter().map(to_scalar).collect());
+            .then(|| self.0.exact.into_iter().map(to_scalar).collect());
         DynamicFilter::build_from_hashes(probe_col, hashes, bounds, exact, seed, cfg, exec)
     }
 }
 
 struct ScalarDfSummary {
     key0_hashes: Vec<u64>,
-    min_s: Option<ScalarValue>,
-    max_s: Option<ScalarValue>,
+    bounds: DfBounds<ScalarValue>,
     has_nan: bool,
-    exact: Vec<ScalarValue>,
-    keep_exact: bool,
 }
 
 impl ScalarDfSummary {
@@ -1618,11 +1599,8 @@ impl ScalarDfSummary {
             } else {
                 Vec::new()
             },
-            min_s: None,
-            max_s: None,
+            bounds: DfBounds::new(enabled),
             has_nan: false,
-            exact: Vec::new(),
-            keep_exact: enabled,
         }
     }
 
@@ -1633,35 +1611,29 @@ impl ScalarDfSummary {
         }
         let asc = SortKey::asc(0);
         let is_nan = matches!(sc, ScalarValue::Float64(v) if v.is_nan());
-        let already = if is_nan {
-            self.has_nan
-        } else {
-            self.exact.contains(&sc)
-        };
+        let already_nan = is_nan && self.has_nan;
         if is_nan {
             self.has_nan = true;
         } else {
             if self
-                .min_s
+                .bounds
+                .min_v
                 .as_ref()
                 .is_none_or(|m| cmp_scalars(&sc, m, &asc, CmpMode::Sql3vl) == Ordering::Less)
             {
-                self.min_s = Some(sc.clone());
+                self.bounds.min_v = Some(sc.clone());
             }
             if self
-                .max_s
+                .bounds
+                .max_v
                 .as_ref()
                 .is_none_or(|m| cmp_scalars(&sc, m, &asc, CmpMode::Sql3vl) == Ordering::Greater)
             {
-                self.max_s = Some(sc.clone());
+                self.bounds.max_v = Some(sc.clone());
             }
         }
-        if self.keep_exact && !already {
-            self.exact.push(sc);
-            if self.exact.len() > TIER1_MAX_KEYS {
-                self.keep_exact = false;
-                self.exact.clear();
-            }
+        if !already_nan {
+            self.bounds.push_exact(sc, PartialEq::eq);
         }
     }
 
@@ -1669,37 +1641,11 @@ impl ScalarDfSummary {
         let asc = SortKey::asc(0);
         self.key0_hashes.extend(other.key0_hashes);
         self.has_nan |= other.has_nan;
-        if let Some(mn) = other.min_s
-            && self
-                .min_s
-                .as_ref()
-                .is_none_or(|m| cmp_scalars(&mn, m, &asc, CmpMode::Sql3vl) == Ordering::Less)
-        {
-            self.min_s = Some(mn);
-        }
-        if let Some(mx) = other.max_s
-            && self
-                .max_s
-                .as_ref()
-                .is_none_or(|m| cmp_scalars(&mx, m, &asc, CmpMode::Sql3vl) == Ordering::Greater)
-        {
-            self.max_s = Some(mx);
-        }
-        if !other.keep_exact {
-            self.keep_exact = false;
-            self.exact.clear();
-        } else if self.keep_exact {
-            for sc in other.exact {
-                if !self.exact.contains(&sc) {
-                    self.exact.push(sc);
-                    if self.exact.len() > TIER1_MAX_KEYS {
-                        self.keep_exact = false;
-                        self.exact.clear();
-                        break;
-                    }
-                }
-            }
-        }
+        self.bounds.merge_by(
+            other.bounds,
+            |a, b| cmp_scalars(a, b, &asc, CmpMode::Sql3vl),
+            PartialEq::eq,
+        );
     }
 
     fn into_dynamic_filter(
@@ -1716,9 +1662,9 @@ impl ScalarDfSummary {
             probe_col,
             self.key0_hashes,
             (!self.has_nan)
-                .then_some(self.min_s.zip(self.max_s))
+                .then_some(self.bounds.min_v.zip(self.bounds.max_v))
                 .flatten(),
-            self.keep_exact.then_some(self.exact),
+            self.bounds.keep_exact.then_some(self.bounds.exact),
             seed,
             cfg,
             exec,

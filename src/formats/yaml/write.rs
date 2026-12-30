@@ -14,13 +14,14 @@ use crate::model::write::{
     BufferedWriteSink, FormatWriter, WriteError, WriteOptions, WriteReport, check_facts_policy,
     collect_markup_children, collect_obj_pairs_sorted, decode_tape_str_bytes as decode_tape_str,
     emit_writer_doc, encode_base64_std_sink, finish_report, impl_buf_sink_deref, present_facts,
-    validate_indent, write_f64_display_bytes, write_tape_num_bool, write_tape_temporal,
+    validate_indent, write_tape_num_bool, write_tape_temporal,
 };
 use crate::model::{DocElemRoots, Node, NodeKind, NodeRole, TreeTape, node_flags};
 
 use super::cst::{
     QuotingPolicy, YamlScalarStyle, format_double_quoted, format_yaml_string_bytes,
-    is_valid_yaml_tag, is_yaml_anchor_char, needs_quoting_for_schema,
+    is_valid_yaml_anchor_str, is_valid_yaml_comment_str, is_valid_yaml_tag,
+    needs_quoting_for_schema, write_yaml_f64_bytes,
 };
 
 #[cfg(feature = "__columnar")]
@@ -190,30 +191,12 @@ impl<'a, 'b> YamlSink<'a, 'b> {
     }
 
     fn emit_f64(&mut self, f: f64) -> Result<(), WriteError> {
-        if !f.is_finite() {
-            if self.cfg.schema == YamlSchema::Json {
-                return Err(WriteError::UnsupportedValue(
-                    "YAML JSON schema does not support non-finite floats",
-                ));
-            }
-            return self.push_bytes(if f.is_nan() {
-                b".nan"
-            } else if f.is_sign_negative() {
-                b"-.inf"
-            } else {
-                b".inf"
-            });
+        if !f.is_finite() && self.cfg.schema == YamlSchema::Json {
+            return Err(WriteError::UnsupportedValue(
+                "YAML JSON schema does not support non-finite floats",
+            ));
         }
-        self.emit_buf(|buf| {
-            let start = buf.len();
-            write_f64_display_bytes(f, buf);
-            if !buf[start..]
-                .iter()
-                .any(|&b| matches!(b, b'.' | b'e' | b'E'))
-            {
-                buf.extend_from_slice(b".0");
-            }
-        })
+        self.emit_buf(|buf| write_yaml_f64_bytes(f, buf))
     }
 
     fn emit_comments(
@@ -312,14 +295,7 @@ fn validate_yaml_comment(raw: &[u8]) -> Result<(), WriteError> {
             "invalid UTF-8 in YAML comment",
         ));
     };
-    if s.chars().any(|c| {
-        ((c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r'))
-            || matches!(
-                c,
-                '\x7F'
-                    ..='\u{009F}' | '\u{2028}' | '\u{2029}' | '\u{FEFF}' | '\u{FFFE}' | '\u{FFFF}'
-            )
-    }) {
+    if !is_valid_yaml_comment_str(s) {
         return Err(WriteError::UnsupportedValue(
             "YAML comment contains forbidden control character",
         ));
@@ -328,7 +304,7 @@ fn validate_yaml_comment(raw: &[u8]) -> Result<(), WriteError> {
 }
 
 fn is_valid_yaml_anchor(raw: &[u8]) -> bool {
-    core::str::from_utf8(raw).is_ok_and(|s| !s.is_empty() && s.chars().all(is_yaml_anchor_char))
+    core::str::from_utf8(raw).is_ok_and(is_valid_yaml_anchor_str)
 }
 
 #[derive(Default)]

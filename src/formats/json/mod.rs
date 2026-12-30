@@ -79,12 +79,9 @@ pub use cursor::{
 };
 #[allow(unused_imports)]
 pub(crate) use gaps::MemberGaps;
-pub use ndjson::{
-    Framing, JsonChunkCtx, PrefilterMode, StreamOptions, StreamStats, StreamVisitor,
-    process_stream, validate_stream,
-};
 #[doc(hidden)]
-pub use ndjson::{process_stream_with_tier, validate_stream_with_tier};
+pub use ndjson::validate_stream_with_tier;
+pub use ndjson::{Framing, PrefilterMode, StreamOptions, StreamStats, validate_stream};
 pub use parallel::{build_parallel, validate_parallel};
 #[doc(hidden)]
 pub use parallel::{

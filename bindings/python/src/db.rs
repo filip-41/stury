@@ -1,7 +1,6 @@
 //! Embedded ACID/MVCC `.dbsty/` directory database bindings (`Database`, `ReadTx`, `WriteTx`,
 //! `OptimisticTx`, `open_db`).
 
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -11,9 +10,8 @@ use stury::host::OsStoreVfs;
 use stury::model::columnar::ScalarValue;
 use stury::ops::query::QueryEngine;
 use stury::ops::store::{
-    ColumnSpec, CompactStats, DbEngine, DbOptions, DbStatus, EngineState, IndexDef, IndexKind,
-    SearchHit, SearchOptions, TableDef, VerifyReport, attach_db_tables, attach_read_tx_tables,
-    quantize_index_weights,
+    ColumnSpec, DbEngine, DbOptions, IndexDef, IndexKind, SearchHit, SearchOptions, TableDef,
+    attach_db_tables, attach_read_tx_tables, quantize_index_weights,
 };
 use stury_c::db::{
     decode_index_key_scalar, decode_pk_scalar, decode_row_scalar, parse_logical_type_name,
@@ -76,14 +74,6 @@ macro_rules! pymethods_with_ctx {
     };
 }
 pub(crate) use pymethods_with_ctx;
-
-fn format_uuid_hex(uuid: &[u8; 16]) -> String {
-    let mut out = String::with_capacity(32);
-    for b in uuid {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
 
 fn parse_index_kind(kind: &str) -> PyResult<IndexKind> {
     match kind.to_ascii_lowercase().as_str() {
@@ -236,35 +226,6 @@ fn search_hits_to_pylist(
     Ok(list.into_any().unbind())
 }
 
-fn index_def_to_pydict(
-    py: Python<'_>,
-    idx: &IndexDef,
-    table: Option<&TableDef>,
-) -> PyResult<Py<PyAny>> {
-    let d = PyDict::new(py);
-    d.set_item("index_id", idx.index_id)?;
-    d.set_item("table_id", idx.table_id)?;
-    d.set_item("table", table.map_or("", |t| t.name.as_str()))?;
-    d.set_item("name", idx.name.as_str())?;
-    d.set_item("kind", idx.kind.as_str())?;
-    let cols: Vec<&str> = table.map_or_else(Vec::new, |t| {
-        idx.cols
-            .iter()
-            .filter_map(|&i| t.columns.get(i).map(|c| c.name.as_str()))
-            .collect()
-    });
-    d.set_item("columns", cols)?;
-    if !idx.col_weights.is_empty() {
-        let ws: Vec<f64> = idx
-            .col_weights
-            .iter()
-            .map(|&w| f64::from(w) / 16.0)
-            .collect();
-        d.set_item("weights", ws)?;
-    }
-    Ok(d.into_any().unbind())
-}
-
 fn indexes_to_pylist(
     py: Python<'_>,
     indexes: &[IndexDef],
@@ -287,91 +248,9 @@ fn indexes_to_pylist(
             continue;
         }
         let tbl = tables.iter().copied().find(|t| t.table_id == idx.table_id);
-        list.append(index_def_to_pydict(py, idx, tbl)?)?;
+        list.append(scalar_to_py(py, &idx.to_scalar_with_table(tbl))?)?;
     }
     Ok(list.into_any().unbind())
-}
-
-fn status_to_pydict(py: Python<'_>, st: &DbStatus) -> PyResult<Py<PyAny>> {
-    let d = PyDict::new(py);
-    let state = match st.state {
-        EngineState::Ready => "ready",
-        EngineState::ReadOnly => "read_only",
-        EngineState::IoPoisoned => "io_poisoned",
-        EngineState::Closed => "closed",
-        _ => "unknown",
-    };
-    d.set_item("db_uuid", format_uuid_hex(&st.db_uuid))?;
-    d.set_item("state", state)?;
-    d.set_item("generation", st.generation)?;
-    d.set_item("checkpoint_commit_seq", st.checkpoint_commit_seq)?;
-    d.set_item("published_commit_seq", st.published_commit_seq)?;
-    d.set_item("active_snapshots", st.active_snapshots)?;
-    d.set_item("min_active_snapshot_seq", st.min_active_snapshot_seq)?;
-    d.set_item("live_rows_estimate", st.live_rows_estimate)?;
-    d.set_item("live_sty_segments", st.live_sty_segments)?;
-    d.set_item("live_sidx_segments", st.live_sidx_segments)?;
-    d.set_item("live_wal_segments", st.live_wal_segments)?;
-    d.set_item("live_vlog_segments", st.live_vlog_segments)?;
-    d.set_item("index_allocated_pages", st.index_allocated_pages)?;
-    d.set_item("vlog_total_bytes", st.vlog_total_bytes)?;
-    d.set_item("vlog_dead_bytes", st.vlog_dead_bytes)?;
-
-    let tables_list = PyList::empty(py);
-    let table_refs: Vec<&TableDef> = st.tables.iter().map(|t| &t.def).collect();
-    for ts in &st.tables {
-        let td = PyDict::new(py);
-        td.set_item("table_id", ts.def.table_id)?;
-        td.set_item("name", ts.def.name.as_str())?;
-        let pk_names: Vec<&str> = ts
-            .def
-            .pk_cols
-            .iter()
-            .filter_map(|&i| ts.def.columns.get(i).map(|c| c.name.as_str()))
-            .collect();
-        td.set_item("primary_key", pk_names)?;
-        td.set_item("segment_count", ts.segment_count)?;
-        td.set_item("row_count_estimate", ts.row_count_estimate)?;
-        let cols_list = PyList::empty(py);
-        for c in &ts.def.columns {
-            let cd = PyDict::new(py);
-            cd.set_item("name", c.name.as_str())?;
-            cd.set_item("type", format!("{:?}", c.logical_type))?;
-            cd.set_item("nullable", c.nullable)?;
-            cols_list.append(cd)?;
-        }
-        td.set_item("columns", cols_list)?;
-        tables_list.append(td)?;
-    }
-    d.set_item("tables", tables_list)?;
-    d.set_item(
-        "indexes",
-        indexes_to_pylist(py, &st.indexes, &table_refs, None)?,
-    )?;
-    Ok(d.into_any().unbind())
-}
-
-fn compact_stats_to_pydict(py: Python<'_>, s: &CompactStats) -> PyResult<Py<PyAny>> {
-    let d = PyDict::new(py);
-    d.set_item("flushed_rows", s.flushed_rows)?;
-    d.set_item("merged_segments", s.merged_segments)?;
-    d.set_item("reclaimed_pages", s.reclaimed_pages)?;
-    d.set_item("vlog_relocated_bytes", s.vlog_relocated_bytes)?;
-    d.set_item("unlinked_files", s.unlinked_files)?;
-    Ok(d.into_any().unbind())
-}
-
-fn verify_report_to_pydict(py: Python<'_>, r: &VerifyReport) -> PyResult<Py<PyAny>> {
-    let d = PyDict::new(py);
-    d.set_item("status", "ok")?;
-    d.set_item("generation", r.generation)?;
-    d.set_item("verified_sty_segments", r.verified_sty_segments)?;
-    d.set_item("verified_sidx_segments", r.verified_sidx_segments)?;
-    d.set_item("verified_vlog_segments", r.verified_vlog_segments)?;
-    d.set_item("verified_index_pages", r.verified_index_pages)?;
-    d.set_item("free_index_pages", r.free_index_pages)?;
-    d.set_item("live_tables", r.live_tables)?;
-    Ok(d.into_any().unbind())
 }
 
 fn validate_search_args(
@@ -520,7 +399,7 @@ pymethods_with_ctx!(exit(self, py, _exc) Database => { self.close(py)?; } {
     fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let eng = Arc::clone(&self.engine);
         let st = py.detach(move || eng.status());
-        status_to_pydict(py, &st)
+        scalar_to_py(py, &st.to_scalar())
     }
 
     #[pyo3(signature = (*, budget_bytes=None))]
@@ -533,13 +412,13 @@ pymethods_with_ctx!(exit(self, py, _exc) Database => { self.close(py)?; } {
             }
             .map_err(db_err)
         })?;
-        compact_stats_to_pydict(py, &stats)
+        scalar_to_py(py, &stats.to_scalar())
     }
 
     fn verify(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let eng = Arc::clone(&self.engine);
         let report = py.detach(move || eng.verify().map_err(db_err))?;
-        verify_report_to_pydict(py, &report)
+        scalar_to_py(py, &report.to_scalar())
     }
 
     fn refresh(&self, py: Python<'_>) -> PyResult<bool> {

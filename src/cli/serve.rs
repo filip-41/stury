@@ -32,9 +32,11 @@ use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::schema::codegen::CodegenTarget;
 use stury::ops::schema::{
     CompatMode, CompatVerdict, EmptyResolver, SchemaDoc, SchemaLoadOptions, SubsumptionOptions,
-    SubsumptionVerdict, ValidateOptions, ValidateScratch, analyze_impact,
+    SubsumptionVerdict, ValidateOptions, ValidateScratch, analyze_impact, load_schema,
 };
-use stury::ops::store::{DbEngine, DbTableSource, SearchOptions, TableDef, attach_db_tables};
+use stury::ops::store::{
+    DbEngine, DbTableSource, SearchOptions, attach_db_tables, decode_key_scalar, decode_row_scalar,
+};
 use stury::{VERSION, kern};
 
 use super::RunExit;
@@ -53,7 +55,8 @@ use super::eval::{
     write_scalars_to_format,
 };
 use super::input::{
-    ReadLineOutcome, Res, make_engine, read_bounded_line, read_opts_from_cli, s_obj, sb, sf, ss, su,
+    Obj, ReadLineOutcome, Res, make_engine, read_bounded_line, read_opts_from_cli, s_obj, sb, sf,
+    ss, su,
 };
 use super::io::{detect_format_from_path, has_sensitive_component, write_in_place_atomic};
 use super::jail::{JailError, JailPolicy, JailedWorkspace};
@@ -61,7 +64,7 @@ use super::jsonrpc::{
     MAX_RPC_HEADERS as MAX_MCP_HEADERS, RPC_INTERNAL_ERROR, RPC_INVALID_PARAMS,
     RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR, RPC_REQUEST_TIMEOUT,
     RPC_RESOURCE_NOT_FOUND, RPC_SERVER_OVERLOADED, RpcFraming, RpcRead, parse_cl_header,
-    read_rpc_message, rpc_err, rpc_ok, s_bool as rpc_s_bool, s_get, s_str,
+    read_rpc_message, rpc_err, rpc_ok, s_bool, s_get, s_str,
 };
 use super::out::compact_json_scalar;
 use super::transform::merge_patch_to_diff_ops;
@@ -167,43 +170,45 @@ fn format_overload_reply(is_http: bool) -> String {
 fn obj<const N: usize>(fs: [(Box<str>, SV); N]) -> SV {
     s_obj(fs.into())
 }
-fn opt_bool(v: &SV, key: &str) -> Result<Option<bool>, OpError> {
+fn opt_field<'a, T>(
+    v: &'a SV,
+    key: &str,
+    expected: &str,
+    f: impl FnOnce(&'a SV) -> Option<T>,
+) -> Result<Option<T>, OpError> {
     match s_get(v, key) {
         None | Some(SV::Null) => Ok(None),
-        Some(SV::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(OpError::invalid(format!("'{key}' must be a boolean"))),
+        Some(val) => f(val)
+            .map(Some)
+            .ok_or_else(|| OpError::invalid(format!("'{key}' must be {expected}"))),
     }
+}
+fn opt_bool(v: &SV, key: &str) -> Result<Option<bool>, OpError> {
+    opt_field(v, key, "a boolean", |x| match x {
+        SV::Bool(b) => Some(*b),
+        _ => None,
+    })
 }
 fn opt_str<'a>(v: &'a SV, key: &str) -> Result<Option<&'a str>, OpError> {
-    match s_get(v, key) {
-        None | Some(SV::Null) => Ok(None),
-        Some(SV::Utf8(s)) => Ok(Some(s)),
-        Some(_) => Err(OpError::invalid(format!("'{key}' must be a string"))),
-    }
+    opt_field(v, key, "a string", |x| match x {
+        SV::Utf8(s) => Some(s.as_str()),
+        _ => None,
+    })
 }
 fn opt_pos_usize(v: &SV, key: &str) -> Result<Option<usize>, OpError> {
-    let val = match s_get(v, key) {
-        None | Some(SV::Null) => return Ok(None),
-        Some(SV::Int64(n)) if *n > 0 => usize::try_from(*n).ok(),
-        Some(SV::UInt64(n)) if *n > 0 => usize::try_from(*n).ok(),
-        Some(_) => None,
-    };
-    val.map(Some)
-        .ok_or_else(|| OpError::invalid(format!("'{key}' must be a positive integer")))
-}
-fn s_bool(v: &SV, key: &str) -> bool {
-    rpc_s_bool(v, key).unwrap_or(false)
+    opt_field(v, key, "a positive integer", |x| match x {
+        SV::Int64(n) if *n > 0 => usize::try_from(*n).ok(),
+        SV::UInt64(n) if *n > 0 => usize::try_from(*n).ok(),
+        _ => None,
+    })
 }
 fn s_u64(v: &SV, key: &str) -> Result<Option<u64>, OpError> {
-    match s_get(v, key) {
-        None | Some(SV::Null) => Ok(None),
-        Some(SV::UInt64(n)) => Ok(Some(*n)),
-        Some(SV::Int64(n)) if *n >= 0 => Ok(Some(*n as u64)),
-        Some(SV::Int32(n)) if *n >= 0 => Ok(Some(*n as u64)),
-        Some(_) => Err(OpError::invalid(format!(
-            "'{key}' must be a non-negative integer"
-        ))),
-    }
+    opt_field(v, key, "a non-negative integer", |x| match x {
+        SV::UInt64(n) => Some(*n),
+        SV::Int64(n) if *n >= 0 => Some(*n as u64),
+        SV::Int32(n) if *n >= 0 => Some(*n as u64),
+        _ => None,
+    })
 }
 fn str_or_json(v: &SV) -> String {
     match v {
@@ -219,19 +224,43 @@ fn opt_obj<'a>(v: &'a SV, k: &str, empty: &'a SV, id: &SV, msg: &str) -> Result<
     }
 }
 fn serve_err(id: Option<SV>, code: &str, msg: impl Into<String>) -> String {
-    let mut fs = id.map_or_else(Vec::new, |v| vec![sf("id", v)]);
-    fs.extend([
-        sb("ok", false),
-        sf("error", obj([ss("code", code), ss("message", msg)])),
-    ]);
-    compact_json_scalar(&s_obj(fs))
+    let o = Obj::new()
+        .when(id.is_some(), |o| o.f("id", id.unwrap()))
+        .b("ok", false)
+        .f(
+            "error",
+            Obj::new().s("code", code).s("message", msg).build(),
+        )
+        .build();
+    compact_json_scalar(&o)
 }
 fn mcp_text(id: SV, text: String, is_err: bool) -> String {
-    let item = obj([ss("type", "text"), ss("text", text)]);
+    let item = Obj::new().s("type", "text").s("text", text).build();
     rpc_ok(
         id,
-        obj([sf("content", SV::List(vec![item])), sb("isError", is_err)]),
+        Obj::new()
+            .list("content", vec![item])
+            .b("isError", is_err)
+            .build(),
     )
+}
+
+fn edit_dirty_and_summaries(
+    raw: &[u8],
+    out: &[u8],
+    fmt: F,
+) -> (bool, Option<String>, Option<String>) {
+    if matches!(fmt, F::Xlsx | F::Ods) {
+        let old_s = format_sheet_summary(raw);
+        let new_s = format_sheet_summary(out);
+        let dirty = match (&old_s, &new_s) {
+            (Some(a), Some(b)) => a != b,
+            _ => out != raw,
+        };
+        (dirty, old_s, new_s)
+    } else {
+        (out != raw, None, None)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -394,100 +423,6 @@ impl ServerState {
                 "no database attached (start server with 'stury serve --db <DB_DIR>')",
             )),
         }
-    }
-
-    fn coerce_pk_vals(def: &TableDef, p: &SV) -> Result<Vec<SV>, OpError> {
-        let raw = s_get(p, "pk")
-            .or_else(|| s_get(p, "key"))
-            .ok_or_else(|| OpError::invalid("missing required field 'pk' (or 'key')"))?;
-        let vals: Vec<SV> = match raw {
-            SV::List(xs) => xs.clone(),
-            single if def.pk_cols.len() == 1 => vec![single.clone()],
-            _ => {
-                return Err(OpError::invalid(format!(
-                    "'pk' must be an array of {} values",
-                    def.pk_cols.len()
-                )));
-            }
-        };
-        if vals.len() != def.pk_cols.len() {
-            return Err(OpError::invalid(format!(
-                "'pk' length {} does not match primary key length {}",
-                vals.len(),
-                def.pk_cols.len()
-            )));
-        }
-        vals.into_iter()
-            .zip(&def.pk_cols)
-            .map(|(v, &ci)| {
-                let col = &def.columns[ci];
-                super::db::coerce_import_scalar(v, &col.logical_type, &col.name)
-                    .map_err(|e| OpError::invalid(e.message))
-            })
-            .collect()
-    }
-
-    fn scalar_to_row_vec(def: &TableDef, row_val: &SV) -> Result<Vec<SV>, OpError> {
-        match row_val {
-            SV::List(xs) => {
-                if xs.len() != def.columns.len() {
-                    return Err(OpError::invalid(format!(
-                        "row length {} does not match column count {}",
-                        xs.len(),
-                        def.columns.len()
-                    )));
-                }
-                xs.iter()
-                    .zip(&def.columns)
-                    .map(|(v, col)| {
-                        super::db::coerce_import_scalar(v.clone(), &col.logical_type, &col.name)
-                            .map_err(|e| OpError::invalid(e.message))
-                    })
-                    .collect()
-            }
-            SV::Struct(fields) => {
-                let mut out = Vec::with_capacity(def.columns.len());
-                for col in &def.columns {
-                    let found = fields
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| k.as_ref() == col.name)
-                        .or_else(|| {
-                            fields
-                                .iter()
-                                .rev()
-                                .find(|(k, _)| k.eq_ignore_ascii_case(&col.name))
-                        })
-                        .map(|(_, v)| v.clone());
-                    let val = match found {
-                        Some(v) => v,
-                        None if col.nullable => SV::Null,
-                        None => {
-                            return Err(OpError::invalid(format!(
-                                "missing non-nullable column '{}'",
-                                col.name
-                            )));
-                        }
-                    };
-                    out.push(
-                        super::db::coerce_import_scalar(val, &col.logical_type, &col.name)
-                            .map_err(|e| OpError::invalid(e.message))?,
-                    );
-                }
-                Ok(out)
-            }
-            _ => Err(OpError::invalid("'row' must be a JSON object or array")),
-        }
-    }
-
-    fn row_vec_to_obj(def: &TableDef, row: Vec<SV>) -> SV {
-        s_obj(
-            def.columns
-                .iter()
-                .zip(row)
-                .map(|(c, v)| sf(&c.name, v))
-                .collect(),
-        )
     }
 
     fn workspace_jail(&self) -> JailedWorkspace {
@@ -775,8 +710,8 @@ impl ServerState {
         let tf = Self::parse_fmt(p, "to", F::Json)?;
         let (raw, ff, _) = self.resolve_doc_input(p, "path", "from", false, false)?;
         let mut wo = WriteOptions::default();
-        wo.compact = s_bool(p, "compact");
-        wo.sort_keys = s_bool(p, "sort_keys");
+        wo.compact = s_bool(p, "compact").unwrap_or(false);
+        wo.sort_keys = s_bool(p, "sort_keys").unwrap_or(false);
         let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::invalid(e.message))?;
         let out = stury::convert_with_read_options(&raw, ff, tf, &ro, &wo).map_err(OpError::rt)?;
         Ok(obj([
@@ -835,7 +770,7 @@ impl ServerState {
         let pj = diff_to_json_patch(&ops).map_err(OpError::rt)?;
         let pt = fjson::build(pj.as_bytes()).map_err(OpError::rt)?;
         let mut fs = vec![sb("equal", ops.is_empty()), sf("ops", pt.to_scalar(0))];
-        if s_bool(p, "emit_patch") {
+        if s_bool(p, "emit_patch").unwrap_or(false) {
             fs.push(ss("patch", pj));
         }
         Ok(s_obj(fs))
@@ -856,34 +791,22 @@ impl ServerState {
             ));
         }
         let is_sheet = matches!(fmt, F::Xlsx | F::Ods);
-        let (changed, diff_text) = if is_sheet {
-            let old_s = format_sheet_summary(raw);
-            let new_s = format_sheet_summary(out);
-            let ch = match (&old_s, &new_s) {
-                (Some(a), Some(b)) => a != b,
-                _ => out != raw,
-            };
-            let d = if ch {
-                match (&old_s, &new_s) {
-                    (Some(a), Some(b)) => {
-                        let lbl = file.as_ref().map_or("workbook", |(s, _)| s.as_str());
-                        format_unified_diff(lbl, a.as_bytes(), b.as_bytes(), false)
-                    }
-                    _ => String::new(),
+        let (changed, old_s, new_s) = edit_dirty_and_summaries(raw, out, fmt);
+        let diff_text = if !changed {
+            String::new()
+        } else if is_sheet {
+            match (&old_s, &new_s) {
+                (Some(a), Some(b)) => {
+                    let lbl = file.as_ref().map_or("workbook", |(s, _)| s.as_str());
+                    format_unified_diff(lbl, a.as_bytes(), b.as_bytes(), false)
                 }
-            } else {
-                String::new()
-            };
-            (ch, d)
+                _ => String::new(),
+            }
+        } else if dry_run || in_place || file.is_some() {
+            let lbl = file.as_ref().map_or("document", |(s, _)| s.as_str());
+            format_unified_diff(lbl, raw, out, false)
         } else {
-            let ch = out != raw;
-            let d = if ch && (dry_run || in_place || file.is_some()) {
-                let lbl = file.as_ref().map_or("document", |(s, _)| s.as_str());
-                format_unified_diff(lbl, raw, out, false)
-            } else {
-                String::new()
-            };
-            (ch, d)
+            String::new()
         };
         let mut written = false;
         if in_place
@@ -895,19 +818,17 @@ impl ServerState {
                 .map_err(|e| OpError::rt(e.message))?;
             written = true;
         }
-        let mut fs = Vec::with_capacity(5);
-        if !in_place && !dry_run && !is_sheet {
-            fs.push(ss("output", String::from_utf8_lossy(out)));
-        }
-        fs.push(sb("changed", changed));
-        if let Some((req_path, _)) = file {
-            fs.push(ss("path", req_path));
-            fs.push(sb("written", written));
-        }
-        if dry_run || in_place || is_sheet {
-            fs.push(ss("diff", diff_text));
-        }
-        Ok(s_obj(fs))
+        let show_diff = dry_run || in_place || is_sheet;
+        Ok(Obj::new()
+            .when(!in_place && !dry_run && !is_sheet, |o| {
+                o.s("output", String::from_utf8_lossy(out))
+            })
+            .b("changed", changed)
+            .when(file.is_some(), |o| {
+                o.s("path", file.unwrap().0).b("written", written)
+            })
+            .when(show_diff, |o| o.s("diff", diff_text))
+            .build())
     }
 
     fn apply_patch_bytes(
@@ -962,29 +883,39 @@ impl ServerState {
         ))
     }
 
-    fn op_patch(&self, p: &SV) -> Result<SV, OpError> {
+    fn run_single_edit(
+        &self,
+        p: &SV,
+        compute: impl FnOnce(&[u8], F, &str, EditOptions) -> Result<Vec<u8>, OpError>,
+    ) -> Result<SV, OpError> {
         let (raw, fmt, file) = self.resolve_doc_input(p, "path", "format", true, false)?;
-        if !matches!(fmt, F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
-            return Err(OpError::invalid(format!(
-                "format '{}' does not support lossless patching",
-                fmt.name()
-            )));
-        }
         let eo = EditOptions {
-            verify: s_bool(p, "verify"),
-            edit_anchors: s_bool(p, "edit_anchors"),
+            verify: s_bool(p, "verify").unwrap_or(false),
+            edit_anchors: s_bool(p, "edit_anchors").unwrap_or(false),
             ..Default::default()
         };
         let label = file.as_ref().map_or("document", |(s, _)| s.as_str());
-        let out = self.apply_patch_bytes(&raw, fmt, label, p, eo)?;
+        let out = compute(&raw, fmt, label, eo)?;
         self.finish_edit_reply(
             &raw,
             &out,
             fmt,
             file,
-            s_bool(p, "in_place"),
-            s_bool(p, "dry_run"),
+            s_bool(p, "in_place").unwrap_or(false),
+            s_bool(p, "dry_run").unwrap_or(false),
         )
+    }
+
+    fn op_patch(&self, p: &SV) -> Result<SV, OpError> {
+        self.run_single_edit(p, |raw, fmt, label, eo| {
+            if !matches!(fmt, F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
+                return Err(OpError::invalid(format!(
+                    "format '{}' does not support lossless patching",
+                    fmt.name()
+                )));
+            }
+            self.apply_patch_bytes(raw, fmt, label, p, eo)
+        })
     }
 
     fn compute_edit_bytes(
@@ -1011,8 +942,13 @@ impl ServerState {
             } else if is_dot_edit_script(filter) {
                 let mut sess = EditSession::parse_encoded(raw, None, fmt).map_err(OpError::rt)?;
                 sess.set_edit_anchors(eo.edit_anchors);
-                apply_edit_script_to_session(&mut sess, label, filter, s_bool(p, "create"))
-                    .map_err(|e| OpError::rt(e.message))?;
+                apply_edit_script_to_session(
+                    &mut sess,
+                    label,
+                    filter,
+                    s_bool(p, "create").unwrap_or(false),
+                )
+                .map_err(|e| OpError::rt(e.message))?;
                 Ok(sess.commit(eo).map_err(OpError::rt)?.bytes)
             } else {
                 let clk = MonotonicClock::new();
@@ -1039,22 +975,9 @@ impl ServerState {
     }
 
     fn op_edit(&self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
-        let (raw, fmt, file) = self.resolve_doc_input(p, "path", "format", true, false)?;
-        let eo = EditOptions {
-            verify: s_bool(p, "verify"),
-            edit_anchors: s_bool(p, "edit_anchors"),
-            ..Default::default()
-        };
-        let label = file.as_ref().map_or("document", |(s, _)| s.as_str());
-        let out = self.compute_edit_bytes(&raw, fmt, label, p, eo, tok)?;
-        self.finish_edit_reply(
-            &raw,
-            &out,
-            fmt,
-            file,
-            s_bool(p, "in_place"),
-            s_bool(p, "dry_run"),
-        )
+        self.run_single_edit(p, |raw, fmt, label, eo| {
+            self.compute_edit_bytes(raw, fmt, label, p, eo, tok)
+        })
     }
 
     fn op_edit_batch(&mut self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
@@ -1197,18 +1120,7 @@ impl ServerState {
             }
             let eff_sv = s_obj(merged_fields);
             let out = self.compute_edit_bytes(&raw, fmt, req_path, &eff_sv, eo, tok)?;
-            let is_sheet = matches!(fmt, F::Xlsx | F::Ods);
-            let (dirty, diff_old, diff_new) = if is_sheet {
-                let old_s = format_sheet_summary(&raw);
-                let new_s = format_sheet_summary(&out);
-                let ch = match (&old_s, &new_s) {
-                    (Some(a), Some(b)) => a != b,
-                    _ => out != raw,
-                };
-                (ch, old_s, new_s)
-            } else {
-                (out != raw, None, None)
-            };
+            let (dirty, diff_old, diff_new) = edit_dirty_and_summaries(&raw, &out, fmt);
             staged.push(StagedEdit {
                 label: req_path.to_owned(),
                 target_path: canon.to_string_lossy().into_owned(),
@@ -1308,90 +1220,67 @@ impl ServerState {
         };
         let mopts = MergeOptions {
             strategy,
-            diff3: s_bool(p, "diff3"),
+            diff3: s_bool(p, "diff3").unwrap_or(false),
             array_key: s_str(p, "key"),
             max_depth: self.opts.max_depth.unwrap_or(DEFAULT_MAX_DEPTH),
             ..Default::default()
         };
-        let in_place = s_bool(p, "in_place");
-        let dry_run = s_bool(p, "dry_run");
+        let in_place = s_bool(p, "in_place").unwrap_or(false);
+        let dry_run = s_bool(p, "dry_run").unwrap_or(false);
         if in_place && ours_file.is_none() {
             return Err(OpError::invalid(
                 "'in_place' requires 'ours_path' parameter",
             ));
         }
-        match merge_cst(&base, &ours, &theirs, fmt, &mopts).map_err(OpError::rt)? {
-            MergeResult::Clean(out) => {
-                let changed = out != ours;
-                let mut written = false;
-                if in_place
-                    && !dry_run
-                    && changed
-                    && let Some((_, ref canon)) = ours_file
-                {
-                    write_in_place_atomic(&canon.to_string_lossy(), &out)
-                        .map_err(|e| OpError::rt(e.message))?;
-                    written = true;
-                }
-                let mut fs = vec![
-                    sb("clean", true),
-                    su("conflict_count", 0),
-                    sf("conflicts", SV::List(Vec::new())),
-                    sb("changed", changed),
-                ];
-                if !in_place && !dry_run {
-                    fs.push(ss("output", String::from_utf8_lossy(&out)));
-                }
-                if let Some((ref rp, _)) = ours_file {
-                    fs.push(ss("path", rp.as_str()));
-                    fs.push(sb("written", written));
-                }
-                if dry_run || in_place {
-                    let lbl = ours_file.as_ref().map_or("ours", |(s, _)| s.as_str());
-                    fs.push(ss("diff", format_unified_diff(lbl, &ours, &out, false)));
-                }
-                Ok(s_obj(fs))
-            }
-            MergeResult::Conflicts { output, conflicts } => {
-                let mut written = false;
-                if in_place
-                    && !dry_run
-                    && strategy == ConflictStrategy::Markers
-                    && let Some((_, ref canon)) = ours_file
-                {
-                    write_in_place_atomic(&canon.to_string_lossy(), &output)
-                        .map_err(|e| OpError::rt(e.message))?;
-                    written = true;
-                }
-                let cs: Vec<SV> = conflicts
-                    .iter()
-                    .map(|c| {
-                        obj([
-                            ss("path", c.path.as_str()),
-                            ss("kind", format!("{:?}", c.kind)),
-                        ])
-                    })
-                    .collect();
-                let mut fs = vec![
-                    sb("clean", false),
-                    su("conflict_count", cs.len() as u64),
-                    sf("conflicts", SV::List(cs)),
-                    sb("changed", output != ours),
-                ];
-                if !in_place && !dry_run {
-                    fs.push(ss("output", String::from_utf8_lossy(&output)));
-                }
-                if let Some((ref rp, _)) = ours_file {
-                    fs.push(ss("path", rp.as_str()));
-                    fs.push(sb("written", written));
-                }
-                if dry_run || in_place {
-                    let lbl = ours_file.as_ref().map_or("ours", |(s, _)| s.as_str());
-                    fs.push(ss("diff", format_unified_diff(lbl, &ours, &output, false)));
-                }
-                Ok(s_obj(fs))
-            }
+        let (clean, out, cs) =
+            match merge_cst(&base, &ours, &theirs, fmt, &mopts).map_err(OpError::rt)? {
+                MergeResult::Clean(out) => (true, out, Vec::new()),
+                MergeResult::Conflicts { output, conflicts } => (
+                    false,
+                    output,
+                    conflicts
+                        .iter()
+                        .map(|c| {
+                            Obj::new()
+                                .s("path", c.path.as_str())
+                                .s("kind", format!("{:?}", c.kind))
+                                .build()
+                        })
+                        .collect(),
+                ),
+            };
+        let changed = out != ours;
+        let should_write = if clean {
+            changed
+        } else {
+            strategy == ConflictStrategy::Markers
+        };
+        let mut written = false;
+        if in_place
+            && !dry_run
+            && should_write
+            && let Some((_, ref canon)) = ours_file
+        {
+            write_in_place_atomic(&canon.to_string_lossy(), &out)
+                .map_err(|e| OpError::rt(e.message))?;
+            written = true;
         }
+        let lbl = ours_file.as_ref().map_or("ours", |(s, _)| s.as_str());
+        Ok(Obj::new()
+            .b("clean", clean)
+            .u("conflict_count", cs.len() as u64)
+            .list("conflicts", cs)
+            .b("changed", changed)
+            .when(!in_place && !dry_run, |o| {
+                o.s("output", String::from_utf8_lossy(&out))
+            })
+            .when(ours_file.is_some(), |o| {
+                o.s("path", lbl).b("written", written)
+            })
+            .when(dry_run || in_place, |o| {
+                o.s("diff", format_unified_diff(lbl, &ours, &out, false))
+            })
+            .build())
     }
 
     fn op_inspect(&self, p: &SV) -> Result<SV, OpError> {
@@ -1556,9 +1445,7 @@ impl ServerState {
         lo.max_depth = self.opts.max_depth.unwrap_or(lo.max_depth);
         lo.max_nodes = self.opts.max_nodes.unwrap_or(lo.max_nodes);
         lo.assert_format = self.opts.schema_format_assert;
-        let loaded =
-            super::schema::load_schema_bytes(sstr.as_bytes(), dialect, &lo, &EmptyResolver)
-                .map_err(|e| {
+        let loaded = load_schema(sstr.as_bytes(), dialect, &lo, &EmptyResolver).map_err(|e| {
             let trimmed = sstr.trim();
             let looks_like_path = from_inline
                 && !trimmed.contains('\n')
@@ -1823,11 +1710,15 @@ fn op_db_get(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
     let def = tx
         .table_def(table)
         .ok_or_else(|| OpError::rt(format!("table '{table}' not found")))?;
-    let pk = ServerState::coerce_pk_vals(&def, p)?;
+    let raw_pk = s_get(p, "pk")
+        .or_else(|| s_get(p, "key"))
+        .ok_or_else(|| OpError::invalid("missing required field 'pk' (or 'key')"))?;
+    let pk = decode_key_scalar(&def, &def.pk_cols, raw_pk.clone(), true)
+        .map_err(|e| OpError::invalid(e.to_string()))?;
     match tx.get(table, &pk).map_err(OpError::rt)? {
         Some(row) => Ok(obj([
             sb("found", true),
-            sf("row", ServerState::row_vec_to_obj(&def, row)),
+            sf("row", super::db::row_to_scalar_obj(&def, row, None)),
         ])),
         None => Ok(obj([sb("found", false), sf("row", SV::Null)])),
     }
@@ -1852,7 +1743,10 @@ fn op_db_put(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
         .ok_or_else(|| OpError::rt(format!("table '{table}' not found")))?;
     let mut rows = Vec::new();
     if let Some(rv) = row_field {
-        rows.push(ServerState::scalar_to_row_vec(&def, rv)?);
+        rows.push(
+            decode_row_scalar(&def, rv.clone(), true)
+                .map_err(|e| OpError::invalid(e.to_string()))?,
+        );
     } else if let Some(rv) = rows_field {
         let SV::List(list) = rv else {
             return Err(OpError::invalid("'rows' must be a JSON array of rows"));
@@ -1863,7 +1757,10 @@ fn op_db_put(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
             return Ok(obj([su("commit_seq", seq), su("written", 0)]));
         }
         for item in list {
-            rows.push(ServerState::scalar_to_row_vec(&def, item)?);
+            rows.push(
+                decode_row_scalar(&def, item.clone(), true)
+                    .map_err(|e| OpError::invalid(e.to_string()))?,
+            );
         }
     }
     let written = rows.len() as u64;
@@ -1881,7 +1778,11 @@ fn op_db_delete(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
     let def = tx
         .table_def(table)
         .ok_or_else(|| OpError::rt(format!("table '{table}' not found")))?;
-    let pk = ServerState::coerce_pk_vals(&def, p)?;
+    let raw_pk = s_get(p, "pk")
+        .or_else(|| s_get(p, "key"))
+        .ok_or_else(|| OpError::invalid("missing required field 'pk' (or 'key')"))?;
+    let pk = decode_key_scalar(&def, &def.pk_cols, raw_pk.clone(), true)
+        .map_err(|e| OpError::invalid(e.to_string()))?;
     let existed = tx.get(table, &pk).map_err(OpError::rt)?.is_some();
     if !existed {
         tx.abort();
@@ -1919,7 +1820,7 @@ fn op_db_search(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
             obj([
                 sf("pk", SV::List(h.pk)),
                 sf("score", SV::Float64(h.score)),
-                sf("row", ServerState::row_vec_to_obj(&def, h.row)),
+                sf("row", super::db::row_to_scalar_obj(&def, h.row, None)),
             ])
         })
         .collect();
@@ -1934,13 +1835,7 @@ fn op_db_compact(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
     } else {
         db.compact_all().map_err(OpError::rt)?
     };
-    Ok(obj([
-        su("flushed_rows", stats.flushed_rows),
-        su("merged_segments", stats.merged_segments as u64),
-        su("reclaimed_pages", stats.reclaimed_pages),
-        su("vlog_relocated_bytes", stats.vlog_relocated_bytes),
-        su("unlinked_files", stats.unlinked_files as u64),
-    ]))
+    Ok(stats.to_scalar())
 }
 
 fn parse_req_obj(opts: &CliOptions, payload: &[u8], rpc: bool) -> Result<Option<SV>, String> {
@@ -2956,6 +2851,16 @@ fn handle_mcp_http_io<R: Read, W: Write>(srv: &Mutex<ServerState>, reader: R, wr
     handle_mcp_http_io_with_limits(srv, reader, writer, req_timeout, None);
 }
 
+fn http_rpc_err(w: &mut impl Write, status: &str, extra: Option<&str>, code: i64, msg: &str) {
+    let _ = write_http_response(
+        w,
+        status,
+        Some("application/json"),
+        extra,
+        &rpc_err(SV::Null, code, msg),
+    );
+}
+
 fn handle_mcp_http_io_with_limits<R: Read, W: Write>(
     srv: &Mutex<ServerState>,
     reader: R,
@@ -2971,53 +2876,22 @@ fn handle_mcp_http_io_with_limits<R: Read, W: Write>(
         .unwrap_or_else(|e| e.into_inner())
         .max_request_bytes;
     let mut br = BufReader::new(reader);
+    let mut err = |s, m| http_rpc_err(&mut writer, s, None, RPC_INVALID_REQUEST, m);
     let req_line = match read_bounded_line(&mut br, 8192, true) {
         Ok(ReadLineOutcome::Line(l)) => l,
-        Ok(ReadLineOutcome::TooLarge) => {
-            let _ = write_http_response(
-                &mut writer,
-                "414 URI Too Long",
-                Some("application/json"),
-                None,
-                &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Request line too long"),
-            );
-            return;
-        }
+        Ok(ReadLineOutcome::TooLarge) => return err("414 URI Too Long", "Request line too long"),
         _ => return,
     };
     let req_str = match std::str::from_utf8(req_line.trim_ascii()) {
         Ok(s) if !s.is_empty() => s,
-        _ => {
-            let _ = write_http_response(
-                &mut writer,
-                "400 Bad Request",
-                Some("application/json"),
-                None,
-                &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Malformed request line"),
-            );
-            return;
-        }
+        _ => return err("400 Bad Request", "Malformed request line"),
     };
     let mut parts = req_str.split_whitespace();
     let (Some(method), Some(target), Some(ver)) = (parts.next(), parts.next(), parts.next()) else {
-        let _ = write_http_response(
-            &mut writer,
-            "400 Bad Request",
-            Some("application/json"),
-            None,
-            &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Malformed request line"),
-        );
-        return;
+        return err("400 Bad Request", "Malformed request line");
     };
     if !ver.starts_with("HTTP/1.") {
-        let _ = write_http_response(
-            &mut writer,
-            "505 HTTP Version Not Supported",
-            Some("application/json"),
-            None,
-            &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Only HTTP/1.x supported"),
-        );
-        return;
+        return err("505 HTTP Version Not Supported", "Only HTTP/1.x supported");
     }
     let (mut cl, mut unsupported_te, mut bad_hdr, mut hdrs) = (None::<usize>, false, false, 0usize);
     let mut origin_ok = true;
@@ -3080,67 +2954,26 @@ fn handle_mcp_http_io_with_limits<R: Read, W: Write>(
         }
     }
     let Some(ref host_val) = host_hdr else {
-        let _ = write_http_response(
-            &mut writer,
-            "400 Bad Request",
-            Some("application/json"),
-            None,
-            &rpc_err(
-                SV::Null,
-                RPC_INVALID_REQUEST,
-                "Missing required Host header",
-            ),
-        );
-        return;
+        return err("400 Bad Request", "Missing required Host header");
     };
     if bad_hdr {
-        let _ = write_http_response(
-            &mut writer,
-            "400 Bad Request",
-            Some("application/json"),
-            None,
-            &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Malformed HTTP headers"),
-        );
-        return;
+        return err("400 Bad Request", "Malformed HTTP headers");
     }
     if !is_loopback_host(host_val) {
-        let _ = write_http_response(
-            &mut writer,
-            "403 Forbidden",
-            Some("application/json"),
-            None,
-            &rpc_err(
-                SV::Null,
-                RPC_INVALID_REQUEST,
-                "Forbidden: non-loopback Host rejected",
-            ),
-        );
-        return;
+        return err("403 Forbidden", "Forbidden: non-loopback Host rejected");
     }
     if !origin_ok {
-        let _ = write_http_response(
-            &mut writer,
-            "403 Forbidden",
-            Some("application/json"),
-            None,
-            &rpc_err(
-                SV::Null,
-                RPC_INVALID_REQUEST,
-                "Forbidden: non-loopback Origin rejected",
-            ),
-        );
-        return;
+        return err("403 Forbidden", "Forbidden: non-loopback Origin rejected");
     }
     let path = target.split('?').next().unwrap_or(target);
     if path != "/mcp" {
-        let _ = write_http_response(
+        return http_rpc_err(
             &mut writer,
             "404 Not Found",
-            Some("application/json"),
             None,
-            &rpc_err(SV::Null, RPC_METHOD_NOT_FOUND, "Not found (use POST /mcp)"),
+            RPC_METHOD_NOT_FOUND,
+            "Not found (use POST /mcp)",
         );
-        return;
     }
     match method {
         "OPTIONS" => {
@@ -3160,68 +2993,33 @@ fn handle_mcp_http_io_with_limits<R: Read, W: Write>(
         }
         "POST" => {}
         _ => {
-            let _ = write_http_response(
+            return http_rpc_err(
                 &mut writer,
                 "405 Method Not Allowed",
-                Some("application/json"),
                 Some("Allow: POST, DELETE, OPTIONS"),
-                &rpc_err(
-                    SV::Null,
-                    RPC_INVALID_REQUEST,
-                    "Method not allowed (use POST /mcp)",
-                ),
+                RPC_INVALID_REQUEST,
+                "Method not allowed (use POST /mcp)",
             );
-            return;
         }
     }
     if unsupported_te {
-        let _ = write_http_response(
-            &mut writer,
+        return err(
             "501 Not Implemented",
-            Some("application/json"),
-            None,
-            &rpc_err(
-                SV::Null,
-                RPC_INVALID_REQUEST,
-                "Unsupported Transfer-Encoding (only identity is supported)",
-            ),
+            "Unsupported Transfer-Encoding (only identity is supported)",
         );
-        return;
     }
     let Some(clen) = cl else {
-        let _ = write_http_response(
-            &mut writer,
-            "411 Length Required",
-            Some("application/json"),
-            None,
-            &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Content-Length required"),
-        );
-        return;
+        return err("411 Length Required", "Content-Length required");
     };
     if clen > max_req {
-        let _ = write_http_response(
-            &mut writer,
+        return err(
             "413 Payload Too Large",
-            Some("application/json"),
-            None,
-            &rpc_err(
-                SV::Null,
-                RPC_INVALID_REQUEST,
-                &format!("Request exceeds --max-request-bytes ({max_req})"),
-            ),
+            &format!("Request exceeds --max-request-bytes ({max_req})"),
         );
-        return;
     }
     let mut body = Vec::with_capacity(clen.min(4096));
     if br.take(clen as u64).read_to_end(&mut body).is_err() || body.len() < clen {
-        let _ = write_http_response(
-            &mut writer,
-            "400 Bad Request",
-            Some("application/json"),
-            None,
-            &rpc_err(SV::Null, RPC_INVALID_REQUEST, "Incomplete request body"),
-        );
-        return;
+        return err("400 Bad Request", "Incomplete request body");
     }
     if conn_deadline.is_some_and(|d| Instant::now() >= d) {
         return;
@@ -3764,12 +3562,12 @@ mod tests {
             lines[0]
         );
         assert!(
-            lines[1].contains("\"ok\":false") && lines[1].contains("primary key length"),
+            lines[1].contains("\"ok\":false") && lines[1].contains("key length"),
             "{}",
             lines[1]
         );
         assert!(
-            lines[2].contains("\"ok\":false") && lines[2].contains("missing non-nullable"),
+            lines[2].contains("\"ok\":false") && lines[2].contains("non-nullable"),
             "{}",
             lines[2]
         );

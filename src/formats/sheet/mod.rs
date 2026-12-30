@@ -25,7 +25,6 @@ pub mod zip {
 
     /// Validated zero-copy ZIP / ZIP64 archive reader with spreadsheet error mapping.
     pub struct ZipArchive<'a>(pub(crate) crate::io::zip::ZipArchive<'a>);
-
     impl<'a> core::ops::Deref for ZipArchive<'a> {
         type Target = crate::io::zip::ZipArchive<'a>;
         #[inline]
@@ -33,7 +32,6 @@ pub mod zip {
             &self.0
         }
     }
-
     impl<'a> ZipArchive<'a> {
         /// Opens and validates a ZIP or ZIP64 archive in `src` under `limits`.
         pub fn open(src: &'a [u8], limits: &SheetLimits) -> Result<Self, SheetError> {
@@ -55,7 +53,6 @@ pub mod zip {
     /// Streaming ZIP / ZIP64 archive writer with spreadsheet error mapping.
     #[derive(Default)]
     pub struct ZipWriter(crate::io::zip::ZipWriter);
-
     impl ZipWriter {
         /// Creates a new empty [`ZipWriter`].
         #[must_use]
@@ -105,15 +102,15 @@ use crate::io::compress::CompressError;
 use crate::io::zip::{ZipArchive as IoZipArchive, ZipError, ZipLimits};
 use crate::model::columnar::{
     BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
-    MorselSource, OwnedBatch, ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap,
-    VectorBatch, eval_column_predicate,
+    MorselSource, OwnedBatch, ScalarValue, ScanPredicate, StringView, TimeUnit, VectorBatch,
+    eval_column_predicate,
 };
 use crate::model::{
     DemandSink, NodeKind, NodeRole, ParseError, SinkAction, SourceError, SourceErrorKind, TapeSink,
     TreeTape,
 };
 
-use dates::{MICROS_PER_DAY, format_date32_iso, format_timestamp_us_iso};
+use dates::{format_date32_iso, format_timestamp_us_iso};
 use formula::recalculate_workbook;
 use ods::{open_ods_content, parse_ods_content_xml, read_ods_batches_bytes};
 use xlsx::{parse_workbook_meta, read_xlsx_single_sheet, read_xlsx_workbook};
@@ -1525,6 +1522,11 @@ pub(crate) fn sheet_to_batches_with_header_row(
     Ok((schema, batches))
 }
 
+const SHEET_TS_US: LogicalType = LogicalType::Timestamp64 {
+    unit: TimeUnit::Microsecond,
+    tz_id: 0,
+};
+
 pub(crate) fn make_batch(
     columns: Vec<ColumnVector<'static>>,
     raw_len: usize,
@@ -1565,54 +1567,25 @@ fn header_name_at(sheet: &SheetData, row: u32, col: u32) -> String {
 }
 
 fn merge_logical_type(cur: &LogicalType, val: &CellValue) -> LogicalType {
-    let incoming = match val {
+    let inc = match val {
         CellValue::Empty => return cur.clone(),
         CellValue::Bool(_) => LogicalType::Bool,
         CellValue::Int(_) => LogicalType::Int64,
         CellValue::Float(_) => LogicalType::Float64,
         CellValue::Date(_) => LogicalType::Date32,
-        CellValue::Timestamp(_) => LogicalType::Timestamp64 {
-            unit: TimeUnit::Microsecond,
-            tz_id: 0,
-        },
+        CellValue::Timestamp(_) => SHEET_TS_US,
         CellValue::Str(_) | CellValue::Error(_) => LogicalType::Utf8,
     };
-    if *cur == LogicalType::Null || *cur == incoming {
-        return incoming;
-    }
-    match (cur, &incoming) {
+    match (cur, &inc) {
+        (LogicalType::Null, _) => inc,
+        (a, b) if a == b => inc,
         (LogicalType::Int64, LogicalType::Float64) | (LogicalType::Float64, LogicalType::Int64) => {
             LogicalType::Float64
         }
         (LogicalType::Date32, LogicalType::Timestamp64 { .. })
-        | (LogicalType::Timestamp64 { .. }, LogicalType::Date32) => LogicalType::Timestamp64 {
-            unit: TimeUnit::Microsecond,
-            tz_id: 0,
-        },
+        | (LogicalType::Timestamp64 { .. }, LogicalType::Date32) => SHEET_TS_US,
         _ => LogicalType::Utf8,
     }
-}
-
-fn build_flat_vec<T: Copy>(
-    s: (&SheetData, u32, usize, u32),
-    default: T,
-    ty: LogicalType,
-    wrap: fn(Vec<T>) -> ColumnData<'static>,
-    extract: impl Fn(&CellValue) -> Option<T>,
-) -> ColumnVector<'static> {
-    let (sheet, start_row, len, col) = s;
-    let (mut data, mut validity) = (Vec::with_capacity(len), None);
-    for i in 0..len {
-        if let Some(v) = extract(sheet.value_at(start_row + i as u32, col)) {
-            data.push(v);
-        } else {
-            data.push(default);
-            validity
-                .get_or_insert_with(|| ValidityBitmap::all_valid(len))
-                .set_null(i);
-        }
-    }
-    ColumnVector::with_validity(ty, wrap(data), validity)
 }
 
 fn build_column_vector(
@@ -1622,79 +1595,45 @@ fn build_column_vector(
     col: u32,
     ty: &LogicalType,
 ) -> ColumnVector<'static> {
-    let s = (sheet, start_row, len, col);
-    macro_rules! flat {
-        ($def:expr, $t:expr, $wrap:expr, $f:expr) => {
-            build_flat_vec(s, $def, $t, $wrap, $f)
-        };
-    }
-    match ty {
-        LogicalType::Null => ColumnVector::new(
-            LogicalType::Null,
+    let as_utf8 = !matches!(
+        ty,
+        LogicalType::Null
+            | LogicalType::Bool
+            | LogicalType::Int64
+            | LogicalType::Float64
+            | LogicalType::Date32
+            | LogicalType::Timestamp64 { .. }
+    );
+    let target = if as_utf8 {
+        LogicalType::Utf8
+    } else {
+        ty.clone()
+    };
+    let scalars: Vec<ScalarValue> = (0..len)
+        .map(|i| match sheet.value_at(start_row + i as u32, col) {
+            CellValue::Empty => ScalarValue::Null,
+            v if as_utf8 => ScalarValue::Utf8(format_cell_value(v, false)),
+            CellValue::Bool(b) => ScalarValue::Bool(*b),
+            CellValue::Int(x) => ScalarValue::Int64(*x),
+            CellValue::Float(x) => ScalarValue::Float64(*x),
+            CellValue::Date(d) => ScalarValue::Date32(*d),
+            CellValue::Timestamp(us) => ScalarValue::Timestamp64 {
+                ticks: *us,
+                unit: TimeUnit::Microsecond,
+                tz_id: 0,
+            },
+            CellValue::Str(s) | CellValue::Error(s) => ScalarValue::Utf8(s.clone()),
+        })
+        .collect();
+    ColumnVector::try_from_scalars(target.clone(), &scalars).unwrap_or_else(|| {
+        ColumnVector::new(
+            target,
             ColumnData::Constant {
                 value: ScalarValue::Null,
                 len,
             },
-        ),
-        LogicalType::Bool => flat!(0u8, LogicalType::Bool, ColumnData::FlatBool, |c| match c {
-            CellValue::Bool(b) => Some(u8::from(*b)),
-            _ => None,
-        }),
-        LogicalType::Int64 => flat!(0i64, LogicalType::Int64, ColumnData::FlatI64, |c| match c {
-            CellValue::Int(x) => Some(*x),
-            _ => None,
-        }),
-        LogicalType::Float64 => flat!(
-            0.0,
-            LogicalType::Float64,
-            ColumnData::FlatF64,
-            |c| match c {
-                CellValue::Float(x) => Some(*x),
-                CellValue::Int(x) => Some(*x as f64),
-                _ => None,
-            }
-        ),
-        LogicalType::Date32 => flat!(
-            0i32,
-            LogicalType::Date32,
-            ColumnData::FlatI32,
-            |c| match c {
-                CellValue::Date(x) => Some(*x),
-                _ => None,
-            }
-        ),
-        LogicalType::Timestamp64 { .. } => {
-            flat!(0i64, ty.clone(), ColumnData::FlatI64, |c| match c {
-                CellValue::Timestamp(us) => Some(*us),
-                CellValue::Date(d) => Some(i64::from(*d) * MICROS_PER_DAY),
-                _ => None,
-            })
-        }
-        _ => {
-            let (mut views, mut slab, mut validity) = (Vec::with_capacity(len), Vec::new(), None);
-            for i in 0..len {
-                let v = sheet.value_at(start_row + i as u32, col);
-                if matches!(v, CellValue::Empty) {
-                    views.push(StringView::EMPTY);
-                    validity
-                        .get_or_insert_with(|| ValidityBitmap::all_valid(len))
-                        .set_null(i);
-                } else {
-                    views.push(pack_sv(format_cell_value(v, false).as_bytes(), &mut slab));
-                }
-            }
-            let buffers = if slab.is_empty() {
-                BufferBackingList::Empty
-            } else {
-                BufferBackingList::One(BufferBacking::from_vec(slab))
-            };
-            ColumnVector::with_validity(
-                LogicalType::Utf8,
-                ColumnData::StringView { views, buffers },
-                validity,
-            )
-        }
-    }
+        )
+    })
 }
 
 pub(crate) fn pack_sv(b: &[u8], slab: &mut Vec<u8>) -> StringView {
@@ -1778,112 +1717,105 @@ fn workbook_to_tree_tape_with_header_row(
         sheet_meta.push((ncols, data_rows, headers));
     }
 
-    struct Em {
-        sink: TapeSink<'static>,
-        regs: <TapeSink<'static> as DemandSink>::Regs,
-        emitted_bytes: usize,
-        max_bytes: usize,
-    }
-    impl Em {
-        fn charge(&mut self, bytes: usize) -> Result<(), SheetError> {
-            let next = self.emitted_bytes.saturating_add(bytes);
-            if next > self.max_bytes {
-                self.sink.finish_regs(self.regs);
-                return Err(SheetError::LimitExceeded(
-                    "workbook tree tape exceeds byte budget",
-                ));
-            }
-            self.emitted_bytes = next;
-            Ok(())
-        }
-        fn ok(
-            &mut self,
-            r: (<TapeSink<'static> as DemandSink>::Regs, SinkAction),
-        ) -> Result<(), SheetError> {
-            self.regs = r.0;
-            if r.1 == SinkAction::Continue {
-                Ok(())
-            } else {
-                self.sink.finish_regs(self.regs);
-                Err(SheetError::OutOfMemory)
-            }
-        }
-        fn open(&mut self, k: NodeKind) -> Result<(), SheetError> {
-            self.charge(16)?;
-            let r = self.sink.on_open(self.regs, 0, k, NodeRole::Value);
-            self.ok(r)
-        }
-        fn close(&mut self, k: NodeKind) -> Result<(), SheetError> {
-            let r = self.sink.on_close(self.regs, 0, k);
-            self.ok(r)
-        }
-        fn text(&mut self, s: &str, role: NodeRole) -> Result<(), SheetError> {
-            self.charge(16usize.saturating_add(s.len()))?;
-            let r = self
-                .sink
-                .on_scalar_bytes(self.regs, s.as_bytes(), NodeKind::String, role, 0);
-            self.ok(r)
-        }
-        fn scalar(&mut self, d: u64, aux: u32, k: NodeKind) -> Result<(), SheetError> {
-            self.charge(16)?;
-            let r = self
-                .sink
-                .on_typed_scalar(self.regs, d, aux, k, NodeRole::Value, 0);
-            self.ok(r)
-        }
-    }
-
     let mut sink = TapeSink::new(&[]);
-    let regs = sink.init_regs();
-    let mut em = Em {
-        sink,
-        regs,
-        emitted_bytes: 0,
-        max_bytes,
-    };
-    em.open(NodeKind::Object)?;
-    for (sh, (ncols, data_rows, headers)) in wb.sheets.iter().zip(sheet_meta.iter()) {
-        em.text(&sh.name, NodeRole::Key)?;
-        em.open(NodeKind::Array)?;
-        if *data_rows > 0 {
-            let data_start = data_start_u64 as u32;
-            let row_kind = if has_header {
-                NodeKind::Object
-            } else {
-                NodeKind::Array
-            };
-            for row in data_start..sh.num_rows {
-                em.open(row_kind)?;
-                for col in 0..(*ncols as u32) {
-                    if has_header {
-                        em.text(&headers[col as usize], NodeRole::Key)?;
-                    }
-                    match sh.value_at(row, col) {
-                        CellValue::Empty => em.scalar(0, 0, NodeKind::Null)?,
-                        CellValue::Bool(b) => {
-                            em.scalar(0, 0, if *b { NodeKind::True } else { NodeKind::False })?;
-                        }
-                        CellValue::Int(i) => em.scalar(*i as u64, 0, NodeKind::Int)?,
-                        CellValue::Float(f) => em.scalar(f.to_bits(), 0, NodeKind::Float)?,
-                        CellValue::Date(d) => {
-                            em.scalar(i64::from(*d) as u64, 0, NodeKind::Date32)?;
-                        }
-                        CellValue::Timestamp(us) => em.scalar(
-                            *us as u64,
-                            (TimeUnit::Microsecond as u32) << 16,
-                            NodeKind::Timestamp64,
-                        )?,
-                        CellValue::Str(s) | CellValue::Error(s) => em.text(s, NodeRole::Value)?,
-                    }
+    let mut regs = sink.init_regs();
+    let mut emitted_bytes = 0usize;
+    let res = (|| -> Result<(), SheetError> {
+        let mut charge = |n: usize| -> Result<(), SheetError> {
+            emitted_bytes = emitted_bytes.saturating_add(n);
+            (emitted_bytes <= max_bytes)
+                .then_some(())
+                .ok_or(SheetError::LimitExceeded(
+                    "workbook tree tape exceeds byte budget",
+                ))
+        };
+        macro_rules! step {
+            ($call:expr) => {{
+                let (r, act) = $call;
+                regs = r;
+                if act != SinkAction::Continue {
+                    return Err(SheetError::OutOfMemory);
                 }
-                em.close(row_kind)?;
-            }
+            }};
         }
-        em.close(NodeKind::Array)?;
-    }
-    em.close(NodeKind::Object)?;
-    em.sink.finish_regs(em.regs);
-    Ok(em.sink.finish(0)?)
+        charge(16)?;
+        step!(sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value));
+        for (sh, (ncols, data_rows, headers)) in wb.sheets.iter().zip(sheet_meta.iter()) {
+            charge(32usize.saturating_add(sh.name.len()))?;
+            step!(sink.on_scalar_bytes(
+                regs,
+                sh.name.as_bytes(),
+                NodeKind::String,
+                NodeRole::Key,
+                0
+            ));
+            step!(sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value));
+            if *data_rows > 0 {
+                let row_kind = if has_header {
+                    NodeKind::Object
+                } else {
+                    NodeKind::Array
+                };
+                for row in (data_start_u64 as u32)..sh.num_rows {
+                    charge(16)?;
+                    step!(sink.on_open(regs, 0, row_kind, NodeRole::Value));
+                    for col in 0..(*ncols as u32) {
+                        if has_header {
+                            let h = &headers[col as usize];
+                            charge(16usize.saturating_add(h.len()))?;
+                            step!(sink.on_scalar_bytes(
+                                regs,
+                                h.as_bytes(),
+                                NodeKind::String,
+                                NodeRole::Key,
+                                0
+                            ));
+                        }
+                        match sh.value_at(row, col) {
+                            CellValue::Str(s) | CellValue::Error(s) => {
+                                charge(16usize.saturating_add(s.len()))?;
+                                step!(sink.on_scalar_bytes(
+                                    regs,
+                                    s.as_bytes(),
+                                    NodeKind::String,
+                                    NodeRole::Value,
+                                    0
+                                ));
+                            }
+                            other => {
+                                charge(16)?;
+                                let (d, aux, k) = match other {
+                                    CellValue::Empty => (0, 0, NodeKind::Null),
+                                    CellValue::Bool(b) => {
+                                        (0, 0, if *b { NodeKind::True } else { NodeKind::False })
+                                    }
+                                    CellValue::Int(i) => (*i as u64, 0, NodeKind::Int),
+                                    CellValue::Float(f) => (f.to_bits(), 0, NodeKind::Float),
+                                    CellValue::Date(d) => {
+                                        (i64::from(*d) as u64, 0, NodeKind::Date32)
+                                    }
+                                    CellValue::Timestamp(us) => (
+                                        *us as u64,
+                                        (TimeUnit::Microsecond as u32) << 16,
+                                        NodeKind::Timestamp64,
+                                    ),
+                                    CellValue::Str(_) | CellValue::Error(_) => unreachable!(),
+                                };
+                                step!(sink.on_typed_scalar(regs, d, aux, k, NodeRole::Value, 0));
+                            }
+                        }
+                    }
+                    step!(sink.on_close(regs, 0, row_kind));
+                }
+            }
+            step!(sink.on_close(regs, 0, NodeKind::Array));
+        }
+        step!(sink.on_close(regs, 0, NodeKind::Object));
+        Ok(())
+    })();
+    sink.finish_regs(regs);
+    res?;
+    Ok(sink.finish(0)?)
 }
 
 #[cfg(test)]

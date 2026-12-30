@@ -5,18 +5,16 @@
 
 use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::{String, ToString};
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::host::CancelToken;
 use crate::ir::auto::{
     CharClass, CoerceKind, ConstVal, MAX_MEMO_SLOTS, PegInstr, PegProgram, UNNAMED_FIELD,
 };
-use crate::model::columnar::MorselSource;
 use crate::model::columnar::parse_num::{
     parse_bool_word, parse_date32_ymd, parse_f64_fast, parse_i64_fast, parse_timestamp64_iso8601,
 };
@@ -25,8 +23,7 @@ use crate::model::columnar::{
     VectorBatch,
 };
 use crate::model::{
-    DemandSink, Node, NodeIdx, NodeKind, NodeRole, SinkAction, SourceError, SourceErrorKind,
-    TapeSink, TreeTape, node_flags,
+    DemandSink, Node, NodeIdx, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, node_flags,
 };
 
 use super::regex::{CompiledRegex, RegexError, RegexOptions, RegexScratch};
@@ -2030,115 +2027,6 @@ fn append_null_col(col: &mut ColumnVector<'_>, row: usize) {
     col.set_null(row);
 }
 
-/// Lock-free parallel [`MorselSource`] scanning line-delimited text with a compiled [`PegEngine`].
-pub struct PegBatchSource<'src> {
-    engine: Arc<PegEngine>,
-    src: &'src [u8],
-    opts: PegBatchOptions,
-    schema: Vec<LogicalType>,
-    morsels: Vec<(usize, usize, usize)>,
-    next_morsel: AtomicUsize,
-}
-
-impl<'src> PegBatchSource<'src> {
-    /// Creates a parallel [`PegBatchSource`] partitioning `src` into line-aligned ~256 KiB morsels.
-    #[must_use]
-    pub fn new(engine: Arc<PegEngine>, src: &'src [u8], opts: PegBatchOptions) -> Self {
-        let (schema, mut morsels, mut pos, mut lno) = (
-            engine.batch_schema(opts.include_loc),
-            Vec::new(),
-            0usize,
-            1usize,
-        );
-        while pos < src.len() {
-            let g = (pos + 256 * 1024).min(src.len());
-            let end = if g >= src.len() {
-                src.len()
-            } else {
-                memchr::memchr(b'\n', &src[g..]).map_or(src.len(), |r| g + r + 1)
-            };
-            morsels.push((pos, end, lno));
-            if opts.include_loc {
-                lno += memchr::memchr_iter(b'\n', &src[pos..end]).count();
-            }
-            pos = end;
-        }
-        Self {
-            engine,
-            src,
-            opts,
-            schema,
-            morsels,
-            next_morsel: AtomicUsize::new(0),
-        }
-    }
-}
-
-/// Per-morsel scan cursor for [`PegBatchSource`].
-pub struct PegMorsel(LineCursor, u64, u32);
-/// Reusable worker-local scratch for [`PegBatchSource`].
-pub struct PegWorkerState(PegScratch);
-
-impl<'src> MorselSource<'src> for PegBatchSource<'src> {
-    type Morsel = PegMorsel;
-    type WorkerState = PegWorkerState;
-    fn schema(&self) -> &[LogicalType] {
-        &self.schema
-    }
-    fn suggested_parallelism(&self) -> usize {
-        self.morsels.len().max(1)
-    }
-    fn claim_morsel(&self) -> Option<Self::Morsel> {
-        let i = self.next_morsel.fetch_add(1, Ordering::Relaxed);
-        self.morsels
-            .get(i)
-            .map(|&(p, e, l)| PegMorsel(LineCursor::new(p, e, l), i as u64, 0))
-    }
-    fn new_worker_state(&self) -> Self::WorkerState {
-        PegWorkerState(PegScratch::new())
-    }
-    fn next_batch(
-        &self,
-        m: &mut Self::Morsel,
-        st: &mut Self::WorkerState,
-        out: &mut VectorBatch<'src>,
-        cancel: &dyn CancelToken,
-    ) -> Result<bool, crate::model::SourceError> {
-        let bsz = self.opts.batch_size.clamp(1, BATCH_SIZE);
-        prepare_batch(out, &self.schema, bsz);
-        self.engine
-            .fill_lines_batch(self.src, &mut m.0, bsz, &self.opts, &mut st.0, out, cancel)
-            .map_err(map_peg_scan_err)?;
-        if out.raw_len == 0 {
-            return Ok(false);
-        }
-        out.batch_seq = (m.1 << 32) | u64::from(m.2);
-        m.2 += 1;
-        Ok(true)
-    }
-}
-
-fn prepare_batch<'src>(out: &mut VectorBatch<'src>, schema: &[LogicalType], bsz: usize) {
-    if out.columns.len() == schema.len()
-        && out
-            .columns
-            .iter()
-            .zip(schema)
-            .all(|(c, t)| c.logical_type == *t)
-    {
-        out.clear_for_reuse();
-    } else {
-        *out = VectorBatch::new_with_schema(schema, bsz);
-    }
-}
-
-fn map_peg_scan_err(e: ScanErr) -> SourceError {
-    match e {
-        ScanErr::Cancel => SourceError::new("peg", SourceErrorKind::Cancelled, "scan cancelled"),
-        ScanErr::Peg(p) => SourceError::new("peg", SourceErrorKind::Corrupt, p.to_string()),
-    }
-}
-
 enum TapeWork {
     Val(usize, usize, u32, u32),
     Items(usize, usize, NodeKind, usize),
@@ -2699,7 +2587,6 @@ fn esc_byte(b: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::NeverCancel;
     use crate::ir::auto::{CapField, FirstSet, PegRuleInfo};
     use crate::model::columnar::BufferBackingList;
 
@@ -2749,16 +2636,13 @@ mod tests {
             post_embeds: Vec::new(),
             embed_fields: Box::new([]),
         };
-        let eng = Arc::new(PegEngine::new(prog).unwrap());
+        let eng = PegEngine::new(prog).unwrap();
         let src = b"A\nBcaptured_slice_exceeding_inline_len\n";
-        let bs = PegBatchSource::new(eng, src, PegBatchOptions::default());
-        let mut m = bs.claim_morsel().unwrap();
-        let mut st = bs.new_worker_state();
-        let mut batch = VectorBatch::new_with_schema(bs.schema(), 16);
-        assert!(
-            bs.next_batch(&mut m, &mut st, &mut batch, &NeverCancel)
-                .unwrap()
-        );
+        let batches = eng
+            .parse_lines_to_batches(src, &PegBatchOptions::default(), &mut PegScratch::new())
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
         assert_eq!(batch.raw_len, 2);
         let ColumnData::StringView { views, buffers } = &batch.columns[0].data else {
             panic!("expected StringView");

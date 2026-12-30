@@ -692,7 +692,7 @@ impl DbEngine {
             new_len,
             new_crc,
         )?;
-        if let Err(e) = self.write_and_sync_slot(ws, &next_slot) {
+        if let Err(e) = self.write_slot_opt_sync(ws, &next_slot, true) {
             drop(new_mlog);
             self.cleanup_staged_if_ready(&[SegmentKind::Manifest.file_name(next_mid)]);
             return Err(e);

@@ -5,15 +5,14 @@
 //! `k`-way merge spill.
 
 use alloc::boxed::Box;
-use alloc::collections::BinaryHeap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::{Ordering, Reverse};
+use core::cmp::Ordering;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
-use crate::ir::{AsofCmp, AsofSpec, JoinKind, JoinSpec};
+use crate::ir::{AsofCmp, AsofSpec, CmpMode, JoinKind, JoinSpec, SortKey};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue,
     ValidityBitmap, VectorBatch, timestamp_to_nanos,
@@ -22,7 +21,7 @@ use crate::model::columnar::{
 use super::super::EngineError;
 use super::super::budget::{BudgetPool, MemoryReservation, logical_type_row_width};
 use super::super::pipeline::BatchSink;
-use super::super::spill::{SPILL_BLOCK_BYTES, SpillBatchReader, SpillBatchWriter, SpillSegment};
+use super::super::spill::{SPILL_BLOCK_BYTES, SpillBatchWriter, SpillSegment};
 use super::super::unwrap_dict_type;
 use super::super::window::shift_nanos_by_interval;
 use super::asof_keys::{
@@ -31,11 +30,12 @@ use super::asof_keys::{
     PinnedBatchArena, ScaledTolerance, SplitPairSink, build_left_residual_gate,
     build_qualified_mask, classify_eq_key_tier, cmp_eq_rows_exact, cmp_order_scalars_strict,
     col_row_null_absent, encode_eq32, encode_eq64, encode_order_key_u64, encode_order_key_u128,
-    encode_utf8_prefix8, eq_rows_exact, exact_subgroups, for_each_disqualified_left_row,
-    gallop_advance_ge, gather_packed_pairs, gather_packed_single, hash_eq_keys, mask_is_all_zero,
-    push_disqualified_left_rows, resolve_asof_key_domain, resolve_hash_collisions,
-    validate_asof_tolerance, validate_asof_tolerance_category, validate_generic_order_scalar,
-    validate_order_key_types, within_scalar_tolerance, within_tol_u64, within_tol_u128,
+    encode_utf8_prefix8, eq_rows_exact, for_each_disqualified_left_row,
+    for_each_matched_hash_group, gallop_advance_ge, gather_packed_pairs, gather_packed_single,
+    hash_eq_keys, mask_is_all_zero, push_disqualified_left_rows, resolve_asof_key_domain,
+    resolve_hash_collisions, validate_asof_tolerance, validate_asof_tolerance_category,
+    validate_generic_order_scalar, validate_order_key_types, within_scalar_tolerance,
+    within_tol_u64, within_tol_u128,
 };
 use super::asof_sort::{
     ScatterBufs, choose_partition_count, lsd_radix_sort_16, lsd_radix_sort_24, lsd_radix_sort_32,
@@ -288,104 +288,28 @@ fn merge_slice_24_hashed<const ALLOW_EQ: bool, const INV_DIR: bool, const IS_LEF
     r_collided: bool,
     out: &mut Vec<(PackedRowRef, PackedRowRef)>,
 ) {
-    let cmp_mode = spec.dialect.cmp_mode();
-    let (l_len, r_len) = (left.len(), right.len());
-    let (mut li, mut ri) = (0usize, 0usize);
-    while li < l_len {
-        let h = left[li].eq_key_or_hash;
-        let mut l_end = li + 1;
-        while l_end < l_len && left[l_end].eq_key_or_hash == h {
-            l_end += 1;
-        }
-        ri = gallop_advance_ge(right, ri, |e| e.eq_key_or_hash < h);
-        if ri == r_len || right[ri].eq_key_or_hash > h {
-            if IS_LEFT {
-                for l in &left[li..l_end] {
-                    out.push((l.row_ref, PackedRowRef::UNMATCHED));
-                }
-            }
-            li = l_end;
-            continue;
-        }
-        let mut r_end = ri + 1;
-        while r_end < r_len && right[r_end].eq_key_or_hash == h {
-            r_end += 1;
-        }
-
-        if !l_collided && !r_collided {
-            if left[li].aux_tag == right[ri].aux_tag
-                && eq_rows_exact(
-                    l_arena,
-                    left[li].row_ref,
-                    &spec.left_keys,
-                    r_arena,
-                    right[ri].row_ref,
-                    &spec.right_keys,
-                    &spec.null_eq,
-                    cmp_mode,
-                )
-            {
+    let _ = for_each_matched_hash_group::<_, _, core::convert::Infallible>(
+        left,
+        right,
+        l_arena,
+        r_arena,
+        spec,
+        true,
+        l_collided,
+        r_collided,
+        |lg, rg| {
+            if let Some(rg) = rg {
                 merge_asof_u64_group::<AsOfEntry24, _, ALLOW_EQ, INV_DIR, IS_LEFT>(
-                    &left[li..l_end],
-                    &right[ri..r_end],
-                    tol,
-                    domain,
-                    out,
+                    lg, rg, tol, domain, out,
                 );
             } else if IS_LEFT {
-                for l in &left[li..l_end] {
+                for l in lg {
                     out.push((l.row_ref, PackedRowRef::UNMATCHED));
                 }
             }
-        } else {
-            let l_subs = exact_subgroups(
-                &left[li..l_end],
-                l_arena,
-                &spec.left_keys,
-                &spec.null_eq,
-                cmp_mode,
-            );
-            let r_subs = exact_subgroups(
-                &right[ri..r_end],
-                r_arena,
-                &spec.right_keys,
-                &spec.null_eq,
-                cmp_mode,
-            );
-            for (ls, le) in l_subs {
-                let l_rep = left[li + ls];
-                let matched_r = r_subs.iter().find(|&&(rs, _)| {
-                    let r_rep = right[ri + rs];
-                    l_rep.aux_tag == r_rep.aux_tag
-                        && eq_rows_exact(
-                            l_arena,
-                            l_rep.row_ref,
-                            &spec.left_keys,
-                            r_arena,
-                            r_rep.row_ref,
-                            &spec.right_keys,
-                            &spec.null_eq,
-                            cmp_mode,
-                        )
-                });
-                if let Some(&(rs, re)) = matched_r {
-                    merge_asof_u64_group::<AsOfEntry24, _, ALLOW_EQ, INV_DIR, IS_LEFT>(
-                        &left[li + ls..li + le],
-                        &right[ri + rs..ri + re],
-                        tol,
-                        domain,
-                        out,
-                    );
-                } else if IS_LEFT {
-                    for l in &left[li + ls..li + le] {
-                        out.push((l.row_ref, PackedRowRef::UNMATCHED));
-                    }
-                }
-            }
-        }
-        ri = r_end;
-        li = l_end;
-    }
+            Ok(())
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -455,118 +379,28 @@ fn merge_slice_32<const ALLOW_EQ: bool, const INV_DIR: bool, const IS_LEFT: bool
     r_collided: bool,
     out: &mut Vec<(PackedRowRef, PackedRowRef)>,
 ) {
-    let cmp_mode = spec.dialect.cmp_mode();
-    let (l_len, r_len) = (left.len(), right.len());
-    let (mut li, mut ri) = (0usize, 0usize);
-    while li < l_len {
-        let eq_k = left[li].eq_u64;
-        let mut l_end = li + 1;
-        while l_end < l_len && left[l_end].eq_u64 == eq_k {
-            l_end += 1;
-        }
-        ri = gallop_advance_ge(right, ri, |e| e.eq_u64 < eq_k);
-        if ri == r_len || right[ri].eq_u64 > eq_k {
-            if IS_LEFT {
-                for l in &left[li..l_end] {
-                    out.push((l.row_ref, PackedRowRef::UNMATCHED));
-                }
-            }
-            li = l_end;
-            continue;
-        }
-        let mut r_end = ri + 1;
-        while r_end < r_len && right[r_end].eq_u64 == eq_k {
-            r_end += 1;
-        }
-
-        if !is_hashed {
-            merge_asof_u128_group::<ALLOW_EQ, INV_DIR, IS_LEFT>(
-                &left[li..l_end],
-                &right[ri..r_end],
-                l_arena,
-                r_arena,
-                asof,
-                tol,
-                out,
-            );
-        } else if !l_collided && !r_collided {
-            if left[li].aux_tag == right[ri].aux_tag
-                && eq_rows_exact(
-                    l_arena,
-                    left[li].row_ref,
-                    &spec.left_keys,
-                    r_arena,
-                    right[ri].row_ref,
-                    &spec.right_keys,
-                    &spec.null_eq,
-                    cmp_mode,
-                )
-            {
+    let _ = for_each_matched_hash_group::<_, _, core::convert::Infallible>(
+        left,
+        right,
+        l_arena,
+        r_arena,
+        spec,
+        is_hashed,
+        l_collided,
+        r_collided,
+        |lg, rg| {
+            if let Some(rg) = rg {
                 merge_asof_u128_group::<ALLOW_EQ, INV_DIR, IS_LEFT>(
-                    &left[li..l_end],
-                    &right[ri..r_end],
-                    l_arena,
-                    r_arena,
-                    asof,
-                    tol,
-                    out,
+                    lg, rg, l_arena, r_arena, asof, tol, out,
                 );
             } else if IS_LEFT {
-                for l in &left[li..l_end] {
+                for l in lg {
                     out.push((l.row_ref, PackedRowRef::UNMATCHED));
                 }
             }
-        } else {
-            let l_subs = exact_subgroups(
-                &left[li..l_end],
-                l_arena,
-                &spec.left_keys,
-                &spec.null_eq,
-                cmp_mode,
-            );
-            let r_subs = exact_subgroups(
-                &right[ri..r_end],
-                r_arena,
-                &spec.right_keys,
-                &spec.null_eq,
-                cmp_mode,
-            );
-            for (ls, le) in l_subs {
-                let l_rep = left[li + ls];
-                let matched_r = r_subs.iter().find(|&&(rs, _)| {
-                    let r_rep = right[ri + rs];
-                    l_rep.aux_tag == r_rep.aux_tag
-                        && eq_rows_exact(
-                            l_arena,
-                            l_rep.row_ref,
-                            &spec.left_keys,
-                            r_arena,
-                            r_rep.row_ref,
-                            &spec.right_keys,
-                            &spec.null_eq,
-                            cmp_mode,
-                        )
-                });
-                if let Some(&(rs, re)) = matched_r {
-                    merge_asof_u128_group::<ALLOW_EQ, INV_DIR, IS_LEFT>(
-                        &left[li + ls..li + le],
-                        &right[ri + rs..ri + re],
-                        l_arena,
-                        r_arena,
-                        asof,
-                        tol,
-                        out,
-                    );
-                } else if IS_LEFT {
-                    for l in &left[li + ls..li + le] {
-                        out.push((l.row_ref, PackedRowRef::UNMATCHED));
-                    }
-                }
-            }
-        }
-        ri = r_end;
-        li = l_end;
-    }
+            Ok(())
+        },
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2421,93 +2255,50 @@ fn execute_asof_generic(
             }
             let (lb, lp) = l.row_ref.unpack();
             let lv = l_arena.batch(lb).columns[asof.left_col].slice_row_typed_scalar(lp);
-            let matched = match asof.cmp {
-                AsofCmp::Ge => {
-                    while rp + 1 < rg_end {
-                        if (rp & 1023) == 0 && cancel.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        let (rb, rpi) = r_entries[rp + 1].row_ref.unpack();
-                        let rv =
-                            r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi);
-                        if cmp_order_scalars_strict(&rv, &lv, date_as_nanos) != Ordering::Greater {
-                            rp += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let (rb, rpi) = r_entries[rp].row_ref.unpack();
-                    let rv = r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi);
-                    (cmp_order_scalars_strict(&rv, &lv, date_as_nanos) != Ordering::Greater
-                        && tol_ok(&lv, &rv))
-                    .then_some(r_entries[rp].row_ref)
-                }
-                AsofCmp::Gt => {
-                    while rp + 1 < rg_end {
-                        if (rp & 1023) == 0 && cancel.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        let (rb, rpi) = r_entries[rp + 1].row_ref.unpack();
-                        let rv =
-                            r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi);
-                        if cmp_order_scalars_strict(&rv, &lv, date_as_nanos) == Ordering::Less {
-                            rp += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    let (rb, rpi) = r_entries[rp].row_ref.unpack();
-                    let rv = r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi);
-                    (cmp_order_scalars_strict(&rv, &lv, date_as_nanos) == Ordering::Less
-                        && tol_ok(&lv, &rv))
-                    .then_some(r_entries[rp].row_ref)
-                }
-                AsofCmp::Le => {
-                    while rp < rg_end {
-                        if (rp & 1023) == 0 && cancel.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        let (rb, rpi) = r_entries[rp].row_ref.unpack();
-                        let rv =
-                            r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi);
-                        if cmp_order_scalars_strict(&rv, &lv, date_as_nanos) == Ordering::Less {
-                            rp += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    if rp < rg_end {
-                        let (rb, rpi) = r_entries[rp].row_ref.unpack();
-                        let rv =
-                            r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi);
-                        tol_ok(&rv, &lv).then_some(r_entries[rp].row_ref)
+            let allow_eq = matches!(asof.cmp, AsofCmp::Ge | AsofCmp::Le);
+            let inv_dir = matches!(asof.cmp, AsofCmp::Le | AsofCmp::Lt);
+            let r_val = |idx: usize| -> ScalarValue {
+                let (rb, rpi) = r_entries[idx].row_ref.unpack();
+                r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi)
+            };
+            let matched = if !inv_dir {
+                let qualifies = |rv: &ScalarValue| {
+                    let ord = cmp_order_scalars_strict(rv, &lv, date_as_nanos);
+                    if allow_eq {
+                        ord != Ordering::Greater
                     } else {
-                        None
+                        ord == Ordering::Less
                     }
-                }
-                AsofCmp::Lt => {
-                    while rp < rg_end {
-                        if (rp & 1023) == 0 && cancel.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        let (rb, rpi) = r_entries[rp].row_ref.unpack();
-                        let rv =
-                            r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi);
-                        if cmp_order_scalars_strict(&rv, &lv, date_as_nanos) != Ordering::Greater {
-                            rp += 1;
-                        } else {
-                            break;
-                        }
+                };
+                while rp + 1 < rg_end {
+                    if (rp & 1023) == 0 && cancel.is_cancelled() {
+                        return Err(EngineError::Cancelled);
                     }
-                    if rp < rg_end {
-                        let (rb, rpi) = r_entries[rp].row_ref.unpack();
-                        let rv =
-                            r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi);
-                        tol_ok(&rv, &lv).then_some(r_entries[rp].row_ref)
+                    if qualifies(&r_val(rp + 1)) {
+                        rp += 1;
                     } else {
-                        None
+                        break;
                     }
                 }
+                let rv = r_val(rp);
+                (qualifies(&rv) && tol_ok(&lv, &rv)).then_some(r_entries[rp].row_ref)
+            } else {
+                while rp < rg_end {
+                    if (rp & 1023) == 0 && cancel.is_cancelled() {
+                        return Err(EngineError::Cancelled);
+                    }
+                    let ord = cmp_order_scalars_strict(&r_val(rp), &lv, date_as_nanos);
+                    if if allow_eq {
+                        ord == Ordering::Less
+                    } else {
+                        ord != Ordering::Greater
+                    } {
+                        rp += 1;
+                    } else {
+                        break;
+                    }
+                }
+                (rp < rg_end && tol_ok(&r_val(rp), &lv)).then(|| r_entries[rp].row_ref)
             };
             if let Some(rr) = matched {
                 emit.push(l.row_ref, rr, cancel, sink)?;
@@ -2601,7 +2392,9 @@ fn spill_sorted_side(
         };
         let start = cursor;
         let mut writer = SpillBatchWriter::from_shared(Arc::clone(&file), start);
-        for chunk in entries.chunks(BATCH_SIZE) {
+        let chunk_rows =
+            super::super::sort::spill_chunk_rows_for_budget(schema, budget.limit() / 2);
+        for chunk in entries.chunks(chunk_rows) {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
@@ -2669,74 +2462,6 @@ fn spill_sorted_side(
     Ok(segs)
 }
 
-struct RunStream<'a> {
-    reader: SpillBatchReader<'a>,
-    batch: Option<OwnedBatch>,
-    row: usize,
-    cur: Option<(u64, u64)>,
-    eq_col: Option<usize>,
-    ord_col: usize,
-    domain: PhysicalKeyDomain,
-    eq_tier: EqKeyTier,
-    inv_dir: bool,
-}
-
-impl<'a> RunStream<'a> {
-    fn open(
-        seg: &'a SpillSegment,
-        eq_col: Option<usize>,
-        ord_col: usize,
-        domain: PhysicalKeyDomain,
-        eq_tier: EqKeyTier,
-        inv_dir: bool,
-    ) -> Result<Self, EngineError> {
-        let mut reader = SpillBatchReader::from_segment(seg)?;
-        let batch = reader.next_batch()?;
-        let mut s = Self {
-            reader,
-            batch,
-            row: 0,
-            cur: None,
-            eq_col,
-            ord_col,
-            domain,
-            eq_tier,
-            inv_dir,
-        };
-        s.refresh_cur();
-        Ok(s)
-    }
-
-    #[inline(always)]
-    fn refresh_cur(&mut self) {
-        self.cur = self.batch.as_ref().and_then(|b| {
-            let ek = self.eq_col.map_or(0, |c| {
-                encode_spill_eq(&b.columns[c], self.row, self.eq_tier)
-            });
-            let raw_ok = encode_order_key_u64(&b.columns[self.ord_col], self.row, self.domain)?;
-            let ok = if self.inv_dir { !raw_ok } else { raw_ok };
-            Some((ek, ok))
-        });
-    }
-
-    #[inline(always)]
-    fn peek(&self) -> Option<(u64, u64)> {
-        self.cur
-    }
-
-    fn advance(&mut self) -> Result<(), EngineError> {
-        self.row += 1;
-        if let Some(b) = &self.batch
-            && self.row >= b.raw_len
-        {
-            self.batch = self.reader.next_batch()?;
-            self.row = 0;
-        }
-        self.refresh_cur();
-        Ok(())
-    }
-}
-
 fn new_spill_col_bufs(schema: &[LogicalType]) -> Vec<ColumnData<'static>> {
     schema
         .iter()
@@ -2787,144 +2512,6 @@ fn finish_spill_batch(
         ));
     }
     Ok(VectorBatch::dense(finished, rows, seq))
-}
-
-/// Reduces `segs` in sequential chunked k-way merge passes until `segs.len() <= max_fanin`,
-/// preserving chronological run order for deterministic tie-breaking across passes.
-#[allow(clippy::too_many_arguments)]
-fn reduce_spill_runs(
-    mut segs: Vec<SpillSegment>,
-    schema: &[LogicalType],
-    eq_col: Option<usize>,
-    ord_col: usize,
-    domain: PhysicalKeyDomain,
-    eq_tier: EqKeyTier,
-    inv_dir: bool,
-    max_fanin: usize,
-    budget: &BudgetPool,
-    cancel: &dyn CancelToken,
-    spilled_counter: &AtomicU64,
-) -> Result<Vec<SpillSegment>, EngineError> {
-    if segs.len() <= max_fanin {
-        return Ok(segs);
-    }
-    let spill_io = budget.spill_io().ok_or(EngineError::OutOfMemory)?.clone();
-    while segs.len() > max_fanin {
-        let mut next_segs = Vec::with_capacity(segs.len().div_ceil(max_fanin));
-        let mut pass_file: Option<Arc<dyn crate::host::SpillFile>> = None;
-        let mut pass_cursor = 0u64;
-        let mut iter = segs.into_iter();
-        while iter.len() > 0 {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            let chunk: Vec<SpillSegment> = iter.by_ref().take(max_fanin).collect();
-            if chunk.len() == 1 {
-                next_segs.push(chunk.into_iter().next().unwrap());
-                continue;
-            }
-            let mut runs = Vec::with_capacity(chunk.len());
-            let mut heap: BinaryHeap<Reverse<(u64, u64, usize)>> =
-                BinaryHeap::with_capacity(chunk.len());
-            for (idx, s) in chunk.iter().enumerate() {
-                let rs = RunStream::open(s, eq_col, ord_col, domain, eq_tier, inv_dir)?;
-                if let Some((ek, ok)) = rs.peek() {
-                    heap.push(Reverse((ek, ok, idx)));
-                }
-                runs.push(rs);
-            }
-            let file = match &pass_file {
-                Some(f) => Arc::clone(f),
-                None => {
-                    let f: Arc<dyn crate::host::SpillFile> =
-                        Arc::from(spill_io.create_file().map_err(EngineError::Io)?);
-                    pass_file = Some(Arc::clone(&f));
-                    f
-                }
-            };
-            let start = pass_cursor;
-            let mut writer = SpillBatchWriter::from_shared(Arc::clone(&file), start);
-            let mut cols = new_spill_col_bufs(schema);
-            let mut vals: Vec<Option<ValidityBitmap>> = vec![None; schema.len()];
-            let mut abss: Vec<Option<Box<ValidityBitmap>>> = vec![None; schema.len()];
-            let mut arenas: Vec<Vec<u8>> = (0..schema.len()).map(|_| Vec::new()).collect();
-            let mut rows = 0usize;
-            while let Some(Reverse((_, _, ri))) = heap.pop() {
-                if cancel.is_cancelled() {
-                    return Err(EngineError::Cancelled);
-                }
-                let b = runs[ri].batch.as_ref().unwrap();
-                let r = runs[ri].row;
-                for c in 0..schema.len() {
-                    let src = &b.columns[c];
-                    let (is_null, is_abs) = col_row_null_absent(src, r);
-                    if is_null {
-                        let bm =
-                            vals[c].get_or_insert_with(|| ValidityBitmap::all_valid(BATCH_SIZE));
-                        bm.set_null(rows);
-                        if is_abs {
-                            let ab = abss[c].get_or_insert_with(|| {
-                                Box::new(ValidityBitmap::all_null(BATCH_SIZE))
-                            });
-                            ab.set_valid(rows);
-                        }
-                        super::super::sort::push_default_slot(&mut cols[c]);
-                    } else {
-                        super::super::sort::copy_non_null_row_budgeted(
-                            src,
-                            r,
-                            &mut cols[c],
-                            &mut arenas[c],
-                            None,
-                        )?;
-                    }
-                }
-                rows += 1;
-                if rows >= BATCH_SIZE {
-                    let batch = finish_spill_batch(
-                        schema,
-                        &mut cols,
-                        &mut vals,
-                        &mut abss,
-                        &mut arenas,
-                        rows,
-                        0,
-                        None,
-                        true,
-                    )?;
-                    writer.write_batch(&batch)?;
-                    rows = 0;
-                }
-                runs[ri].advance()?;
-                if let Some((nek, nok)) = runs[ri].peek() {
-                    heap.push(Reverse((nek, nok, ri)));
-                }
-            }
-            if rows > 0 {
-                let batch = finish_spill_batch(
-                    schema,
-                    &mut cols,
-                    &mut vals,
-                    &mut abss,
-                    &mut arenas,
-                    rows,
-                    0,
-                    None,
-                    false,
-                )?;
-                writer.write_batch(&batch)?;
-            }
-            let (_f, end) = writer.finish_shared(Some(spilled_counter))?;
-            next_segs.push(SpillSegment {
-                file,
-                offset: start,
-                len: end.saturating_sub(start),
-            });
-            pass_cursor = end;
-        }
-        segs = next_segs;
-    }
-    Ok(segs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3002,53 +2589,57 @@ fn execute_asof_spilled(
     }
     let l_eq_c = spec.left_keys.first().copied();
     let r_eq_c = spec.right_keys.first().copied();
-    let max_fanin = (budget.limit() / (2 * SPILL_BLOCK_BYTES)).clamp(2, 64);
-    let l_segs = reduce_spill_runs(
-        l_segs,
-        l_schema,
-        l_eq_c,
-        asof.left_col,
-        domain,
-        eq_tier,
-        inv_dir,
-        max_fanin,
+    let make_keys = |eq_c: Option<usize>, ord_c: usize| -> Arc<[SortKey]> {
+        eq_c.into_iter()
+            .map(SortKey::asc)
+            .chain(core::iter::once(if inv_dir {
+                SortKey::desc(ord_c)
+            } else {
+                SortKey::asc(ord_c)
+            }))
+            .collect()
+    };
+    let l_sort_keys = make_keys(l_eq_c, asof.left_col);
+    let r_sort_keys = make_keys(r_eq_c, asof.right_col);
+    let reduce_side = |segs: Vec<SpillSegment>, schema: &[LogicalType], keys: &Arc<[SortKey]>| {
+        let chunk_rows =
+            super::super::sort::spill_chunk_rows_for_budget(schema, budget.limit() / 2);
+        super::super::sort::reduce_spill_runs_multipass(
+            segs,
+            budget,
+            Some(&spilled),
+            cancel,
+            |chunk, w| {
+                super::super::sort::kway_merge_group(
+                    chunk,
+                    schema,
+                    keys,
+                    CmpMode::Sql3vl,
+                    budget,
+                    chunk_rows,
+                    true,
+                    cancel,
+                    |b| w.write_batch(&b),
+                )
+            },
+        )
+    };
+    let l_segs = reduce_side(l_segs, l_schema, &l_sort_keys)?;
+    let r_segs = reduce_side(r_segs, r_schema, &r_sort_keys)?;
+    let (_l_res, mut l_cursors, mut l_heap) = super::super::sort::open_sorted_run_merge(
+        &l_segs,
+        &l_sort_keys,
+        CmpMode::Sql3vl,
         budget,
-        cancel,
-        &spilled,
+        false,
     )?;
-    let r_segs = reduce_spill_runs(
-        r_segs,
-        r_schema,
-        r_eq_c,
-        asof.right_col,
-        domain,
-        eq_tier,
-        inv_dir,
-        max_fanin,
+    let (_r_res, mut r_cursors, mut r_heap) = super::super::sort::open_sorted_run_merge(
+        &r_segs,
+        &r_sort_keys,
+        CmpMode::Sql3vl,
         budget,
-        cancel,
-        &spilled,
+        false,
     )?;
-    let mut l_runs = Vec::with_capacity(l_segs.len());
-    let mut l_heap: BinaryHeap<Reverse<(u64, u64, usize)>> =
-        BinaryHeap::with_capacity(l_segs.len());
-    for (idx, s) in l_segs.iter().enumerate() {
-        let rs = RunStream::open(s, l_eq_c, asof.left_col, domain, eq_tier, inv_dir)?;
-        if let Some((ek, ok)) = rs.peek() {
-            l_heap.push(Reverse((ek, ok, idx)));
-        }
-        l_runs.push(rs);
-    }
-    let mut r_runs = Vec::with_capacity(r_segs.len());
-    let mut r_heap: BinaryHeap<Reverse<(u64, u64, usize)>> =
-        BinaryHeap::with_capacity(r_segs.len());
-    for (idx, s) in r_segs.iter().enumerate() {
-        let rs = RunStream::open(s, r_eq_c, asof.right_col, domain, eq_tier, inv_dir)?;
-        if let Some((ek, ok)) = rs.peek() {
-            r_heap.push(Reverse((ek, ok, idx)));
-        }
-        r_runs.push(rs);
-    }
 
     let out_schema: Vec<LogicalType> = l_schema.iter().chain(r_schema.iter()).cloned().collect();
     let total_cols = out_schema.len();
@@ -3061,27 +2652,36 @@ fn execute_asof_spilled(
     let mut cur_r_eq: Option<u64> = None;
     let mut best_r_ok: u64 = 0;
     let mut best_r_vals: Option<Vec<ScalarValue>> = None;
+    let extract_keys =
+        |b: &OwnedBatch, r: usize, eq_c: Option<usize>, ord_c: usize| -> (u64, u64) {
+            let ek = eq_c.map_or(0, |c| encode_spill_eq(&b.columns[c], r, eq_tier));
+            let raw_ok = encode_order_key_u64(&b.columns[ord_c], r, domain)
+                .expect("spilled ASOF run only contains non-NULL, non-NaN order keys");
+            (ek, if inv_dir { !raw_ok } else { raw_ok })
+        };
 
-    while let Some(Reverse((l_ek, l_ok, li))) = l_heap.pop() {
+    while !l_heap.heap.is_empty() {
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
+        let li = l_heap.heap[0];
+        let (lb, lr) = l_cursors[li].current_batch_and_phys().unwrap();
+        let (l_ek, l_ok) = extract_keys(lb, lr, l_eq_c, asof.left_col);
         if cur_r_eq != Some(l_ek) {
             cur_r_eq = Some(l_ek);
             best_r_vals = None;
         }
         let mut r_steps = 0usize;
-        while let Some(&Reverse((r_ek, r_ok, ri))) = r_heap.peek() {
+        while !r_heap.heap.is_empty() {
             if (r_steps & 1023) == 0 && cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
             r_steps += 1;
+            let ri = r_heap.heap[0];
+            let (rb, rr) = r_cursors[ri].current_batch_and_phys().unwrap();
+            let (r_ek, r_ok) = extract_keys(rb, rr, r_eq_c, asof.right_col);
             if r_ek < l_ek {
-                r_heap.pop();
-                r_runs[ri].advance()?;
-                if let Some((nek, nok)) = r_runs[ri].peek() {
-                    r_heap.push(Reverse((nek, nok, ri)));
-                }
+                r_heap.advance_root(&mut r_cursors)?;
                 continue;
             }
             if r_ek > l_ek {
@@ -3091,10 +2691,7 @@ fn execute_asof_spilled(
             if !qualifies {
                 break;
             }
-            r_heap.pop();
             if !inv_dir || best_r_vals.is_none() || r_ok > best_r_ok {
-                let rb = r_runs[ri].batch.as_ref().unwrap();
-                let rr = r_runs[ri].row;
                 best_r_ok = r_ok;
                 best_r_vals = Some(
                     (0..r_schema.len())
@@ -3102,10 +2699,7 @@ fn execute_asof_spilled(
                         .collect(),
                 );
             }
-            r_runs[ri].advance()?;
-            if let Some((nek, nok)) = r_runs[ri].peek() {
-                r_heap.push(Reverse((nek, nok, ri)));
-            }
+            r_heap.advance_root(&mut r_cursors)?;
         }
 
         let matched = best_r_vals.as_ref().filter(|_| {
@@ -3116,8 +2710,6 @@ fn execute_asof_spilled(
             }
         });
         if matched.is_some() || is_left {
-            let lb = l_runs[li].batch.as_ref().unwrap();
-            let lr = l_runs[li].row;
             for c in 0..l_schema.len() {
                 let src = &lb.columns[c];
                 let (is_null, is_abs) = col_row_null_absent(src, lr);
@@ -3188,10 +2780,7 @@ fn execute_asof_spilled(
                 sink.push_batch(batch)?;
             }
         }
-        l_runs[li].advance()?;
-        if let Some((nek, nok)) = l_runs[li].peek() {
-            l_heap.push(Reverse((nek, nok, li)));
-        }
+        l_heap.advance_root(&mut l_cursors)?;
     }
     if out_rows > 0 {
         let batch = finish_spill_batch(
@@ -3532,7 +3121,7 @@ pub(crate) fn execute_asof_merge_join(
         )
         .map(|()| AsofTierOutcome::Done),
         _ => match eq_tier {
-            EqKeyTier::None => execute_asof_tier16(
+            EqKeyTier::None | EqKeyTier::Exact32 => execute_asof_tier16(
                 &l_arena,
                 &r_arena,
                 &l_cache,
@@ -3543,7 +3132,7 @@ pub(crate) fn execute_asof_merge_join(
                 asof,
                 domain,
                 tol,
-                false,
+                eq_tier == EqKeyTier::Exact32,
                 is_left,
                 l_gate.as_deref(),
                 hash_seed,
@@ -3554,7 +3143,7 @@ pub(crate) fn execute_asof_merge_join(
                 acct.as_ref(),
                 sink,
             ),
-            EqKeyTier::Exact32 => execute_asof_tier16(
+            EqKeyTier::Exact64 | EqKeyTier::Hashed => execute_asof_tier24(
                 &l_arena,
                 &r_arena,
                 &l_cache,
@@ -3565,55 +3154,11 @@ pub(crate) fn execute_asof_merge_join(
                 asof,
                 domain,
                 tol,
-                true,
+                eq_tier == EqKeyTier::Hashed,
                 is_left,
                 l_gate.as_deref(),
                 hash_seed,
-                can_spill,
-                &work_res,
-                exec,
-                cancel,
-                acct.as_ref(),
-                sink,
-            ),
-            EqKeyTier::Exact64 => execute_asof_tier24(
-                &l_arena,
-                &r_arena,
-                &l_cache,
-                &r_cache,
-                &flat_left,
-                &flat_right,
-                spec,
-                asof,
-                domain,
-                tol,
-                false,
-                is_left,
-                l_gate.as_deref(),
-                hash_seed,
-                can_spill,
-                &work_res,
-                exec,
-                cancel,
-                acct.as_ref(),
-                sink,
-            ),
-            EqKeyTier::Hashed => execute_asof_tier24(
-                &l_arena,
-                &r_arena,
-                &l_cache,
-                &r_cache,
-                &flat_left,
-                &flat_right,
-                spec,
-                asof,
-                domain,
-                tol,
-                true,
-                is_left,
-                l_gate.as_deref(),
-                hash_seed,
-                false,
+                can_spill && eq_tier != EqKeyTier::Hashed,
                 &work_res,
                 exec,
                 cancel,

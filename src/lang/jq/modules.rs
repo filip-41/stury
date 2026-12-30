@@ -5,7 +5,10 @@ use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::{format, vec, vec::Vec};
 
-use crate::lang::ModuleLoader;
+use crate::lang::{
+    ModuleLoader, is_within_module_root as is_within_root, join_module_path as join_path,
+    load_module_from_dirs, normalize_module_path as normalize_path, strip_dot_slash,
+};
 
 use super::ast::*;
 use super::parse::{const_expr_to_json, parse_program, write_json_escaped};
@@ -48,14 +51,6 @@ pub(crate) struct LinkedModules {
 #[inline]
 fn mod_err(src: &str, file: &str, off: usize, msg: impl Into<String>) -> JqError {
     JqError::at(src, file, off, JqErrorKind::Module, msg)
-}
-
-#[inline]
-fn strip_dot_slash(mut s: &str) -> &str {
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest;
-    }
-    s
 }
 
 const MAX_TOTAL_MODULE_LOADS: usize = 512;
@@ -283,81 +278,11 @@ fn normalize_host_path(path: &str) -> String {
     }
 }
 
-fn has_drive_prefix(path: &str) -> bool {
-    let b = path.as_bytes();
-    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
-}
-
 fn parent_dir(path: &str) -> &str {
     if path.starts_with('<') {
         return "";
     }
     path.rfind('/').map_or("", |idx| &path[..idx])
-}
-
-fn join_path(base: &str, rel: &str) -> String {
-    let rel_clean = strip_dot_slash(rel);
-    if base.is_empty() {
-        String::from(rel_clean)
-    } else if rel_clean.is_empty() {
-        String::from(base)
-    } else {
-        format!(
-            "{}/{}",
-            base.trim_end_matches('/'),
-            rel_clean.trim_start_matches('/')
-        )
-    }
-}
-
-fn normalize_path(path: &str) -> String {
-    let (prefix, rest) = if let Some(r) = path.strip_prefix('/') {
-        ("/", r)
-    } else if has_drive_prefix(path) {
-        (
-            &path[..2],
-            path[2..].strip_prefix('/').unwrap_or(&path[2..]),
-        )
-    } else {
-        ("", path)
-    };
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in rest.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." if parts.last().is_some_and(|&p| p != "..") => {
-                parts.pop();
-            }
-            ".." if prefix.is_empty() => parts.push(".."),
-            ".." => {}
-            s => parts.push(s),
-        }
-    }
-    let joined = parts.join("/");
-    if prefix == "/" {
-        format!("/{joined}")
-    } else if !prefix.is_empty() {
-        format!("{prefix}/{joined}")
-    } else {
-        joined
-    }
-}
-
-fn is_within_root(cand: &str, root: &str) -> bool {
-    if root.is_empty() {
-        !cand.starts_with(['/', '~'])
-            && !has_drive_prefix(cand)
-            && cand != ".."
-            && !cand.starts_with("../")
-    } else if root == "/" {
-        cand.starts_with('/')
-    } else {
-        let r = root.trim_end_matches('/');
-        cand == r
-            || cand
-                .strip_prefix(r)
-                .is_some_and(|tail| tail.starts_with('/'))
-    }
 }
 
 fn build_search_dirs(
@@ -501,23 +426,13 @@ fn find_module_file(
     search_dirs: &[String],
     loader: Option<&dyn ModuleLoader>,
 ) -> Option<(String, String)> {
-    let loader = loader?;
     let base_name = mod_path.rsplit('/').next().unwrap_or(mod_path);
     let rels = [
         format!("{mod_path}.{ext}"),
         format!("{mod_path}/{base_name}.{ext}"),
     ];
-    for dir in search_dirs {
-        for rel in &rels {
-            let cand = normalize_path(&join_path(dir, rel));
-            if is_within_root(&cand, dir)
-                && let Some(c) = loader.load(&cand)
-            {
-                return Some((cand, c));
-            }
-        }
-    }
-    None
+    let dirs: Vec<&str> = search_dirs.iter().map(String::as_str).collect();
+    load_module_from_dirs(&dirs, &rels, loader)
 }
 
 #[cfg(test)]

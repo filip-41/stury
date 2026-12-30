@@ -16,9 +16,8 @@ use core::marker::PhantomData;
 use crate::host::ByteWrite;
 use crate::model::tape_sink::{TapeRegs, TapeSink};
 use crate::model::write::{
-    FormatWriter, WriteError, WriteReport, encode_base64_std, write_date32_bytes,
-    write_decimal128_bytes, write_f64_json_bytes, write_i64_bytes, write_i128_bytes,
-    write_json_escaped_str, write_timestamp64_raw_bytes, write_u64_bytes,
+    FormatWriter, WriteError, WriteReport, format_tape_date_ts_dec, write_i128_bytes,
+    write_json_escaped_str, write_tape_json_compact_at, write_u64_bytes,
 };
 use crate::model::{
     DemandSink, DocElemRoots, Node, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction,
@@ -421,23 +420,8 @@ fn decode_str_node<'de>(tp: &'de TreeTape<'de>, idx: usize) -> Option<Cow<'de, s
             tp.decode_string(n, &mut b)?.ok()?;
             String::from_utf8(b).ok().map(Cow::Owned)
         }
-        Some(k @ (NodeKind::Date32 | NodeKind::Timestamp64 | NodeKind::Decimal64)) => {
-            let mut s = String::new();
-            match k {
-                NodeKind::Date32 => write_date32_bytes(n.lo() as i32, &mut s),
-                NodeKind::Timestamp64 => write_timestamp64_raw_bytes(
-                    n.lo() as i64,
-                    ((n.n() >> 16) & 3) as u8,
-                    (n.n() & 0xFFFF) as u16,
-                    &mut s,
-                ),
-                _ => write_decimal128_bytes(
-                    i128::from(n.lo() as i64),
-                    ((n.n() >> 8) & 0xFF) as i8,
-                    &mut s,
-                ),
-            }
-            Some(Cow::Owned(s))
+        Some(NodeKind::Date32 | NodeKind::Timestamp64 | NodeKind::Decimal64) => {
+            Some(Cow::Owned(format_tape_date_ts_dec(n)))
         }
         _ => None,
     }
@@ -596,37 +580,12 @@ pub fn tape_eq(a: &TreeTape<'_>, ai: usize, b: &TreeTape<'_>, bi: usize) -> bool
     tape_node_to_compact_json(a, ai) == tape_node_to_compact_json(b, bi)
 }
 
-enum Dst<'a> {
-    Tape(&'a mut TapeBuilder),
-    Json(&'a mut Vec<u8>),
-}
-macro_rules! dst_fn { ($($f:ident ($($a:ident : $t:ty),*) => t |$b:ident| $tb:expr, j |$o:ident| $jb:expr;)*) => {
-    impl Dst<'_> { $(fn $f(&mut self $(, $a: $t)*) { match self { Self::Tape($b) => $tb, Self::Json(r) => { let $o: &mut Vec<u8> = r; $jb } } })* }
-}; }
-dst_fn! {
-    null() => t |b| b.null(), j |o| o.extend_from_slice(b"null");
-    bool(v: bool) => t |b| b.bool(v), j |o| o.extend_from_slice(if v { b"true" } else { b"false" });
-    i64(v: i64) => t |b| b.i64(v), j |o| write_i64_bytes(v, o);
-    u64(v: u64) => t |b| b.u64(v), j |o| write_u64_bytes(v, o);
-    f64(v: f64) => t |b| b.f64(v), j |o| write_f64_json_bytes(v, o);
-    date32(days: i32) => t |b| b.emit_typed(i64::from(days) as u64, 0, NodeKind::Date32, NodeRole::Value), j |o| { o.push(b'"'); write_date32_bytes(days, o); o.push(b'"'); };
-    timestamp64(lo: u64, meta: u32) => t |b| b.emit_typed(lo, meta, NodeKind::Timestamp64, NodeRole::Value), j |o| { o.push(b'"'); write_timestamp64_raw_bytes(lo as i64, ((meta >> 16) & 3) as u8, meta as u16, o); o.push(b'"'); };
-    decimal64(lo: u64, meta: u32) => t |b| b.emit_typed(lo, meta, NodeKind::Decimal64, NodeRole::Value), j |o| write_decimal128_bytes(i128::from(lo as i64), (meta >> 8) as i8, o);
-    num(r: &[u8]) => t |b| b.emit(0, Some((r, node_flags::PURE_ASCII)), NodeKind::Number, NodeRole::Value), j |o| o.extend_from_slice(r);
-    str(s: &str) => t |b| b.str(s), j |o| write_json_escaped_str(s.as_bytes(), false, o);
-    bytes(r: &[u8]) => t |b| b.bytes(r), j |o| { let mut s = String::new(); encode_base64_std(r, &mut s); write_json_escaped_str(s.as_bytes(), false, o); };
-    arr(op: bool) => t |b| if op { b.begin_array() } else { b.end_array() }, j |o| o.push(if op { b'[' } else { b']' });
-    obj(op: bool) => t |b| if op { b.begin_object() } else { b.end_object() }, j |o| o.push(if op { b'{' } else { b'}' });
-    comma() => t |_b| {}, j |o| o.push(b',');
-    key(k: &str, first: bool) => t |b| { let _ = first; b.key(k); }, j |o| { if !first { o.push(b','); } write_json_escaped_str(k.as_bytes(), false, o); o.push(b':'); };
-}
-
 fn walk_tape(
     tp: &TreeTape<'_>,
     root_idx: usize,
     root_ptr: &str,
     cfg: Option<(&DumpOptions<'_>, &[&str], &[&str])>,
-    dst: &mut Dst<'_>,
+    dst: &mut TapeBuilder,
 ) {
     enum XmlEntry {
         Text(String),
@@ -643,12 +602,10 @@ fn walk_tape(
         Object {
             ki: usize,
             end: usize,
-            first: bool,
             ptr: String,
         },
         Entries {
             entries: Vec<XmlEntry>,
-            first: bool,
             ptr: String,
         },
         IdxList {
@@ -663,7 +620,7 @@ fn walk_tape(
         idx: usize,
         ptr: String,
         cfg: Option<(&DumpOptions<'_>, &[&str], &[&str])>,
-        dst: &mut Dst<'_>,
+        dst: &mut TapeBuilder,
         stack: &mut Vec<WalkFrame>,
     ) {
         if let Some((o, xr, _)) = cfg
@@ -684,13 +641,18 @@ fn walk_tape(
             Some(NodeKind::Int) => dst.i64(n.lo() as i64),
             Some(NodeKind::Uint) => dst.u64(n.lo()),
             Some(NodeKind::Float) => dst.f64(f64::from_bits(n.lo())),
-            Some(NodeKind::Date32) => dst.date32(n.lo() as i32),
-            Some(NodeKind::Timestamp64) => dst.timestamp64(n.lo(), n.n()),
-            Some(NodeKind::Decimal64) => dst.decimal64(n.lo(), n.n()),
-            Some(NodeKind::Number) => dst.num(tp.raw_bytes(n).unwrap_or(b"0")),
+            Some(k @ (NodeKind::Date32 | NodeKind::Timestamp64 | NodeKind::Decimal64)) => {
+                dst.emit_typed(n.lo(), n.n(), k, NodeRole::Value);
+            }
+            Some(NodeKind::Number) => dst.emit(
+                0,
+                Some((tp.raw_bytes(n).unwrap_or(b"0"), node_flags::PURE_ASCII)),
+                NodeKind::Number,
+                NodeRole::Value,
+            ),
             Some(NodeKind::Bytes) => dst.bytes(tp.raw_bytes(n).unwrap_or(&[])),
             Some(NodeKind::Array) => {
-                dst.arr(true);
+                dst.begin_array();
                 stack.push(WalkFrame::Array {
                     cur: idx + 1,
                     end,
@@ -699,104 +661,49 @@ fn walk_tape(
                 });
             }
             Some(NodeKind::Object) => {
-                dst.obj(true);
+                dst.begin_object();
                 stack.push(WalkFrame::Object {
                     ki: idx + 1,
                     end,
-                    first: true,
                     ptr,
                 });
             }
-            Some(NodeKind::Document) => {
-                if tp.doc_element_roots(idx) != DocElemRoots::Multi {
+            Some(k @ (NodeKind::Document | NodeKind::Element)) => {
+                let is_doc = k == NodeKind::Document;
+                if is_doc && tp.doc_element_roots(idx) != DocElemRoots::Multi {
                     dst.null();
                     return;
                 }
-                let (groups, text_nodes) = tp.collect_doc_multi_children(idx);
-                let mut non_ws_text = String::new();
-                for ti in text_nodes {
-                    if let Some(s) = decode_str_node(tp, ti) {
-                        non_ws_text.push_str(&s);
-                    }
-                }
-                if groups.is_empty() {
-                    dst.str(&non_ws_text);
-                    return;
-                }
-                let mut entries =
-                    Vec::with_capacity(groups.len() + usize::from(!non_ws_text.is_empty()));
-                if !non_ws_text.is_empty() {
-                    entries.push(XmlEntry::Text(non_ws_text));
-                }
-                for (tag_bytes, list) in groups {
-                    let tag = String::from(core::str::from_utf8(tag_bytes).unwrap_or(""));
-                    if list.len() == 1 {
-                        entries.push(XmlEntry::Single(tag, list[0]));
-                    } else {
-                        entries.push(XmlEntry::Multi(tag, list));
-                    }
-                }
-                entries.reverse();
-                dst.obj(true);
-                stack.push(WalkFrame::Entries {
-                    entries,
-                    first: true,
-                    ptr,
-                });
-            }
-            Some(NodeKind::Element) => {
                 let nodes = tp.nodes();
-                let mut cur = idx + 2;
-                let mut attrs: Vec<(String, usize)> = Vec::new();
-                let mut children: crate::model::tape::TagGroups<&[u8]> =
-                    crate::model::tape::TagGroups::new();
+                let m = tp.collect_markup_entries(idx, is_doc, Some(&[]));
                 let mut all_text = String::new();
                 let mut non_ws_text = String::new();
-                while cur < end {
-                    let cn = nodes[cur];
-                    if cn.kind() == Some(NodeKind::String)
-                        && cn.role() == Some(NodeRole::Key)
-                        && nodes
-                            .get(cur + 1)
-                            .is_some_and(|x| x.kind() == Some(NodeKind::Attr))
-                    {
-                        if let Some(k) = decode_str_node(tp, cur) {
-                            attrs.push((format!("@{k}"), cur + 1));
+                for ti in m.text_nodes {
+                    if let Some(s) = decode_str_node(tp, ti) {
+                        if !is_doc {
+                            all_text.push_str(&s);
                         }
-                        cur += 2;
-                        continue;
-                    }
-                    if cn.kind() == Some(NodeKind::Element) {
-                        let tag = nodes
-                            .get(cur + 1)
-                            .and_then(|t| tp.raw_bytes(*t))
-                            .unwrap_or(&[]);
-                        children.push(tag, cur);
-                    } else if cn.kind() == Some(NodeKind::Text)
-                        && let Some(s) = decode_str_node(tp, cur)
-                    {
-                        all_text.push_str(&s);
-                        if !cn.is_ws_only() {
+                        if !nodes[ti].is_ws_only() {
                             non_ws_text.push_str(&s);
                         }
                     }
-                    cur = tp.next_sibling(cur);
                 }
-                let children = children.into_vec();
-                if attrs.is_empty() && children.is_empty() {
-                    dst.str(&all_text);
+                if m.attrs.is_empty() && m.children.is_empty() {
+                    dst.str(if is_doc { &non_ws_text } else { &all_text });
                     return;
                 }
                 let mut entries = Vec::with_capacity(
-                    attrs.len() + children.len() + usize::from(!non_ws_text.is_empty()),
+                    m.attrs.len() + m.children.len() + usize::from(!non_ws_text.is_empty()),
                 );
-                for (k, vi) in attrs {
-                    entries.push(XmlEntry::Single(k, vi));
+                for (ki, vi) in m.attrs {
+                    if let Some(k) = decode_str_node(tp, ki) {
+                        entries.push(XmlEntry::Single(format!("@{k}"), vi));
+                    }
                 }
                 if !non_ws_text.is_empty() {
                     entries.push(XmlEntry::Text(non_ws_text));
                 }
-                for (tag_bytes, list) in children {
+                for (tag_bytes, list) in m.children {
                     let tag = String::from(core::str::from_utf8(tag_bytes).unwrap_or(""));
                     if list.len() == 1 {
                         entries.push(XmlEntry::Single(tag, list[0]));
@@ -805,12 +712,8 @@ fn walk_tape(
                     }
                 }
                 entries.reverse();
-                dst.obj(true);
-                stack.push(WalkFrame::Entries {
-                    entries,
-                    first: true,
-                    ptr,
-                });
+                dst.begin_object();
+                stack.push(WalkFrame::Entries { entries, ptr });
             }
             _ => match decode_str_node(tp, idx) {
                 Some(s) => dst.str(&s),
@@ -829,22 +732,14 @@ fn walk_tape(
                     let idx_i = *i;
                     *cur = tp.next_sibling(c);
                     *i += 1;
-                    if idx_i > 0 {
-                        dst.comma();
-                    }
                     let cp = cfg.map_or_else(String::new, |_| format!("{ptr}/{idx_i}"));
                     visit_node(tp, c, cp, cfg, dst, &mut stack);
                 } else {
                     stack.pop();
-                    dst.arr(false);
+                    dst.end_array();
                 }
             }
-            WalkFrame::Object {
-                ki,
-                end,
-                first,
-                ptr,
-            } => {
+            WalkFrame::Object { ki, end, ptr } => {
                 let mut emitted = None;
                 while *ki < *end {
                     let k_idx = *ki;
@@ -864,8 +759,7 @@ fn walk_tape(
                                             || xe.contains(&cp.as_str()))))
                         });
                         if !skip {
-                            dst.key(&k, *first);
-                            *first = false;
+                            dst.key(&k);
                             emitted = Some((vi, cp));
                             break;
                         }
@@ -875,21 +769,15 @@ fn walk_tape(
                     visit_node(tp, vi, cp, cfg, dst, &mut stack);
                 } else {
                     stack.pop();
-                    dst.obj(false);
+                    dst.end_object();
                 }
             }
-            WalkFrame::Entries {
-                entries,
-                first,
-                ptr,
-            } => {
+            WalkFrame::Entries { entries, ptr } => {
                 if let Some(entry) = entries.pop() {
-                    let f = *first;
-                    *first = false;
                     match entry {
                         XmlEntry::Text(text) => {
                             let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, "#text"));
-                            dst.key("#text", f);
+                            dst.key("#text");
                             if let Some((o, xr, _)) = cfg
                                 && (o.redact_paths.contains(&cp.as_str())
                                     || xr.contains(&cp.as_str()))
@@ -901,13 +789,13 @@ fn walk_tape(
                         }
                         XmlEntry::Single(k, vi) => {
                             let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, &k));
-                            dst.key(&k, f);
+                            dst.key(&k);
                             visit_node(tp, vi, cp, cfg, dst, &mut stack);
                         }
                         XmlEntry::Multi(k, indices) => {
                             let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, &k));
-                            dst.key(&k, f);
-                            dst.arr(true);
+                            dst.key(&k);
+                            dst.begin_array();
                             stack.push(WalkFrame::IdxList {
                                 indices,
                                 idx: 0,
@@ -917,7 +805,7 @@ fn walk_tape(
                     }
                 } else {
                     stack.pop();
-                    dst.obj(false);
+                    dst.end_object();
                 }
             }
             WalkFrame::IdxList { indices, idx, ptr } => {
@@ -925,14 +813,11 @@ fn walk_tape(
                     let i = *idx;
                     let ci = indices[i];
                     *idx += 1;
-                    if i > 0 {
-                        dst.comma();
-                    }
                     let ap = cfg.map_or_else(String::new, |_| format!("{ptr}/{i}"));
                     visit_node(tp, ci, ap, cfg, dst, &mut stack);
                 } else {
                     stack.pop();
-                    dst.arr(false);
+                    dst.end_array();
                 }
             }
         }
@@ -943,7 +828,7 @@ fn walk_tape(
 #[doc(hidden)]
 #[inline]
 pub fn copy_tape_into(tape: &TreeTape<'_>, builder: &mut TapeBuilder) {
-    walk_tape(tape, 0, "", None, &mut Dst::Tape(builder));
+    walk_tape(tape, 0, "", None, builder);
 }
 
 /// Applies [`DumpOptions`] filtering and redaction to `tape`, producing a new [`TreeTape<'static>`].
@@ -955,7 +840,7 @@ pub fn filter_and_redact_tape(
     xe: &[&str],
 ) -> Result<TreeTape<'static>, ParseError> {
     let mut b = TapeBuilder::new();
-    walk_tape(tape, 0, "", Some((opts, xr, xe)), &mut Dst::Tape(&mut b));
+    walk_tape(tape, 0, "", Some((opts, xr, xe)), &mut b);
     b.finish()
 }
 /// Serializes node `idx` of any [`TreeTape`] to compact RFC 8259 JSON without requiring `fmt-json`.
@@ -963,7 +848,7 @@ pub fn filter_and_redact_tape(
 #[must_use]
 pub fn tape_node_to_compact_json(tape: &TreeTape<'_>, idx: usize) -> String {
     let mut o = Vec::with_capacity(64);
-    walk_tape(tape, idx, "", None, &mut Dst::Json(&mut o));
+    write_tape_json_compact_at(tape, idx, &mut o);
     String::from_utf8(o).unwrap_or_default()
 }
 /// Serializes any [`TreeTape`] to compact RFC 8259 JSON without requiring `fmt-json`.
@@ -971,14 +856,6 @@ pub fn tape_node_to_compact_json(tape: &TreeTape<'_>, idx: usize) -> String {
 #[must_use]
 pub fn tape_to_compact_json(tape: &TreeTape<'_>) -> String {
     tape_node_to_compact_json(tape, 0)
-}
-/// Filters and redacts any parsed [`TreeTape`] according to `opts`, returning compact JSON.
-#[allow(dead_code)]
-#[must_use]
-pub(crate) fn redact_json_value(tape: &TreeTape<'_>, opts: &DumpOptions<'_>) -> String {
-    filter_and_redact_tape(tape, opts, &[], &[])
-        .ok()
-        .map_or_else(|| String::from("null"), |t| tape_to_compact_json(&t))
 }
 
 /// Validated, redactable typed model trait (typically derived via `#[derive(SturyModel)]`).
@@ -1174,7 +1051,7 @@ mod tests {
         assert!(dumped.contains(r#""token":"[REDACTED]""#));
 
         let tape = rec.to_tape().unwrap();
-        let red = redact_json_value(&tape, &opts);
+        let red = tape_to_compact_json(&filter_and_redact_tape(&tape, &opts, &[], &[]).unwrap());
         assert!(red.contains(r#""token":"[REDACTED]""#));
         let map: BTreeMap<String, String> = {
             let mut b = TapeBuilder::new();
@@ -1232,24 +1109,21 @@ mod tests {
         obj_sink.finish_regs(oregs);
         let obj_tape = obj_sink.finish(0).unwrap();
 
+        let redact_json = |opts: &DumpOptions<'_>| {
+            tape_to_compact_json(&filter_and_redact_tape(&obj_tape, opts, &[], &[]).unwrap())
+        };
         assert_eq!(
-            redact_json_value(
-                &obj_tape,
-                &DumpOptions {
-                    exclude_none: true,
-                    ..DumpOptions::new()
-                }
-            ),
+            redact_json(&DumpOptions {
+                exclude_none: true,
+                ..DumpOptions::new()
+            }),
             r#"{"keep":"ok"}"#
         );
         assert_eq!(
-            redact_json_value(
-                &obj_tape,
-                &DumpOptions {
-                    exclude_defaults: true,
-                    ..DumpOptions::new()
-                }
-            ),
+            redact_json(&DumpOptions {
+                exclude_defaults: true,
+                ..DumpOptions::new()
+            }),
             r#"{"keep":"ok"}"#
         );
     }

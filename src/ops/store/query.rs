@@ -546,24 +546,30 @@ fn encode_scalar_cmp_bytes(val: &ScalarValue) -> Option<Vec<u8>> {
 
 type BoundPair = (Option<(ScalarValue, bool)>, Option<(ScalarValue, bool)>);
 
+fn tighten_bound(
+    slot: &mut Option<(ScalarValue, bool)>,
+    cand: ScalarValue,
+    inc: bool,
+    tighter: core::cmp::Ordering,
+) -> Option<()> {
+    let cb = encode_scalar_cmp_bytes(&cand)?;
+    match slot {
+        None => *slot = Some((cand, inc)),
+        Some((cur, cur_inc)) => match cb.cmp(&encode_scalar_cmp_bytes(cur)?) {
+            ord if ord == tighter => *slot = Some((cand, inc)),
+            core::cmp::Ordering::Equal => *cur_inc = *cur_inc && inc,
+            _ => {}
+        },
+    }
+    Some(())
+}
+
 fn tighten_lower(
     slot: &mut Option<(ScalarValue, bool)>,
     cand: ScalarValue,
     inc: bool,
 ) -> Option<()> {
-    let cb = encode_scalar_cmp_bytes(&cand)?;
-    match slot {
-        None => *slot = Some((cand, inc)),
-        Some((cur, cur_inc)) => {
-            let cur_b = encode_scalar_cmp_bytes(cur)?;
-            match cb.cmp(&cur_b) {
-                core::cmp::Ordering::Greater => *slot = Some((cand, inc)),
-                core::cmp::Ordering::Equal => *cur_inc = *cur_inc && inc,
-                core::cmp::Ordering::Less => {}
-            }
-        }
-    }
-    Some(())
+    tighten_bound(slot, cand, inc, core::cmp::Ordering::Greater)
 }
 
 fn tighten_upper(
@@ -571,19 +577,7 @@ fn tighten_upper(
     cand: ScalarValue,
     inc: bool,
 ) -> Option<()> {
-    let cb = encode_scalar_cmp_bytes(&cand)?;
-    match slot {
-        None => *slot = Some((cand, inc)),
-        Some((cur, cur_inc)) => {
-            let cur_b = encode_scalar_cmp_bytes(cur)?;
-            match cb.cmp(&cur_b) {
-                core::cmp::Ordering::Less => *slot = Some((cand, inc)),
-                core::cmp::Ordering::Equal => *cur_inc = *cur_inc && inc,
-                core::cmp::Ordering::Greater => {}
-            }
-        }
-    }
-    Some(())
+    tighten_bound(slot, cand, inc, core::cmp::Ordering::Less)
 }
 
 fn is_contradictory_bounds(pair: &BoundPair) -> bool {
@@ -1212,51 +1206,15 @@ impl DbTableSource {
     }
 }
 
-impl RowLookup for DbTableSource {
-    fn lookup_rows(
+impl DbTableSource {
+    fn fallback_scan_lookup(
         &self,
         key_col: usize,
-        key: &ScalarValue,
-        projection: Option<&[usize]>,
+        proj_cols: &[usize],
+        op: PredicateOp,
         cancel: &dyn CancelToken,
     ) -> Result<Vec<OwnedBatch>, EngineError> {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        if key_col >= self.def.columns.len() {
-            return Err(EngineError::ColumnOutOfBounds {
-                index: key_col,
-                num_columns: self.def.columns.len(),
-            });
-        }
-        let (proj_cols, out_schema) = resolve_projection(&self.def, projection)?;
-        if key.is_null_or_absent() || matches!(key, ScalarValue::Float64(f) if f.is_nan()) {
-            return Ok(Vec::new());
-        }
-
-        if let Some(coerced) = coerce_pk_scalar(key, &self.def.columns[key_col].logical_type) {
-            if self.def.pk_cols == [key_col] {
-                return self.fetch_lookup_batches(None, &[coerced], &proj_cols, &out_schema);
-            }
-            if let Some(idx) = self
-                .indexes
-                .iter()
-                .filter(|i| {
-                    matches!(i.kind, IndexKind::Unique | IndexKind::Secondary)
-                        && i.cols == [key_col]
-                })
-                .min_by_key(|i| u8::from(i.kind != IndexKind::Unique))
-            {
-                return self.fetch_lookup_batches(
-                    Some(&idx.name),
-                    &[coerced],
-                    &proj_cols,
-                    &out_schema,
-                );
-            }
-        }
-
-        let mut scan_cols = proj_cols.clone();
+        let mut scan_cols = proj_cols.to_vec();
         let pred_pos = scan_cols
             .iter()
             .position(|&c| c == key_col)
@@ -1265,10 +1223,7 @@ impl RowLookup for DbTableSource {
                 scan_cols.len() - 1
             });
         let extra_col = scan_cols.len() > proj_cols.len();
-        let pred = [ScanPredicate {
-            col: pred_pos,
-            op: PredicateOp::Cmp(CmpOp::Eq, key.clone()),
-        }];
+        let pred = [ScanPredicate { col: pred_pos, op }];
         let batches = self
             .tx
             .scan_table(&self.def.name, Some(&scan_cols), cancel)
@@ -1286,13 +1241,11 @@ impl RowLookup for DbTableSource {
         Ok(out)
     }
 
-    fn lookup_batch(
+    fn validate_lookup_args(
         &self,
         key_col: usize,
-        keys: &[ScalarValue],
-        projection: Option<&[usize]>,
         cancel: &dyn CancelToken,
-    ) -> Result<Vec<OwnedBatch>, EngineError> {
+    ) -> Result<(), EngineError> {
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
@@ -1302,6 +1255,44 @@ impl RowLookup for DbTableSource {
                 num_columns: self.def.columns.len(),
             });
         }
+        Ok(())
+    }
+}
+
+impl RowLookup for DbTableSource {
+    fn lookup_rows(
+        &self,
+        key_col: usize,
+        key: &ScalarValue,
+        projection: Option<&[usize]>,
+        cancel: &dyn CancelToken,
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
+        self.validate_lookup_args(key_col, cancel)?;
+        let (proj_cols, out_schema) = resolve_projection(&self.def, projection)?;
+        if key.is_null_or_absent() || matches!(key, ScalarValue::Float64(f) if f.is_nan()) {
+            return Ok(Vec::new());
+        }
+        if let Some((idx_name, _)) = self.single_col_index(key_col)
+            && let Some(coerced) = coerce_pk_scalar(key, &self.def.columns[key_col].logical_type)
+        {
+            return self.fetch_lookup_batches(idx_name, &[coerced], &proj_cols, &out_schema);
+        }
+        self.fallback_scan_lookup(
+            key_col,
+            &proj_cols,
+            PredicateOp::Cmp(CmpOp::Eq, key.clone()),
+            cancel,
+        )
+    }
+
+    fn lookup_batch(
+        &self,
+        key_col: usize,
+        keys: &[ScalarValue],
+        projection: Option<&[usize]>,
+        cancel: &dyn CancelToken,
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
+        self.validate_lookup_args(key_col, cancel)?;
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -1323,15 +1314,6 @@ impl RowLookup for DbTableSource {
                     .map_err(db_err_to_engine),
             };
         }
-        let mut scan_cols = proj_cols.clone();
-        let pred_pos = scan_cols
-            .iter()
-            .position(|&c| c == key_col)
-            .unwrap_or_else(|| {
-                scan_cols.push(key_col);
-                scan_cols.len() - 1
-            });
-        let extra_col = scan_cols.len() > proj_cols.len();
         let valid_keys: Vec<ScalarValue> = keys
             .iter()
             .filter(|k| {
@@ -1342,25 +1324,7 @@ impl RowLookup for DbTableSource {
         if valid_keys.is_empty() {
             return Ok(Vec::new());
         }
-        let pred = [ScanPredicate {
-            col: pred_pos,
-            op: PredicateOp::InList(valid_keys),
-        }];
-        let batches = self
-            .tx
-            .scan_table(&self.def.name, Some(&scan_cols), cancel)
-            .map_err(db_err_to_engine)?;
-        let (mut out, mut sel) = (Vec::new(), Vec::new());
-        for mut b in batches {
-            apply_scan_predicates(&pred, &mut b, &mut sel);
-            if !b.is_empty() {
-                if extra_col {
-                    b.columns.pop();
-                }
-                out.push(b);
-            }
-        }
-        Ok(out)
+        self.fallback_scan_lookup(key_col, &proj_cols, PredicateOp::InList(valid_keys), cancel)
     }
 }
 

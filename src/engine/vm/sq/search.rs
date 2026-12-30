@@ -15,8 +15,8 @@ use super::super::jq_exec::JqRuntimeHooks;
 use super::super::store::{MAX_JSON_DEPTH, VmStore};
 use super::super::value::{ValueHandle as VH, ValueTag as VT};
 use super::{
-    Cx, SqBuiltinOut, SqEvalHost, as_i64, check_sq_mem, eval_host_mut, make_obj, next_char_pos,
-    obj, req_eval_host, unwrap_val, vh_str, vh_to_arr, vh_to_obj,
+    Cx, SqBuiltinOut, SqHostHook, as_i64, check_sq_mem, make_obj, next_char_pos, obj, req_sq_host,
+    unwrap_val, vh_str, vh_to_arr, vh_to_obj,
 };
 
 pub(super) fn eval_regex_builtin(
@@ -111,7 +111,7 @@ pub(super) fn eval_parse_builtin(
             }
         }
     }
-    let res = req_eval_host(hooks, "PEG parsing requires host bridge")?.eval_peg(
+    let res = req_sq_host(hooks, "PEG parsing requires host bridge")?.eval_peg(
         &spec.source,
         text.as_bytes(),
         rule_opt.as_deref(),
@@ -142,7 +142,11 @@ fn compile_sq_regex(
         unicode: true,
         ..RegexOptions::default()
     };
-    match eval_host_mut(hooks).and_then(SqEvalHost::regex_cache) {
+    match hooks
+        .sq_host
+        .as_deref_mut()
+        .and_then(SqHostHook::regex_cache)
+    {
         Some(cache) => cache.get_or_compile(&pat, &opts),
         None => CompiledRegex::compile(&pat, &opts).map(Arc::new),
     }
@@ -322,52 +326,27 @@ fn regex_replace_typed(
     while let Some((s, e)) = next_typed_match(re, sc, text, pos, typed, &mut spans, work, limits)? {
         limits.check_work(work, "regex_replace work budget exceeded")?;
         push_checked(&mut out, &text[last..s])?;
-        let (rb, mut i) = (repl.as_bytes(), 0);
-        while i < rb.len() {
-            if rb[i] == b'$' && i + 1 < rb.len() {
-                if rb[i + 1] == b'$' {
-                    push_checked(&mut out, "$")?;
-                    i += 2;
-                    continue;
-                }
-                let group_cap = if rb[i + 1] == b'{' {
-                    repl[i + 2..]
-                        .find('}')
-                        .map(|rel| (re.group_name_index(&repl[i + 2..i + 2 + rel]), i + 3 + rel))
-                } else if rb[i + 1].is_ascii_digit() {
-                    let mut j = i + 1;
-                    while j < rb.len() && rb[j].is_ascii_digit() && j - i <= 2 {
-                        j += 1;
-                    }
-                    Some((repl[i + 1..j].parse().ok(), j))
-                } else {
-                    None
-                };
-                if let Some((gi, next_i)) = group_cap {
-                    if let Some(Some((gs, ge))) = gi.and_then(|g| spans.get(g)) {
-                        push_checked(&mut out, &text[*gs..*ge])?;
-                    }
-                    i = next_i;
-                    continue;
-                }
-            }
-            let next = next_char_pos(repl, i);
-            push_checked(&mut out, &repl[i..next])?;
-            i = next;
-        }
-        last = e;
-        if !all {
-            break;
-        }
-        if e == s {
-            if s >= text.len() {
-                break;
-            }
-            let next = next_char_pos(text, s);
-            push_checked(&mut out, &text[s..next])?;
-            (last, pos) = (next, next);
-        } else {
-            pos = e;
+        crate::engine::auto::regex::expand_replacement_template(
+            repl,
+            false,
+            true,
+            spans.len(),
+            |g| spans.get(g).and_then(|sp| sp.map(|(gs, ge)| &text[gs..ge])),
+            |name| {
+                re.group_name_index(name)
+                    .and_then(|g| spans.get(g))
+                    .and_then(|sp| sp.map(|(gs, ge)| &text[gs..ge]))
+            },
+            |piece| push_checked(&mut out, piece),
+        )?;
+        let (new_last, next_pos) =
+            crate::engine::auto::regex::step_after_replace_match(text, s, e, all, |piece| {
+                push_checked(&mut out, piece)
+            })?;
+        last = new_last;
+        match next_pos {
+            Some(np) => pos = np,
+            None => break,
         }
     }
     push_checked(&mut out, &text[last..])?;
@@ -404,7 +383,7 @@ pub(super) fn match_pattern_spec(
             let Some(s) = vh_str(subj, st) else {
                 return Ok(None);
             };
-            let Some((h, _)) = req_eval_host(hooks, "PEG parsing requires host bridge")?.eval_peg(
+            let Some((h, _)) = req_sq_host(hooks, "PEG parsing requires host bridge")?.eval_peg(
                 &spec.source,
                 s.as_bytes(),
                 None,
@@ -976,7 +955,7 @@ fn search_text_slice(
             let mut pos = 0;
             while pos < text.len() && can_more(hits) {
                 limits.check_work(work, "search work budget exceeded")?;
-                if let Some((val, len)) = req_eval_host(hooks, "PEG parsing requires host bridge")?
+                if let Some((val, len)) = req_sq_host(hooks, "PEG parsing requires host bridge")?
                     .eval_peg(
                         &spec.source,
                         &text.as_bytes()[pos..],

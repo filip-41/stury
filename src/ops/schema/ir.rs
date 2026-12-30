@@ -539,6 +539,92 @@ pub(crate) fn push_json_pointer_seg(out: &mut String, seg: &str) {
     crate::model::pointer::push_seg(out, seg);
 }
 #[cfg(feature = "schema-tools")]
+pub(crate) fn sql_quote_ident(id: &str) -> String {
+    format!("\"{}\"", id.replace('"', "\"\""))
+}
+#[cfg(feature = "schema-tools")]
+pub(crate) fn sql_quote_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+#[cfg(feature = "schema-tools")]
+pub(crate) fn sql_scalar_literal(lit: &SchemaLiteral) -> Option<(&'static str, String)> {
+    Some(match lit {
+        SchemaLiteral::Bool(b) => ("BOOLEAN", String::from(if *b { "TRUE" } else { "FALSE" })),
+        SchemaLiteral::Number(d) if d.is_integer() => ("BIGINT", format!("{d}")),
+        SchemaLiteral::Number(d) => ("DOUBLE PRECISION", format!("{d}")),
+        SchemaLiteral::String(s) => ("TEXT", sql_quote_str(s)),
+        _ => return None,
+    })
+}
+pub(crate) fn tape_children(tape: &crate::model::TreeTape<'_>, idx: usize) -> Vec<usize> {
+    let end = idx.saturating_add((tape.nodes()[idx].n() as usize).max(1));
+    let (mut out, mut c) = (Vec::new(), idx + 1);
+    while c < end {
+        out.push(c);
+        c = tape.next_sibling(c);
+    }
+    out
+}
+pub(crate) fn tape_obj_entries(
+    tape: &crate::model::TreeTape<'_>,
+    idx: usize,
+    buf: &mut Vec<u8>,
+) -> Vec<(String, usize, usize)> {
+    let end = idx.saturating_add((tape.nodes()[idx].n() as usize).max(1));
+    let (mut out, mut c) = (Vec::new(), idx + 1);
+    while c + 1 < end {
+        let k = tape.decode_string_lossy(tape.nodes()[c], buf);
+        let vi = tape.next_sibling(c);
+        if vi >= end {
+            break;
+        }
+        out.push((k, c, vi));
+        c = tape.next_sibling(vi);
+    }
+    out
+}
+#[cfg(feature = "fmt-avro")]
+pub(crate) fn tape_to_literal(
+    tape: &crate::model::TreeTape<'_>,
+    idx: usize,
+    depth: usize,
+    max_depth: usize,
+    buf: &mut Vec<u8>,
+) -> Option<SchemaLiteral> {
+    use crate::model::NodeKind as TapeKind;
+    if depth > max_depth {
+        return None;
+    }
+    let node = *tape.nodes().get(idx)?;
+    match node.kind()? {
+        TapeKind::Null => Some(SchemaLiteral::Null),
+        TapeKind::False => Some(SchemaLiteral::Bool(false)),
+        TapeKind::True => Some(SchemaLiteral::Bool(true)),
+        TapeKind::String => Some(SchemaLiteral::String(tape.decode_string_lossy(node, buf))),
+        TapeKind::Number => {
+            let s = core::str::from_utf8(tape.raw_bytes(node)?).ok()?;
+            Decimal128::from_str_exact(s).map(SchemaLiteral::Number)
+        }
+        TapeKind::Array => {
+            let items = tape_children(tape, idx);
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(tape_to_literal(tape, it, depth + 1, max_depth, buf)?);
+            }
+            Some(SchemaLiteral::Array(out))
+        }
+        TapeKind::Object => {
+            let entries = tape_obj_entries(tape, idx, buf);
+            let mut out = Vec::with_capacity(entries.len());
+            for (k, _, v) in entries {
+                out.push((k, tape_to_literal(tape, v, depth + 1, max_depth, buf)?));
+            }
+            Some(SchemaLiteral::object(out))
+        }
+        _ => None,
+    }
+}
+#[cfg(feature = "schema-tools")]
 pub(crate) fn quote_json_str(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len() + 2);
     crate::model::write::write_json_escaped_str(s.as_bytes(), false, &mut out);
@@ -651,19 +737,10 @@ impl SymbolPool {
 pub(crate) struct ResourceScope {
     pub(crate) base_uri: SymbolId,
     pub(crate) root_node: SchemaNodeId,
-    pub(crate) static_anchors: Vec<(SymbolId, SchemaNodeId)>,
     pub(crate) dynamic_anchors: Vec<(SymbolId, SchemaNodeId)>,
 }
 
 impl ResourceScope {
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn find_static_anchor(&self, sym: SymbolId) -> Option<SchemaNodeId> {
-        self.static_anchors
-            .binary_search_by_key(&sym, |&(s, _)| s)
-            .ok()
-            .map(|i| self.static_anchors[i].1)
-    }
     #[must_use]
     pub(crate) fn find_dynamic_anchor(&self, sym: SymbolId) -> Option<SchemaNodeId> {
         self.dynamic_anchors
@@ -2033,10 +2110,8 @@ impl SchemaDoc {
     }
     fn sort_tables(&mut self) {
         for res in &mut self.resources {
-            for anchors in [&mut res.static_anchors, &mut res.dynamic_anchors] {
-                crate::model::sort_by_cold(anchors, &mut |a, b| a.0.cmp(&b.0));
-                anchors.dedup_by_key(|e| e.0);
-            }
+            crate::model::sort_by_cold(&mut res.dynamic_anchors, &mut |a, b| a.0.cmp(&b.0));
+            res.dynamic_anchors.dedup_by_key(|e| e.0);
         }
         for cx in &mut self.xsd_complex {
             crate::model::sort_by_cold(&mut cx.attrs, &mut |a, b| a.qname.cmp(&b.qname));
@@ -3378,7 +3453,6 @@ mod tests {
         doc.resources.push(ResourceScope {
             base_uri: uri_sym,
             root_node: res_root,
-            static_anchors: vec![(anc_sym, target)],
             dynamic_anchors: vec![(anc_sym, target)],
         });
         doc.root = res_root;

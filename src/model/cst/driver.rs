@@ -324,30 +324,50 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
         Ok(target)
     }
 
-    fn set(&self, tree: &mut CstTree, target: ChildId, value: ValueSpec) -> Result<(), EditError>;
+    fn set(
+        &self,
+        _tree: &mut CstTree,
+        _target: ChildId,
+        _value: ValueSpec,
+    ) -> Result<(), EditError> {
+        Err(EditError::InvalidTarget)
+    }
     fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EditError> {
         self.set(tree, target, ValueSpec::Raw(raw.into()))
     }
     fn insert(
         &self,
-        tree: &mut CstTree,
-        container: ChildId,
-        pos: Position,
-        spec: InsertSpec,
-    ) -> Result<NodeId, EditError>;
+        _tree: &mut CstTree,
+        _container: ChildId,
+        _pos: Position,
+        _spec: InsertSpec,
+    ) -> Result<NodeId, EditError> {
+        Err(EditError::InvalidTarget)
+    }
     fn delete(
         &self,
-        tree: &mut CstTree,
-        target: ChildId,
-        policy: CommentPolicy,
-    ) -> Result<DeleteOutcome, EditError>;
-    fn rename(&self, tree: &mut CstTree, target: ChildId, new_key: &str) -> Result<(), EditError>;
+        _tree: &mut CstTree,
+        _target: ChildId,
+        _policy: CommentPolicy,
+    ) -> Result<DeleteOutcome, EditError> {
+        Err(EditError::InvalidTarget)
+    }
+    fn rename(
+        &self,
+        _tree: &mut CstTree,
+        _target: ChildId,
+        _new_key: &str,
+    ) -> Result<(), EditError> {
+        Err(EditError::InvalidTarget)
+    }
     fn reorder(
         &self,
-        tree: &mut CstTree,
-        container: ChildId,
-        new_order: &[usize],
-    ) -> Result<(), EditError>;
+        _tree: &mut CstTree,
+        _container: ChildId,
+        _new_order: &[usize],
+    ) -> Result<(), EditError> {
+        Err(EditError::InvalidTarget)
+    }
     fn move_node(
         &self,
         _tree: &mut CstTree,
@@ -360,16 +380,20 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
     }
     fn set_fact(
         &self,
-        tree: &mut CstTree,
-        target: ChildId,
-        fact: FactEdit,
-    ) -> Result<(), EditError>;
+        _tree: &mut CstTree,
+        _target: ChildId,
+        _fact: FactEdit,
+    ) -> Result<(), EditError> {
+        Err(EditError::InvalidTarget)
+    }
     fn delete_fact(
         &self,
-        tree: &mut CstTree,
-        target: ChildId,
-        selector: FactSelector,
-    ) -> Result<(), EditError>;
+        _tree: &mut CstTree,
+        _target: ChildId,
+        _selector: FactSelector,
+    ) -> Result<(), EditError> {
+        Err(EditError::InvalidTarget)
+    }
     fn flow_to_block(
         &self,
         _tree: &mut CstTree,

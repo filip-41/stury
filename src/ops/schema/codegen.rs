@@ -6,7 +6,8 @@ use super::SchemaError;
 use super::ir::{
     ArraySpec, BinaryEncoding, Constraint, NodeKind, NumSpec, ObjectSpec, SchemaDoc, SchemaLiteral,
     SchemaNodeId, SchemaType as ST, StrSpec, StringFormat, SymbolId, format_literal_json,
-    node_flags, tarjan_scc,
+    node_flags, quote_json_str as qstr, sql_quote_ident, sql_quote_str, sql_scalar_literal,
+    tarjan_scc,
 };
 use crate::model::write::encode_hex_lower;
 use alloc::boxed::Box;
@@ -981,6 +982,34 @@ fn deduplicate_decls(ir: &mut CodegenIr, explicit: &BTreeSet<String>) {
             .for_each(|d| visit_decl_mut(d, true, &mut rw));
     }
 }
+fn visit_types(ty: &CodegenType, heap: bool, f: &mut impl FnMut(&CodegenType)) {
+    f(ty);
+    match ty {
+        T::Nullable(i) => visit_types(i, heap, f),
+        T::Array(i) | T::Map(i) if heap => visit_types(i, heap, f),
+        T::Tuple(es) | T::Union(es) => es.iter().for_each(|e| visit_types(e, heap, f)),
+        _ => {}
+    }
+}
+fn visit_decl(decl: &CodegenDecl, heap: bool, f: &mut impl FnMut(&CodegenType)) {
+    match decl {
+        D::Struct {
+            fields, additional, ..
+        } => {
+            fields.iter().for_each(|fl| visit_types(&fl.ty, heap, f));
+            if heap && let Some(a) = additional {
+                visit_types(a, heap, f);
+            }
+        }
+        D::TaggedUnion { variants, .. } | D::UntaggedUnion { variants, .. } => {
+            variants
+                .iter()
+                .for_each(|v| visit_types(&v.payload, heap, f));
+        }
+        D::Alias { target, .. } => visit_types(target, heap, f),
+        D::StringEnum { .. } => {}
+    }
+}
 fn visit_types_mut(ty: &mut CodegenType, heap: bool, f: &mut impl FnMut(&mut String, &mut bool)) {
     match ty {
         T::Named { name, boxed } => f(name, boxed),
@@ -1020,9 +1049,11 @@ fn mark_recursive_cycles_tarjan(ir: &mut CodegenIr) {
         .map(|(i, d)| (String::from(d.name()), i))
         .collect();
     let mut adj = vec![Vec::new(); n];
-    for (i, d) in ir.decls.iter_mut().enumerate() {
-        visit_decl_mut(d, false, &mut |name, _| {
-            if let Some(&idx) = map.get(name.as_str()) {
+    for (i, d) in ir.decls.iter().enumerate() {
+        visit_decl(d, false, &mut |t| {
+            if let T::Named { name, .. } = t
+                && let Some(&idx) = map.get(name.as_str())
+            {
                 adj[i].push(idx);
             }
         });
@@ -1046,29 +1077,15 @@ fn mark_recursive_cycles_tarjan(ir: &mut CodegenIr) {
         });
     }
 }
-fn ty_uses_never(ty: &CodegenType) -> bool {
-    match ty {
-        T::Never => true,
-        T::Nullable(i) | T::Array(i) | T::Map(i) => ty_uses_never(i),
-        T::Tuple(es) | T::Union(es) => es.iter().any(ty_uses_never),
-        _ => false,
-    }
-}
 fn ir_uses_never(ir: &CodegenIr) -> bool {
-    ty_uses_never(&ir.root)
-        || ir.decls.iter().any(|d| match d {
-            D::Struct {
-                fields, additional, ..
-            } => {
-                fields.iter().any(|f| ty_uses_never(&f.ty))
-                    || additional.as_ref().is_some_and(ty_uses_never)
-            }
-            D::TaggedUnion { variants, .. } | D::UntaggedUnion { variants, .. } => {
-                variants.iter().any(|v| ty_uses_never(&v.payload))
-            }
-            D::Alias { target, .. } => ty_uses_never(target),
-            D::StringEnum { .. } => false,
-        })
+    let mut found = false;
+    visit_types(&ir.root, true, &mut |t| found |= matches!(t, T::Never));
+    for d in &ir.decls {
+        if !found {
+            visit_decl(d, true, &mut |t| found |= matches!(t, T::Never));
+        }
+    }
+    found
 }
 fn find_cyclic_aliases(ir: &CodegenIr) -> BTreeSet<String> {
     let aliases: BTreeMap<&str, usize> = ir
@@ -1083,9 +1100,10 @@ fn find_cyclic_aliases(ir: &CodegenIr) -> BTreeSet<String> {
     let mut adj = vec![Vec::new(); aliases.len()];
     for d in &ir.decls {
         if let D::Alias { name, target, .. } = d {
-            let mut t = target.clone();
-            visit_types_mut(&mut t, true, &mut |n, _| {
-                if let Some(&v) = aliases.get(n.as_str()) {
+            visit_types(target, true, &mut |t| {
+                if let T::Named { name: n, .. } = t
+                    && let Some(&v) = aliases.get(n.as_str())
+                {
                     adj[aliases[name.as_str()]].push(v);
                 }
             });
@@ -1795,12 +1813,11 @@ fn sql_col_type_and_checks(doc: &SchemaDoc, id: SchemaNodeId, col: &str) -> (Str
     (ty, checks)
 }
 fn sql_lit(lit: &SchemaLiteral) -> (&'static str, String) {
+    if let Some(pair) = sql_scalar_literal(lit) {
+        return pair;
+    }
     match lit {
         SchemaLiteral::Null => ("TEXT", "NULL".into()),
-        SchemaLiteral::Bool(b) => ("BOOLEAN", if *b { "TRUE" } else { "FALSE" }.into()),
-        SchemaLiteral::Number(d) if d.is_integer() => ("BIGINT", format!("{d}")),
-        SchemaLiteral::Number(d) => ("DOUBLE PRECISION", format!("{d}")),
-        SchemaLiteral::String(s) => ("TEXT", format!("'{}'", s.replace('\'', "''"))),
         SchemaLiteral::Binary(b) => {
             let mut h = String::with_capacity(b.len() * 2 + 4);
             h.push_str("'\\x");
@@ -1810,11 +1827,9 @@ fn sql_lit(lit: &SchemaLiteral) -> (&'static str, String) {
         }
         SchemaLiteral::Array(_) | SchemaLiteral::Object(_) => (
             "JSON",
-            format!(
-                "'{}'",
-                format_literal_json(lit, BinaryEncoding::Base64, true).replace('\'', "''")
-            ),
+            sql_quote_str(&format_literal_json(lit, BinaryEncoding::Base64, true)),
         ),
+        _ => unreachable!(),
     }
 }
 fn sql_type_from_ir(ty: &CodegenType) -> String {
@@ -2266,9 +2281,6 @@ fn insert_type_kw(obj: &mut JMap, mask: ST, ind: &str, lvl: usize) {
     }
 }
 // Identifier sanitization, keyword escaping, and format helpers.
-fn qstr(s: &str) -> String {
-    format!("\"{}\"", escape_str(s))
-}
 fn join_map<X>(xs: &[X], sep: &str, f: impl Fn(&X) -> String) -> String {
     xs.iter().map(f).collect::<Vec<_>>().join(sep)
 }
@@ -2280,22 +2292,8 @@ fn emit_doc(out: &mut String, pfx: &str, desc: Option<&str>, ind: &str) {
     }
 }
 fn escape_str(s: &str) -> String {
-    let mut out = String::new();
-    let _ = out.try_reserve(s.len());
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out
+    let q = qstr(s);
+    String::from(&q[1..q.len() - 1])
 }
 fn to_pascal_case(raw: &str) -> String {
     let (mut out, mut cap) = (String::new(), true);
@@ -2465,7 +2463,7 @@ fn sql_ident(w: &str) -> String {
     } else if is_bare_ident(w, false) && !has_kw(SQL_KW, &w.to_ascii_lowercase()) {
         w.into()
     } else {
-        format!("\"{}\"", w.replace('"', "\"\""))
+        sql_quote_ident(w)
     }
 }
 
@@ -2575,21 +2573,16 @@ fn emit_proto_field_line(
     }
 }
 
-fn collect_named_refs(ty: &CodegenType, out: &mut Vec<String>) {
-    match ty {
-        T::Named { name, .. } => out.push(name.clone()),
-        T::Nullable(i) | T::Array(i) | T::Map(i) => collect_named_refs(i, out),
-        T::Tuple(es) | T::Union(es) => es.iter().for_each(|e| collect_named_refs(e, out)),
-        _ => {}
-    }
-}
-
 fn order_proto_decls<'a>(ir: &'a CodegenIr) -> Vec<&'a CodegenDecl> {
     let by_name: BTreeMap<&str, &'a CodegenDecl> = ir.decls.iter().map(|d| (d.name(), d)).collect();
     let mut ordered = Vec::with_capacity(ir.decls.len());
     let mut seen = BTreeSet::new();
     let mut queue = Vec::new();
-    collect_named_refs(&ir.root, &mut queue);
+    visit_types(&ir.root, true, &mut |t| {
+        if let T::Named { name, .. } = t {
+            queue.push(name.clone());
+        }
+    });
     let mut qi = 0;
     while qi < queue.len() {
         let cur = queue[qi].clone();
@@ -2599,31 +2592,13 @@ fn order_proto_decls<'a>(ir: &'a CodegenIr) -> Vec<&'a CodegenDecl> {
         }
         if let Some(&decl) = by_name.get(cur.as_str()) {
             ordered.push(decl);
-            let mut refs = Vec::new();
-            match decl {
-                D::Struct {
-                    fields, additional, ..
-                } => {
-                    for f in fields {
-                        collect_named_refs(&f.ty, &mut refs);
-                    }
-                    if let Some(a) = additional {
-                        collect_named_refs(a, &mut refs);
-                    }
+            visit_decl(decl, true, &mut |t| {
+                if let T::Named { name, .. } = t
+                    && !seen.contains(name)
+                {
+                    queue.push(name.clone());
                 }
-                D::TaggedUnion { variants, .. } | D::UntaggedUnion { variants, .. } => {
-                    for v in variants {
-                        collect_named_refs(&v.payload, &mut refs);
-                    }
-                }
-                D::Alias { target, .. } => collect_named_refs(target, &mut refs),
-                D::StringEnum { .. } => {}
-            }
-            for r in refs {
-                if !seen.contains(&r) {
-                    queue.push(r);
-                }
-            }
+            });
         }
     }
     ordered

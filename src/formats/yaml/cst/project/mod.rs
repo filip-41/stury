@@ -17,12 +17,14 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[cfg(test)]
+use super::parse::DEFAULT_YAML_MAX_DEPTH;
 #[cfg(feature = "cst")]
 use super::parse::parse_tag_directive;
 use super::parse::{
-    DEFAULT_YAML_MAX_DEPTH, FastProps, MAX_TAG_HANDLES_PER_DOC, MAX_TAG_PREFIX_BYTES,
-    YamlModePolicy, check_yaml_input_bytes, parse_yaml_with_policy_offset,
-    record_fast_tag_directive, resolve_fast_tag,
+    FastProps, MAX_TAG_HANDLES_PER_DOC, MAX_TAG_PREFIX_BYTES, YamlModePolicy,
+    check_yaml_input_bytes, parse_yaml_with_policy_offset, record_fast_tag_directive,
+    resolve_fast_tag,
 };
 #[cfg(feature = "cst")]
 use super::scalar::YamlNumStyle;
@@ -170,15 +172,52 @@ impl YamlErrorInfo {
     }
 }
 
-/// Projects the first document of a YAML [`CstTree`] using [`DuplicateKeyPolicy::Last`].
+/// Options for YAML tape parsing, streaming, CST projection, and validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct YamlReadOptions {
+    /// Duplicate mapping key resolution policy (default: [`DuplicateKeyPolicy::Last`]).
+    pub dup_policy: DuplicateKeyPolicy,
+    /// Structural and alias-expansion safety limits.
+    pub limits: YamlProjectionLimits,
+    /// Scalar tag-resolution schema dialect (default: [`YamlSchema::Core`]).
+    pub schema: YamlSchema,
+    /// Per-parse hash seed for duplicate-key / anchor lookup tables.
+    pub seed: u64,
+}
+
+impl YamlReadOptions {
+    /// Default options sized for an input of `src_len` bytes.
+    #[inline]
+    #[must_use]
+    pub fn for_source_len(src_len: usize) -> Self {
+        Self {
+            dup_policy: DuplicateKeyPolicy::Last,
+            limits: YamlProjectionLimits::for_source_len(src_len),
+            schema: YamlSchema::Core,
+            seed: DEFAULT_YAML_SEED,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn with_depth(src_len: usize, max_depth: usize) -> Self {
+        let mut o = Self::for_source_len(src_len);
+        o.limits.max_depth = max_depth;
+        o
+    }
+}
+
 #[cfg(feature = "cst")]
 pub fn project_yaml_tape(
     tree: &CstTree,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_yaml_document_tape(tree, 0, DuplicateKeyPolicy::Last)
+    project_yaml_document_tape_with_opts(
+        tree,
+        0,
+        YamlReadOptions::for_source_len(tree.source().len()),
+    )
 }
 
-/// Projects the first document of a YAML [`CstTree`] using an explicit [`DuplicateKeyPolicy`].
 #[cfg(feature = "cst")]
 pub fn project_yaml_tape_with_policy(
     tree: &CstTree,
@@ -187,22 +226,17 @@ pub fn project_yaml_tape_with_policy(
     project_yaml_document_tape(tree, 0, dup_policy)
 }
 
-/// Projects document `doc_index` of a YAML stream [`CstTree`].
 #[cfg(feature = "cst")]
 pub fn project_yaml_document_tape(
     tree: &CstTree,
     doc_index: usize,
     dup_policy: DuplicateKeyPolicy,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-    project_yaml_document_tape_with_limits(
-        tree,
-        doc_index,
-        dup_policy,
-        YamlProjectionLimits::for_source_len(tree.source().len()),
-    )
+    let mut o = YamlReadOptions::for_source_len(tree.source().len());
+    o.dup_policy = dup_policy;
+    project_yaml_document_tape_with_opts(tree, doc_index, o)
 }
 
-/// Projects document `doc_index` of a YAML stream [`CstTree`] with explicit [`YamlProjectionLimits`].
 #[cfg(feature = "cst")]
 pub fn project_yaml_document_tape_with_limits(
     tree: &CstTree,
@@ -219,7 +253,6 @@ pub fn project_yaml_document_tape_with_limits(
     )
 }
 
-/// Projects document `doc_index` of a YAML stream [`CstTree`] under `schema`.
 #[cfg(feature = "cst")]
 pub fn project_yaml_document_tape_with_schema(
     tree: &CstTree,
@@ -236,8 +269,6 @@ pub fn project_yaml_document_tape_with_schema(
     )
 }
 
-/// Projects document `doc_index` of a YAML stream [`CstTree`] with explicit
-/// [`YamlProjectionLimits`] and [`YamlSchema`].
 #[cfg(feature = "cst")]
 pub fn project_yaml_document_tape_with_limits_and_schema(
     tree: &CstTree,
@@ -246,6 +277,30 @@ pub fn project_yaml_document_tape_with_limits_and_schema(
     limits: YamlProjectionLimits,
     schema: YamlSchema,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
+    project_yaml_document_tape_with_opts(
+        tree,
+        doc_index,
+        YamlReadOptions {
+            dup_policy,
+            limits,
+            schema,
+            seed: DEFAULT_YAML_SEED,
+        },
+    )
+}
+
+#[cfg(feature = "cst")]
+pub fn project_yaml_document_tape_with_opts(
+    tree: &CstTree,
+    doc_index: usize,
+    opts: YamlReadOptions,
+) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
+    let YamlReadOptions {
+        dup_policy,
+        limits,
+        schema,
+        ..
+    } = opts;
     let docs = document_nodes(tree);
     let doc_nid = *docs.get(doc_index).ok_or(EE::NotFound)?;
     let root_val = document_value_node(tree, doc_nid).ok_or(EE::InvalidTarget)?;
@@ -3598,16 +3653,21 @@ impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
     }
 }
 
-/// Parses the first document of a YAML 1.2 input directly into a zero-copy [`TreeTape`]
-/// without cloning `src` or constructing a `CstTree`, enforcing the default maximum container
-/// nesting depth (`128`) and [`DuplicateKeyPolicy::Last`].
-pub fn parse_yaml_to_tape(src: &[u8]) -> Result<TreeTape<'_>, EE> {
-    parse_yaml_to_tape_with_depth(src, DEFAULT_YAML_MAX_DEPTH, DuplicateKeyPolicy::Last)
+/// Parses the first document of a YAML input directly into a zero-copy [`TreeTape`] using
+/// [`YamlReadOptions`], validating any trailing documents in the stream.
+pub fn parse_yaml_to_tape_with_opts<'a>(
+    src: &'a [u8],
+    opts: YamlReadOptions,
+) -> Result<TreeTape<'a>, EE> {
+    parse_yaml_to_tape_offset(src, opts).map_err(|e| e.err)
 }
 
-/// Parses the first document of a YAML 1.2 input directly into a zero-copy [`TreeTape`]
-/// without building a `CstTree`, validating any trailing documents in the stream.
-pub fn parse_yaml_to_tape_with_depth<'a>(
+pub fn parse_yaml_to_tape(src: &[u8]) -> Result<TreeTape<'_>, EE> {
+    parse_yaml_to_tape_with_opts(src, YamlReadOptions::for_source_len(src.len()))
+}
+
+#[cfg(test)]
+pub(crate) fn parse_yaml_to_tape_with_depth<'a>(
     src: &'a [u8],
     max_depth: usize,
     dup_policy: DuplicateKeyPolicy,
@@ -3615,47 +3675,36 @@ pub fn parse_yaml_to_tape_with_depth<'a>(
     parse_yaml_to_tape_with_schema(src, max_depth, dup_policy, YamlSchema::Core)
 }
 
-/// Parses the first document of a YAML input directly into a zero-copy [`TreeTape`] under
-/// `schema` without building a `CstTree`, validating any trailing documents in the stream.
 pub fn parse_yaml_to_tape_with_schema<'a>(
     src: &'a [u8],
     max_depth: usize,
     dup_policy: DuplicateKeyPolicy,
     schema: YamlSchema,
 ) -> Result<TreeTape<'a>, EE> {
-    parse_yaml_to_tape_with_schema_offset(src, max_depth, dup_policy, schema).map_err(|e| e.err)
-}
-
-/// Parses the first document of a YAML 1.2 input directly into a zero-copy [`TreeTape`] with
-/// explicit [`YamlProjectionLimits`], validating any trailing documents in the stream.
-pub fn parse_yaml_to_tape_with_limits<'a>(
-    src: &'a [u8],
-    dup_policy: DuplicateKeyPolicy,
-    limits: YamlProjectionLimits,
-) -> Result<TreeTape<'a>, EE> {
-    parse_yaml_to_tape_with_limits_and_schema(src, dup_policy, limits, YamlSchema::Core)
-}
-
-/// Parses the first document of a YAML input directly into a zero-copy [`TreeTape`] with explicit
-/// [`YamlProjectionLimits`] and `schema`, validating any trailing documents in the stream.
-pub fn parse_yaml_to_tape_with_limits_and_schema<'a>(
-    src: &'a [u8],
-    dup_policy: DuplicateKeyPolicy,
-    limits: YamlProjectionLimits,
-    schema: YamlSchema,
-) -> Result<TreeTape<'a>, EE> {
-    parse_yaml_to_tape_with_limits_and_seed_offset(
+    parse_yaml_to_tape_with_schema_and_seed_offset(
         src,
+        max_depth,
         dup_policy,
-        limits,
         schema,
         DEFAULT_YAML_SEED,
     )
     .map_err(|e| e.err)
 }
 
-/// Parses the first document of a YAML input directly into a zero-copy [`TreeTape`] with explicit
-/// [`YamlProjectionLimits`], `schema`, and hash `seed`.
+pub fn parse_yaml_to_tape_with_limits<'a>(
+    src: &'a [u8],
+    dup_policy: DuplicateKeyPolicy,
+    limits: YamlProjectionLimits,
+) -> Result<TreeTape<'a>, EE> {
+    parse_yaml_to_tape_with_limits_and_seed(
+        src,
+        dup_policy,
+        limits,
+        YamlSchema::Core,
+        DEFAULT_YAML_SEED,
+    )
+}
+
 pub fn parse_yaml_to_tape_with_limits_and_seed<'a>(
     src: &'a [u8],
     dup_policy: DuplicateKeyPolicy,
@@ -3663,8 +3712,15 @@ pub fn parse_yaml_to_tape_with_limits_and_seed<'a>(
     schema: YamlSchema,
     seed: u64,
 ) -> Result<TreeTape<'a>, EE> {
-    parse_yaml_to_tape_with_limits_and_seed_offset(src, dup_policy, limits, schema, seed)
-        .map_err(|e| e.err)
+    parse_yaml_to_tape_with_opts(
+        src,
+        YamlReadOptions {
+            dup_policy,
+            limits,
+            schema,
+            seed,
+        },
+    )
 }
 
 pub(crate) fn parse_yaml_to_tape_with_schema_and_seed_offset<'a>(
@@ -3674,35 +3730,21 @@ pub(crate) fn parse_yaml_to_tape_with_schema_and_seed_offset<'a>(
     schema: YamlSchema,
     seed: u64,
 ) -> Result<TreeTape<'a>, YamlErrorInfo> {
-    let limits = YamlProjectionLimits {
-        max_depth,
-        ..YamlProjectionLimits::for_source_len(src.len())
-    };
-    parse_yaml_to_tape_with_limits_and_seed_offset(src, dup_policy, limits, schema, seed)
+    let mut opts = YamlReadOptions::with_depth(src.len(), max_depth);
+    (opts.dup_policy, opts.schema, opts.seed) = (dup_policy, schema, seed);
+    parse_yaml_to_tape_offset(src, opts)
 }
 
-pub(crate) fn parse_yaml_to_tape_with_schema_offset<'a>(
+fn parse_yaml_to_tape_offset<'a>(
     src: &'a [u8],
-    max_depth: usize,
-    dup_policy: DuplicateKeyPolicy,
-    schema: YamlSchema,
+    opts: YamlReadOptions,
 ) -> Result<TreeTape<'a>, YamlErrorInfo> {
-    parse_yaml_to_tape_with_schema_and_seed_offset(
-        src,
-        max_depth,
+    let YamlReadOptions {
         dup_policy,
+        limits,
         schema,
-        DEFAULT_YAML_SEED,
-    )
-}
-
-fn parse_yaml_to_tape_with_limits_and_seed_offset<'a>(
-    src: &'a [u8],
-    dup_policy: DuplicateKeyPolicy,
-    limits: YamlProjectionLimits,
-    schema: YamlSchema,
-    seed: u64,
-) -> Result<TreeTape<'a>, YamlErrorInfo> {
+        seed,
+    } = opts;
     check_yaml_input_bytes(src).map_err(|err| YamlErrorInfo::syntax(err, 0))?;
     let sink = DirectTapeSink::new(src, dup_policy, schema, limits, true, seed, None);
     match parse_yaml_with_policy_offset::<DirectTapePolicy<'a, '_>>(sink, limits.max_depth) {
@@ -3747,44 +3789,33 @@ pub fn for_each_yaml_doc_tape<'a, E: From<EE>>(
     dup_policy: DuplicateKeyPolicy,
     on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
-    for_each_yaml_doc_tape_with_schema(src, max_depth, dup_policy, YamlSchema::Core, on_doc)
+    let mut opts = YamlReadOptions::with_depth(src.len(), max_depth);
+    opts.dup_policy = dup_policy;
+    for_each_yaml_doc_tape_with_opts(src, opts, on_doc)
 }
 
-/// Streams every document in a YAML 1.2 input with explicit [`YamlProjectionLimits`] directly
-/// into a reused zero-copy [`TreeTape`] buffer without cloning `src` or building a `CstTree`.
-pub fn for_each_yaml_doc_tape_with_limits<'a, E: From<EE>>(
+#[cfg(test)]
+pub(crate) fn for_each_yaml_doc_tape_with_limits<'a, E: From<EE>>(
     src: &'a [u8],
     dup_policy: DuplicateKeyPolicy,
     limits: YamlProjectionLimits,
     on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
-    for_each_yaml_doc_tape_with_limits_and_schema(src, dup_policy, limits, YamlSchema::Core, on_doc)
+    for_each_yaml_doc_tape_with_opts(
+        src,
+        YamlReadOptions {
+            dup_policy,
+            limits,
+            schema: YamlSchema::Core,
+            seed: DEFAULT_YAML_SEED,
+        },
+        on_doc,
+    )
 }
 
-/// Streams every document in a YAML input under `schema` directly into a reused zero-copy
-/// [`TreeTape`] buffer without cloning `src` or building a `CstTree`.
-pub fn for_each_yaml_doc_tape_with_schema<'a, E: From<EE>>(
+pub fn for_each_yaml_doc_tape_with_opts<'a, E: From<EE>>(
     src: &'a [u8],
-    max_depth: usize,
-    dup_policy: DuplicateKeyPolicy,
-    schema: YamlSchema,
-    on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
-) -> Result<(), E> {
-    let limits = YamlProjectionLimits {
-        max_depth,
-        ..YamlProjectionLimits::for_source_len(src.len())
-    };
-    for_each_yaml_doc_tape_with_limits_and_schema(src, dup_policy, limits, schema, on_doc)
-}
-
-/// Streams every document in a YAML input with explicit [`YamlProjectionLimits`] and `schema`
-/// directly into a reused zero-copy [`TreeTape`] buffer without cloning `src` or building a
-/// `CstTree`.
-pub fn for_each_yaml_doc_tape_with_limits_and_schema<'a, E: From<EE>>(
-    src: &'a [u8],
-    dup_policy: DuplicateKeyPolicy,
-    limits: YamlProjectionLimits,
-    schema: YamlSchema,
+    opts: YamlReadOptions,
     mut on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
     enum Wrap<E> {
@@ -3796,13 +3827,7 @@ pub fn for_each_yaml_doc_tape_with_limits_and_schema<'a, E: From<EE>>(
             Self::Yaml(y)
         }
     }
-    match for_each_yaml_doc_tape_with_limits_and_schema_offset::<Wrap<E>>(
-        src,
-        dup_policy,
-        limits,
-        schema,
-        |t| on_doc(t).map_err(Wrap::User),
-    ) {
+    match for_each_yaml_doc_tape_offset::<Wrap<E>>(src, opts, |t| on_doc(t).map_err(Wrap::User)) {
         Ok(()) => Ok(()),
         Err(Wrap::User(e)) => Err(e),
         Err(Wrap::Yaml(y)) => Err(E::from(y.err)),
@@ -3817,40 +3842,22 @@ pub(crate) fn for_each_yaml_doc_tape_with_schema_and_seed_offset<'a, E: From<Yam
     seed: u64,
     on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
-    let limits = YamlProjectionLimits {
-        max_depth,
-        ..YamlProjectionLimits::for_source_len(src.len())
-    };
-    for_each_yaml_doc_tape_with_limits_and_schema_and_seed_offset(
-        src, dup_policy, limits, schema, seed, on_doc,
-    )
+    let mut opts = YamlReadOptions::with_depth(src.len(), max_depth);
+    (opts.dup_policy, opts.schema, opts.seed) = (dup_policy, schema, seed);
+    for_each_yaml_doc_tape_offset(src, opts, on_doc)
 }
 
-fn for_each_yaml_doc_tape_with_limits_and_schema_offset<'a, E: From<YamlErrorInfo>>(
+fn for_each_yaml_doc_tape_offset<'a, E: From<YamlErrorInfo>>(
     src: &'a [u8],
-    dup_policy: DuplicateKeyPolicy,
-    limits: YamlProjectionLimits,
-    schema: YamlSchema,
-    on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
+    opts: YamlReadOptions,
+    mut on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
-    for_each_yaml_doc_tape_with_limits_and_schema_and_seed_offset(
-        src,
+    let YamlReadOptions {
         dup_policy,
         limits,
         schema,
-        DEFAULT_YAML_SEED,
-        on_doc,
-    )
-}
-
-fn for_each_yaml_doc_tape_with_limits_and_schema_and_seed_offset<'a, E: From<YamlErrorInfo>>(
-    src: &'a [u8],
-    dup_policy: DuplicateKeyPolicy,
-    limits: YamlProjectionLimits,
-    schema: YamlSchema,
-    seed: u64,
-    mut on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
-) -> Result<(), E> {
+        seed,
+    } = opts;
     check_yaml_input_bytes(src).map_err(|err| E::from(YamlErrorInfo::syntax(err, 0)))?;
     let mut user_err: Option<E> = None;
     let mut direct_err: Option<YamlErrorInfo> = None;

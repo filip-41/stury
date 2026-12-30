@@ -28,15 +28,13 @@ use crate::engine::{
     BatchSink, BudgetPool, CollectBatchSink, EngineConfig, EngineError, MemoryReservation,
     WriterBatchSink, estimate_batch_untracked_bytes,
 };
-use crate::formats::dispatch::make_batch_writer;
 use crate::host::{ByteWrite, CancelToken, Clock, Executor};
 use crate::lang::jq::{JqCompileOptions, compile_jq_with_options};
 use crate::lang::sql::TableSchema;
 use crate::model::columnar::{
     BATCH_SIZE, ColumnVector, LogicalType, OwnedBatch, ScalarValue, VectorBatch, widen_logical_type,
 };
-use crate::model::format::FormatId;
-use crate::model::write::{FormatBatchWriter, WriteError, WriteOptions};
+use crate::model::write::{FormatBatchWriter, WriteError};
 #[cfg(all(feature = "cst", feature = "fmt-json"))]
 use crate::ops::anonymize::{
     AnonClass, AnonMode, AnonRule, AnonymizeOptions, Anonymizer, derive_seed_key, parse_key_spec,
@@ -242,11 +240,15 @@ impl PipelineResources {
 }
 
 /// In-memory [`BatchSink`] collecting emitted batches into a [`PipelineTable`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CollectPipelineSink {
-    names: Vec<String>,
-    schema: Vec<LogicalType>,
-    batches: Vec<OwnedBatch>,
+    table: PipelineTable,
+}
+
+impl Default for CollectPipelineSink {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CollectPipelineSink {
@@ -254,31 +256,29 @@ impl CollectPipelineSink {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            names: Vec::new(),
-            schema: Vec::new(),
-            batches: Vec::new(),
+            table: PipelineTable {
+                column_names: Vec::new(),
+                schema: Vec::new(),
+                batches: Vec::new(),
+            },
         }
     }
 
     /// Consumes this sink and returns the collected [`PipelineTable`].
     #[must_use]
     pub fn into_table(self) -> PipelineTable {
-        PipelineTable {
-            column_names: self.names,
-            schema: self.schema,
-            batches: self.batches,
-        }
+        self.table
     }
 }
 
 impl BatchSink for CollectPipelineSink {
     fn set_output_meta(&mut self, names: &[String], schema: &[LogicalType]) {
-        self.names = names.to_vec();
-        self.schema = schema.to_vec();
+        self.table.column_names = names.to_vec();
+        self.table.schema = schema.to_vec();
     }
 
     fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
-        self.batches.push(batch);
+        self.table.batches.push(batch);
         Ok(())
     }
 
@@ -411,107 +411,85 @@ fn scalars_to_pipeline_table(
             res,
         ));
     }
-    let all_structs = values.iter().all(|v| matches!(v, ScalarValue::Struct(_)));
-    if all_structs {
-        let names: Vec<String> = {
-            let mut seen = BTreeSet::<&str>::new();
-            let mut out = Vec::new();
-            for v in &values {
-                if let ScalarValue::Struct(fs) = v {
-                    for (k, _) in fs {
-                        if seen.insert(k.as_ref()) {
-                            out.push(String::from(k.as_ref()));
-                        }
+    let struct_names: Vec<String> = if values.iter().all(|v| matches!(v, ScalarValue::Struct(_))) {
+        let mut seen = BTreeSet::<&str>::new();
+        let mut out = Vec::new();
+        for v in &values {
+            if let ScalarValue::Struct(fs) = v {
+                for (k, _) in fs {
+                    if seen.insert(k.as_ref()) {
+                        out.push(String::from(k.as_ref()));
                     }
                 }
             }
-            out
-        };
-        if !names.is_empty() {
-            let n_cols = names.len();
-            let col_idx: BTreeMap<&str, usize> = names
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (n.as_str(), i))
-                .collect();
-            let mut schema: Vec<LogicalType> = vec![LogicalType::Null; n_cols];
-            for v in &values {
-                if let ScalarValue::Struct(fs) = v {
-                    for (k, val) in fs {
-                        if let Some(&ci) = col_idx.get(k.as_ref()) {
-                            let vty = val.logical_type();
-                            schema[ci] = widen_jq_logical_type(&schema[ci], &vty);
-                        }
-                    }
-                }
-            }
-            let n_rows = values.len();
-            let mut batches = Vec::with_capacity(n_rows.div_ceil(BATCH_SIZE));
-            let mut iter = values.into_iter();
-            let mut batch_seq = 0u64;
-            loop {
-                if cancel.is_cancelled() {
-                    return Err(PipelineError::Cancelled);
-                }
-                let mut chunk_rows = Vec::with_capacity(BATCH_SIZE.min(iter.len()));
-                for _ in 0..BATCH_SIZE {
-                    let Some(v) = iter.next() else { break };
-                    chunk_rows.push(v);
-                }
-                if chunk_rows.is_empty() {
-                    break;
-                }
-                let chunk_len = chunk_rows.len();
-                let mut col_vecs: Vec<Vec<ScalarValue>> = (0..n_cols)
-                    .map(|_| vec![ScalarValue::Null; chunk_len])
-                    .collect();
-                for (row_idx, v) in chunk_rows.into_iter().enumerate() {
-                    if let ScalarValue::Struct(fs) = v {
-                        for (k, val) in fs {
-                            if let Some(&ci) = col_idx.get(k.as_ref()) {
-                                col_vecs[ci][row_idx] = val;
-                            }
-                        }
-                    }
-                }
-                let mut cols = Vec::with_capacity(n_cols);
-                for (ty, col_vals) in schema.iter().zip(col_vecs.iter()) {
-                    let vec =
-                        ColumnVector::try_from_scalars(ty.clone(), col_vals).ok_or_else(|| {
-                            PipelineError::Stage(String::from("jq column build failed"))
-                        })?;
-                    cols.push(vec);
-                }
-                let batch = OwnedBatch::dense(cols, chunk_len, batch_seq);
-                res.try_reserve(estimate_batch_untracked_bytes(&batch))
-                    .map_err(|_| PipelineError::MemoryLimitExceeded {
-                        limit_bytes: budget.limit(),
-                    })?;
-                batches.push(batch);
-                batch_seq += 1;
-            }
-            return Ok((
-                PipelineTable {
-                    column_names: names,
-                    schema,
-                    batches,
-                },
-                res,
-            ));
         }
-    }
-    let mut ty = LogicalType::Null;
-    for v in &values {
-        ty = widen_jq_logical_type(&ty, &v.logical_type());
-    }
+        out
+    } else {
+        Vec::new()
+    };
+    let is_struct_table = !struct_names.is_empty();
+    let (column_names, schema) = if is_struct_table {
+        let col_idx: BTreeMap<&str, usize> = struct_names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), i))
+            .collect();
+        let mut schema = vec![LogicalType::Null; struct_names.len()];
+        for v in &values {
+            if let ScalarValue::Struct(fs) = v {
+                for (k, val) in fs {
+                    if let Some(&ci) = col_idx.get(k.as_ref()) {
+                        schema[ci] = widen_jq_logical_type(&schema[ci], &val.logical_type());
+                    }
+                }
+            }
+        }
+        (struct_names, schema)
+    } else {
+        let ty = values.iter().fold(LogicalType::Null, |acc, v| {
+            widen_jq_logical_type(&acc, &v.logical_type())
+        });
+        (vec![String::from("value")], vec![ty])
+    };
+    let col_idx: BTreeMap<&str, usize> = column_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let n_cols = column_names.len();
     let mut batches = Vec::with_capacity(values.len().div_ceil(BATCH_SIZE));
     for (seq, chunk) in values.chunks(BATCH_SIZE).enumerate() {
         if cancel.is_cancelled() {
             return Err(PipelineError::Cancelled);
         }
-        let col = ColumnVector::try_from_scalars(ty.clone(), chunk)
-            .ok_or_else(|| PipelineError::Stage(String::from("jq scalar build failed")))?;
-        let batch = OwnedBatch::dense(vec![col], chunk.len(), seq as u64);
+        let cols = if is_struct_table {
+            let mut col_vecs: Vec<Vec<ScalarValue>> = (0..n_cols)
+                .map(|_| vec![ScalarValue::Null; chunk.len()])
+                .collect();
+            for (row_idx, v) in chunk.iter().enumerate() {
+                if let ScalarValue::Struct(fs) = v {
+                    for (k, val) in fs {
+                        if let Some(&ci) = col_idx.get(k.as_ref()) {
+                            col_vecs[ci][row_idx] = val.clone();
+                        }
+                    }
+                }
+            }
+            schema
+                .iter()
+                .zip(&col_vecs)
+                .map(|(ty, vals)| {
+                    ColumnVector::try_from_scalars(ty.clone(), vals)
+                        .ok_or_else(|| PipelineError::Stage(String::from("jq column build failed")))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            vec![
+                ColumnVector::try_from_scalars(schema[0].clone(), chunk)
+                    .ok_or_else(|| PipelineError::Stage(String::from("jq scalar build failed")))?,
+            ]
+        };
+        let batch = OwnedBatch::dense(cols, chunk.len(), seq as u64);
         res.try_reserve(estimate_batch_untracked_bytes(&batch))
             .map_err(|_| PipelineError::MemoryLimitExceeded {
                 limit_bytes: budget.limit(),
@@ -520,8 +498,8 @@ fn scalars_to_pipeline_table(
     }
     Ok((
         PipelineTable {
-            column_names: vec![String::from("value")],
-            schema: vec![ty],
+            column_names,
+            schema,
             batches,
         },
         res,
@@ -957,24 +935,6 @@ pub fn run_pipeline(
     })
 }
 
-/// Convenience helper executing `spec` directly into any columnar [`FormatBatchWriter`] target
-/// (`Parquet`, `Csv`, `Ndjson`, `Json`, `ArrowIpc`, `Sty`, `Sqlite`, ...) over `out`.
-#[allow(clippy::too_many_arguments)]
-pub fn run_pipeline_to_format(
-    spec: &PipelineSpec,
-    resources: PipelineResources,
-    target_format: FormatId,
-    write_opts: WriteOptions,
-    budget: Option<Arc<BudgetPool>>,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-    clock: &dyn Clock,
-    out: &mut dyn ByteWrite,
-) -> Result<PipelineReport, PipelineError> {
-    let writer: Box<dyn FormatBatchWriter> = make_batch_writer(target_format, write_opts)?;
-    run_pipeline_to_writer(spec, resources, writer, budget, exec, cancel, clock, out)
-}
-
 /// Executes `spec` directly into a caller-constructed [`FormatBatchWriter`] over `out`.
 #[allow(clippy::too_many_arguments)]
 pub fn run_pipeline_to_writer(
@@ -993,103 +953,32 @@ pub fn run_pipeline_to_writer(
 
 #[cfg(feature = "schema-validate")]
 fn compile_inline_schema(src: &str, dialect: Option<&str>) -> Result<SchemaDoc, PipelineError> {
-    use crate::ops::schema::{EmptyResolver, SchemaDialect, SchemaLoadOptions, load_schema};
-
-    let norm = dialect.map(|s| s.trim().to_ascii_lowercase());
-    let opts = SchemaLoadOptions::default();
-    match norm.as_deref() {
-        Some("proto" | "protobuf") => {
-            #[cfg(feature = "fmt-protobuf")]
-            {
-                let mut popts = opts;
-                popts.dialect = Some(SchemaDialect::Proto);
-                crate::ops::schema::load_proto_schema(src.as_bytes(), &popts, &EmptyResolver)
-                    .map_err(|e| PipelineError::Stage(format!("schema compile error: {e}")))
-            }
-            #[cfg(not(feature = "fmt-protobuf"))]
-            {
-                Err(PipelineError::Unsupported(String::from(
-                    "protobuf schema validation requires feature 'fmt-protobuf'",
-                )))
-            }
+    use crate::ops::schema::{
+        EmptyResolver, SchemaDialect, SchemaLoadOptions, load_schema, sniff_schema_dialect,
+    };
+    let d = match dialect {
+        Some(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            let resolved = SchemaDialect::from_name(&norm).or_else(|| {
+                norm.strip_prefix("draft-")
+                    .and_then(|s| SchemaDialect::from_name(&format!("json-draft-{s}")))
+            });
+            resolved.ok_or_else(|| {
+                PipelineError::Spec(format!("unsupported inline schema dialect '{norm}'"))
+            })?
         }
-        Some("avro" | "avsc") => {
-            #[cfg(feature = "fmt-avro")]
-            {
-                let mut aopts = opts;
-                aopts.dialect = Some(SchemaDialect::Avro);
-                crate::ops::schema::load_avro_schema(src.as_bytes(), &aopts)
-                    .map_err(|e| PipelineError::Stage(format!("schema compile error: {e}")))
-            }
-            #[cfg(not(feature = "fmt-avro"))]
-            {
-                Err(PipelineError::Unsupported(String::from(
-                    "avro schema validation requires feature 'fmt-avro'",
-                )))
-            }
+        None => sniff_schema_dialect(src.as_bytes(), None),
+    };
+    let opts = SchemaLoadOptions {
+        dialect: Some(d),
+        ..SchemaLoadOptions::default()
+    };
+    load_schema(src.as_bytes(), d, &opts, &EmptyResolver).map_err(|e| match e {
+        crate::ops::schema::SchemaError::UnsupportedDialectFeature { detail, .. } => {
+            PipelineError::Unsupported(detail)
         }
-        other => {
-            let d = match other {
-                Some("sql" | "sql-ddl" | "ddl") => SchemaDialect::SqlDdl,
-                Some("xsd" | "xsd-1.0") => SchemaDialect::Xsd10,
-                Some("dtd" | "xml-dtd") => SchemaDialect::XmlDtd,
-                Some("json-draft-04" | "draft-04") => SchemaDialect::JsonDraft04,
-                Some("json-draft-06" | "draft-06") => SchemaDialect::JsonDraft06,
-                Some("json-draft-07" | "draft-07") => SchemaDialect::JsonDraft07,
-                Some("json-draft-2019-09" | "draft-2019-09") => SchemaDialect::JsonDraft201909,
-                Some("json-draft-2020-12" | "draft-2020-12" | "json" | "json-schema") => {
-                    SchemaDialect::JsonDraft202012
-                }
-                None => {
-                    let trimmed = src.trim_start();
-                    if trimmed.starts_with('{') {
-                        #[cfg(feature = "fmt-avro")]
-                        if !trimmed.contains("\"$schema\"")
-                            && trimmed.contains("\"type\"")
-                            && trimmed.contains("\"fields\"")
-                            && trimmed.contains("\"record\"")
-                        {
-                            let mut aopts = opts;
-                            aopts.dialect = Some(SchemaDialect::Avro);
-                            return crate::ops::schema::load_avro_schema(src.as_bytes(), &aopts)
-                                .map_err(|e| {
-                                    PipelineError::Stage(format!("schema compile error: {e}"))
-                                });
-                        }
-                        SchemaDialect::JsonDraft202012
-                    } else {
-                        #[cfg(feature = "fmt-protobuf")]
-                        if trimmed.starts_with("syntax")
-                            || trimmed.starts_with("edition")
-                            || trimmed.starts_with("message ")
-                            || trimmed.starts_with("package ")
-                        {
-                            let mut popts = opts;
-                            popts.dialect = Some(SchemaDialect::Proto);
-                            return crate::ops::schema::load_proto_schema(
-                                src.as_bytes(),
-                                &popts,
-                                &EmptyResolver,
-                            )
-                            .map_err(|e| {
-                                PipelineError::Stage(format!("schema compile error: {e}"))
-                            });
-                        }
-                        SchemaDialect::SqlDdl
-                    }
-                }
-                Some(unknown) => {
-                    return Err(PipelineError::Spec(format!(
-                        "unsupported inline schema dialect '{unknown}'"
-                    )));
-                }
-            };
-            let mut lopts = opts;
-            lopts.dialect = Some(d);
-            load_schema(src.as_bytes(), d, &lopts, &EmptyResolver)
-                .map_err(|e| PipelineError::Stage(format!("schema compile error: {e}")))
-        }
-    }
+        other => PipelineError::Stage(format!("schema compile error: {other}")),
+    })
 }
 
 #[cfg(test)]
@@ -1097,6 +986,7 @@ mod tests {
     use super::*;
     use crate::host::{InlineExecutor, NeverCancel, NoopClock};
     use crate::model::columnar::{ColumnData, TimeUnit};
+    use crate::model::format::FormatId;
 
     fn sample_typed_batch() -> (TableSchema, OwnedBatch) {
         let schema = TableSchema::from_pairs([

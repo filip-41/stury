@@ -20,8 +20,6 @@ use crate::host::IoError;
 use crate::model::columnar::LogicalType;
 
 #[doc(hidden)]
-pub use decode::CsvRawPrefilter;
-#[doc(hidden)]
 pub use reader::{CsvMorsel, CsvReadAtMorsel, CsvReadAtWorkerState, CsvWorkerState};
 pub use reader::{
     CsvReadAtSource, CsvSource, read_csv_batches, read_csv_batches_with_schema,

@@ -14,7 +14,7 @@ use crate::ops::diff::{DiffOp, DiffOptions, diff_tapes};
 
 use super::ir::{
     Constraint, NodeKind, ObjectSpec, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType,
-    escape_json_pointer_seg,
+    escape_json_pointer_seg, sql_quote_ident as sql_ident, sql_scalar_literal,
 };
 use super::subsumption::{
     SubsumptionOptions, SubsumptionVerdict, is_subschema, is_subschema_nodes,
@@ -618,17 +618,8 @@ fn describe_verdict(subject: &str, mode: CompatMode, verdict: &SubsumptionVerdic
     }
 }
 
-fn sql_ident(id: &str) -> String {
-    format!("\"{}\"", id.replace('"', "\"\""))
-}
-
 fn sql_default_literal(lit: &SchemaLiteral) -> Option<String> {
-    Some(match lit {
-        SchemaLiteral::Bool(b) => String::from(if *b { "TRUE" } else { "FALSE" }),
-        SchemaLiteral::Number(d) => format!("{d}"),
-        SchemaLiteral::String(s) => format!("'{}'", s.replace('\'', "''")),
-        _ => return None,
-    })
+    sql_scalar_literal(lit).map(|(_, s)| s)
 }
 
 fn is_online_safe_type_widen(ty1: &str, ty2: &str) -> bool {

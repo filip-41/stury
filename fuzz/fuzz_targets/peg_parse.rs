@@ -2,8 +2,8 @@
 
 use libfuzzer_sys::fuzz_target;
 use stury::engine::auto::{
-    CompiledRegex, GrokRegistry, PegBatchOptions, PegEngine, PegError, PegLimits, PegScratch,
-    RegexOptions, RegexScratch, compile_iregexp,
+    CompiledRegex, PegBatchOptions, PegEngine, PegError, PegLimits, PegScratch, RegexOptions,
+    RegexScratch, compile_iregexp,
 };
 use stury::lang::peg;
 
@@ -195,24 +195,10 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
-        2 => {
+        _ => {
             if let Ok(re) = compile_iregexp(pat_str) {
                 let mut rs = RegexScratch::new();
                 let _ = re.is_full_match(input_bytes, &mut rs);
-            }
-        }
-        _ => {
-            let reg = GrokRegistry::new();
-            let opts = RegexOptions {
-                dense_dfa_limit: 32 * 1024,
-                hybrid_cache_capacity: 64 * 1024,
-                onepass_limit: 32 * 1024,
-                nfa_size_limit: 256 * 1024,
-                ..RegexOptions::default()
-            };
-            if let Ok(g) = reg.compile(pat_str, &opts) {
-                let mut rs = g.regex.new_scratch();
-                let _ = g.match_fields(input_bytes, &mut rs);
             }
         }
     }

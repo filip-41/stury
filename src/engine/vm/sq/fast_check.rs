@@ -12,7 +12,7 @@ use crate::model::{NodeKind as NK, SPAN_OFFSET_MASK, node_flags};
 use super::super::jq_exec::JqRuntimeHooks;
 use super::super::store::{VmStore, fast_parse_i64, tape_next_sibling};
 use super::super::value::{ValueHandle as VH, ValueTag as VT};
-use super::{SqCheckHost, SqEvalHost, check_host, check_host_mut, eval_host, types};
+use super::{SqHostHook, types};
 
 /// Evaluates `check { for x in arr { assert/warn ... } }` directly over a [`crate::model::TreeTape`]
 /// array of objects without per-element VM dispatch. Returns `false` to fall back to full VM.
@@ -22,7 +22,10 @@ pub(super) fn eval_fast_check_tree_for(
     st: &VmStore<'_>,
     hooks: &mut JqRuntimeHooks<'_>,
 ) -> bool {
-    if !check_host(hooks).is_some_and(SqCheckHost::has_finding_sink)
+    if !hooks
+        .sq_host
+        .as_deref()
+        .is_some_and(SqHostHook::has_finding_sink)
         || hooks.cancel.is_some_and(CancelToken::is_cancelled)
     {
         return false;
@@ -55,8 +58,10 @@ pub(super) fn eval_fast_check_tree_for(
         *slot = f.as_bytes();
     }
     let active_fields = &fields[..spec_fields.len()];
-    let step_budget =
-        eval_host(hooks).map_or(super::super::DEFAULT_MAX_STEPS, SqEvalHost::max_steps);
+    let step_budget = hooks
+        .sq_host
+        .as_deref()
+        .map_or(super::super::DEFAULT_MAX_STEPS, SqHostHook::max_steps);
     let (mut items_seen, mut key_buf, mut val_buf) = (0u64, Vec::new(), Vec::new());
     let mut pending = Vec::new();
     let is_fast_int = |n: crate::model::Node| {
@@ -183,7 +188,7 @@ pub(super) fn eval_fast_check_tree_for(
         cur = obj_end;
     }
 
-    if let Some(host) = check_host_mut(hooks) {
+    if let Some(host) = hooks.sq_host.as_deref_mut() {
         for (is_warn, msg, (o, l, ln, cl)) in pending {
             let _ =
                 host.record_finding(is_warn, &msg, Some((o, l, Some(ln), Some(cl))), None, None);

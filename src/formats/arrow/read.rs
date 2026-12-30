@@ -23,7 +23,6 @@ use crate::model::columnar::{
 
 use super::complex::{
     decode_union_to_variant, encode_decimal256_variant, expand_ree_column, pack_bytes_view,
-    variant_mem_bytes,
 };
 use super::compress::decode_compressed_buffer;
 use super::schema::{
@@ -2512,43 +2511,10 @@ fn validate_dict_schema(schema: &ArrowSchema) -> Result<(), ArrowError> {
     validate_dict_fields(&schema.fields, &mut seen, 0)
 }
 
+#[inline]
 fn col_mem_bytes(col: &ColumnVector<'_>) -> usize {
-    let data = match &col.data {
-        ColumnData::FlatBool(v) => v.len(),
-        ColumnData::FlatI32(v) => v.len().saturating_mul(4),
-        ColumnData::FlatI64(v) => v.len().saturating_mul(8),
-        ColumnData::FlatU64(v) => v.len().saturating_mul(8),
-        ColumnData::FlatF64(v) => v.len().saturating_mul(8),
-        ColumnData::FlatI128(v) => v.len().saturating_mul(16),
-        ColumnData::StringView { views, buffers } => {
-            let vb = views
-                .len()
-                .saturating_mul(core::mem::size_of::<StringView>());
-            buffers
-                .as_slice()
-                .iter()
-                .map(|b| b.as_slice().len())
-                .fold(vb, usize::saturating_add)
-        }
-        ColumnData::List { offsets, values } => offsets
-            .len()
-            .saturating_mul(4)
-            .saturating_add(col_mem_bytes(values)),
-        ColumnData::Struct { fields, .. } => fields
-            .iter()
-            .map(|(_, c)| col_mem_bytes(c))
-            .fold(0, usize::saturating_add),
-        ColumnData::Dictionary { keys, values } => keys
-            .len()
-            .saturating_mul(4)
-            .saturating_add(col_mem_bytes(values)),
-        ColumnData::Variant(vc) => variant_mem_bytes(vc),
-        ColumnData::Constant { .. } => 0,
-    };
-    data.saturating_add(
-        col.validity()
-            .map_or(0, |bm| bm.words().len().saturating_mul(8)),
-    )
+    col.estimated_bytes()
+        .saturating_add(col.tracked_buffer_bytes())
 }
 
 fn find_dict_field(fields: &[ArrowField], id: i64) -> Option<&ArrowField> {
@@ -2665,51 +2631,30 @@ pub(crate) fn append_cols_in_place(
     dst: &mut ColumnVector<'static>,
     rhs: &ColumnVector<'static>,
 ) -> Result<(), ArrowError> {
-    let (lhs_len, rhs_len) = (dst.len(), rhs.len());
-    let total_len = lhs_len
-        .checked_add(rhs_len)
+    dst.len()
+        .checked_add(rhs.len())
         .ok_or(ArrowError::OutOfMemory)?;
-    let rhs_has_null = rhs.validity().is_some_and(|bm| !bm.all_are_valid());
-    let (dst_data, dst_val) = dst.data_and_arrow_validity_mut();
-    let mut new_val_words = if dst_val.is_none() && rhs_has_null {
-        let mut w = Vec::<u64>::new();
-        w.try_reserve(total_len.div_ceil(64))
-            .map_err(|_| ArrowError::OutOfMemory)?;
-        Some(w)
-    } else {
-        None
-    };
-    macro_rules! flat {
-        ($($v:ident),+) => {
-            match (dst_data, &rhs.data) {
-                $((ColumnData::$v(a), ColumnData::$v(b)) => {
-                    a.try_reserve(b.len()).map_err(|_| ArrowError::OutOfMemory)?;
-                    a.extend_from_slice(b);
-                })+
-                (ColumnData::StringView { views: va, buffers: ba }, ColumnData::StringView { views: vb, buffers: bb }) => {
-                    va.try_reserve(vb.len()).map_err(|_| ArrowError::OutOfMemory)?;
-                    StringView::append_shifted_views(va, ba, vb, bb);
-                }
-                (ColumnData::Variant(va), ColumnData::Variant(vb)) => {
-                    va.append(vb);
-                }
-                _ => return Err(ArrowError::Unsupported("delta dict append")),
-            }
-        };
+    let same_kind = dst.logical_type == rhs.logical_type
+        && matches!(
+            (&dst.data, &rhs.data),
+            (ColumnData::FlatI32(_), ColumnData::FlatI32(_))
+                | (ColumnData::FlatI64(_), ColumnData::FlatI64(_))
+                | (ColumnData::FlatU64(_), ColumnData::FlatU64(_))
+                | (ColumnData::FlatI128(_), ColumnData::FlatI128(_))
+                | (ColumnData::FlatF64(_), ColumnData::FlatF64(_))
+                | (ColumnData::FlatBool(_), ColumnData::FlatBool(_))
+                | (ColumnData::StringView { .. }, ColumnData::StringView { .. })
+                | (ColumnData::Variant(_), ColumnData::Variant(_))
+        );
+    if !same_kind {
+        return Err(ArrowError::Unsupported("delta dict append"));
     }
-    flat!(FlatI32, FlatI64, FlatU64, FlatI128, FlatF64, FlatBool);
-    if dst_val.is_none()
-        && let Some(words) = new_val_words.take()
-    {
-        let mut bm = ValidityBitmap::from_words(words, 0);
-        bm.clear_and_resize(lhs_len, true);
-        *dst_val = Some(bm);
-    }
-    if let Some(bm) = dst_val.as_mut() {
-        for i in 0..rhs_len {
-            bm.push(rhs.is_valid(i));
-        }
-    }
+    crate::model::columnar::append_or_promote(
+        dst,
+        rhs,
+        crate::model::columnar::NumericDriftMode::default(),
+        None,
+    );
     Ok(())
 }
 

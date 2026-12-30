@@ -399,48 +399,12 @@ impl ReadTx {
             matches!(idx.kind, IndexKind::Unique | IndexKind::Secondary),
             DbError::InvalidArgument("get_by_index requires Unique or Secondary index")
         );
-        ensure!(
-            key_vals.len() == idx.cols.len(),
-            DbError::SchemaMismatch(format!(
-                "index key len {} != {}",
-                key_vals.len(),
-                idx.cols.len()
-            ))
-        );
-        for (&ci, val) in idx.cols.iter().zip(key_vals) {
-            validate_scalar_against_col(val, &def.columns[ci], false)?;
-        }
-        if idx.kind == IndexKind::Unique && key_vals.iter().any(ScalarValue::is_null_or_absent) {
-            return Ok(Vec::new());
-        }
         let mut pfx = Vec::new();
-        encode_pk_key(idx.index_id, key_vals, &mut pfx)?;
-        let ctx = self.view.ctx(self.engine.vfs.as_ref());
-        let pks: Vec<Vec<u8>> = if idx.kind == IndexKind::Unique {
-            ctx.resolve_sec_unique(&self.view.mem_sec_layers, &pfx, self.read_seq)?
-                .into_iter()
-                .collect()
-        } else {
-            ctx.merge_prefix(
-                PageDomain::SecIdx,
-                self.view.mem_sec_layers.iter().map(Arc::as_ref),
-                &pfx,
-                self.read_seq,
-                &NeverCancel,
-                Ok,
-                Clone::clone,
-            )?
-            .into_values()
-            .filter_map(|(_, v)| {
-                decode_sec_leaf(&v)
-                    .map(|o| o.map(<[u8]>::to_vec))
-                    .transpose()
-            })
-            .collect::<Result<_, _>>()?
-        };
+        let pks = self.resolve_index_pks(def, idx, key_vals, &mut pfx, &NeverCancel)?;
         if pks.is_empty() {
             return Ok(Vec::new());
         }
+        let ctx = self.view.ctx(self.engine.vfs.as_ref());
         if pks.len() == 1 {
             return Ok(ctx
                 .get_row(
@@ -454,14 +418,7 @@ impl ReadTx {
                 .collect());
         }
         let mut surviving = Vec::with_capacity(pks.len());
-        for pk in pks {
-            let m = lookup_mvcc_layers(&self.view.mem_layers, &pk, self.read_seq)?;
-            if let Some(src) = ctx.resolve_pk(m, &pk, self.read_seq)?
-                && !matches!(src, RowSrc::Delete)
-            {
-                surviving.push((pk, src));
-            }
-        }
+        self.collect_surviving_pks(pks, None, &mut surviving)?;
         if proj.is_some_and(<[usize]>::is_empty) {
             return Ok(vec![Vec::new(); surviving.len()]);
         }
@@ -1023,6 +980,143 @@ impl ReadTx {
         Ok(out)
     }
 
+    fn build_range_cursor(
+        &self,
+        def: &TableDef,
+        index_name: Option<&str>,
+        lo: Bound<&[ScalarValue]>,
+        hi: Bound<&[ScalarValue]>,
+        index_err: &'static str,
+    ) -> Result<Option<MvccRowCursor>, DbError> {
+        let (cols, key_id, is_sec) = match index_name {
+            None => (def.pk_cols.as_slice(), def.table_id, false),
+            Some(name) => {
+                let idx = self.index_req(def.table_id, name)?;
+                ensure!(
+                    matches!(idx.kind, IndexKind::Unique | IndexKind::Secondary),
+                    DbError::InvalidArgument(index_err)
+                );
+                (idx.cols.as_slice(), idx.index_id, true)
+            }
+        };
+        self.validate_bound_slice(def, cols, lo)?;
+        self.validate_bound_slice(def, cols, hi)?;
+        let Some((raw_lo, raw_hi)) = compute_byte_bounds(key_id, lo, hi)? else {
+            return Ok(None);
+        };
+        Ok(Some(if is_sec {
+            MvccRowCursor::SecIdx(MvccMergeCursor::new(
+                &self.view,
+                PageDomain::SecIdx,
+                self.view.mem_sec_layers.clone(),
+                raw_lo,
+                raw_hi,
+                self.read_seq,
+            )?)
+        } else {
+            MvccRowCursor::Pk(MvccMergeCursor::new(
+                &self.view,
+                PageDomain::Pk,
+                self.view.mem_layers.clone(),
+                raw_lo,
+                raw_hi,
+                self.read_seq,
+            )?)
+        }))
+    }
+
+    fn resolve_index_pks(
+        &self,
+        def: &TableDef,
+        idx: &IndexDef,
+        key_vals: &[ScalarValue],
+        pfx: &mut Vec<u8>,
+        cancel: &dyn CancelToken,
+    ) -> Result<Vec<Vec<u8>>, DbError> {
+        ensure!(
+            key_vals.len() == idx.cols.len(),
+            DbError::SchemaMismatch(format!(
+                "index key len {} != {}",
+                key_vals.len(),
+                idx.cols.len()
+            ))
+        );
+        for (&ci, val) in idx.cols.iter().zip(key_vals) {
+            validate_scalar_against_col(val, &def.columns[ci], false)?;
+        }
+        if idx.kind == IndexKind::Unique && key_vals.iter().any(ScalarValue::is_null_or_absent) {
+            return Ok(Vec::new());
+        }
+        pfx.clear();
+        encode_pk_key(idx.index_id, key_vals, pfx)?;
+        let ctx = self.view.ctx(self.engine.vfs.as_ref());
+        if idx.kind == IndexKind::Unique {
+            Ok(ctx
+                .resolve_sec_unique(&self.view.mem_sec_layers, pfx, self.read_seq)?
+                .into_iter()
+                .collect())
+        } else {
+            ctx.merge_prefix(
+                PageDomain::SecIdx,
+                self.view.mem_sec_layers.iter().map(Arc::as_ref),
+                pfx,
+                self.read_seq,
+                cancel,
+                Ok,
+                Clone::clone,
+            )?
+            .into_values()
+            .filter_map(|(_, v)| {
+                decode_sec_leaf(&v)
+                    .map(|o| o.map(<[u8]>::to_vec))
+                    .transpose()
+            })
+            .collect()
+        }
+    }
+
+    fn collect_surviving_pks(
+        &self,
+        pks: impl IntoIterator<Item = Vec<u8>>,
+        mut seen_pks: Option<&mut BTreeSet<Vec<u8>>>,
+        surviving: &mut Vec<(Vec<u8>, RowSrc)>,
+    ) -> Result<(), DbError> {
+        let ctx = self.view.ctx(self.engine.vfs.as_ref());
+        for pk in pks {
+            if let Some(seen) = seen_pks.as_deref_mut()
+                && !seen.insert(pk.clone())
+            {
+                continue;
+            }
+            let m = lookup_mvcc_layers(&self.view.mem_layers, &pk, self.read_seq)?;
+            if let Some(src) = ctx.resolve_pk(m, &pk, self.read_seq)?
+                && !matches!(src, RowSrc::Delete)
+            {
+                surviving.push((pk, src));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(feature = "query-core"), allow(dead_code))]
+    fn materialize_batch_lookup(
+        &self,
+        def: &TableDef,
+        surviving: Vec<(Vec<u8>, RowSrc)>,
+        proj: &[usize],
+        cancel: &dyn CancelToken,
+    ) -> Result<Vec<OwnedBatch>, DbError> {
+        if proj.is_empty() {
+            return Ok(if surviving.is_empty() {
+                Vec::new()
+            } else {
+                vec![VectorBatch::dense(Vec::new(), surviving.len(), 0)]
+            });
+        }
+        self.view
+            .materialize_batches(self.engine.vfs.as_ref(), def, surviving, proj, cancel)
+    }
+
     /// Scans visible rows in `table` whose primary key (or leading prefix) falls within `[lo, hi]`.
     pub fn scan_pk_range(
         &self,
@@ -1034,24 +1128,14 @@ impl ReadTx {
         cancel: &dyn CancelToken,
     ) -> Result<Vec<OwnedBatch>, DbError> {
         let def = self.table_req(table)?;
-        self.validate_bound_slice(def, &def.pk_cols, lo)?;
-        self.validate_bound_slice(def, &def.pk_cols, hi)?;
+        let Some(cursor) = self.build_range_cursor(def, None, lo, hi, "")? else {
+            return Ok(Vec::new());
+        };
         if limit == Some(0) {
             return Ok(Vec::new());
         }
-        let Some((raw_lo, raw_hi)) = compute_byte_bounds(def.table_id, lo, hi)? else {
-            return Ok(Vec::new());
-        };
         let proj_vec = resolve_proj(def, proj)?;
-        let cursor = MvccMergeCursor::new(
-            &self.view,
-            PageDomain::Pk,
-            self.view.mem_layers.clone(),
-            raw_lo,
-            raw_hi,
-            self.read_seq,
-        )?;
-        self.drain_mvcc_range(def, MvccRowCursor::Pk(cursor), &proj_vec, limit, cancel)
+        self.drain_mvcc_range(def, cursor, &proj_vec, limit, cancel)
     }
 
     /// Scans visible rows in `table` via `Unique` or `Secondary` index `index_name` whose key
@@ -1068,29 +1152,21 @@ impl ReadTx {
         cancel: &dyn CancelToken,
     ) -> Result<Vec<OwnedBatch>, DbError> {
         let def = self.table_req(table)?;
-        let idx = self.index_req(def.table_id, index_name)?;
-        ensure!(
-            matches!(idx.kind, IndexKind::Unique | IndexKind::Secondary),
-            DbError::InvalidArgument("scan_index_range requires Unique or Secondary index")
-        );
-        self.validate_bound_slice(def, &idx.cols, lo)?;
-        self.validate_bound_slice(def, &idx.cols, hi)?;
+        let Some(cursor) = self.build_range_cursor(
+            def,
+            Some(index_name),
+            lo,
+            hi,
+            "scan_index_range requires Unique or Secondary index",
+        )?
+        else {
+            return Ok(Vec::new());
+        };
         if limit == Some(0) {
             return Ok(Vec::new());
         }
-        let Some((raw_lo, raw_hi)) = compute_byte_bounds(idx.index_id, lo, hi)? else {
-            return Ok(Vec::new());
-        };
         let proj_vec = resolve_proj(def, proj)?;
-        let cursor = MvccMergeCursor::new(
-            &self.view,
-            PageDomain::SecIdx,
-            self.view.mem_sec_layers.clone(),
-            raw_lo,
-            raw_hi,
-            self.read_seq,
-        )?;
-        self.drain_mvcc_range(def, MvccRowCursor::SecIdx(cursor), &proj_vec, limit, cancel)
+        self.drain_mvcc_range(def, cursor, &proj_vec, limit, cancel)
     }
 
     fn validate_bound_slice(
@@ -1121,8 +1197,6 @@ impl ReadTx {
         cancel: &dyn CancelToken,
     ) -> Result<Vec<OwnedBatch>, DbError> {
         let def = self.table_req(table)?;
-        let vfs = self.engine.vfs.as_ref();
-        let ctx = self.view.ctx(vfs);
         let mut seen_pks = BTreeSet::<Vec<u8>>::new();
         let mut surviving = Vec::with_capacity(keys.len());
         let mut pk_uk = Vec::new();
@@ -1136,25 +1210,13 @@ impl ReadTx {
             }
             pk_uk.clear();
             encode_pk_key(def.table_id, pk, &mut pk_uk)?;
-            if !seen_pks.insert(pk_uk.clone()) {
-                continue;
-            }
-            let m = lookup_mvcc_layers(&self.view.mem_layers, &pk_uk, self.read_seq)?;
-            if let Some(src) = ctx.resolve_pk(m, &pk_uk, self.read_seq)?
-                && !matches!(src, RowSrc::Delete)
-            {
-                surviving.push((pk_uk.clone(), src));
-            }
+            self.collect_surviving_pks(
+                core::iter::once(pk_uk.clone()),
+                Some(&mut seen_pks),
+                &mut surviving,
+            )?;
         }
-        if proj.is_empty() {
-            return Ok(if surviving.is_empty() {
-                Vec::new()
-            } else {
-                vec![VectorBatch::dense(Vec::new(), surviving.len(), 0)]
-            });
-        }
-        self.view
-            .materialize_batches(vfs, def, surviving, proj, cancel)
+        self.materialize_batch_lookup(def, surviving, proj, cancel)
     }
 
     #[cfg_attr(not(feature = "query-core"), allow(dead_code))]
@@ -1172,73 +1234,15 @@ impl ReadTx {
             matches!(idx.kind, IndexKind::Unique | IndexKind::Secondary),
             DbError::InvalidArgument("lookup_index_batch requires Unique or Secondary index")
         );
-        let vfs = self.engine.vfs.as_ref();
-        let ctx = self.view.ctx(vfs);
-        let is_unique = idx.kind == IndexKind::Unique;
         let mut seen_pks = BTreeSet::<Vec<u8>>::new();
         let mut surviving = Vec::new();
         let mut pfx = Vec::new();
         for key_vals in keys {
             ensure!(!cancel.is_cancelled(), DbError::Cancelled);
-            ensure!(
-                key_vals.len() == idx.cols.len(),
-                DbError::SchemaMismatch(format!(
-                    "index key len {} != {}",
-                    key_vals.len(),
-                    idx.cols.len()
-                ))
-            );
-            for (&ci, val) in idx.cols.iter().zip(key_vals) {
-                validate_scalar_against_col(val, &def.columns[ci], false)?;
-            }
-            if is_unique && key_vals.iter().any(ScalarValue::is_null_or_absent) {
-                continue;
-            }
-            pfx.clear();
-            encode_pk_key(idx.index_id, key_vals, &mut pfx)?;
-            let pks: Vec<Vec<u8>> = if is_unique {
-                ctx.resolve_sec_unique(&self.view.mem_sec_layers, &pfx, self.read_seq)?
-                    .into_iter()
-                    .collect()
-            } else {
-                ctx.merge_prefix(
-                    PageDomain::SecIdx,
-                    self.view.mem_sec_layers.iter().map(Arc::as_ref),
-                    &pfx,
-                    self.read_seq,
-                    cancel,
-                    Ok,
-                    Clone::clone,
-                )?
-                .into_values()
-                .filter_map(|(_, v)| {
-                    decode_sec_leaf(&v)
-                        .map(|o| o.map(<[u8]>::to_vec))
-                        .transpose()
-                })
-                .collect::<Result<_, _>>()?
-            };
-            for pk in pks {
-                if !seen_pks.insert(pk.clone()) {
-                    continue;
-                }
-                let m = lookup_mvcc_layers(&self.view.mem_layers, &pk, self.read_seq)?;
-                if let Some(src) = ctx.resolve_pk(m, &pk, self.read_seq)?
-                    && !matches!(src, RowSrc::Delete)
-                {
-                    surviving.push((pk, src));
-                }
-            }
+            let pks = self.resolve_index_pks(def, idx, key_vals, &mut pfx, cancel)?;
+            self.collect_surviving_pks(pks, Some(&mut seen_pks), &mut surviving)?;
         }
-        if proj.is_empty() {
-            return Ok(if surviving.is_empty() {
-                Vec::new()
-            } else {
-                vec![VectorBatch::dense(Vec::new(), surviving.len(), 0)]
-            });
-        }
-        self.view
-            .materialize_batches(vfs, def, surviving, proj, cancel)
+        self.materialize_batch_lookup(def, surviving, proj, cancel)
     }
 
     /// Scans all visible rows of `table` in primary-key order as a [`RowIter`].
@@ -1706,22 +1710,12 @@ impl ReadTx {
         limit: Option<usize>,
     ) -> Result<Option<MvccMergedMorselSource>, DbError> {
         let def = self.table_req(table)?.clone();
-        self.validate_bound_slice(&def, &def.pk_cols, lo)?;
-        self.validate_bound_slice(&def, &def.pk_cols, hi)?;
-        let Some((raw_lo, raw_hi)) = compute_byte_bounds(def.table_id, lo, hi)? else {
+        let Some(cursor) = self.build_range_cursor(&def, None, lo, hi, "")? else {
             return Ok(None);
         };
-        let cursor = MvccMergeCursor::new(
-            &self.view,
-            PageDomain::Pk,
-            self.view.mem_layers.clone(),
-            raw_lo,
-            raw_hi,
-            self.read_seq,
-        )?;
         Ok(Some(self.make_range_stream(
             def,
-            MvccRowCursor::Pk(cursor),
+            cursor,
             proj,
             predicates,
             dynamic_filter,
@@ -1743,27 +1737,19 @@ impl ReadTx {
         limit: Option<usize>,
     ) -> Result<Option<MvccMergedMorselSource>, DbError> {
         let def = self.table_req(table)?.clone();
-        let idx = self.index_req(def.table_id, index_name)?;
-        ensure!(
-            matches!(idx.kind, IndexKind::Unique | IndexKind::Secondary),
-            DbError::InvalidArgument("open_index_range_stream requires Unique or Secondary index")
-        );
-        self.validate_bound_slice(&def, &idx.cols, lo)?;
-        self.validate_bound_slice(&def, &idx.cols, hi)?;
-        let Some((raw_lo, raw_hi)) = compute_byte_bounds(idx.index_id, lo, hi)? else {
+        let Some(cursor) = self.build_range_cursor(
+            &def,
+            Some(index_name),
+            lo,
+            hi,
+            "open_index_range_stream requires Unique or Secondary index",
+        )?
+        else {
             return Ok(None);
         };
-        let cursor = MvccMergeCursor::new(
-            &self.view,
-            PageDomain::SecIdx,
-            self.view.mem_sec_layers.clone(),
-            raw_lo,
-            raw_hi,
-            self.read_seq,
-        )?;
         Ok(Some(self.make_range_stream(
             def,
-            MvccRowCursor::SecIdx(cursor),
+            cursor,
             proj,
             predicates,
             dynamic_filter,

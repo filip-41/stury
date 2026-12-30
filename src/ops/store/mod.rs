@@ -72,6 +72,19 @@ pub enum EngineState {
     Closed,
 }
 
+impl EngineState {
+    /// Returns the canonical lowercase snake_case label for this engine state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::ReadOnly => "read_only",
+            Self::IoPoisoned => "io_poisoned",
+            Self::Closed => "closed",
+        }
+    }
+}
+
 /// Specification of a single column within a [`TableDef`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnSpec {
@@ -207,6 +220,58 @@ impl IndexDef {
         }
         Ok(())
     }
+
+    /// Converts this index definition into a [`ScalarValue::Struct`].
+    #[must_use]
+    pub fn to_scalar(&self) -> ScalarValue {
+        self.to_scalar_with_table(None)
+    }
+
+    /// Converts this index definition into a [`ScalarValue::Struct`], resolving table and column
+    /// names when `table` is provided.
+    #[must_use]
+    pub fn to_scalar_with_table(&self, table: Option<&TableDef>) -> ScalarValue {
+        let mut fields = vec![
+            sf("index_id", ScalarValue::UInt64(u64::from(self.index_id))),
+            sf("table_id", ScalarValue::UInt64(u64::from(self.table_id))),
+            sf(
+                "table",
+                ScalarValue::Utf8(table.map_or("", |t| t.name.as_str()).into()),
+            ),
+            sf("name", ScalarValue::Utf8(self.name.clone())),
+            sf("kind", ScalarValue::Utf8(self.kind.as_str().into())),
+            sf(
+                "columns",
+                ScalarValue::List(
+                    self.cols
+                        .iter()
+                        .filter_map(|&i| {
+                            table
+                                .and_then(|t| t.columns.get(i))
+                                .map(|c| ScalarValue::Utf8(c.name.clone()))
+                        })
+                        .collect(),
+                ),
+            ),
+        ];
+        if !self.col_weights.is_empty() {
+            fields.push(sf(
+                "weights",
+                ScalarValue::List(
+                    self.col_weights
+                        .iter()
+                        .map(|&w| ScalarValue::Float64(f64::from(w) / 16.0))
+                        .collect(),
+                ),
+            ));
+        }
+        ScalarValue::Struct(fields)
+    }
+}
+
+#[inline]
+fn sf(k: &str, v: ScalarValue) -> (alloc::boxed::Box<str>, ScalarValue) {
+    (alloc::boxed::Box::from(k), v)
 }
 
 /// Schema definition for a table registered in the `.dbsty/` catalog.
@@ -520,6 +585,54 @@ pub fn decode_key_scalar(
     Ok(key)
 }
 
+/// Formats a 16-byte database UUID as a 32-character lowercase hexadecimal string.
+#[must_use]
+pub fn format_uuid_hex(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(32);
+    crate::model::write::encode_hex_lower(bytes, &mut out);
+    out
+}
+
+/// Decodes a [`ScalarValue`] (list in column order or struct/object keyed by column name) into a
+/// coerced row vector matching `def.columns`.
+pub fn decode_row_scalar(
+    def: &TableDef,
+    raw: ScalarValue,
+    enforce_not_null: bool,
+) -> Result<Vec<ScalarValue>, DbError> {
+    match raw {
+        ScalarValue::List(xs) => {
+            ensure!(
+                xs.len() == def.columns.len(),
+                DbError::SchemaMismatch(format!(
+                    "row array length {} != table columns {}",
+                    xs.len(),
+                    def.columns.len()
+                ))
+            );
+            xs.into_iter()
+                .zip(&def.columns)
+                .map(|(v, c)| coerce_scalar_to_col(v, c, enforce_not_null))
+                .collect()
+        }
+        ScalarValue::Struct(fields) => def
+            .columns
+            .iter()
+            .map(|col| {
+                let found = fields
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.as_ref() == col.name.as_str())
+                    .map_or(ScalarValue::Null, |(_, v)| v.clone());
+                coerce_scalar_to_col(found, col, enforce_not_null)
+            })
+            .collect(),
+        _ => Err(DbError::InvalidArgument(
+            "row must be a mapping/object or sequence/array",
+        )),
+    }
+}
+
 /// Configuration options for opening or bootstrapping a `.dbsty/` database.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -812,6 +925,86 @@ pub struct DbStatus {
     pub vlog_dead_bytes: u64,
 }
 
+impl DbStatus {
+    /// Converts this status snapshot into a canonical [`ScalarValue::Struct`].
+    #[must_use]
+    pub fn to_scalar(&self) -> ScalarValue {
+        let su = |k: &str, v: u64| sf(k, ScalarValue::UInt64(v));
+        let tables = self
+            .tables
+            .iter()
+            .map(|ts| {
+                let pk_names = ts
+                    .def
+                    .pk_cols
+                    .iter()
+                    .filter_map(|&i| {
+                        ts.def
+                            .columns
+                            .get(i)
+                            .map(|c| ScalarValue::Utf8(c.name.clone()))
+                    })
+                    .collect();
+                let cols = ts
+                    .def
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        ScalarValue::Struct(vec![
+                            sf("name", ScalarValue::Utf8(c.name.clone())),
+                            sf("type", ScalarValue::Utf8(format!("{:?}", c.logical_type))),
+                            sf("nullable", ScalarValue::Bool(c.nullable)),
+                        ])
+                    })
+                    .collect();
+                ScalarValue::Struct(vec![
+                    su("table_id", u64::from(ts.def.table_id)),
+                    sf("name", ScalarValue::Utf8(ts.def.name.clone())),
+                    sf("primary_key", ScalarValue::List(pk_names)),
+                    su("segment_count", ts.segment_count as u64),
+                    su("row_count_estimate", ts.row_count_estimate),
+                    sf("columns", ScalarValue::List(cols)),
+                ])
+            })
+            .collect();
+        let indexes = self
+            .indexes
+            .iter()
+            .map(|idx| {
+                let tbl = self
+                    .tables
+                    .iter()
+                    .find(|t| t.def.table_id == idx.table_id)
+                    .map(|t| &t.def);
+                idx.to_scalar_with_table(tbl)
+            })
+            .collect();
+        ScalarValue::Struct(vec![
+            sf("db_uuid", ScalarValue::Utf8(format_uuid_hex(&self.db_uuid))),
+            sf("state", ScalarValue::Utf8(self.state.as_str().into())),
+            su("generation", self.generation),
+            su("checkpoint_commit_seq", self.checkpoint_commit_seq),
+            su("published_commit_seq", self.published_commit_seq),
+            su("active_snapshots", self.active_snapshots as u64),
+            sf(
+                "min_active_snapshot_seq",
+                self.min_active_snapshot_seq
+                    .map_or(ScalarValue::Null, ScalarValue::UInt64),
+            ),
+            su("live_rows_estimate", self.live_rows_estimate),
+            su("live_sty_segments", self.live_sty_segments as u64),
+            su("live_sidx_segments", self.live_sidx_segments as u64),
+            su("live_wal_segments", self.live_wal_segments as u64),
+            su("live_vlog_segments", self.live_vlog_segments as u64),
+            su("index_allocated_pages", self.index_allocated_pages),
+            su("vlog_total_bytes", self.vlog_total_bytes),
+            su("vlog_dead_bytes", self.vlog_dead_bytes),
+            sf("tables", ScalarValue::List(tables)),
+            sf("indexes", ScalarValue::List(indexes)),
+        ])
+    }
+}
+
 /// Counters produced by incremental maintenance, flush, checkpoint, or compaction steps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompactStats {
@@ -825,6 +1018,21 @@ pub struct CompactStats {
     pub vlog_relocated_bytes: u64,
     /// Number of retired files unlinked from the store directory.
     pub unlinked_files: usize,
+}
+
+impl CompactStats {
+    /// Converts these compaction counters into a canonical [`ScalarValue::Struct`].
+    #[must_use]
+    pub fn to_scalar(&self) -> ScalarValue {
+        let su = |k: &str, v: u64| sf(k, ScalarValue::UInt64(v));
+        ScalarValue::Struct(vec![
+            su("flushed_rows", self.flushed_rows),
+            su("merged_segments", self.merged_segments as u64),
+            su("reclaimed_pages", self.reclaimed_pages),
+            su("vlog_relocated_bytes", self.vlog_relocated_bytes),
+            su("unlinked_files", self.unlinked_files as u64),
+        ])
+    }
 }
 
 /// Summary report returned by full database integrity verification.
@@ -844,6 +1052,24 @@ pub struct VerifyReport {
     pub free_index_pages: u64,
     /// Count of live tables in the catalog.
     pub live_tables: usize,
+}
+
+impl VerifyReport {
+    /// Converts this verification summary into a canonical [`ScalarValue::Struct`].
+    #[must_use]
+    pub fn to_scalar(&self) -> ScalarValue {
+        let su = |k: &str, v: u64| sf(k, ScalarValue::UInt64(v));
+        ScalarValue::Struct(vec![
+            sf("status", ScalarValue::Utf8("ok".into())),
+            su("generation", self.generation),
+            su("verified_sty_segments", self.verified_sty_segments as u64),
+            su("verified_sidx_segments", self.verified_sidx_segments as u64),
+            su("verified_vlog_segments", self.verified_vlog_segments as u64),
+            su("verified_index_pages", self.verified_index_pages),
+            su("free_index_pages", self.free_index_pages),
+            su("live_tables", self.live_tables as u64),
+        ])
+    }
 }
 
 pub(crate) const LOCK_FILE_NAME: &str = "LOCK";

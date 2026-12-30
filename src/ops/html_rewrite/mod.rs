@@ -602,12 +602,6 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         self
     }
 
-    /// Sets whether `<noscript>` is parsed as rawtext (`true` by default).
-    pub fn set_scripting(&mut self, enabled: bool) -> &mut Self {
-        self.scripting = enabled;
-        self
-    }
-
     /// Registers an element handler for a CSS4 selector.
     ///
     /// Supports type/universal selectors, `#id`, `.class`, all 7 attribute operators (`[a]`, `=`,

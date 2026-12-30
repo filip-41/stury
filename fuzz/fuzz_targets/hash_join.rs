@@ -5,12 +5,9 @@ use std::sync::Arc;
 
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use stury::engine::{
-    BudgetPool, EngineError, JoinBuildArtifact, JoinTableKind, hash_join_batches, sort_batches,
-    sort_merge_join_batches,
-};
+use stury::engine::{BudgetPool, EngineError, JoinBuildArtifact, JoinTableKind, hash_join_batches};
 use stury::host::{InlineExecutor, MemSpillIo, NeverCancel, SpillIo};
-use stury::ir::{CmpMode, DynamicFilterPushdown, JoinKind, JoinSpec, SortKey};
+use stury::ir::{DynamicFilterPushdown, JoinKind, JoinSpec};
 use stury::model::columnar::{
     BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, OwnedBatch,
     ScalarValue, StringView, TimeUnit, VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn,
@@ -701,38 +698,5 @@ fuzz_target!(|data: &[u8]| {
             (exp, act) => panic!("unexpected spill parity: exp={exp:?}, act={act:?}"),
         }
         assert_eq!(spill_io.spill_bytes(), 0, "spill handle leaked");
-    }
-
-    // 4. Streaming SortMergeJoin parity for sorted inputs (non-Mark).
-    if kind != JoinKind::Mark {
-        let sort_keys: Vec<SortKey> = (0..n_keys).map(SortKey::asc).collect();
-        let ls = sort_batches(
-            &[lb],
-            &sort_keys,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        let rs = sort_batches(
-            &[rb],
-            &sort_keys,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        let smj = sort_merge_join_batches(&ls, &schema, &rs, &schema, &spec, &NeverCancel);
-        match (expected.as_ref(), smj) {
-            (Err(()), Err(EngineError::CardinalityViolation(_))) => {}
-            (Ok(exp), Ok(batches)) => {
-                assert_eq!(
-                    collect_sorted_rows(&batches, kind, n_keys),
-                    *exp,
-                    "sort_merge_join mismatch for {kind:?} {kt:?}"
-                );
-            }
-            (exp, act) => panic!("unexpected sort_merge_join parity: exp={exp:?}, act={act:?}"),
-        }
     }
 });

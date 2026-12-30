@@ -19,9 +19,6 @@ const IEEE_POLY: u32 = 0xEDB8_8320;
 /// Reflected Castagnoli CRC-32C (iSCSI / RFC 3720) polynomial.
 const CASTAGNOLI_POLY: u32 = 0x82F6_3B78;
 
-/// RocksDB / LevelDB / Snappy CRC-32C masking additive constant.
-const CRC32C_MASK_DELTA: u32 = 0xA282_EAD8;
-
 const fn make_slice8_table(poly: u32) -> [[u32; 256]; 8] {
     let mut t = [[0u32; 256]; 8];
     let mut i = 0usize;
@@ -160,32 +157,31 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 
 /// Masks a Castagnoli CRC-32C checksum using the RocksDB / LevelDB / Snappy framing formula so
 /// nested checksummed frames cannot accidentally cancel out.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub const fn mask_crc32c(crc: u32) -> u32 {
-    crc.rotate_right(15).wrapping_add(CRC32C_MASK_DELTA)
+    crate::model::wire::mask_crc32c(crc)
 }
 
 /// Reverses [`mask_crc32c`] to recover the raw Castagnoli CRC-32C checksum.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub const fn unmask_crc32c(masked: u32) -> u32 {
-    masked.wrapping_sub(CRC32C_MASK_DELTA).rotate_left(15)
+    crate::model::wire::unmask_crc32c(masked)
 }
 
 /// Computes the RocksDB-masked Castagnoli CRC-32C checksum of `data`.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn compute_masked_crc(data: &[u8]) -> u32 {
     mask_crc32c(crc32c(data))
 }
 
 /// Returns `true` iff `data`'s Castagnoli CRC-32C matches the masked checksum `expected`.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub fn verify_masked_crc(data: &[u8], expected: u32) -> bool {
-    let raw = crc32c(data);
-    raw == unmask_crc32c(expected) && mask_crc32c(raw) == expected
+    crate::model::wire::verify_masked_crc(data, expected, crc32c)
 }
 
 const XXH32_P1: u32 = 2_654_435_761;

@@ -1902,36 +1902,69 @@ pub(super) fn push_normalized_code_span(out: &mut String, raw: &str, space_trimm
     }
 }
 
-/// Extracts plain text from inline Markdown into `out` via [`InlineScratch::parse_and_emit`].
-pub(super) fn extract_plain_text(
+/// Extracts plain text (and optionally non-autolink link/image anchor text) from inline Markdown
+/// via [`InlineScratch::parse_and_emit`].
+pub(super) fn extract_plain_and_anchors(
     scratch: &mut InlineScratch,
     raw: &str,
     refs: Option<&RefLinkMap>,
     footnotes: Option<&FootnoteDefSet>,
-    out: &mut String,
+    out: Option<&mut String>,
+    anchors: Option<&mut String>,
 ) {
     if raw.is_empty() {
         return;
     }
-    struct PlainSink<'a>(&'a mut String);
+    struct PlainSink<'a> {
+        out: Option<&'a mut String>,
+        anchors: Option<&'a mut String>,
+        cur_anchor: String,
+        in_link: usize,
+    }
+    impl PlainSink<'_> {
+        #[inline]
+        fn push_anchor(&mut self, s: &str) {
+            let t = s.trim();
+            if !t.is_empty()
+                && let Some(a) = &mut self.anchors
+            {
+                if !a.is_empty() {
+                    a.push(' ');
+                }
+                a.push_str(t);
+            }
+        }
+    }
     impl<'b> InlineEmitSink<'b> for PlainSink<'_> {
         #[inline]
         fn on_text(&mut self, s: &'b str) {
-            self.0.push_str(s);
+            if let Some(o) = &mut self.out {
+                o.push_str(s);
+            }
+            if self.in_link > 0 {
+                self.cur_anchor.push_str(s);
+            }
         }
         #[inline]
         fn on_text_bytes(&mut self, b: &[u8]) {
             if let Ok(s) = core::str::from_utf8(b) {
-                self.0.push_str(s);
+                self.on_text(s);
             }
         }
         fn on_raw_html(&mut self, _: &'b str) {}
         fn on_comment(&mut self, _: &'b str) {}
         fn on_hard_break(&mut self) {
-            self.0.push('\n');
+            if let Some(o) = &mut self.out {
+                o.push('\n');
+            }
         }
         fn on_code_span(&mut self, raw: &'b str, space_trimmed: bool) {
-            push_normalized_code_span(self.0, raw, space_trimmed);
+            if let Some(o) = &mut self.out {
+                push_normalized_code_span(o, raw, space_trimmed);
+            }
+            if self.in_link > 0 {
+                push_normalized_code_span(&mut self.cur_anchor, raw, space_trimmed);
+            }
         }
         fn on_open_em(&mut self, _: bool) {}
         fn on_close_em(&mut self) {}
@@ -1939,16 +1972,54 @@ pub(super) fn extract_plain_text(
         fn on_close_strong(&mut self) {}
         fn on_open_del(&mut self, _: bool) {}
         fn on_close_del(&mut self) {}
-        fn on_open_link(&mut self, _: &str, _: Option<&str>, _: bool) {}
-        fn on_close_link(&mut self) {}
+        fn on_open_link(&mut self, _: &str, _: Option<&str>, is_autolink: bool) {
+            if self.anchors.is_some() && !is_autolink {
+                if self.in_link == 0 {
+                    self.cur_anchor.clear();
+                }
+                self.in_link += 1;
+            }
+        }
+        fn on_close_link(&mut self) {
+            if self.in_link > 0 {
+                self.in_link -= 1;
+                if self.in_link == 0 {
+                    let s = core::mem::take(&mut self.cur_anchor);
+                    self.push_anchor(&s);
+                }
+            }
+        }
         fn on_image(&mut self, _: &str, alt: &str, _: Option<&str>) {
-            self.0.push_str(alt);
+            if let Some(o) = &mut self.out {
+                o.push_str(alt);
+            }
+            self.push_anchor(alt);
         }
         fn on_footnote_ref(&mut self, label: &'b str, _: &str) {
-            self.0.push_str(label);
+            if let Some(o) = &mut self.out {
+                o.push_str(label);
+            }
         }
     }
-    scratch.parse_and_emit(raw, refs, footnotes, &mut PlainSink(out));
+    let mut sink = PlainSink {
+        out,
+        anchors,
+        cur_anchor: String::new(),
+        in_link: 0,
+    };
+    scratch.parse_and_emit(raw, refs, footnotes, &mut sink);
+}
+
+/// Extracts plain text from inline Markdown into `out` via [`InlineScratch::parse_and_emit`].
+#[inline]
+pub(super) fn extract_plain_text(
+    scratch: &mut InlineScratch,
+    raw: &str,
+    refs: Option<&RefLinkMap>,
+    footnotes: Option<&FootnoteDefSet>,
+    out: &mut String,
+) {
+    extract_plain_and_anchors(scratch, raw, refs, footnotes, Some(out), None);
 }
 
 /// Returns `true` when `s` is a single complete CommonMark §6.6 open or close raw HTML tag.
@@ -2443,22 +2514,27 @@ fn scan_ref_label_brackets(input: &str, open_pos: usize) -> Option<(&str, usize)
     None
 }
 
-#[allow(clippy::type_complexity)]
-fn scan_inline_link_tail(
-    input: &str,
+/// Raw byte spans parsed from a CommonMark inline link tail `(dest "title")`.
+pub(super) struct RawLinkTail {
+    pub href: (usize, usize),
+    pub angle_bracketed: bool,
+    pub title: Option<(usize, usize, u8)>,
+    pub end: usize,
+    pub dest_needs_unescape: bool,
+    pub title_needs_unescape: bool,
+}
+
+/// Scans a CommonMark inline link tail starting at `bytes[paren_pos] == b'('`, returning exact
+/// raw byte spans for destination and optional title (shared by `InlineScratch` and Markdown CST).
+#[inline(always)]
+pub(super) fn scan_inline_link_tail_raw(
+    bytes: &[u8],
     paren_pos: usize,
     failed_rparen: &mut bool,
-) -> Option<(
-    Option<(u32, u32)>,
-    Option<String>,
-    Option<(u32, u32)>,
-    Option<String>,
-    usize,
-)> {
-    let bytes = input.as_bytes();
+) -> Option<RawLinkTail> {
     let n = bytes.len();
     let mut i = paren_pos + 1;
-    while i < n && matches!(bytes[i], b' ' | b'\t' | b'\n') {
+    while i < n && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
         i += 1;
     }
     if i >= n {
@@ -2466,28 +2542,34 @@ fn scan_inline_link_tail(
         return None;
     }
     if bytes[i] == b')' {
-        return Some((Some((0, 0)), None, None, None, i + 1));
+        return Some(RawLinkTail {
+            href: (i, i),
+            angle_bracketed: false,
+            title: None,
+            end: i + 1,
+            dest_needs_unescape: false,
+            title_needs_unescape: false,
+        });
     }
-    // Fast path: unbracketed destination with no escapes/entities/parens/title (`(https://...)`).
-    if bytes[i] != b'<' {
+    let (ds, de, angle_bracketed, dest_needs_unescape, had_ws) = if bytes[i] != b'<' {
         let ds = i;
         let mut parens = 0usize;
         let mut needs_unescape = false;
         while i < n {
             let b = bytes[i];
-            if b <= 0x1F && !matches!(b, b'\t' | b'\n') || b == 0x7F {
+            if b <= 0x1F && !matches!(b, b'\t' | b'\r' | b'\n') || b == 0x7F {
                 return None;
             }
             if b == b')' {
                 if parens == 0 {
-                    let span = Some((ds as u32, i as u32));
-                    if !needs_unescape {
-                        return Some((span, None, None, None, i + 1));
-                    }
-                    return match unescape_inline_cow(&input[ds..i]) {
-                        Cow::Borrowed(_) => Some((span, None, None, None, i + 1)),
-                        Cow::Owned(d) => Some((None, Some(d), None, None, i + 1)),
-                    };
+                    return Some(RawLinkTail {
+                        href: (ds, i),
+                        angle_bracketed: false,
+                        title: None,
+                        end: i + 1,
+                        dest_needs_unescape: needs_unescape,
+                        title_needs_unescape: false,
+                    });
                 }
                 parens -= 1;
                 i += 1;
@@ -2507,7 +2589,7 @@ fn scan_inline_link_tail(
             } else if b == b'&' {
                 needs_unescape = true;
                 i += 1;
-            } else if matches!(b, b' ' | b'\t' | b'\n') {
+            } else if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 if parens != 0 {
                     return None;
                 }
@@ -2520,87 +2602,74 @@ fn scan_inline_link_tail(
             *failed_rparen = true;
             return None;
         }
-        let (dest_span, dest_owned) = if !needs_unescape {
-            (Some((ds as u32, i as u32)), None)
-        } else {
-            match unescape_inline_cow(&input[ds..i]) {
-                Cow::Borrowed(_) => (Some((ds as u32, i as u32)), None),
-                Cow::Owned(d) => (None, Some(d)),
-            }
-        };
-        while i < n && matches!(bytes[i], b' ' | b'\t' | b'\n') {
+        let de = i;
+        while i < n && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
             i += 1;
         }
         if i >= n {
             *failed_rparen = true;
             return None;
         }
-        if bytes[i] == b')' {
-            return Some((dest_span, dest_owned, None, None, i + 1));
+        (ds, de, false, needs_unescape, true)
+    } else {
+        let ds = i + 1;
+        i = ds;
+        let mut needs_unescape = false;
+        while i < n {
+            match bytes[i] {
+                b'\\' if i + 1 < n && bytes[i + 1].is_ascii_punctuation() => {
+                    needs_unescape = true;
+                    i += 2;
+                }
+                b'&' => {
+                    needs_unescape = true;
+                    i += 1;
+                }
+                b'>' => break,
+                b'\n' | b'\r' | b'<' => return None,
+                _ => i += 1,
+            }
         }
-        // Only valid title starters can follow whitespace after destination!
-        if !matches!(bytes[i], b'"' | b'\'' | b'(') {
+        if i >= n {
             return None;
         }
-        let (title_span, title_owned, close_pos) = scan_inline_title(input, i)?;
-        return Some((dest_span, dest_owned, title_span, title_owned, close_pos));
-    }
-
-    // Angle-bracketed destination `<...>`.
-    let ds = i + 1;
-    i = ds;
-    let mut needs_unescape = false;
-    while i < n {
-        match bytes[i] {
-            b'\\' if i + 1 < n && bytes[i + 1].is_ascii_punctuation() => {
-                needs_unescape = true;
-                i += 2;
-            }
-            b'&' => {
-                needs_unescape = true;
-                i += 1;
-            }
-            b'>' => break,
-            b'\n' | b'<' => return None,
-            _ => i += 1,
-        }
-    }
-    if i >= n {
-        return None;
-    }
-    debug_assert_eq!(bytes[i], b'>');
-    let de = i;
-    i += 1;
-    let ws_start = i;
-    while i < n && matches!(bytes[i], b' ' | b'\t' | b'\n') {
+        let de = i;
         i += 1;
-    }
-    let had_ws = i > ws_start;
-    if i >= n {
-        return None;
-    }
-    let (dest_span, dest_owned) = if !needs_unescape {
-        (Some((ds as u32, de as u32)), None)
-    } else {
-        match unescape_inline_cow(&input[ds..de]) {
-            Cow::Borrowed(_) => (Some((ds as u32, de as u32)), None),
-            Cow::Owned(d) => (None, Some(d)),
+        let ws_start = i;
+        while i < n && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
         }
+        if i >= n {
+            return None;
+        }
+        (ds, de, true, needs_unescape, i > ws_start)
     };
     if bytes[i] == b')' {
-        return Some((dest_span, dest_owned, None, None, i + 1));
+        return Some(RawLinkTail {
+            href: (ds, de),
+            angle_bracketed,
+            title: None,
+            end: i + 1,
+            dest_needs_unescape,
+            title_needs_unescape: false,
+        });
     }
     if !had_ws {
         return None;
     }
-    let (title_span, title_owned, close_pos) = scan_inline_title(input, i)?;
-    Some((dest_span, dest_owned, title_span, title_owned, close_pos))
+    let (ts, te, open_q, title_needs_unescape, close_pos) = scan_inline_title_raw(bytes, i)?;
+    Some(RawLinkTail {
+        href: (ds, de),
+        angle_bracketed,
+        title: Some((ts, te, open_q)),
+        end: close_pos,
+        dest_needs_unescape,
+        title_needs_unescape,
+    })
 }
 
-type ScannedTitle = (Option<(u32, u32)>, Option<String>, usize);
-
-fn scan_inline_title(input: &str, start: usize) -> Option<ScannedTitle> {
-    let bytes = input.as_bytes();
+#[inline(always)]
+fn scan_inline_title_raw(bytes: &[u8], start: usize) -> Option<(usize, usize, u8, bool, usize)> {
     let n = bytes.len();
     let open = *bytes.get(start)?;
     let close = match open {
@@ -2627,21 +2696,50 @@ fn scan_inline_title(input: &str, start: usize) -> Option<ScannedTitle> {
         if b == close {
             let te = i;
             let mut j = i + 1;
-            while j < n && matches!(bytes[j], b' ' | b'\t' | b'\n') {
+            while j < n && matches!(bytes[j], b' ' | b'\t' | b'\r' | b'\n') {
                 j += 1;
             }
             if bytes.get(j) != Some(&b')') {
                 return None;
             }
-            if !needs_unescape {
-                return Some((Some(((start + 1) as u32, te as u32)), None, j + 1));
-            }
-            return match unescape_inline_cow(&input[start + 1..te]) {
-                Cow::Borrowed(_) => Some((Some(((start + 1) as u32, te as u32)), None, j + 1)),
-                Cow::Owned(t) => Some((None, Some(t), j + 1)),
-            };
+            return Some((start + 1, te, open, needs_unescape, j + 1));
         }
         i += 1;
     }
     None
+}
+
+#[allow(clippy::type_complexity)]
+fn scan_inline_link_tail(
+    input: &str,
+    paren_pos: usize,
+    failed_rparen: &mut bool,
+) -> Option<(
+    Option<(u32, u32)>,
+    Option<String>,
+    Option<(u32, u32)>,
+    Option<String>,
+    usize,
+)> {
+    let raw = scan_inline_link_tail_raw(input.as_bytes(), paren_pos, failed_rparen)?;
+    let decode = |s: usize, e: usize, needs: bool| {
+        if !needs {
+            (Some((s as u32, e as u32)), None)
+        } else {
+            match unescape_inline_cow(&input[s..e]) {
+                Cow::Borrowed(_) => (Some((s as u32, e as u32)), None),
+                Cow::Owned(o) => (None, Some(o)),
+            }
+        }
+    };
+    let (dest_span, dest_owned) = if raw.href.0 == raw.href.1 && !raw.angle_bracketed {
+        (Some((0, 0)), None)
+    } else {
+        decode(raw.href.0, raw.href.1, raw.dest_needs_unescape)
+    };
+    let (title_span, title_owned) = match raw.title {
+        Some((ts, te, _)) => decode(ts, te, raw.title_needs_unescape),
+        None => (None, None),
+    };
+    Some((dest_span, dest_owned, title_span, title_owned, raw.end))
 }

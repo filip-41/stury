@@ -106,47 +106,40 @@ impl Utf8ColBuilder {
     }
 }
 
-fn variant_ref_to_string<'a>(vref: VariantRef<'_>, buf: &'a mut String) -> Option<&'a str> {
-    buf.clear();
-    match vref {
-        VariantRef::Null => return None,
-        VariantRef::Bool(b) => buf.push_str(if b { "true" } else { "false" }),
-        VariantRef::Int8(v) => write_i64_bytes(i64::from(v), buf),
-        VariantRef::Int16(v) => write_i64_bytes(i64::from(v), buf),
-        VariantRef::Int32(v) => write_i64_bytes(i64::from(v), buf),
-        VariantRef::Int64(v) => write_i64_bytes(v, buf),
-        VariantRef::Float64(f) => {
-            let _ = core::fmt::write(buf, format_args!("{f}"));
-        }
-        VariantRef::Decimal4 { value, scale } => {
-            write_decimal128_bytes(i128::from(value), scale, buf);
-        }
+fn variant_ref_to_scalar_view(vref: VariantRef<'_>) -> Option<ValueView<'_>> {
+    Some(match vref {
+        VariantRef::Null => ValueView::Null,
+        VariantRef::Bool(b) => ValueView::Bool(b),
+        VariantRef::Int8(v) => ValueView::Int32(i32::from(v)),
+        VariantRef::Int16(v) => ValueView::Int32(i32::from(v)),
+        VariantRef::Int32(v) => ValueView::Int32(v),
+        VariantRef::Int64(v) => ValueView::Int64(v),
+        VariantRef::Float64(f) => ValueView::Float64(f),
+        VariantRef::Decimal4 { value, scale } => ValueView::decimal128(i128::from(value), 9, scale),
         VariantRef::Decimal8 { value, scale } => {
-            write_decimal128_bytes(i128::from(value), scale, buf);
+            ValueView::decimal128(i128::from(value), 18, scale)
         }
-        VariantRef::Decimal16 { value, scale } => {
-            write_decimal128_bytes(value, scale, buf);
-        }
-        VariantRef::Date32(d) => write_date32_bytes(d, buf),
+        VariantRef::Decimal16 { value, scale } => ValueView::decimal128(value, 38, scale),
+        VariantRef::Date32(d) => ValueView::Date32(d),
         VariantRef::Timestamp64 { ticks, unit, tz_id } => {
-            write_timestamp64_bytes(ticks, unit, tz_id, buf);
+            ValueView::Timestamp64 { ticks, unit, tz_id }
         }
-        VariantRef::Str(b) => {
-            let s = core::str::from_utf8(b).ok()?;
-            buf.push_str(s);
-        }
-        VariantRef::Binary(b) => {
-            crate::model::write::encode_hex_lower(b, buf);
-        }
-        VariantRef::Array(_) | VariantRef::Object(_) => {
-            let mut tmp = Vec::new();
-            let mut sink = JsonSink::compact_direct(&mut tmp);
-            write_variant_ref_json(vref, 0, &mut sink).ok()?;
-            sink.flush_buf().ok()?;
-            let s = core::str::from_utf8(&tmp).ok()?;
-            buf.push_str(s);
-        }
+        VariantRef::Str(b) => ValueView::Utf8(b),
+        VariantRef::Binary(b) => ValueView::Binary(b),
+        VariantRef::Array(_) | VariantRef::Object(_) => return None,
+    })
+}
+
+fn variant_ref_to_string<'a>(vref: VariantRef<'_>, buf: &'a mut String) -> Option<&'a str> {
+    if let Some(view) = variant_ref_to_scalar_view(vref) {
+        return value_view_to_string(view, buf);
     }
+    buf.clear();
+    let mut tmp = Vec::new();
+    let mut sink = JsonSink::compact_direct(&mut tmp);
+    write_variant_ref_json(vref, 0, &mut sink).ok()?;
+    sink.flush_buf().ok()?;
+    buf.push_str(core::str::from_utf8(&tmp).ok()?);
     Some(buf.as_str())
 }
 
@@ -169,48 +162,15 @@ fn value_view_to_string<'a>(view: ValueView<'_>, buf: &'a mut String) -> Option<
         ValueView::Float64(f) => {
             let _ = core::fmt::write(buf, format_args!("{f}"));
         }
-        ValueView::Utf8(b) => {
-            let s = core::str::from_utf8(b).ok()?;
-            buf.push_str(s);
-        }
-        ValueView::Binary(b) => {
-            crate::model::write::encode_hex_lower(b, buf);
-        }
+        ValueView::Utf8(b) => buf.push_str(core::str::from_utf8(b).ok()?),
+        ValueView::Binary(b) => crate::model::write::encode_hex_lower(b, buf),
         ValueView::Variant(raw) => {
             let (meta, val) = decode_variant_framed(raw)?;
-            let vref = VariantRef::decode(meta, val)?;
-            return variant_ref_to_string(vref, buf);
+            return variant_ref_to_string(VariantRef::decode(meta, val)?, buf);
         }
         _ => return None,
     }
     Some(buf.as_str())
-}
-
-fn variant_ref_to_f64(vref: VariantRef<'_>) -> Option<f64> {
-    match vref {
-        VariantRef::Int8(v) => Some(f64::from(v)),
-        VariantRef::Int16(v) => Some(f64::from(v)),
-        VariantRef::Int32(v) => Some(f64::from(v)),
-        VariantRef::Int64(v) => Some(v as f64),
-        VariantRef::Float64(f) if f.is_finite() => Some(f),
-        VariantRef::Decimal4 { value, scale } => {
-            let f = decimal_to_f64(i128::from(value), scale);
-            f.is_finite().then_some(f)
-        }
-        VariantRef::Decimal8 { value, scale } => {
-            let f = decimal_to_f64(i128::from(value), scale);
-            f.is_finite().then_some(f)
-        }
-        VariantRef::Decimal16 { value, scale } => {
-            let f = decimal_to_f64(value, scale);
-            f.is_finite().then_some(f)
-        }
-        VariantRef::Str(b) => core::str::from_utf8(b)
-            .ok()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .filter(|f| f.is_finite()),
-        _ => None,
-    }
 }
 
 fn value_view_to_f64(view: ValueView<'_>) -> Option<f64> {
@@ -233,11 +193,31 @@ fn value_view_to_f64(view: ValueView<'_>) -> Option<f64> {
             .filter(|f| f.is_finite()),
         ValueView::Variant(raw) => {
             let (meta, val) = decode_variant_framed(raw)?;
-            let vref = VariantRef::decode(meta, val)?;
-            variant_ref_to_f64(vref)
+            value_view_to_f64(variant_ref_to_scalar_view(VariantRef::decode(meta, val)?)?)
         }
         _ => None,
     }
+}
+
+fn build_nullable_flat<T: Copy>(
+    n_rows: usize,
+    zero: T,
+    mut f: impl FnMut(usize) -> Option<T>,
+) -> (Vec<T>, Option<ValidityBitmap>) {
+    let mut vals = Vec::with_capacity(n_rows);
+    let mut valid = ValidityBitmap::all_valid(n_rows);
+    let mut any_null = false;
+    for r in 0..n_rows {
+        match f(r) {
+            Some(v) => vals.push(v),
+            None => {
+                vals.push(zero);
+                valid.set_null(r);
+                any_null = true;
+            }
+        }
+    }
+    (vals, any_null.then_some(valid))
 }
 
 /// Replaces every valid row in `col` with `"[REDACTED]"` while preserving `NULL`s and `Absent`s.
@@ -539,52 +519,34 @@ fn anonymize_column(
         AnonClass::Keep => Ok(Some(col)),
         AnonClass::Redact => Ok(Some(redact_column(&col, n_rows, stats)?)),
         AnonClass::DateShift { max_days } if matches!(ty.unwrap_dict(), LogicalType::Date32) => {
-            let static_shift = entity_vals.is_none().then(|| {
-                compute_date_shift(
-                    key_bytes,
-                    salt_tag,
-                    effective_per_field,
-                    path,
-                    *max_days,
-                    None,
-                )
-            });
+            let shift_for = |r: usize, static_shift: Option<i32>| {
+                static_shift.unwrap_or_else(|| {
+                    compute_date_shift(
+                        key_bytes,
+                        salt_tag,
+                        effective_per_field,
+                        path,
+                        *max_days,
+                        entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref())),
+                    )
+                })
+            };
+            let static_shift = entity_vals.is_none().then(|| shift_for(0, None));
             let dec = col.decode();
-            let mut vals = Vec::with_capacity(n_rows);
-            let mut valid = ValidityBitmap::all_valid(n_rows);
-            let mut any_null = false;
-            for r in 0..n_rows {
-                match dec.row_view(r) {
-                    Some(ValueView::Date32(d)) => {
-                        let shift = static_shift.unwrap_or_else(|| {
-                            compute_date_shift(
-                                key_bytes,
-                                salt_tag,
-                                effective_per_field,
-                                path,
-                                *max_days,
-                                entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref())),
-                            )
-                        });
-                        let shifted = i64::from(d) + i64::from(shift);
-                        let clamped = shifted.clamp(MIN_CIVIL_DAYS, MAX_CIVIL_DAYS);
-                        if clamped != shifted {
-                            stats.dates_clamped += 1;
-                        }
-                        vals.push(clamped as i32);
-                        stats.cells_transformed += 1;
-                    }
-                    _ => {
-                        vals.push(0);
-                        valid.set_null(r);
-                        any_null = true;
-                    }
-                }
-            }
+            let (vals, valid) = build_nullable_flat(n_rows, 0i32, |r| {
+                let Some(ValueView::Date32(d)) = dec.row_view(r) else {
+                    return None;
+                };
+                let shifted = i64::from(d) + i64::from(shift_for(r, static_shift));
+                let clamped = shifted.clamp(MIN_CIVIL_DAYS, MAX_CIVIL_DAYS);
+                stats.dates_clamped += u64::from(clamped != shifted);
+                stats.cells_transformed += 1;
+                Some(clamped as i32)
+            });
             Ok(Some(ColumnVector::with_validity(
                 LogicalType::Date32,
                 ColumnData::FlatI32(vals),
-                any_null.then_some(valid),
+                valid,
             )))
         }
         AnonClass::DateShift { max_days }
@@ -599,116 +561,76 @@ fn anonymize_column(
                 TimeUnit::Microsecond => 86_400_000_000,
                 TimeUnit::Nanosecond => 86_400_000_000_000,
             };
-            let min_ticks = i128::from(MIN_CIVIL_DAYS) * ticks_per_day;
-            let max_ticks = i128::from(MAX_CIVIL_DAYS) * ticks_per_day + (ticks_per_day - 1);
-            let static_shift = entity_vals.is_none().then(|| {
-                compute_date_shift(
-                    key_bytes,
-                    salt_tag,
-                    effective_per_field,
-                    path,
-                    *max_days,
-                    None,
-                )
-            });
+            let min_ticks = (i128::from(MIN_CIVIL_DAYS) * ticks_per_day).max(i128::from(i64::MIN));
+            let max_ticks = (i128::from(MAX_CIVIL_DAYS) * ticks_per_day + (ticks_per_day - 1))
+                .min(i128::from(i64::MAX));
+            let shift_for = |r: usize, static_shift: Option<i32>| {
+                static_shift.unwrap_or_else(|| {
+                    compute_date_shift(
+                        key_bytes,
+                        salt_tag,
+                        effective_per_field,
+                        path,
+                        *max_days,
+                        entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref())),
+                    )
+                })
+            };
+            let static_shift = entity_vals.is_none().then(|| shift_for(0, None));
             let dec = col.decode();
-            let mut vals = Vec::with_capacity(n_rows);
-            let mut valid = ValidityBitmap::all_valid(n_rows);
-            let mut any_null = false;
-            for r in 0..n_rows {
-                match dec.row_view(r) {
-                    Some(ValueView::Timestamp64 { ticks, .. }) => {
-                        let shift = static_shift.unwrap_or_else(|| {
-                            compute_date_shift(
-                                key_bytes,
-                                salt_tag,
-                                effective_per_field,
-                                path,
-                                *max_days,
-                                entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref())),
-                            )
-                        });
-                        let shifted = i128::from(ticks) + i128::from(shift) * ticks_per_day;
-                        let clamped = shifted.clamp(
-                            min_ticks.max(i128::from(i64::MIN)),
-                            max_ticks.min(i128::from(i64::MAX)),
-                        );
-                        if clamped != shifted {
-                            stats.dates_clamped += 1;
-                        }
-                        vals.push(clamped as i64);
-                        stats.cells_transformed += 1;
-                    }
-                    _ => {
-                        vals.push(0);
-                        valid.set_null(r);
-                        any_null = true;
-                    }
-                }
-            }
-            let ts_ty = LogicalType::Timestamp64 { unit, tz_id };
+            let (vals, valid) = build_nullable_flat(n_rows, 0i64, |r| {
+                let Some(ValueView::Timestamp64 { ticks, .. }) = dec.row_view(r) else {
+                    return None;
+                };
+                let shifted =
+                    i128::from(ticks) + i128::from(shift_for(r, static_shift)) * ticks_per_day;
+                let clamped = shifted.clamp(min_ticks, max_ticks);
+                stats.dates_clamped += u64::from(clamped != shifted);
+                stats.cells_transformed += 1;
+                Some(clamped as i64)
+            });
             Ok(Some(ColumnVector::with_validity(
-                ts_ty,
+                LogicalType::Timestamp64 { unit, tz_id },
                 ColumnData::FlatI64(vals),
-                any_null.then_some(valid),
+                valid,
             )))
         }
         AnonClass::NumericBucket { width } => {
             let dec = col.decode();
-            let mut vals = Vec::with_capacity(n_rows);
-            let mut valid = ValidityBitmap::all_valid(n_rows);
-            let mut any_null = false;
-            for r in 0..n_rows {
-                let num_opt = dec
+            let (vals, valid) = build_nullable_flat(n_rows, 0.0f64, |r| {
+                let v = dec
                     .row_view(r)
-                    .and_then(value_view_to_f64)
-                    .or_else(|| dec.row_variant_ref(r).and_then(variant_ref_to_f64));
-                if let Some(v) = num_opt
-                    && let Some(bucketed) = anon_numeric_bucket(v, *width)
-                {
-                    vals.push(bucketed);
-                    stats.cells_transformed += 1;
-                } else {
-                    vals.push(0.0);
-                    valid.set_null(r);
-                    any_null = true;
-                }
-            }
+                    .or_else(|| dec.row_variant_ref(r).and_then(variant_ref_to_scalar_view))
+                    .and_then(value_view_to_f64)?;
+                let bucketed = anon_numeric_bucket(v, *width)?;
+                stats.cells_transformed += 1;
+                Some(bucketed)
+            });
             Ok(Some(ColumnVector::with_validity(
                 LogicalType::Float64,
                 ColumnData::FlatF64(vals),
-                any_null.then_some(valid),
+                valid,
             )))
         }
         AnonClass::NumericJitter { rel } => {
             let dec = col.decode();
-            let mut vals = Vec::with_capacity(n_rows);
-            let mut valid = ValidityBitmap::all_valid(n_rows);
-            let mut any_null = false;
             let scope = build_scope(salt_tag, effective_per_field, path);
-            for r in 0..n_rows {
-                let raw_opt = if let Some(view) = dec.row_view(r) {
+            let (vals, valid) = build_nullable_flat(n_rows, 0.0f64, |r| {
+                let raw = if let Some(view) = dec.row_view(r) {
                     value_view_to_string(view, scratch)
                 } else if let Some(vref) = dec.row_variant_ref(r) {
                     variant_ref_to_string(vref, scratch)
                 } else {
                     None
-                };
-                if let Some(s) = raw_opt
-                    && let Some(jittered) = anon_numeric_jitter(key_bytes, &scope, s, *rel)
-                {
-                    vals.push(jittered);
-                    stats.cells_transformed += 1;
-                } else {
-                    vals.push(0.0);
-                    valid.set_null(r);
-                    any_null = true;
-                }
-            }
+                }?;
+                let jittered = anon_numeric_jitter(key_bytes, &scope, raw, *rel)?;
+                stats.cells_transformed += 1;
+                Some(jittered)
+            });
             Ok(Some(ColumnVector::with_validity(
                 LogicalType::Float64,
                 ColumnData::FlatF64(vals),
-                any_null.then_some(valid),
+                valid,
             )))
         }
         _ => {

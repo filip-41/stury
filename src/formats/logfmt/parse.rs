@@ -25,28 +25,6 @@ use crate::model::{
     node_flags,
 };
 
-/// Single decoded `logfmt` value emitted by [`parse_logfmt_record_pairs`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LogfmtValue {
-    /// Explicit `null`.
-    Null,
-    /// Boolean (`true` / `false` or bare key).
-    Bool(bool),
-    /// Strict RFC 8259 ASCII decimal number text.
-    Number(String),
-    /// Decoded UTF-8 string.
-    String(String),
-}
-
-/// Decoded `(key, value)` pair from a single `logfmt` or CLF record line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogfmtPair {
-    /// Decoded UTF-8 key.
-    pub key: String,
-    /// Decoded value.
-    pub value: LogfmtValue,
-}
-
 /// Structural summary extracted from a `logfmt`/CLF stream by [`inspect_logfmt`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LogfmtSummary {
@@ -2364,15 +2342,14 @@ pub fn inspect_logfmt(input: &[u8], opts: LogfmtOptions) -> Result<LogfmtSummary
                     sum.logfmt_records += 1;
                 }
                 if sum.records <= 64 {
-                    let pairs = parse_logfmt_record_pairs_with_bom(line, pos, opts, false)?;
-                    for p in pairs {
-                        let ty = match p.value {
-                            LogfmtValue::Null => "null",
-                            LogfmtValue::Bool(_) => "bool",
-                            LogfmtValue::Number(_) => "number",
-                            LogfmtValue::String(_) => "string",
+                    visit_logfmt_record_fields_with_bom(line, pos, opts, false, |key, kind, _| {
+                        let ty = match kind {
+                            NodeKind::Null => "null",
+                            NodeKind::True | NodeKind::False => "bool",
+                            NodeKind::Number => "number",
+                            _ => "string",
                         };
-                        if let Some(&idx) = col_idx.get(&p.key) {
+                        if let Some(&idx) = col_idx.get(key) {
                             let cur = sum.columns[idx].1;
                             if cur == "null" {
                                 sum.columns[idx].1 = ty;
@@ -2381,10 +2358,11 @@ pub fn inspect_logfmt(input: &[u8], opts: LogfmtOptions) -> Result<LogfmtSummary
                             }
                         } else {
                             let idx = sum.columns.len();
-                            col_idx.insert(p.key.clone(), idx);
-                            sum.columns.push((p.key, ty));
+                            let owned = String::from(key);
+                            col_idx.insert(owned.clone(), idx);
+                            sum.columns.push((owned, ty));
                         }
-                    }
+                    })?;
                 }
             }
         }
@@ -2397,23 +2375,15 @@ pub fn inspect_logfmt(input: &[u8], opts: LogfmtOptions) -> Result<LogfmtSummary
     Ok(sum)
 }
 
-/// Parses a single `logfmt` or CLF record line directly into owned [`LogfmtPair`]s via a
-/// lightweight [`DemandSink`] (no [`TreeTape`] allocation, BOM-safe, exact `base_off` error
-/// offsets).
-pub fn parse_logfmt_record_pairs(
-    line: &[u8],
-    base_off: usize,
-    opts: LogfmtOptions,
-) -> Result<Vec<LogfmtPair>, SourceError> {
-    parse_logfmt_record_pairs_with_bom(line, base_off, opts, true)
-}
-
-pub(super) fn parse_logfmt_record_pairs_with_bom(
+/// Visits every decoded `(key, value_kind, value_bytes)` field of one `logfmt` or CLF record line
+/// without per-value heap allocations. Returns `Ok(true)` if at least one field was emitted.
+pub(super) fn visit_logfmt_record_fields_with_bom(
     line: &[u8],
     base_off: usize,
     opts: LogfmtOptions,
     strip_bom: bool,
-) -> Result<Vec<LogfmtPair>, SourceError> {
+    on_field: impl FnMut(&str, NodeKind, &[u8]),
+) -> Result<bool, SourceError> {
     let (bom_len, line) = if strip_bom {
         line.strip_prefix(b"\xEF\xBB\xBF")
             .map_or((0usize, line), |r| (3usize, r))
@@ -2422,7 +2392,7 @@ pub(super) fn parse_logfmt_record_pairs_with_bom(
     };
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     if is_blank_or_comment(line, opts.allow_comments) {
-        return Ok(Vec::new());
+        return Ok(false);
     }
     if opts.max_depth == 0 {
         return Err(parse_err_to_source(ParseError::new(
@@ -2430,27 +2400,33 @@ pub(super) fn parse_logfmt_record_pairs_with_bom(
             ParseErrorKind::DepthExceeded,
         )));
     }
-    struct PairSink<'a> {
+    struct FieldSink<'a, F> {
         line: &'a [u8],
-        out: Vec<LogfmtPair>,
-        pending_key: Option<String>,
+        key_span: Option<(usize, usize)>,
+        key_buf: Vec<u8>,
+        use_buf: bool,
+        emitted: bool,
+        on_field: F,
     }
-    impl PairSink<'_> {
+    impl<F: FnMut(&str, NodeKind, &[u8])> FieldSink<'_, F> {
         fn push_val(&mut self, kind: NodeKind, raw: &[u8]) {
-            let Some(key) = self.pending_key.take() else {
+            let key_bytes = if self.use_buf {
+                self.use_buf = false;
+                self.key_buf.as_slice()
+            } else if let Some((s, e)) = self.key_span.take() {
+                self.line.get(s..e).unwrap_or(&[])
+            } else {
                 return;
             };
-            let value = match kind {
-                NodeKind::Null => LogfmtValue::Null,
-                NodeKind::True => LogfmtValue::Bool(true),
-                NodeKind::False => LogfmtValue::Bool(false),
-                NodeKind::Number => LogfmtValue::Number(String::from_utf8_lossy(raw).into_owned()),
-                _ => LogfmtValue::String(String::from_utf8_lossy(raw).into_owned()),
-            };
-            self.out.push(LogfmtPair { key, value });
+            self.emitted = true;
+            if let Ok(k) = core::str::from_utf8(key_bytes) {
+                (self.on_field)(k, kind, raw);
+            } else {
+                (self.on_field)(&String::from_utf8_lossy(key_bytes), kind, raw);
+            }
         }
     }
-    impl DemandSink for PairSink<'_> {
+    impl<F: FnMut(&str, NodeKind, &[u8])> DemandSink for FieldSink<'_, F> {
         type Regs = ();
         fn init_regs(&mut self) {}
         fn finish_regs(&mut self, (): ()) {}
@@ -2470,11 +2446,12 @@ pub(super) fn parse_logfmt_record_pairs_with_bom(
             _: u16,
         ) -> ((), SinkAction) {
             let s = lo as usize;
-            let raw = self.line.get(s..s + len as usize).unwrap_or(&[]);
+            let e = s + len as usize;
             if role == NodeRole::Key {
-                self.pending_key = Some(String::from_utf8_lossy(raw).into_owned());
+                self.key_span = Some((s, e));
+                self.use_buf = false;
             } else {
-                self.push_val(kind, raw);
+                self.push_val(kind, self.line.get(s..e).unwrap_or(&[]));
             }
             ((), SinkAction::Continue)
         }
@@ -2487,7 +2464,10 @@ pub(super) fn parse_logfmt_record_pairs_with_bom(
             _: u16,
         ) -> ((), SinkAction) {
             if role == NodeRole::Key {
-                self.pending_key = Some(String::from_utf8_lossy(bytes).into_owned());
+                self.key_buf.clear();
+                self.key_buf.extend_from_slice(bytes);
+                self.key_span = None;
+                self.use_buf = true;
             } else {
                 self.push_val(kind, bytes);
             }
@@ -2495,10 +2475,13 @@ pub(super) fn parse_logfmt_record_pairs_with_bom(
         }
     }
     let mut sc = LineScratch::new();
-    let mut sink = PairSink {
+    let mut sink = FieldSink {
         line,
-        out: Vec::new(),
-        pending_key: None,
+        key_span: None,
+        key_buf: Vec::new(),
+        use_buf: false,
+        emitted: false,
+        on_field,
     };
     sink.init_regs();
     let res = if line_is_clf(line, opts.mode) {
@@ -2511,7 +2494,7 @@ pub(super) fn parse_logfmt_record_pairs_with_bom(
         e.offset = e.offset.saturating_add((base_off + bom_len) as u64);
         parse_err_to_source(e)
     })?;
-    Ok(sink.out)
+    Ok(sink.emitted)
 }
 
 /// Shared conversion from a raw `logfmt` / `TreeTape` number token to a typed [`LogicalType`] +

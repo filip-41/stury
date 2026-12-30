@@ -183,26 +183,7 @@ pub(crate) fn render_text_with_meta(rep: &OutlineReport, budget: usize) -> (Stri
         return (out, trunc);
     }
 
-    // Binary search largest `keep` in 0..=total_items that fits within `budget`.
-    let mut lo = 0usize;
-    let mut hi = total_items;
-    let mut best: Option<usize> = None;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        if fits(mid) {
-            best = Some(mid);
-            if mid == total_items {
-                break;
-            }
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
-        } else {
-            hi = mid - 1;
-        }
-    }
-
-    if let Some(keep) = best {
+    if let Some((keep, ())) = bsearch_fit(total_items, |mid| fits(mid).then_some(())) {
         let mut out = String::with_capacity(cum[keep].min(budget));
         for (i, l) in lines[..=keep].iter().enumerate() {
             if i > 0 {
@@ -227,6 +208,29 @@ pub(crate) fn render_text_with_meta(rep: &OutlineReport, budget: usize) -> (Stri
         return (fallback, true);
     }
     (truncate_to_utf8_budget("...", budget), true)
+}
+
+/// Binary-searches the largest `k` in `0..=hi` for which `try_fit(k)` returns `Some(v)`.
+pub(super) fn bsearch_fit<T>(
+    hi: usize,
+    mut try_fit: impl FnMut(usize) -> Option<T>,
+) -> Option<(usize, T)> {
+    let (mut lo, mut hi, mut best) = (0usize, hi, None);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        if let Some(v) = try_fit(mid) {
+            best = Some((mid, v));
+            if mid == hi {
+                break;
+            }
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
 }
 
 fn build_json(
@@ -362,26 +366,11 @@ pub(crate) fn render_json_with_meta(rep: &OutlineReport, budget: usize) -> (Stri
 
     let mut fallback_empty: Option<String> = None;
     for (inc_samples, inc_preview) in [(true, true), (false, true), (false, false)] {
-        let mut lo = 0usize;
-        let mut hi = total_items;
-        let mut best: Option<(usize, String)> = None;
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
+        if let Some((mid, s)) = bsearch_fit(total_items, |mid| {
             let force_trunc = !inc_samples || !inc_preview || mid < total_items;
             let cand = build_json(rep, mid, inc_samples, inc_preview, force_trunc);
-            if cand.len() <= budget {
-                best = Some((mid, cand));
-                if mid == total_items {
-                    break;
-                }
-                lo = mid + 1;
-            } else if mid == 0 {
-                break;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        if let Some((mid, s)) = best {
+            (cand.len() <= budget).then_some(cand)
+        }) {
             if mid > 0 {
                 return (s, true);
             }

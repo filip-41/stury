@@ -16,9 +16,9 @@ use super::super::jq_exec::JqRuntimeHooks;
 use super::super::store::{MAX_JSON_DEPTH, VmStore, tape_next_sibling};
 use super::super::value::{ValueHandle as VH, ValueTag as VT};
 use super::{
-    SqEvalHost, as_f64, as_i64, check_sq_mem, eval_host, eval_host_mut, find_entry, make_obj,
-    raw_f64, raw_i64, tree_array_child_idxs, unwrap_anno, unwrap_val, vh_display_into_limited,
-    vh_display_limited, vh_str, vh_to_arr, vh_to_obj,
+    SqHostHook, as_f64, as_i64, check_sq_mem, find_entry, make_obj, raw_f64, raw_i64,
+    tree_array_child_idxs, unwrap_anno, unwrap_val, vh_display_into_limited, vh_display_limited,
+    vh_str, vh_to_arr, vh_to_obj,
 };
 
 pub(super) fn eval_cast_time(
@@ -414,8 +414,10 @@ pub(super) fn tree_node_loc_parts(
     } else {
         off(node)
     };
-    let is_json = eval_host(hooks)
-        .and_then(SqEvalHost::doc_meta)
+    let is_json = hooks
+        .sq_host
+        .as_deref()
+        .and_then(SqHostHook::doc_meta)
         .is_some_and(|(_, fmt, _)| fmt == "json");
     let end = if node.is_container() {
         let lim = (nidx as usize)
@@ -442,7 +444,9 @@ pub(super) fn tree_node_loc_parts(
     } else {
         start.saturating_add(node.n() as usize).min(src_len)
     };
-    let (ln, cl) = eval_host_mut(hooks)
+    let (ln, cl) = hooks
+        .sq_host
+        .as_deref_mut()
         .and_then(|h| h.line_col(src, start))
         .unwrap_or_else(|| offset_to_line_col(src, start));
     Some((start, end.saturating_sub(start), ln, cl))
@@ -460,7 +464,7 @@ pub(super) fn tree_node_loc(
         (String::from("line"), VH::from_i64(line as i64)),
         (String::from("column"), VH::from_i64(col as i64)),
     ];
-    if let Some((_, fmt, file)) = eval_host(hooks).and_then(SqEvalHost::doc_meta) {
+    if let Some((_, fmt, file)) = hooks.sq_host.as_deref().and_then(SqHostHook::doc_meta) {
         rec.push((String::from("format"), st.alloc_owned_str(fmt.as_bytes())));
         if let Some(f) = file {
             rec.push((String::from("file"), st.alloc_owned_str(f.as_bytes())));

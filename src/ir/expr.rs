@@ -112,6 +112,11 @@ macro_rules! define_builtins {
             /// Total number of registered built-in functions.
             pub const COUNT: usize = 0usize $(+ { let _ = Self::$var; 1 })*;
 
+            /// All recognized case-insensitive SQL/stdlib built-in function names and aliases.
+            pub const ALL_NAMES: &'static [&'static str] = &[
+                $($( $alias, )*)*
+            ];
+
             /// Returns the variant name of this built-in without pulling `core::fmt::Debug`.
             #[inline]
             #[must_use]

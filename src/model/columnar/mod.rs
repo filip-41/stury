@@ -210,6 +210,25 @@ impl BudgetLease {
         true
     }
 
+    /// Atomically reserves an additional `add` bytes, returning `err` if the budget rejects it.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn try_grow_or<E>(&mut self, add: usize, err: E) -> Result<(), E> {
+        self.try_grow(add).then_some(()).ok_or(err)
+    }
+
+    /// Ensures `*hwm >= need`, reserving only the delta and returning `err` on budget rejection.
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn try_ensure_hwm_or<E>(
+        &mut self,
+        hwm: &mut usize,
+        need: usize,
+        err: E,
+    ) -> Result<(), E> {
+        self.try_ensure_hwm(hwm, need).then_some(()).ok_or(err)
+    }
+
     /// Returns the number of bytes currently held by this lease.
     #[inline]
     #[must_use]

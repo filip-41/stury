@@ -1132,9 +1132,7 @@ fn read_at_never_spins_on_stalled_worker_and_bounds_out_of_order_slabs() {
 }
 
 #[test]
-fn read_at_shares_chunk_slab_zero_copy_for_long_unescaped_strings_and_raw_prefilter() {
-    use std::sync::atomic::{AtomicI64, Ordering};
-    use stury::formats::csv::CsvRawPrefilter;
+fn read_at_shares_chunk_slab_zero_copy_for_long_unescaped_strings() {
     use stury::model::columnar::BufferBacking;
 
     struct PlainReadAt(Vec<u8>);
@@ -1244,138 +1242,6 @@ fn read_at_shares_chunk_slab_zero_copy_for_long_unescaped_strings_and_raw_prefil
         .1,
     );
     assert_eq!(collect_rows(&batches), want_all);
-
-    // Raw-slice pre-filter hook: reject non-matching rows before decoding, including dynamic
-    // runtime tightening, on both `CsvSource` and `CsvReadAtSource`.
-    struct DynamicRegionAndIdPrefilter {
-        col: usize,
-        target: &'static [u8],
-    }
-    impl CsvRawPrefilter for DynamicRegionAndIdPrefilter {
-        fn projected_col(&self) -> usize {
-            self.col
-        }
-        fn matches_raw(&self, field: Option<&[u8]>) -> bool {
-            field == Some(self.target)
-        }
-    }
-
-    struct DynamicMinIdPrefilter {
-        col: usize,
-        min_id: AtomicI64,
-    }
-    impl CsvRawPrefilter for DynamicMinIdPrefilter {
-        fn projected_col(&self) -> usize {
-            self.col
-        }
-        fn matches_raw(&self, field: Option<&[u8]>) -> bool {
-            let Some(raw) = field else { return false };
-            let Ok(s) = core::str::from_utf8(raw) else {
-                return false;
-            };
-            s.parse::<i64>()
-                .is_ok_and(|v| v >= self.min_id.load(Ordering::Acquire))
-        }
-    }
-
-    // Out-of-bounds projected column is rejected cleanly.
-    let bad_pf = Arc::new(DynamicRegionAndIdPrefilter {
-        col: 9,
-        target: b"x",
-    });
-    let err = CsvSource::new(
-        &bytes,
-        schema.clone(),
-        opts.clone(),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap()
-    .with_raw_prefilter(bad_pf)
-    .err()
-    .expect("out-of-bounds prefilter col should fail");
-    assert!(matches!(
-        err,
-        stury::formats::csv::CsvError::InvalidColumnIndex { index: 9, .. }
-    ));
-
-    let region_pf = Arc::new(DynamicRegionAndIdPrefilter {
-        col: 1,
-        target: b"europe_central_region",
-    });
-    let id_pf = Arc::new(DynamicMinIdPrefilter {
-        col: 0,
-        min_id: AtomicI64::new(4000),
-    });
-
-    // Combine raw prefilters with a pushed `ScanPredicate` (`id < 4500`).
-    let pred = ScanPredicate {
-        col: 0,
-        op: PredicateOp::Cmp(CmpOp::Lt, ScalarValue::Int64(4500)),
-    };
-    let slice_src = CsvSource::new(
-        &bytes,
-        schema.clone(),
-        opts.clone(),
-        None,
-        vec![pred.clone()],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap()
-    .with_raw_prefilters(vec![
-        Arc::clone(&region_pf) as Arc<dyn CsvRawPrefilter>,
-        Arc::clone(&id_pf) as Arc<dyn CsvRawPrefilter>,
-    ])
-    .unwrap();
-    let mut slice_rows = Vec::new();
-    let mut sws = slice_src.new_worker_state();
-    let mut sb = slice_src.new_batch();
-    while let Some(mut sm) = slice_src.claim_morsel() {
-        while slice_src.next_batch(&mut sm, &mut sws, &mut sb).unwrap() {
-            slice_rows.extend(collect_rows(core::slice::from_ref(&sb)));
-        }
-    }
-
-    let ra_src = CsvReadAtSource::new(
-        reader,
-        schema,
-        opts,
-        None,
-        vec![pred],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap()
-    .with_raw_prefilters(vec![
-        region_pf as Arc<dyn CsvRawPrefilter>,
-        id_pf as Arc<dyn CsvRawPrefilter>,
-    ])
-    .unwrap();
-    let mut ra_rows = Vec::new();
-    let mut rws = ra_src.new_worker_state();
-    let mut rb = ra_src.new_batch();
-    while let Some(mut rm) = ra_src.claim_morsel() {
-        while ra_src
-            .next_batch(&mut rm, &mut rws, &mut rb, &NeverCancel)
-            .unwrap()
-        {
-            ra_rows.extend(collect_rows(core::slice::from_ref(&rb)));
-        }
-    }
-
-    let expected: Vec<_> = want_all
-        .into_iter()
-        .filter(|r| {
-            matches!(&r[0], ScalarValue::Int64(v) if (4000..4500).contains(v))
-                && matches!(&r[1], ScalarValue::Utf8(s) if s == "europe_central_region")
-        })
-        .collect();
-    assert!(!expected.is_empty());
-    assert_eq!(slice_rows, expected);
-    assert_eq!(ra_rows, expected);
 }
 
 #[test]

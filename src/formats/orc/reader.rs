@@ -14,12 +14,13 @@ use crate::host::{CancelToken, Executor, ReadAt};
 use crate::model::MAX_SCALAR_LEN;
 use crate::model::SourceError;
 use crate::model::columnar::{
-    BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnPredicate, ColumnVector,
-    DynamicFilter, DynamicFilterSlot, LogicalType, MAX_VARIANT_DEPTH, MorselSource, OwnedBatch,
-    ScanPredicate, SelectivityGate, StringView, VARIANT_EMPTY_METADATA, ValidityBitmap,
+    BudgetAccount, BudgetLease, BufferBacking, BufferBackingList, ColumnData, ColumnPredicate,
+    ColumnVector, DynamicFilter, DynamicFilterSlot, LogicalType, MAX_VARIANT_DEPTH, MorselSource,
+    OwnedBatch, ScanPredicate, SelectivityGate, StringView, VARIANT_EMPTY_METADATA, ValidityBitmap,
     VariantColumn, VariantMeta, VariantSubtreeEncoder, VectorBatch, apply_dynamic_filters_to_batch,
     encode_col_row_into, eval_column_predicate, variant_enc,
 };
+use crate::model::decimal::fits_decimal_precision;
 
 use super::OrcError;
 use super::compression::{DEFAULT_MAX_DECOMPRESSED_BYTES, decompress_orc_stream_into};
@@ -40,26 +41,6 @@ pub(crate) const ORC_BATCH_SIZE: usize = 2048;
 const MAX_LIST_ELEMS: usize = 67_108_864;
 /// Hard ceiling on dictionary entries inside a single `DICTIONARY`/`DICTIONARY_V2` column.
 const MAX_DICT_LEN: usize = 16_777_216;
-
-/// RAII reservation helper charging temporary stripe buffers to an optional [`BudgetAccount`].
-struct BudgetLease(crate::model::columnar::BudgetLease);
-
-impl BudgetLease {
-    #[inline]
-    fn acquire(acct: Option<&Arc<dyn BudgetAccount>>, bytes: usize) -> Result<Self, OrcError> {
-        crate::model::columnar::BudgetLease::try_acquire(acct, bytes)
-            .map(Self)
-            .ok_or(OrcError::OutOfMemory)
-    }
-
-    #[inline]
-    fn grow(&mut self, add: usize) -> Result<(), OrcError> {
-        self.0
-            .try_grow(add)
-            .then_some(())
-            .ok_or(OrcError::OutOfMemory)
-    }
-}
 
 /// Options controlling [`OrcSource::with_file_meta`] scans.
 #[derive(Clone, Default)]
@@ -407,17 +388,14 @@ impl OrcSource {
             return Ok(Vec::new());
         }
 
-        let mut lease = BudgetLease::acquire(self.budget.as_ref(), 0)?;
+        let mut lease = BudgetLease::new(self.budget.as_ref());
         let mut scratch_hwm = 0usize;
         let ensure_scratch = |buf: &mut Vec<u8>,
                               need: usize,
                               lease: &mut BudgetLease,
                               hwm: &mut usize|
          -> Result<(), OrcError> {
-            if need > *hwm {
-                lease.grow(need - *hwm)?;
-                *hwm = need;
-            }
+            lease.try_ensure_hwm_or(hwm, need, OrcError::OutOfMemory)?;
             buf.clear();
             buf.try_reserve(need).map_err(|_| OrcError::OutOfMemory)?;
             buf.resize(need, 0);
@@ -447,7 +425,7 @@ impl OrcSource {
             self.max_stream_bytes,
             &mut sf_plain,
             &mut state.decomp_tmp,
-            |n| lease.grow(n),
+            |n| lease.try_grow_or(n, OrcError::OutOfMemory),
         )?;
         let stripe_footer: OrcStripeFooter = decode_stripe_footer(&sf_plain)?;
         drop(sf_plain);
@@ -551,7 +529,7 @@ impl OrcSource {
                     rem_cap,
                     &mut plain,
                     &mut state.decomp_tmp,
-                    |n| lease.grow(n),
+                    |n| lease.try_grow_or(n, OrcError::OutOfMemory),
                 )?;
                 cum_decompressed = cum_decompressed
                     .checked_add(plain.len())
@@ -743,21 +721,14 @@ fn try_alloc_vec<T: Copy>(
     let bytes = len
         .checked_mul(core::mem::size_of::<T>())
         .ok_or(OrcError::OutOfMemory)?;
-    lease.borrow_mut().grow(bytes)?;
+    lease
+        .borrow_mut()
+        .try_grow_or(bytes, OrcError::OutOfMemory)?;
     let mut v = Vec::new();
     v.try_reserve_exact(len)
         .map_err(|_| OrcError::OutOfMemory)?;
     v.resize(len, val);
     Ok(v)
-}
-
-fn fits_decimal_precision(val: i128, precision: u8) -> bool {
-    if precision >= 38 {
-        val.unsigned_abs() <= 99_999_999_999_999_999_999_999_999_999_999_999_999u128
-    } else {
-        let limit = 10i128.pow(u32::from(precision));
-        val > -limit && val < limit
-    }
 }
 
 impl<'a> StripeDecodeCtx<'a> {
@@ -786,7 +757,9 @@ impl<'a> StripeDecodeCtx<'a> {
             return Ok((None, rows));
         };
         let bm_bytes = rows.div_ceil(64).saturating_mul(8);
-        self.lease.borrow_mut().grow(bm_bytes)?;
+        self.lease
+            .borrow_mut()
+            .try_grow_or(bm_bytes, OrcError::OutOfMemory)?;
         decode_bool_rle_bitmap(present_bytes, rows)
     }
 
@@ -977,7 +950,9 @@ impl<'a> StripeDecodeCtx<'a> {
                 let child_id = ty.subtypes[0] as usize;
                 let off_len = rows.checked_add(1).ok_or(OrcError::OutOfMemory)?;
                 let off_bytes = off_len.checked_mul(4).ok_or(OrcError::OutOfMemory)?;
-                self.lease.borrow_mut().grow(off_bytes)?;
+                self.lease
+                    .borrow_mut()
+                    .try_grow_or(off_bytes, OrcError::OutOfMemory)?;
                 let mut offsets = Vec::new();
                 offsets
                     .try_reserve_exact(off_len)
@@ -1032,7 +1007,9 @@ impl<'a> StripeDecodeCtx<'a> {
                 let val_id = ty.subtypes[1] as usize;
                 let off_len = rows.checked_add(1).ok_or(OrcError::OutOfMemory)?;
                 let off_bytes = off_len.checked_mul(4).ok_or(OrcError::OutOfMemory)?;
-                self.lease.borrow_mut().grow(off_bytes)?;
+                self.lease
+                    .borrow_mut()
+                    .try_grow_or(off_bytes, OrcError::OutOfMemory)?;
                 let mut offsets = Vec::new();
                 offsets
                     .try_reserve_exact(off_len)
@@ -1237,7 +1214,9 @@ impl<'a> StripeDecodeCtx<'a> {
             let span_bytes = dict_len
                 .checked_mul(core::mem::size_of::<(usize, usize)>())
                 .ok_or(OrcError::OutOfMemory)?;
-            self.lease.borrow_mut().grow(span_bytes)?;
+            self.lease
+                .borrow_mut()
+                .try_grow_or(span_bytes, OrcError::OutOfMemory)?;
             let mut dict_spans: Vec<(usize, usize)> = Vec::new();
             dict_spans
                 .try_reserve_exact(dict_len)
@@ -1266,7 +1245,9 @@ impl<'a> StripeDecodeCtx<'a> {
             let view_bytes = rows
                 .checked_mul(core::mem::size_of::<StringView>())
                 .ok_or(OrcError::OutOfMemory)?;
-            self.lease.borrow_mut().grow(view_bytes)?;
+            self.lease
+                .borrow_mut()
+                .try_grow_or(view_bytes, OrcError::OutOfMemory)?;
             let mut views = Vec::new();
             views
                 .try_reserve_exact(rows)
@@ -1327,7 +1308,9 @@ impl<'a> StripeDecodeCtx<'a> {
         let view_bytes = rows
             .checked_mul(core::mem::size_of::<StringView>())
             .ok_or(OrcError::OutOfMemory)?;
-        self.lease.borrow_mut().grow(view_bytes)?;
+        self.lease
+            .borrow_mut()
+            .try_grow_or(view_bytes, OrcError::OutOfMemory)?;
         let mut out_buf = Vec::new();
         let mut views = Vec::new();
         views
@@ -1416,7 +1399,9 @@ impl<'a> StripeDecodeCtx<'a> {
         let view_bytes = rows
             .checked_mul(core::mem::size_of::<StringView>())
             .ok_or(OrcError::OutOfMemory)?;
-        self.lease.borrow_mut().grow(view_bytes)?;
+        self.lease
+            .borrow_mut()
+            .try_grow_or(view_bytes, OrcError::OutOfMemory)?;
         let mut child_pos = vec![0usize; subtypes.len()];
         let mut subtree_enc = VariantSubtreeEncoder::new();
         let mut meta_enc = Vec::new();
@@ -1548,21 +1533,11 @@ fn expand_struct_child(
     let Some(pv) = parent_valid else {
         return Ok(child);
     };
-    let mut valid_out = ValidityBitmap::with_capacity(rows);
-    let mut data_valid = false;
-    for r in 0..rows {
-        if pv.is_valid(r) {
-            data_valid = true;
-            valid_out.push(true);
-        } else {
-            valid_out.push(false);
-        }
-    }
-    if !data_valid {
+    if !(0..rows).any(|r| pv.is_valid(r)) {
         return ColumnVector::try_all_null(
             child.logical_type,
             rows,
-            &mut |bytes| lease.borrow_mut().grow(bytes),
+            &mut |bytes| lease.borrow_mut().try_grow_or(bytes, OrcError::OutOfMemory),
             || OrcError::OutOfMemory,
         );
     }
@@ -1570,149 +1545,101 @@ fn expand_struct_child(
     // child row 0 is never amplified across NULL parent rows.
     let lt = child.logical_type.clone();
     let child_bm = child.validity().cloned();
-    let child_is_valid = |i: usize| is_row_valid(child_bm.as_ref(), i);
-    let mut ci = 0usize;
     let mut final_valid = ValidityBitmap::with_capacity(rows);
-    macro_rules! flat_arm {
+    let mut ci = 0usize;
+    for r in 0..rows {
+        if pv.is_valid(r) {
+            final_valid.push(is_row_valid(child_bm.as_ref(), ci));
+            ci += 1;
+        } else {
+            final_valid.push(false);
+        }
+    }
+    let mut ci = 0usize;
+    macro_rules! scatter_vec {
         ($v:expr, $zero:expr) => {{
             let mut out = try_alloc_vec(rows, $zero, lease)?;
             for (r, slot) in out.iter_mut().enumerate() {
-                if valid_out.is_valid(r) {
+                if pv.is_valid(r) {
                     *slot = $v[ci];
-                    final_valid.push(child_is_valid(ci));
                     ci += 1;
-                } else {
-                    final_valid.push(false);
                 }
             }
             out
         }};
     }
     let data = match child.data {
-        ColumnData::FlatBool(v) => ColumnData::FlatBool(flat_arm!(v, 0u8)),
-        ColumnData::FlatI32(v) => ColumnData::FlatI32(flat_arm!(v, 0i32)),
-        ColumnData::FlatI64(v) => ColumnData::FlatI64(flat_arm!(v, 0i64)),
-        ColumnData::FlatU64(v) => ColumnData::FlatU64(flat_arm!(v, 0u64)),
-        ColumnData::FlatI128(v) => ColumnData::FlatI128(flat_arm!(v, 0i128)),
-        ColumnData::FlatF64(v) => ColumnData::FlatF64(flat_arm!(v, 0.0f64)),
-        ColumnData::StringView { views, buffers } => {
-            let need = rows
-                .checked_mul(core::mem::size_of::<StringView>())
-                .ok_or(OrcError::OutOfMemory)?;
-            lease.borrow_mut().grow(need)?;
-            let mut out = Vec::new();
-            out.try_reserve_exact(rows)
-                .map_err(|_| OrcError::OutOfMemory)?;
-            for r in 0..rows {
-                if valid_out.is_valid(r) {
-                    out.push(views[ci]);
-                    final_valid.push(child_is_valid(ci));
-                    ci += 1;
-                } else {
-                    out.push(StringView::new_inline(&[]));
-                    final_valid.push(false);
-                }
-            }
-            ColumnData::StringView {
-                views: out,
-                buffers,
-            }
-        }
+        ColumnData::FlatBool(v) => ColumnData::FlatBool(scatter_vec!(v, 0u8)),
+        ColumnData::FlatI32(v) => ColumnData::FlatI32(scatter_vec!(v, 0i32)),
+        ColumnData::FlatI64(v) => ColumnData::FlatI64(scatter_vec!(v, 0i64)),
+        ColumnData::FlatU64(v) => ColumnData::FlatU64(scatter_vec!(v, 0u64)),
+        ColumnData::FlatI128(v) => ColumnData::FlatI128(scatter_vec!(v, 0i128)),
+        ColumnData::FlatF64(v) => ColumnData::FlatF64(scatter_vec!(v, 0.0f64)),
+        ColumnData::StringView { views, buffers } => ColumnData::StringView {
+            views: scatter_vec!(views, StringView::new_inline(&[])),
+            buffers,
+        },
         ColumnData::List { offsets, values } => {
             let off_len = rows.checked_add(1).ok_or(OrcError::OutOfMemory)?;
-            let need = off_len.checked_mul(4).ok_or(OrcError::OutOfMemory)?;
-            lease.borrow_mut().grow(need)?;
-            let mut out_off = Vec::new();
-            out_off
-                .try_reserve_exact(off_len)
-                .map_err(|_| OrcError::OutOfMemory)?;
-            out_off.push(0u32);
+            let mut out_off = try_alloc_vec(off_len, 0u32, lease)?;
             let mut cur = 0u32;
             for r in 0..rows {
-                if valid_out.is_valid(r) {
+                if pv.is_valid(r) {
                     cur = offsets[ci + 1];
-                    final_valid.push(child_is_valid(ci));
                     ci += 1;
-                } else {
-                    final_valid.push(false);
                 }
-                out_off.push(cur);
+                out_off[r + 1] = cur;
             }
             ColumnData::List {
                 offsets: out_off,
                 values,
             }
         }
-        ColumnData::Struct { fields, .. } => {
-            let mut out_fields = Vec::with_capacity(fields.len());
-            for r in 0..rows {
-                if valid_out.is_valid(r) {
-                    final_valid.push(child_is_valid(ci));
-                    ci += 1;
-                } else {
-                    final_valid.push(false);
-                }
-            }
-            for (name, f) in fields {
-                out_fields.push((name, expand_struct_child(f, Some(&valid_out), rows, lease)?));
-            }
-            ColumnData::Struct {
-                fields: out_fields,
-                len: rows,
-            }
-        }
+        ColumnData::Struct { fields, .. } => ColumnData::Struct {
+            fields: fields
+                .into_iter()
+                .map(|(n, f)| Ok((n, expand_struct_child(f, Some(pv), rows, lease)?)))
+                .collect::<Result<Vec<_>, OrcError>>()?,
+            len: rows,
+        },
         ColumnData::Variant(vc) => {
-            let need = rows
-                .checked_mul(core::mem::size_of::<StringView>())
-                .ok_or(OrcError::OutOfMemory)?;
-            lease.borrow_mut().grow(need)?;
-            let mut out_views = Vec::new();
-            out_views
-                .try_reserve_exact(rows)
-                .map_err(|_| OrcError::OutOfMemory)?;
-            let mut out_meta = VariantMeta::empty();
-            let mut val_buf = Vec::new();
-            for r in 0..rows {
-                if valid_out.is_valid(r) {
-                    let is_v = child_is_valid(ci);
-                    final_valid.push(is_v);
-                    if is_v {
+            let mut out_views = try_alloc_vec(rows, VariantColumn::null_view(), lease)?;
+            let (mut out_meta, mut val_buf) = (VariantMeta::empty(), Vec::new());
+            for (r, slot) in out_views.iter_mut().enumerate() {
+                if pv.is_valid(r) {
+                    if is_row_valid(child_bm.as_ref(), ci) {
                         out_meta.push_row_meta(r, vc.meta_for_row(ci));
-                        out_views.push(push_view(vc.raw_value(ci), &mut val_buf)?);
+                        *slot = push_view(vc.raw_value(ci), &mut val_buf)?;
                     } else {
                         out_meta.push_row_meta(r, &VARIANT_EMPTY_METADATA);
-                        out_views.push(VariantColumn::null_view());
                     }
                     ci += 1;
                 } else {
                     out_meta.push_row_meta(r, &VARIANT_EMPTY_METADATA);
-                    out_views.push(VariantColumn::null_view());
-                    final_valid.push(false);
                 }
             }
             let mut buffers = BufferBackingList::default();
             if !val_buf.is_empty() {
                 buffers.push(BufferBacking::from_vec(val_buf));
             }
-            let out_vc = VariantColumn::from_meta_parts(out_meta, out_views, buffers);
-            ColumnData::Variant(Box::new(out_vc))
+            ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
+                out_meta, out_views, buffers,
+            )))
         }
         other => {
             let mut sel = Vec::new();
             sel.try_reserve_exact(rows)
                 .map_err(|_| OrcError::OutOfMemory)?;
             for r in 0..rows {
-                if valid_out.is_valid(r) {
-                    sel.push(ci as u32);
-                    final_valid.push(child_is_valid(ci));
+                sel.push(if pv.is_valid(r) {
+                    let i = ci as u32;
                     ci += 1;
+                    i
                 } else {
-                    sel.push(0);
-                    final_valid.push(false);
-                }
+                    0
+                });
             }
-            let tmp = make_col_vec(lt, other, None);
-            let mut out = gather_col(&tmp, &sel);
+            let mut out = gather_col(&make_col_vec(lt, other, None), &sel);
             out.set_validity_and_absent(Some(final_valid), None);
             return Ok(out);
         }

@@ -479,24 +479,67 @@ fn max_dir_segment_id(dir_names: &[String]) -> SegmentId {
         .unwrap_or(0)
 }
 
-fn populate_runtime_from_recovered(
-    rt: &mut WriterRuntime,
-    catalog: &CatalogState,
-    mut sidx_readers: BTreeMap<SegmentId, Arc<SidxReader>>,
-    redo_map: BTreeMap<Vec<u8>, MemEntry>,
-    redo_bytes: usize,
-    redo_sec_map: BTreeMap<Vec<u8>, Vec<u8>>,
-    redo_sec_bytes: usize,
+fn build_runtime_from_recovered(
+    rec: RecoveredState,
+    lock: Option<Box<dyn StoreLock>>,
+    gc_read_lock: Option<Box<dyn StoreLock>>,
+    current_file: Option<Box<dyn StoreFile>>,
+    wal: Option<BlockLogWriter>,
+    active_vlog: Option<VLogWriter>,
+    pending_maint_edits: Vec<VersionEdit>,
+) -> (
+    WriterRuntime,
+    CatalogState,
+    CowBTreeStore,
+    CowRoots,
+    u64,
+    CommitSeq,
+    TxId,
 ) {
-    sidx_readers.retain(|id, _| catalog.sidx_segments.contains_key(id));
-    rt.sidx_readers = sidx_readers;
-    push_layer(&mut rt.mem_layers, &mut rt.mem_bytes, redo_map, redo_bytes);
+    let mut sidx_readers = rec.sidx_readers;
+    sidx_readers.retain(|id, _| rec.catalog.sidx_segments.contains_key(id));
+    let mut rt = WriterRuntime {
+        _lock: lock,
+        _gc_read_lock: gc_read_lock,
+        current_file,
+        manifest: rec.manifest_log,
+        wal,
+        active_vlog,
+        mem_search: rec.mem_search,
+        tables_mvcc: rec.tables_mvcc,
+        indexes_mvcc: rec.indexes_mvcc,
+        sty_readers: rec.sty_readers,
+        sidx_readers,
+        vlog_readers: rec.vlog_readers,
+        vlog_tables: rec.vlog_tables,
+        vlog_tables_unknown: rec.vlog_tables_unknown,
+        live_wal_ids: rec.wal_ids.into_iter().collect(),
+        last_wal_valid_len: rec.newest_wal_len,
+        pending_wal_edits: rec.pending_wal_edits,
+        pending_maint_edits,
+        ..WriterRuntime::default()
+    };
+    push_layer(
+        &mut rt.mem_layers,
+        &mut rt.mem_bytes,
+        rec.redo_map,
+        rec.redo_bytes,
+    );
     push_layer(
         &mut rt.mem_sec_layers,
         &mut rt.mem_bytes,
-        redo_sec_map,
-        redo_sec_bytes,
+        rec.redo_sec_map,
+        rec.redo_sec_bytes,
     );
+    (
+        rt,
+        rec.catalog,
+        rec.btree,
+        rec.roots,
+        rec.live_rows,
+        rec.pub_seq,
+        rec.next_tx_id,
+    )
 }
 
 impl DbEngine {
@@ -578,32 +621,7 @@ impl DbEngine {
         }
 
         let stripe_cache_budget = StripeCacheBudget::new(DEFAULT_MAX_STRIPE_CACHE_BYTES);
-        let RecoveredState {
-            mut catalog,
-            btree,
-            roots,
-            manifest_log,
-            tables_mvcc,
-            indexes_mvcc,
-            sty_readers,
-            sidx_readers,
-            mut vlog_readers,
-            vlog_floors,
-            vlog_tables,
-            vlog_tables_unknown,
-            mem_search,
-            redo_map,
-            redo_bytes,
-            redo_sec_map,
-            redo_sec_bytes,
-            pending_wal_edits,
-            wal_ids,
-            live_rows,
-            pub_seq,
-            next_tx_id,
-            newest_wal_len,
-            strict_dur,
-        } = recover_snapshot(
+        let mut rec = recover_snapshot(
             vfs.as_ref(),
             &slot,
             &dir_names,
@@ -615,31 +633,31 @@ impl DbEngine {
         // Recover VLog tails strictly above committed floor.
         let mut active_vlog = None;
         if !opts.read_only {
-            let max_vid = catalog.vlogs.keys().next_back().copied();
-            for vid in catalog.vlogs.keys().copied().collect::<Vec<_>>() {
+            let max_vid = rec.catalog.vlogs.keys().next_back().copied();
+            for vid in rec.catalog.vlogs.keys().copied().collect::<Vec<_>>() {
                 let name = SegmentKind::VLog.file_name(vid);
                 let f = open_rw(vfs.as_ref(), &name)?;
                 let vlen = recover_vlog_tail(
                     f.as_ref(),
                     vid,
-                    vlog_floors.get(&vid).copied().unwrap_or(0),
+                    rec.vlog_floors.get(&vid).copied().unwrap_or(0),
                 )?;
-                if let Some(vm) = catalog.vlogs.get_mut(&vid) {
+                if let Some(vm) = rec.catalog.vlogs.get_mut(&vid) {
                     (vm.total_bytes, vm.dead_bytes) = (vlen, vm.dead_bytes.min(vlen));
                 }
                 if max_vid == Some(vid) {
                     active_vlog = Some(VLogWriter::open_append(f, vid)?);
                 }
-                vlog_readers.insert(vid, open_ro(vfs.as_ref(), &name)?);
+                rec.vlog_readers.insert(vid, open_ro(vfs.as_ref(), &name)?);
             }
         }
         let wal_writer = (!opts.read_only)
             .then(|| {
-                let newest = *wal_ids.last().unwrap();
+                let newest = *rec.wal_ids.last().unwrap();
                 BlockLogWriter::open_append(
                     vfs.open_file(&SegmentKind::Wal.file_name(newest))?,
                     newest,
-                    newest_wal_len,
+                    rec.newest_wal_len,
                 )
             })
             .transpose()?;
@@ -648,7 +666,8 @@ impl DbEngine {
         let next_file_id = slot
             .next_file_id
             .max(max_dir_segment_id(&dir_names).saturating_add(1));
-        let live_wal_ids: BTreeSet<SegmentId> = wal_ids.into_iter().collect();
+        let dur_changed =
+            !opts.read_only && (rec.strict_dur != (opts.durability == Durability::Immediate));
         if !opts.read_only {
             let gc_guard = match vfs.try_lock_exclusive(GC_LOCK_FILE_NAME) {
                 Ok(g) => Some(g),
@@ -656,15 +675,16 @@ impl DbEngine {
                 Err(e) => return Err(DbError::from(e)),
             };
             if gc_guard.is_some() {
-                let live_files = build_live_file_set(&slot, &catalog, &live_wal_ids, false);
+                let live_wal_ids: BTreeSet<SegmentId> = rec.wal_ids.iter().copied().collect();
+                let live_files = build_live_file_set(&slot, &rec.catalog, &live_wal_ids, false);
                 let mut removed = false;
                 for name in &dir_names {
                     if parse_segment_name(name).is_some() && !live_files.contains(name) {
                         removed |= remove_ignore_not_found(vfs.as_ref(), name)?;
                     }
                 }
-                if !catalog.retired_files.is_empty() {
-                    catalog.retired_files.clear();
+                if !rec.catalog.retired_files.is_empty() {
+                    rec.catalog.retired_files.clear();
                     pending_maint_edits.push(VersionEdit::ClearRetiredBefore(u64::MAX));
                 }
                 if removed {
@@ -673,37 +693,16 @@ impl DbEngine {
             }
         }
 
-        let dur_changed =
-            !opts.read_only && (strict_dur != (opts.durability == Durability::Immediate));
-        let mut rt = WriterRuntime {
-            _lock: lock,
-            _gc_read_lock: gc_read_lock,
-            current_file,
-            manifest: manifest_log,
-            wal: wal_writer,
-            active_vlog,
-            mem_search,
-            tables_mvcc,
-            indexes_mvcc,
-            sty_readers,
-            vlog_readers,
-            vlog_tables,
-            vlog_tables_unknown,
-            live_wal_ids,
-            last_wal_valid_len: newest_wal_len,
-            pending_wal_edits,
-            pending_maint_edits,
-            ..WriterRuntime::default()
-        };
-        populate_runtime_from_recovered(
-            &mut rt,
-            &catalog,
-            sidx_readers,
-            redo_map,
-            redo_bytes,
-            redo_sec_map,
-            redo_sec_bytes,
-        );
+        let (rt, catalog, btree, roots, live_rows, pub_seq, next_tx_id) =
+            build_runtime_from_recovered(
+                rec,
+                lock,
+                gc_read_lock,
+                current_file,
+                wal_writer,
+                active_vlog,
+                pending_maint_edits,
+            );
         let ws = WriterState {
             index_allocated_pages: slot.index_allocated_pages,
             current_slot: slot,
@@ -792,41 +791,20 @@ impl DbEngine {
                 return Ok(false);
             }
             let gc_read_lock = ws.rt._gc_read_lock.take();
-            let mut new_rt = WriterRuntime {
-                _gc_read_lock: gc_read_lock,
-                mem_search: rec.mem_search,
-                tables_mvcc: rec.tables_mvcc,
-                indexes_mvcc: rec.indexes_mvcc,
-                sty_readers: rec.sty_readers,
-                vlog_readers: rec.vlog_readers,
-                vlog_tables: rec.vlog_tables,
-                vlog_tables_unknown: rec.vlog_tables_unknown,
-                live_wal_ids: rec.wal_ids.into_iter().collect(),
-                last_wal_valid_len: rec.newest_wal_len,
-                ..WriterRuntime::default()
-            };
-            populate_runtime_from_recovered(
-                &mut new_rt,
-                &rec.catalog,
-                rec.sidx_readers,
-                rec.redo_map,
-                rec.redo_bytes,
-                rec.redo_sec_map,
-                rec.redo_sec_bytes,
-            );
+            let (new_rt, catalog, btree, roots, live_rows, pub_seq, _) =
+                build_runtime_from_recovered(rec, None, gc_read_lock, None, None, None, Vec::new());
             ws.current_slot = slot;
-            ws.catalog = rec.catalog;
-            ws.btree = rec.btree;
-            ws.roots = rec.roots;
+            ws.catalog = catalog;
+            ws.btree = btree;
+            ws.roots = roots;
             ws.index_allocated_pages = slot.index_allocated_pages;
-            ws.live_rows = rec.live_rows;
-            ws.published_seq = rec.pub_seq;
+            ws.live_rows = live_rows;
+            ws.published_seq = pub_seq;
             ws.rt = new_rt;
 
             self.advance_logical_clock(slot.logical_clock_watermark);
             self.publish_view(ws);
-            self.published_commit_seq
-                .store(rec.pub_seq, Ordering::SeqCst);
+            self.published_commit_seq.store(pub_seq, Ordering::SeqCst);
             Ok(true)
         })
     }

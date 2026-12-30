@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use super::super::clf::{DetectedLogFormat, sniff_log_format};
 use super::super::parse::{
-    RawValSpan, is_blank_or_comment, load_u64_masked, parse_logfmt_record_pairs_with_bom,
+    RawValSpan, is_blank_or_comment, load_u64_masked, visit_logfmt_record_fields_with_bom,
 };
 use super::super::{LogfmtMode, LogfmtOptions};
 use super::{
@@ -77,7 +77,6 @@ pub fn sniff_logfmt_schema(
     slice: &[u8],
     opts: LogfmtOptions,
 ) -> Result<(Vec<String>, Vec<LogicalType>), SourceError> {
-    use super::super::LogfmtValue as LV;
     let mut names: Vec<String> = Vec::new();
     let mut tys: Vec<LogicalType> = Vec::new();
     let mut has_gt_2p53: Vec<bool> = Vec::new();
@@ -90,32 +89,41 @@ pub fn sniff_logfmt_schema(
     while pos < slice.len() && sampled < 64 {
         let nl = memchr::memchr(b'\n', &slice[pos..]).map_or(slice.len(), |r| pos + r);
         let line = &slice[pos..nl];
-        let pairs = parse_logfmt_record_pairs_with_bom(line, pos, opts, false)?;
-        if !pairs.is_empty() {
-            sampled += 1;
-            for p in pairs {
-                let (ty, sv) = match p.value {
-                    LV::Null => (LogicalType::Null, ScalarValue::Null),
-                    LV::Bool(b) => (LogicalType::Bool, ScalarValue::Bool(b)),
-                    LV::Number(s) => {
-                        let has_frac_or_exp = s.contains(['.', 'e', 'E']);
-                        super::super::parse::classify_logfmt_number(&s, has_frac_or_exp)
+        let had_fields = visit_logfmt_record_fields_with_bom(
+            line,
+            pos,
+            opts,
+            false,
+            |key, kind, raw| {
+                let (ty, gt_2p53) = match kind {
+                    NK::Null => (LogicalType::Null, false),
+                    NK::True | NK::False => (LogicalType::Bool, false),
+                    NK::Number => {
+                        let s = core::str::from_utf8(raw).unwrap_or("");
+                        let (lt, sv) = super::super::parse::classify_logfmt_number(
+                            s,
+                            s.contains(['.', 'e', 'E']),
+                        );
+                        let big = matches!(sv, ScalarValue::Int64(v) if v.unsigned_abs() > F64_EXACT_INT_LIMIT)
+                            || matches!(sv, ScalarValue::UInt64(v) if v > F64_EXACT_INT_LIMIT);
+                        (lt, big)
                     }
-                    LV::String(s) => (LogicalType::Utf8, ScalarValue::Utf8(s)),
+                    _ => (LogicalType::Utf8, false),
                 };
-                let gt_2p53 = matches!(sv, ScalarValue::Int64(v) if v.unsigned_abs() > F64_EXACT_INT_LIMIT)
-                    || matches!(sv, ScalarValue::UInt64(v) if v > F64_EXACT_INT_LIMIT);
-                if let Some(idx) = names.iter().position(|n| n == &p.key) {
+                if let Some(idx) = names.iter().position(|n| n == key) {
                     if gt_2p53 {
                         has_gt_2p53[idx] = true;
                     }
                     tys[idx] = widen_col_type(&tys[idx], &ty, has_gt_2p53[idx]);
                 } else {
-                    names.push(p.key);
+                    names.push(String::from(key));
                     tys.push(ty);
                     has_gt_2p53.push(gt_2p53);
                 }
-            }
+            },
+        )?;
+        if had_fields {
+            sampled += 1;
         }
         pos = if nl < slice.len() {
             nl + 1

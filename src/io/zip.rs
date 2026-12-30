@@ -10,6 +10,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
+#[cfg(any(test, not(any(target_family = "wasm", miri))))]
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -19,7 +20,9 @@ use core::ops::ControlFlow;
 use crate::host::{ByteWrite, IoError};
 use crate::io::checksum::Crc32;
 pub use crate::io::checksum::crc32_ieee;
-use crate::io::compress::{CompressError, compress_deflate_raw};
+use crate::io::compress::{
+    CompressError, DeflateFlushMode, DeflateStreamPump, compress_deflate_raw,
+};
 
 const SIG_LFH: u32 = 0x0403_4B50;
 const SIG_DATA_DESC: u32 = 0x0807_4B50;
@@ -785,107 +788,10 @@ fn deflate_raw(src: &[u8]) -> Result<Vec<u8>, ZipError> {
     Ok(out)
 }
 
-struct StreamDeflater {
-    #[cfg(all(not(target_family = "wasm"), not(miri)))]
-    inner: zlib_rs::Deflate,
-    #[cfg(any(target_family = "wasm", miri))]
-    inner: alloc::boxed::Box<miniz_oxide::deflate::core::CompressorOxide>,
-    out_buf: Vec<u8>,
-}
-
-impl StreamDeflater {
-    fn new() -> Self {
-        Self {
-            #[cfg(all(not(target_family = "wasm"), not(miri)))]
-            inner: zlib_rs::Deflate::new(6, false, 15),
-            #[cfg(any(target_family = "wasm", miri))]
-            inner: {
-                let flags =
-                    miniz_oxide::deflate::core::create_comp_flags_from_zip_params(6, -15, 0);
-                alloc::boxed::Box::new(miniz_oxide::deflate::core::CompressorOxide::new(flags))
-            },
-            out_buf: vec![0u8; 32 * 1024],
-        }
-    }
-
-    fn pump(
-        &mut self,
-        mut input: &[u8],
-        finish: bool,
-        mut on_out: impl FnMut(&[u8]) -> Result<(), ZipError>,
-    ) -> Result<(), ZipError> {
-        #[cfg(all(not(target_family = "wasm"), not(miri)))]
-        {
-            let flush = if finish {
-                zlib_rs::DeflateFlush::Finish
-            } else {
-                zlib_rs::DeflateFlush::NoFlush
-            };
-            loop {
-                let (bi, bo) = (self.inner.total_in(), self.inner.total_out());
-                let status = self
-                    .inner
-                    .compress(input, &mut self.out_buf, flush)
-                    .map_err(|_| ZipError::Invalid("streaming DEFLATE failed"))?;
-                let cons = (self.inner.total_in() - bi) as usize;
-                let prod = (self.inner.total_out() - bo) as usize;
-                input = &input[cons..];
-                if prod > 0 {
-                    on_out(&self.out_buf[..prod])?;
-                }
-                if status == zlib_rs::Status::StreamEnd
-                    || (!finish && input.is_empty() && prod < self.out_buf.len())
-                {
-                    break;
-                }
-                if prod == 0 && cons == 0 {
-                    return Err(ZipError::Invalid("streaming DEFLATE stalled"));
-                }
-            }
-        }
-        #[cfg(any(target_family = "wasm", miri))]
-        {
-            let flush = if finish {
-                miniz_oxide::MZFlush::Finish
-            } else {
-                miniz_oxide::MZFlush::None
-            };
-            loop {
-                let res = miniz_oxide::deflate::stream::deflate(
-                    &mut self.inner,
-                    input,
-                    &mut self.out_buf,
-                    flush,
-                );
-                input = &input[res.bytes_consumed..];
-                if res.bytes_written > 0 {
-                    on_out(&self.out_buf[..res.bytes_written])?;
-                }
-                match res.status {
-                    Ok(miniz_oxide::MZStatus::StreamEnd) => break,
-                    Ok(miniz_oxide::MZStatus::Ok) => {
-                        if !finish && input.is_empty() && res.bytes_written < self.out_buf.len() {
-                            break;
-                        }
-                        if res.bytes_consumed == 0 && res.bytes_written == 0 {
-                            return Err(ZipError::Invalid("streaming DEFLATE stalled"));
-                        }
-                    }
-                    Err(miniz_oxide::MZError::Buf) if !finish && input.is_empty() => break,
-                    Ok(miniz_oxide::MZStatus::NeedDict) | Err(_) => {
-                        return Err(ZipError::Invalid("streaming DEFLATE failed"));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 struct ActiveStreamEntry {
     meta: ZipEntry,
     crc: Crc32,
-    deflater: StreamDeflater,
+    deflater: DeflateStreamPump,
 }
 
 macro_rules! push_le {
@@ -1156,9 +1062,31 @@ impl ZipStreamWriter {
         self.active = Some(ActiveStreamEntry {
             meta,
             crc: Crc32::new(),
-            deflater: StreamDeflater::new(),
+            deflater: DeflateStreamPump::new_raw(6, 32 * 1024),
         });
         Ok(())
+    }
+
+    fn pump_entry(
+        pos: &mut u64,
+        act: &mut ActiveStreamEntry,
+        input: &[u8],
+        flush: DeflateFlushMode,
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), ZipError> {
+        let comp_size = &mut act.meta.comp_size;
+        act.deflater.pump(input, flush, ZipError::Invalid, |bytes| {
+            let next_comp = comp_size
+                .checked_add(bytes.len() as u64)
+                .filter(|&v| v < 0xFFFF_FFFF)
+                .ok_or(ZipError::LimitExceeded(
+                    "streaming ZIP entry exceeds 4 GiB non-ZIP64 limit",
+                ))?;
+            out.write_all(bytes)?;
+            *comp_size = next_comp;
+            *pos = pos.saturating_add(bytes.len() as u64);
+            Ok(())
+        })
     }
 
     /// Compresses `chunk` into the currently open streaming DEFLATE entry and writes directly to `out`.
@@ -1184,20 +1112,7 @@ impl ZipStreamWriter {
             ))?;
         act.crc.update(chunk);
         act.meta.uncomp_size = next_uncomp;
-        let pos = &mut self.pos;
-        let comp_size = &mut act.meta.comp_size;
-        let res = act.deflater.pump(chunk, false, |bytes| {
-            let next_comp = comp_size
-                .checked_add(bytes.len() as u64)
-                .filter(|&v| v < 0xFFFF_FFFF)
-                .ok_or(ZipError::LimitExceeded(
-                    "streaming ZIP entry exceeds 4 GiB non-ZIP64 limit",
-                ))?;
-            out.write_all(bytes)?;
-            *comp_size = next_comp;
-            *pos = pos.saturating_add(bytes.len() as u64);
-            Ok(())
-        });
+        let res = Self::pump_entry(&mut self.pos, act, chunk, DeflateFlushMode::None, out);
         if let Err(err) = res {
             return Err(self.poison(err));
         }
@@ -1210,20 +1125,7 @@ impl ZipStreamWriter {
         let Some(mut act) = self.active.take() else {
             return Err(ZipError::Invalid("no active streaming ZIP entry"));
         };
-        let pos = &mut self.pos;
-        let comp_size = &mut act.meta.comp_size;
-        let res = act.deflater.pump(&[], true, |bytes| {
-            let next_comp = comp_size
-                .checked_add(bytes.len() as u64)
-                .filter(|&v| v < 0xFFFF_FFFF)
-                .ok_or(ZipError::LimitExceeded(
-                    "streaming ZIP entry exceeds 4 GiB non-ZIP64 limit",
-                ))?;
-            out.write_all(bytes)?;
-            *comp_size = next_comp;
-            *pos = pos.saturating_add(bytes.len() as u64);
-            Ok(())
-        });
+        let res = Self::pump_entry(&mut self.pos, &mut act, &[], DeflateFlushMode::Finish, out);
         if let Err(err) = res {
             return Err(self.poison(err));
         }

@@ -82,7 +82,10 @@ fn shallow_tree_node(tape: &TreeTape<'_>, tid: u32, nidx: u32, store: &mut VmSto
 }
 
 /// Extracts direct child handles of an array without deep-promoting `TreeNode` children.
-fn array_child_handles(h: VH, store: &mut VmStore<'_>) -> Result<Option<Vec<VH>>, String> {
+pub(in crate::engine::vm) fn array_child_handles(
+    h: VH,
+    store: &mut VmStore<'_>,
+) -> Result<Option<Vec<VH>>, String> {
     let h = unbox_primitive(h, store);
     match h.tag() {
         VT::ArenaArr => {
@@ -1454,6 +1457,51 @@ fn eval_field_fold(
     Ok(acc)
 }
 
+/// Shared iterative array flattener up to `max_d` levels for both `jq` and `sq`, enforcing
+/// `EvalLimits` work and element caps.
+pub(in crate::engine::vm) fn flatten_array_into(
+    items: Vec<VH>,
+    max_d: usize,
+    mark_shared: bool,
+    store: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+    out: &mut Vec<VH>,
+) -> Result<(), String> {
+    let max_elems = limits
+        .avail_elems(store.estimated_owned_bytes(), 16)
+        .min(MAX_FLATTEN_ELEMS);
+    let mut stack: Vec<(Vec<VH>, usize, usize)> = vec![(items, 0, max_d)];
+    let mut steps = 0usize;
+    while let Some((cur, idx, rem)) = stack.last_mut() {
+        if *idx >= cur.len() {
+            stack.pop();
+            continue;
+        }
+        limits.check_work(&mut steps, "flatten work budget exceeded")?;
+        let e = cur[*idx];
+        let rem_val = *rem;
+        *idx += 1;
+        if rem_val > 0
+            && !matches!(unbox_primitive(e, store).tag(), VT::Null | VT::Absent)
+            && let Some(sub) = array_child_handles(e, store)?
+        {
+            if stack.len() >= MAX_JSON_DEPTH {
+                return Err(String::from("flatten: maximum nesting depth exceeded"));
+            }
+            if mark_shared && e.arena_slot().is_some_and(|s| store.arena.is_shared(s)) {
+                sub.iter().for_each(|&child| store.mark_shared(child));
+            }
+            stack.push((sub, 0, rem_val - 1));
+        } else {
+            if out.len() >= max_elems {
+                return Err(String::from("flatten result exceeds memory limit"));
+            }
+            out.push(e);
+        }
+    }
+    Ok(())
+}
+
 fn eval_flatten(
     input: VH,
     depth_h: VH,
@@ -1470,35 +1518,9 @@ fn eval_flatten(
     } else {
         libm::trunc(d_f) as usize
     };
-    let max_elems = limits
-        .avail_elems(store.estimated_owned_bytes(), 16)
-        .min(MAX_FLATTEN_ELEMS);
-    let (mut out, mut work, mut steps) = (Vec::new(), vec![(ip, max_d, true)], 0usize);
-    while let Some((h, rem, exp)) = work.pop() {
-        limits.check_work(&mut steps, "flatten work budget exceeded")?;
-        if exp {
-            let es = array_elements(h, store).unwrap_or_default();
-            if work.len().saturating_add(es.len()) > max_elems {
-                return Err(String::from("flatten result exceeds memory limit"));
-            }
-            let sh = h.arena_slot().is_some_and(|s| store.arena.is_shared(s));
-            for e in es.into_iter().rev() {
-                if sh {
-                    store.mark_shared(e);
-                }
-                if rem > 0 && type_name_of(e, store) == "array" {
-                    work.push((promote_container(e, store)?, rem - 1, true));
-                } else {
-                    work.push((e, 0, false));
-                }
-            }
-        } else {
-            if out.len() >= max_elems {
-                return Err(String::from("flatten result exceeds memory limit"));
-            }
-            out.push(h);
-        }
-    }
+    let es = array_child_handles(ip, store)?.unwrap_or_default();
+    let mut out = Vec::new();
+    flatten_array_into(es, max_d, true, store, limits, &mut out)?;
     Ok(store.alloc_array(out))
 }
 

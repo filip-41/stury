@@ -79,8 +79,6 @@ pub enum DynamicFilterTier {
     Tier1Exact,
     /// Tier 2: 256-bit register-blocked split-block Bloom filter (`150 < N <= 30,000`).
     Tier2Sbbf256,
-    /// Tier 3: radix-sharded `BinaryFuse8` (`~0.39%` FPR).
-    Tier3BinaryFuse8,
     /// Tier 3: radix-sharded `BinaryFuse16` (`~0.00153%` FPR).
     Tier3BinaryFuse16,
     /// Tier 4: `SBBF-256` fallback for very large (`> 12M`), un-deduplicated, or tight-RAM builds.
@@ -195,8 +193,7 @@ enum FilterRepr {
         filter: Sbbf256,
         tier4: bool,
     },
-    ShardedFuse8(ShardedBinaryFuse<u8>),
-    ShardedFuse16(ShardedBinaryFuse<u16>),
+    ShardedFuse16(ShardedBinaryFuse),
 }
 
 /// Four-tier dynamic join/pushdown filter carrying `[min, max]` zone-map bounds and an exact or
@@ -267,7 +264,6 @@ macro_rules! dispatch_i64_repr {
                 bounded_hash!(|h: u64| sorted_hashes.binary_search(&h).is_ok())
             }
             FilterRepr::Sbbf256 { filter, .. } => bounded_hash!(|h| filter.contains_hash(h)),
-            FilterRepr::ShardedFuse8(f) => bounded_hash!(|h| f.contains_hash(h)),
             FilterRepr::ShardedFuse16(f) => bounded_hash!(|h| f.contains_hash(h)),
         }
     }};
@@ -468,8 +464,7 @@ impl DynamicFilter {
                     n,
                     config,
                     || Sbbf256::from_i64_parallel(&keys, seed, exec),
-                    || ShardedBinaryFuse::<u16>::try_build_from_i64_slice(&keys, seed, 8, exec),
-                    || ShardedBinaryFuse::<u8>::try_build_from_i64_slice(&keys, seed, 8, exec),
+                    || ShardedBinaryFuse::try_build_from_i64_slice(&keys, seed, 8, exec),
                 ),
             )
         };
@@ -506,18 +501,7 @@ impl DynamicFilter {
             || Sbbf256::from_radix_shards_parallel(worker_hashes, total_rows, exec),
             || {
                 ok_s.then(|| {
-                    ShardedBinaryFuse::<u16>::try_build_from_worker_shards(
-                        worker_hashes,
-                        num_shards,
-                        8,
-                        exec,
-                    )
-                })
-                .flatten()
-            },
-            || {
-                ok_s.then(|| {
-                    ShardedBinaryFuse::<u8>::try_build_from_worker_shards(
+                    ShardedBinaryFuse::try_build_from_worker_shards(
                         worker_hashes,
                         num_shards,
                         8,
@@ -547,8 +531,7 @@ impl DynamicFilter {
         if n <= TIER2_MAX_KEYS || n > TIER3_MAX_KEYS || !config.deduplicated || config.tight_ram {
             return true;
         }
-        let (want_f16, want_f8) = want_fuse_tiers(n, config);
-        !want_f16 && !want_f8
+        !want_fuse16(config)
     }
 
     /// Wraps a pre-built [`Sbbf256`] and `i64` bounds into a [`DynamicFilter`].
@@ -633,8 +616,7 @@ impl DynamicFilter {
                     n,
                     config,
                     || Sbbf256::from_hashes_parallel(&hashes, exec),
-                    || ShardedBinaryFuse::<u16>::try_build_from_hashes(&hashes, 8, exec),
-                    || ShardedBinaryFuse::<u8>::try_build_from_hashes(&hashes, 8, exec),
+                    || ShardedBinaryFuse::try_build_from_hashes(&hashes, 8, exec),
                 ),
             ),
         };
@@ -702,7 +684,6 @@ impl DynamicFilter {
             }
             FilterRepr::Sbbf256 { tier4: false, .. } => DynamicFilterTier::Tier2Sbbf256,
             FilterRepr::Sbbf256 { tier4: true, .. } => DynamicFilterTier::Tier4Sbbf256,
-            FilterRepr::ShardedFuse8(_) => DynamicFilterTier::Tier3BinaryFuse8,
             FilterRepr::ShardedFuse16(_) => DynamicFilterTier::Tier3BinaryFuse16,
         }
     }
@@ -720,7 +701,6 @@ impl DynamicFilter {
                 ..
             } => i64_sorted.as_ref().map_or(0, |v| v.len() * 8) + sorted_hashes.len() * 8,
             FilterRepr::Sbbf256 { filter, .. } => filter.byte_len(),
-            FilterRepr::ShardedFuse8(f) => f.byte_len(),
             FilterRepr::ShardedFuse16(f) => f.byte_len(),
         }
     }
@@ -777,7 +757,6 @@ impl DynamicFilter {
                 sorted_hashes.binary_search(&h).is_ok()
             }
             FilterRepr::Sbbf256 { filter, .. } => filter.contains_hash(h),
-            FilterRepr::ShardedFuse8(f) => f.contains_hash(h),
             FilterRepr::ShardedFuse16(f) => f.contains_hash(h),
         }
     }
@@ -934,10 +913,6 @@ impl DynamicFilter {
         match &self.repr {
             FilterRepr::Sbbf256 { filter, .. } => {
                 filter.eval_i64_batch(scan, self.seed, sel_out, to_i64);
-                return;
-            }
-            FilterRepr::ShardedFuse8(f) => {
-                f.eval_i64_batch(scan, self.seed, sel_out, to_i64);
                 return;
             }
             FilterRepr::ShardedFuse16(f) => {
@@ -1110,18 +1085,15 @@ fn scalars_semantically_equal(a: &ScalarValue, b: &ScalarValue) -> bool {
 }
 
 #[inline]
-fn want_fuse_tiers(n: usize, config: DynamicFilterConfig) -> (bool, bool) {
-    let want_f16 = config.high_penalty_pushdown && config.probe_build_ratio >= 25.0;
-    let want_f8 = !want_f16 && config.probe_build_ratio >= 10.0 && n <= TIER3_MAX_KEYS;
-    (want_f16, want_f8)
+fn want_fuse16(config: DynamicFilterConfig) -> bool {
+    config.high_penalty_pushdown && config.probe_build_ratio >= 25.0
 }
 
 fn select_amq_repr(
     n: usize,
     config: DynamicFilterConfig,
     mk_sbbf: impl FnOnce() -> Sbbf256,
-    mk_f16: impl FnOnce() -> Option<ShardedBinaryFuse<u16>>,
-    mk_f8: impl FnOnce() -> Option<ShardedBinaryFuse<u8>>,
+    mk_f16: impl FnOnce() -> Option<ShardedBinaryFuse>,
 ) -> FilterRepr {
     if n <= TIER2_MAX_KEYS {
         return FilterRepr::Sbbf256 {
@@ -1135,12 +1107,10 @@ fn select_amq_repr(
             tier4: true,
         };
     }
-    let (want_f16, want_f8) = want_fuse_tiers(n, config);
-    if want_f16 && let Some(f) = mk_f16() {
+    if want_fuse16(config)
+        && let Some(f) = mk_f16()
+    {
         return FilterRepr::ShardedFuse16(f);
-    }
-    if want_f8 && let Some(f) = mk_f8() {
-        return FilterRepr::ShardedFuse8(f);
     }
     FilterRepr::Sbbf256 {
         filter: mk_sbbf(),
@@ -1339,23 +1309,6 @@ mod tests {
             assert_eq!(t2_sbbf.tier(), DynamicFilterTier::Tier2Sbbf256);
             for &k in &big {
                 assert!(t2_sbbf.may_match_i64(k));
-            }
-
-            let t3_8 = DynamicFilter::build_from_i64(
-                0,
-                big.clone(),
-                seed,
-                DynamicFilterConfig {
-                    high_penalty_pushdown: false,
-                    probe_build_ratio: 10.0,
-                    deduplicated: true,
-                    tight_ram: false,
-                },
-                None,
-            );
-            assert_eq!(t3_8.tier(), DynamicFilterTier::Tier3BinaryFuse8);
-            for &k in &big {
-                assert!(t3_8.may_match_i64(k));
             }
         }
     }
@@ -1619,84 +1572,61 @@ mod tests {
         df_one.eval_column(&col_non_null, None, n, &mut got, None);
         assert!(got.is_empty());
 
-        // ShardedFuse8 and ShardedFuse16 `eval_i64_batch` match scalar `may_match_i64`.
+        // ShardedFuse16 `eval_i64_batch` matches scalar `may_match_i64`.
         // Use a compact key count under Miri so `make miri` stays fast while still exercising
         // every branch and unchecked load inside `ShardedBinaryFuse::eval_i64_batch`.
-        let fuse_filters: Vec<DynamicFilter> = if cfg!(miri) {
+        let df_f = if cfg!(miri) {
             let small_keys: Vec<i64> = (0..256i64).map(|i| i * 19 - 2_000).collect();
-            let f8 = ShardedBinaryFuse::<u8>::try_build_from_i64_slice(&small_keys, seed, 8, None)
-                .expect("fuse8");
-            let f16 =
-                ShardedBinaryFuse::<u16>::try_build_from_i64_slice(&small_keys, seed, 8, None)
-                    .expect("fuse16");
-            let bnds = Some((
-                ScalarValue::Int64(-2_000),
-                ScalarValue::Int64(255 * 19 - 2_000),
-            ));
-            vec![
-                DynamicFilter {
-                    col: 0,
-                    seed,
-                    build_rows: small_keys.len(),
-                    bounds: bnds.clone(),
-                    repr: FilterRepr::ShardedFuse8(f8),
-                },
-                DynamicFilter {
-                    col: 0,
-                    seed,
-                    build_rows: small_keys.len(),
-                    bounds: bnds,
-                    repr: FilterRepr::ShardedFuse16(f16),
-                },
-            ]
+            let f16 = ShardedBinaryFuse::try_build_from_i64_slice(&small_keys, seed, 8, None)
+                .expect("fuse16");
+            DynamicFilter {
+                col: 0,
+                seed,
+                build_rows: small_keys.len(),
+                bounds: Some((
+                    ScalarValue::Int64(-2_000),
+                    ScalarValue::Int64(255 * 19 - 2_000),
+                )),
+                repr: FilterRepr::ShardedFuse16(f16),
+            }
         } else {
             let big_keys: Vec<i64> = (0..35_000i64).map(|i| i * 13 - 200_000).collect();
-            [
-                (false, 15.0, DynamicFilterTier::Tier3BinaryFuse8),
-                (true, 30.0, DynamicFilterTier::Tier3BinaryFuse16),
-            ]
-            .into_iter()
-            .map(|(hp, ratio, want_tier)| {
-                let df_f = DynamicFilter::build_from_i64(
-                    0,
-                    big_keys.clone(),
-                    seed,
-                    DynamicFilterConfig {
-                        high_penalty_pushdown: hp,
-                        probe_build_ratio: ratio,
-                        deduplicated: true,
-                        tight_ram: false,
-                    },
-                    None,
-                );
-                assert_eq!(df_f.tier(), want_tier);
-                df_f
-            })
-            .collect()
+            let df_f = DynamicFilter::build_from_i64(
+                0,
+                big_keys,
+                seed,
+                DynamicFilterConfig {
+                    high_penalty_pushdown: true,
+                    probe_build_ratio: 30.0,
+                    deduplicated: true,
+                    tight_ram: false,
+                },
+                None,
+            );
+            assert_eq!(df_f.tier(), DynamicFilterTier::Tier3BinaryFuse16);
+            df_f
         };
-        for df_f in &fuse_filters {
-            let exp_f = |nullable: bool, sel: Option<&[u32]>| -> Vec<u32> {
-                let mut out = Vec::new();
-                let it: Vec<usize> = match sel {
-                    None => (0..n).collect(),
-                    Some(s) => s.iter().map(|&r| r as usize).collect(),
-                };
-                for r in it {
-                    if (!nullable || bm.is_valid(r)) && df_f.may_match_i64(probe[r]) {
-                        out.push(r as u32);
-                    }
-                }
-                out
+        let exp_f = |nullable: bool, sel: Option<&[u32]>| -> Vec<u32> {
+            let mut out = Vec::new();
+            let it: Vec<usize> = match sel {
+                None => (0..n).collect(),
+                Some(s) => s.iter().map(|&r| r as usize).collect(),
             };
-            df_f.eval_column(&col_non_null, None, n, &mut got, None);
-            assert_eq!(got, exp_f(false, None));
-            df_f.eval_column(&col_non_null, Some(&sel_in), n, &mut got, None);
-            assert_eq!(got, exp_f(false, Some(&sel_in)));
-            df_f.eval_column(&col_nullable, None, n, &mut got, None);
-            assert_eq!(got, exp_f(true, None));
-            df_f.eval_column(&col_nullable, Some(&sel_in), n, &mut got, None);
-            assert_eq!(got, exp_f(true, Some(&sel_in)));
-        }
+            for r in it {
+                if (!nullable || bm.is_valid(r)) && df_f.may_match_i64(probe[r]) {
+                    out.push(r as u32);
+                }
+            }
+            out
+        };
+        df_f.eval_column(&col_non_null, None, n, &mut got, None);
+        assert_eq!(got, exp_f(false, None));
+        df_f.eval_column(&col_non_null, Some(&sel_in), n, &mut got, None);
+        assert_eq!(got, exp_f(false, Some(&sel_in)));
+        df_f.eval_column(&col_nullable, None, n, &mut got, None);
+        assert_eq!(got, exp_f(true, None));
+        df_f.eval_column(&col_nullable, Some(&sel_in), n, &mut got, None);
+        assert_eq!(got, exp_f(true, Some(&sel_in)));
     }
 
     struct FallbackExec {
@@ -1778,9 +1708,8 @@ mod tests {
         // ShardedBinaryFuse parallel path (`n >= 32_768`, `parallelism > 1`).
         let fuse_keys: Vec<i64> = (0i64..40_000).map(|i| i * 13 - 250_000).collect();
         for exec in [&exec1, &exec2] {
-            let fuse =
-                ShardedBinaryFuse::<u8>::try_build_from_i64_slice(&fuse_keys, seed, 8, Some(exec))
-                    .expect("fallback fuse8 build");
+            let fuse = ShardedBinaryFuse::try_build_from_i64_slice(&fuse_keys, seed, 8, Some(exec))
+                .expect("fallback fuse16 build");
             for &k in &fuse_keys {
                 assert!(fuse.contains_hash(hash_numeric_i64(k, seed)));
             }

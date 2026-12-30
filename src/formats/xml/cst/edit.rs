@@ -9,7 +9,7 @@ use super::build::{
     XmlBuildCtx, build_xml_element, build_xml_member_elements, child_outer_trivia,
     clone_parsed_xml_element, ensure_open_tag_newline, ensure_prev_child_newline,
     expand_if_self_closing, format_xml_scalar_for_text, parse_raw_xml_body, parse_raw_xml_element,
-    set_or_insert_attrs_on_tag, shift_xml_subtree_indent,
+    set_or_insert_attrs_on_tag, shift_xml_subtree_indent, xml_spec_scalar_str,
 };
 use super::facts::{
     delete_attr_node, delete_xml_attr_fact, delete_xml_pi_fact, mutate_xml_comment,
@@ -28,9 +28,9 @@ use super::parse::parse_xml_cst;
 use super::project::project_xml_tape;
 use super::{
     MAX_XML_DEPTH, XmlCstAdapter, element_attrs, element_close_name_token, element_close_tag,
-    element_depth, element_open_name_token, element_tag_name, escape_xml_attr, escape_xml_text,
-    is_valid_qname, is_xml_char, resolve_element_node, root_element, same_name_siblings,
-    subtree_height, validate_xml_comment,
+    element_depth, element_open_name_token, element_tag_name, escape_xml_text, is_valid_qname,
+    is_xml_char, resolve_element_node, root_element, same_name_siblings, subtree_height,
+    validate_xml_comment,
 };
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
@@ -46,7 +46,7 @@ use crate::model::cst::helpers::{
     push_indent_trivia, render_subtree_doc, resolve_position_in_slots, splice_reordered_slots,
     strip_trailing_hws_len, validate_cst_bytes, validate_permutation,
 };
-use crate::model::cst::layout::{EditError as EE, QuoteStyle};
+use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{ChildId, CstTree, IndexKeyKind, NodeId, TriviaKind as TrK};
 use crate::model::cst::trivia::{CommentPolicy, classify_item_leading, leading_indent_bytes};
@@ -148,9 +148,9 @@ impl CstEditDriver for XmlCstAdapter {
         if let VS::Array(items) = value {
             return set_element_array(tree, elem, &items);
         }
-        if xml_spec_has_special_keys(&value) {
-            let raw = render_xml_spec_string(elem_tag_str(tree, elem)?, &value)?;
-            return self.replace_raw(tree, target, &raw);
+        if matches!(&value, VS::Object(es) if es.iter().any(|(k, _)| k.starts_with('@') || k == "#text"))
+        {
+            return replace_element_with_spec(tree, elem, &value);
         }
         if value.is_scalar() || is_canon_dec {
             let escaped =
@@ -426,9 +426,69 @@ fn validate_object_members_spec(
         return Ok(());
     }
     check_depth_limit(depth + 1, MAX_XML_DEPTH)?;
-    members.iter().try_for_each(|(k, v)| {
-        validate_qname_in_scope(k, scope)?;
-        validate_member_value(v, scope, depth, preserve)
+    let mut seen_attrs: Vec<&str> = Vec::new();
+    let mut local_pfx: Vec<&[u8]> = Vec::new();
+    for (k, v) in members {
+        if let Some(a) = k.strip_prefix('@') {
+            if !is_valid_qname(a) || seen_attrs.contains(&a) {
+                return Err(if !is_valid_qname(a) {
+                    EE::BadName
+                } else {
+                    EE::SyntaxError
+                });
+            }
+            seen_attrs.push(a);
+            if let Some(p) = a.strip_prefix("xmlns:") {
+                local_pfx.push(p.as_bytes());
+            }
+            if !xml_spec_scalar_str(v)?.chars().all(is_xml_char) {
+                return Err(EE::UnspellableValue);
+            }
+        } else if k == "#text" {
+            if !xml_spec_scalar_str(v)?.chars().all(is_xml_char) {
+                return Err(EE::UnspellableValue);
+            }
+        } else {
+            let (pfx, _) = NamespaceTable::split_qname(k.as_bytes());
+            if !is_valid_qname(k)
+                || (!pfx.is_empty()
+                    && (pfx == b"xmlns"
+                        || (!local_pfx.contains(&pfx) && scope.resolve_prefix(pfx).is_none())))
+            {
+                return Err(EE::BadName);
+            }
+            validate_member_value(v, scope, depth, preserve)?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_element_with_spec(tree: &mut CstTree, elem: NodeId, value: &VS) -> Result<(), EE> {
+    let (parent, slot) = node_parent_and_slot(tree, elem)?;
+    let tag = String::from(elem_tag_str(tree, elem)?);
+    let depth = element_depth(tree, elem);
+    let anc_scope = effective_scope_at(tree, elem, false)?;
+    let ctx = XmlBuildCtx::for_children_of(tree, parent);
+    validate_value_spec(
+        value,
+        &anc_scope,
+        depth.saturating_sub(1),
+        ctx.preserve_space,
+    )?;
+    let (lead, trail) = node_outer_trivia(tree, elem);
+    BatchEditor::run(tree, |ed| {
+        let new_elem = build_xml_element(
+            ed,
+            &tag,
+            value,
+            &ctx,
+            &anc_scope,
+            &lead,
+            &trail,
+            depth.saturating_sub(1),
+        )?;
+        ed.replace_subtree(parent, slot, ChildId::node(new_elem)?);
+        Ok(())
     })
 }
 
@@ -499,41 +559,27 @@ impl RepeatedCtx {
         })
     }
 
-    fn parse_item(&self, item: &VS) -> Result<Option<(CstTree, NodeId)>, EE> {
-        if !xml_spec_has_special_keys(item) {
-            validate_value_spec(item, &self.scope, self.depth - 1, self.ctx.preserve_space)?;
-            return Ok(None);
-        }
-        let raw = render_xml_spec_string(&self.tag, item)?;
-        let parsed = parse_raw_xml_element(&raw, &self.scope, self.ctx.preserve_space)?;
-        check_depth_limit(
-            self.depth - 1 + subtree_height(&parsed.0, parsed.1),
-            MAX_XML_DEPTH,
-        )?;
-        Ok(Some(parsed))
+    fn validate_item(&self, item: &VS) -> Result<(), EE> {
+        validate_value_spec(item, &self.scope, self.depth - 1, self.ctx.preserve_space)
     }
 
     fn build_item(
         &self,
         ed: &mut BatchEditor<'_>,
         item: &VS,
-        parsed: Option<&(CstTree, NodeId)>,
         lead: &[crate::model::cst::TriviaPiece],
         trail: &[crate::model::cst::TriviaPiece],
     ) -> Result<NodeId, EE> {
-        match parsed {
-            Some((pt, pe)) => clone_parsed_xml_element(ed, pt, *pe, &self.ctx.indent, lead, trail),
-            None => build_xml_element(
-                ed,
-                &self.tag,
-                item,
-                &self.ctx,
-                &self.scope,
-                lead,
-                trail,
-                self.depth - 1,
-            ),
-        }
+        build_xml_element(
+            ed,
+            &self.tag,
+            item,
+            &self.ctx,
+            &self.scope,
+            lead,
+            trail,
+            self.depth - 1,
+        )
     }
 }
 
@@ -545,10 +591,7 @@ fn set_element_array(tree: &mut CstTree, elem: NodeId, items: &[VS]) -> Result<(
         return Err(EE::UnspellableValue);
     }
     let rc = RepeatedCtx::prepare(tree, elem)?;
-    let raw_items: Vec<_> = items
-        .iter()
-        .map(|it| rc.parse_item(it))
-        .collect::<Result<_, _>>()?;
+    items.iter().try_for_each(|it| rc.validate_item(it))?;
     let ((first_lead, last_trail), replace_group) = (
         node_outer_trivia(tree, elem),
         rc.sibs.len() >= 2 && rc.sibs[0].1 == elem,
@@ -561,7 +604,7 @@ fn set_element_array(tree: &mut CstTree, elem: NodeId, items: &[VS]) -> Result<(
         .ok_or(EE::NotFound)?;
     BatchEditor::run(tree, |ed| {
         let mut built = Vec::with_capacity(items.len());
-        for (i, (item, parsed)) in items.iter().zip(raw_items.iter()).enumerate() {
+        for (i, item) in items.iter().enumerate() {
             let (mut l, mut t) = child_outer_trivia(ed, &rc.ctx)?;
             if i == 0 {
                 l = first_lead.clone();
@@ -569,13 +612,7 @@ fn set_element_array(tree: &mut CstTree, elem: NodeId, items: &[VS]) -> Result<(
             if i + 1 == items.len() {
                 t = last_trail.clone();
             }
-            built.push(ChildId::node(rc.build_item(
-                ed,
-                item,
-                parsed.as_ref(),
-                &l,
-                &t,
-            )?)?);
+            built.push(ChildId::node(rc.build_item(ed, item, &l, &t)?)?);
         }
         if replace_group {
             for &(slot, _) in rc.sibs[1..].iter().rev() {
@@ -601,7 +638,7 @@ fn insert_repeated_item(
         rc.sibs.first().ok_or(EE::NotFound)?.0,
         rc.sibs.last().ok_or(EE::NotFound)?.0,
     );
-    let parsed_raw = rc.parse_item(&value)?;
+    rc.validate_item(&value)?;
     let sib_slots: Vec<usize> = rc.sibs.iter().map(|&(i, _)| i).collect();
     let insert_idx =
         resolve_position_in_slots(tree, &sib_slots, first_slot, last_slot + 1, pos, |t, a| {
@@ -614,7 +651,7 @@ fn insert_repeated_item(
         })?;
     BatchEditor::run(tree, |ed| {
         let (lead, trail) = child_outer_trivia(ed, &rc.ctx)?;
-        let new_elem = rc.build_item(ed, &value, parsed_raw.as_ref(), &lead, &trail)?;
+        let new_elem = rc.build_item(ed, &value, &lead, &trail)?;
         ed.insert_child(rc.parent, insert_idx, ChildId::node(new_elem)?);
         Ok(new_elem)
     })
@@ -658,16 +695,6 @@ fn insert_member_into_elem(
     key: &str,
     value: VS,
 ) -> Result<NodeId, EE> {
-    if xml_spec_has_special_keys(&value) {
-        let mut first = NodeId::NONE;
-        for it in xml_spec_items(&value)? {
-            let nid = insert_raw_into_elem(tree, parent, pos, &render_xml_spec_string(key, it)?)?;
-            if first.is_none() {
-                first = nid;
-            }
-        }
-        return Ok(first);
-    }
     insert_into_elem(
         tree,
         parent,
@@ -852,25 +879,6 @@ fn xml_patch_step<'s>(t: &CstTree, cur: NodeId, seg: &'s str) -> Option<PatchSte
     })?
 }
 
-fn xml_spec_has_special_keys(val: &VS) -> bool {
-    match val {
-        VS::Object(es) => es
-            .iter()
-            .any(|(k, v)| k.starts_with('@') || k == "#text" || xml_spec_has_special_keys(v)),
-        VS::Array(xs) => xs.iter().any(xml_spec_has_special_keys),
-        _ => false,
-    }
-}
-
-fn xml_spec_scalar_str(val: &VS) -> Result<String, EE> {
-    match val {
-        VS::String(s) => Ok(s.clone()),
-        VS::Float(f) if *f == 0.0 => Ok(String::from("0")),
-        _ => String::from_utf8(super::build::format_xml_scalar_bytes(val)?)
-            .map_err(|_| EE::UnspellableValue),
-    }
-}
-
 fn xml_spec_items(val: &VS) -> Result<&[VS], EE> {
     match val {
         VS::Array(xs) if xs.is_empty() => Err(EE::EmptyMarkupArray),
@@ -879,64 +887,25 @@ fn xml_spec_items(val: &VS) -> Result<&[VS], EE> {
     }
 }
 
-fn render_xml_spec_raw(tag: &str, val: &VS, depth: usize, out: &mut Vec<u8>) -> Result<(), EE> {
-    check_depth_limit(depth + 1, MAX_XML_DEPTH)?;
-    if !is_valid_qname(tag) {
-        return Err(EE::BadName);
-    }
-    out.push(b'<');
-    out.extend_from_slice(tag.as_bytes());
-    match val {
-        VS::Null => {
-            out.extend_from_slice(b"/>");
-            return Ok(());
-        }
-        VS::Array(_) => return Err(EE::UnspellableValue),
-        VS::Object(entries) => {
-            let (mut text, mut children) = (None, Vec::new());
-            for (k, v) in entries {
-                if let Some(a) = k.strip_prefix('@') {
-                    if !is_valid_qname(a) {
-                        return Err(EE::BadName);
-                    }
-                    out.extend_from_slice(b" ");
-                    out.extend_from_slice(a.as_bytes());
-                    out.push(b'=');
-                    escape_xml_attr(&xml_spec_scalar_str(v)?, QuoteStyle::Double, out)?;
-                } else if k == "#text" {
-                    text = Some(xml_spec_scalar_str(v)?);
-                } else {
-                    children.push((k.as_str(), v));
-                }
-            }
-            if text.as_ref().is_none_or(String::is_empty) && children.is_empty() {
-                out.extend_from_slice(b"/>");
-                return Ok(());
-            }
-            out.push(b'>');
-            if let Some(ref t) = text {
-                escape_xml_text(t, out)?;
-            }
-            for (ck, cv) in children {
-                for it in xml_spec_items(cv)? {
-                    render_xml_spec_raw(ck, it, depth + 1, out)?;
-                }
-            }
-        }
-        _ => {
-            out.push(b'>');
-            escape_xml_text(&xml_spec_scalar_str(val)?, out)?;
-        }
-    }
-    out.extend_from_slice(b"</");
-    out.extend_from_slice(tag.as_bytes());
-    out.push(b'>');
-    Ok(())
-}
-
-fn render_xml_spec_string(tag: &str, val: &VS) -> Result<String, EE> {
+fn render_xml_spec_string(t: &CstTree, nid: NodeId, val: &VS) -> Result<String, EE> {
+    let (tag, scope, pres) = (
+        elem_tag_str(t, nid)?,
+        effective_scope_at(t, nid, false)?,
+        XmlElement::has_xml_space_preserve(t, nid),
+    );
+    let mut tmp = parse_xml_cst(SourceBuf::from_utf8(b"<_/>".to_vec())?)?;
+    let ctx = XmlBuildCtx {
+        indent: Vec::new(),
+        step: b"  ".to_vec(),
+        nl: b"\n",
+        multiline: false,
+        preserve_space: pres,
+    };
+    let built = BatchEditor::run(&mut tmp, |ed| {
+        build_xml_element(ed, tag, val, &ctx, &scope, &[], &[], 0)
+    })?;
     let mut buf = Vec::new();
-    render_xml_spec_raw(tag, val, 0, &mut buf)?;
+    tmp.render_subtree_into(built, &mut buf);
     String::from_utf8(buf).map_err(|_| EE::UnspellableValue)
 }
 
@@ -944,23 +913,22 @@ fn elem_tag_str(t: &CstTree, nid: NodeId) -> Result<&str, EE> {
     core::str::from_utf8(element_tag_name(t, nid).ok_or(EE::NotFound)?).map_err(|_| EE::NotFound)
 }
 
-fn render_trimmed_subtree(
+fn render_trimmed(
     t: &CstTree,
     nid: NodeId,
-    lead: bool,
-    trail: bool,
+    trim_l: bool,
+    trim_r: bool,
     buf: &mut Vec<u8>,
 ) -> String {
     buf.clear();
     t.render_subtree_into(nid, buf);
-    let tlen =
-        |ps: &[crate::model::cst::TriviaPiece]| ps.iter().map(|p| p.len() as usize).sum::<usize>();
-    let l = lead
+    let tlen = |ps: &[crate::model::cst::TriviaPiece]| ps.iter().map(|p| p.len() as usize).sum();
+    let l = trim_l
         .then(|| t.first_token(nid).map(|tk| tlen(t.leading_trivia(tk))))
         .flatten()
         .unwrap_or(0)
         .min(buf.len());
-    let r = trail
+    let r = trim_r
         .then(|| t.last_token(nid).map(|tk| tlen(t.trailing_trivia(tk))))
         .flatten()
         .unwrap_or(0)
@@ -1003,19 +971,18 @@ fn build_updated_xml_text_raw(
         if must_exist || new_text.is_none() {
             return Err(EE::NotFound);
         }
-        let head = render_trimmed_subtree(t, open, true, true, &mut tmp);
         return Ok(alloc::format!(
             "{}>{esc}</{}>",
-            head.trim_end_matches("/>"),
+            render_trimmed(t, open, true, true, &mut tmp).trim_end_matches("/>"),
             elem_tag_str(t, parent)?
         ));
     }
     let close = ch.last().and_then(|c| c.as_node()).ok_or(EE::NotFound)?;
-    let mut raw = render_trimmed_subtree(t, open, true, false, &mut tmp);
+    let mut raw = render_trimmed(t, open, true, false, &mut tmp);
     let (after_open, mut found_text, mut placed) = (raw.len(), false, false);
     for nid in body.iter().filter_map(|c| c.as_node()) {
         let (s, k) = (
-            render_trimmed_subtree(t, nid, false, false, &mut tmp),
+            render_trimmed(t, nid, false, false, &mut tmp),
             t.kind_of(nid),
         );
         if !matches!(k, Some(SK::XML_TEXT | SK::XML_CDATA))
@@ -1048,7 +1015,7 @@ fn build_updated_xml_text_raw(
     if !placed && !esc.is_empty() {
         raw.insert_str(after_open, esc);
     }
-    raw.push_str(&render_trimmed_subtree(t, close, false, true, &mut tmp));
+    raw.push_str(&render_trimmed(t, close, false, true, &mut tmp));
     Ok(raw)
 }
 
@@ -1088,7 +1055,7 @@ fn xml_plan_patch(t: &CstTree, nid: NodeId, req: PatchReq<'_>) -> Result<PatchPl
         {
             PatchPlan::ReplaceRaw {
                 target: nid,
-                raw: render_xml_spec_string(elem_tag_str(t, nid)?, value)?,
+                raw: render_xml_spec_string(t, nid, value)?,
             }
         }
         PatchReq::Remove {

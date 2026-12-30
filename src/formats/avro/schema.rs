@@ -646,7 +646,7 @@ impl AvroSchema {
     }
 }
 
-fn is_valid_avro_ident(s: &str) -> bool {
+pub(crate) fn is_valid_avro_ident(s: &str) -> bool {
     let mut bytes = s.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -657,14 +657,14 @@ fn is_valid_avro_ident(s: &str) -> bool {
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn is_primitive_name(name: &str) -> bool {
+pub(crate) fn is_primitive_name(name: &str) -> bool {
     matches!(
         name,
         "null" | "boolean" | "int" | "long" | "float" | "double" | "bytes" | "string"
     )
 }
 
-fn qualify_name(
+pub(crate) fn qualify_name(
     raw_name: &str,
     explicit_ns: Option<&str>,
     enclosing_ns: Option<&str>,
@@ -695,7 +695,12 @@ fn qualify_name(
                 "primitive type name '{raw_name}' cannot be used as an Avro named type"
             )));
         }
-        let eff_ns = explicit_ns.or(enclosing_ns).filter(|s| !s.is_empty());
+        // Per Avro 1.11.1, explicit empty `"namespace": ""` clears the enclosing namespace.
+        let eff_ns = match explicit_ns {
+            Some("") => None,
+            Some(ns) => Some(ns),
+            None => enclosing_ns.filter(|s| !s.is_empty()),
+        };
         if let Some(ns) = eff_ns {
             if !ns.split('.').all(is_valid_avro_ident) {
                 return Err(AvroError::Schema(format!("invalid Avro namespace '{ns}'")));
@@ -728,24 +733,16 @@ fn parse_aliases(obj: &[(String, JsonVal)]) -> Result<Vec<String>, AvroError> {
     Ok(out)
 }
 
-fn parse_decimal_params(
-    obj: &[(String, JsonVal)],
+pub(crate) fn check_decimal_params(
+    prec_raw: i64,
+    scale_raw: i64,
     fixed_size: Option<usize>,
-) -> Result<AvroLogicalType, AvroError> {
-    let prec_raw = JsonVal::obj_get(obj, "precision")
-        .and_then(JsonVal::as_i64)
-        .ok_or_else(|| AvroError::Schema(String::from("decimal requires integer precision")))?;
+) -> Result<(u8, u8), AvroError> {
     if !(1..=38).contains(&prec_raw) {
         return Err(AvroError::Schema(format!(
             "decimal precision {prec_raw} out of supported range 1..=38"
         )));
     }
-    let scale_raw = match JsonVal::obj_get(obj, "scale") {
-        Some(v) => v
-            .as_i64()
-            .ok_or_else(|| AvroError::Schema(String::from("decimal scale must be an integer")))?,
-        None => 0,
-    };
     if scale_raw < 0 || scale_raw > prec_raw {
         return Err(AvroError::Schema(format!(
             "decimal scale {scale_raw} out of range 0..={prec_raw}"
@@ -777,10 +774,24 @@ fn parse_decimal_params(
             }
         }
     }
-    Ok(AvroLogicalType::Decimal {
-        precision: prec_raw as u8,
-        scale: scale_raw as u8,
-    })
+    Ok((prec_raw as u8, scale_raw as u8))
+}
+
+fn parse_decimal_params(
+    obj: &[(String, JsonVal)],
+    fixed_size: Option<usize>,
+) -> Result<AvroLogicalType, AvroError> {
+    let prec_raw = JsonVal::obj_get(obj, "precision")
+        .and_then(JsonVal::as_i64)
+        .ok_or_else(|| AvroError::Schema(String::from("decimal requires integer precision")))?;
+    let scale_raw = match JsonVal::obj_get(obj, "scale") {
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| AvroError::Schema(String::from("decimal scale must be an integer")))?,
+        None => 0,
+    };
+    let (precision, scale) = check_decimal_params(prec_raw, scale_raw, fixed_size)?;
+    Ok(AvroLogicalType::Decimal { precision, scale })
 }
 
 fn parse_json_int_i128(s: &str) -> Option<i128> {

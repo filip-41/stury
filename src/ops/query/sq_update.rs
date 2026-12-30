@@ -206,8 +206,6 @@ pub(super) fn try_static_root_fast_commit(
     match format {
         #[cfg(feature = "fmt-json")]
         FormatId::Json => EditSession::try_fast_json_commit(bytes, &ops, edit_opts).map_err(pe),
-        #[cfg(feature = "fmt-config")]
-        FormatId::Hcl => EditSession::try_fast_hcl_commit(bytes, &ops, edit_opts).map_err(pe),
         _ => Ok(None),
     }
 }

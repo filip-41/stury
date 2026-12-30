@@ -67,17 +67,8 @@ pub fn parse_toml_cst_with_limits(
     spec: TomlSpec,
     limits: TomlLimits,
 ) -> Result<CstTree, EditError> {
-    parse_toml_cst_with_limits_offset(src, spec, limits).map_err(|(e, _)| e)
-}
-
-#[cfg(feature = "cst")]
-pub(crate) fn parse_toml_cst_with_limits_offset(
-    src: SourceBuf,
-    spec: TomlSpec,
-    limits: TomlLimits,
-) -> Result<CstTree, (EditError, usize)> {
     let seed = default_seed(src.as_bytes().len());
-    parse_toml_cst_with_limits_and_seed_offset(src, spec, limits, seed)
+    parse_toml_cst_with_limits_and_seed_offset(src, spec, limits, seed).map_err(|(e, _)| e)
 }
 
 #[cfg(feature = "cst")]

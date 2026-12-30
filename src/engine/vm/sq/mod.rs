@@ -20,8 +20,7 @@ use crate::model::write::{format_date32, format_timestamp64};
 
 use super::exec::unbox_primitive;
 use super::jq::{
-    EvalLimits, array_elements, cmp_jq_checked, handle_to_scalar, type_name_of,
-    write_handle_json_with_work,
+    EvalLimits, cmp_jq_checked, handle_to_scalar, type_name_of, write_handle_json_with_work,
 };
 use super::jq_exec::JqRuntimeHooks;
 use super::jq_math::handle_as_f64;
@@ -138,73 +137,12 @@ pub trait SqHostHook {
     }
 }
 
-macro_rules! sq_host_view {
-    ($trait:ident { $(fn $f:ident(&self $(, $a:ident: $t:ty)*) -> $r:ty;)* ; $(fn $fm:ident(&mut self $(, $am:ident: $tm:ty)*) -> $rm:ty;)* }) => {
-        pub(super) trait $trait {
-            $(fn $f(&self $(, $a: $t)*) -> $r;)*
-            $(fn $fm(&mut self $(, $am: $tm)*) -> $rm;)*
-        }
-        impl<H: SqHostHook + ?Sized> $trait for H {
-            $(fn $f(&self $(, $a: $t)*) -> $r { SqHostHook::$f(self $(, $a)*) })*
-            $(fn $fm(&mut self $(, $am: $tm)*) -> $rm { SqHostHook::$fm(self $(, $am)*) })*
-        }
-    };
-}
-
-sq_host_view!(SqEvalHost {
-    fn max_steps(&self) -> u64;
-    fn doc_meta(&self) -> Option<(&[u8], &str, Option<&str>)>;
-    ;
-    fn regex_cache(&mut self) -> Option<&mut RegexCache>;
-    fn line_col(&mut self, src: &[u8], off: usize) -> Option<(usize, usize)>;
-    fn eval_peg(&mut self, s: &str, i: &[u8], r: Option<&str>, p: bool, st: &mut VmStore<'_>) -> Result<Option<(VH, usize)>, String>;
-    fn eval_window(&mut self, w: SqWindowSpec<'_>, cols: [&[VH]; 4], st: &mut VmStore<'_>, c: Option<&dyn CancelToken>) -> Result<Vec<VH>, String>;
-});
-sq_host_view!(SqEditHost {
-    ;
-    fn record_update_intent(&mut self, op: u8, path: NodeStep, fe: (Option<&str>, Option<&str>), val: VH, src: NodeStep, st: &mut VmStore<'_>) -> Result<(), String>;
-    fn begin_doc_update(&mut self) -> usize;
-    fn finish_doc_update(&mut self, t: VH, m: usize, st: &mut VmStore<'_>) -> Result<VH, String>;
-});
-sq_host_view!(SqCheckHost {
-    fn has_finding_sink(&self) -> bool;
-    ;
-    fn record_finding(&mut self, w: bool, m: &str, l: Option<LocSpan>, fmt: Option<&str>, file: Option<&str>) -> bool;
-});
-
 #[inline]
-pub(super) fn eval_host<'a>(h: &'a JqRuntimeHooks<'_>) -> Option<&'a (impl SqEvalHost + ?Sized)> {
-    h.sq_host.as_deref()
-}
-#[inline]
-pub(super) fn eval_host_mut<'a, 'b>(
-    h: &'a mut JqRuntimeHooks<'b>,
-) -> Option<&'a mut (impl SqEvalHost + ?Sized + use<'a, 'b>)> {
-    h.sq_host.as_deref_mut()
-}
-#[inline]
-pub(super) fn req_eval_host<'a, 'b>(
+pub(super) fn req_sq_host<'a, 'b>(
     h: &'a mut JqRuntimeHooks<'b>,
     msg: &str,
-) -> Result<&'a mut (impl SqEvalHost + ?Sized + use<'a, 'b>), String> {
-    eval_host_mut(h).ok_or_else(|| String::from(msg))
-}
-#[inline]
-pub(super) fn req_edit_host<'a, 'b>(
-    h: &'a mut JqRuntimeHooks<'b>,
-    msg: &str,
-) -> Result<&'a mut (impl SqEditHost + ?Sized + use<'a, 'b>), String> {
+) -> Result<&'a mut (dyn SqHostHook + 'b), String> {
     h.sq_host.as_deref_mut().ok_or_else(|| String::from(msg))
-}
-#[inline]
-pub(super) fn check_host<'a>(h: &'a JqRuntimeHooks<'_>) -> Option<&'a (impl SqCheckHost + ?Sized)> {
-    h.sq_host.as_deref()
-}
-#[inline]
-pub(super) fn check_host_mut<'a, 'b>(
-    h: &'a mut JqRuntimeHooks<'b>,
-) -> Option<&'a mut (impl SqCheckHost + ?Sized + use<'a, 'b>)> {
-    h.sq_host.as_deref_mut()
 }
 
 macro_rules! obj {
@@ -291,19 +229,16 @@ pub(super) fn vh_to_arr(h: VH, st: &mut VmStore<'_>) -> Result<Vec<VH>, String> 
     if matches!(u.tag(), VT::Null | VT::Absent) {
         return Ok(Vec::new());
     }
-    if let Some((tid, nidx)) = u.as_tree_node() {
-        if let Some(idxs) = tree_array_child_idxs(tid, nidx, st) {
-            return Ok(idxs
-                .into_iter()
-                .map(|i| VH::from_tree_node(tid, i))
-                .collect());
-        }
-    } else if let Some(xs) = array_elements(u, st) {
-        return Ok(xs);
-    } else if u.tag() == VT::VariantRef
-        && let ScalarValue::List(xs) = handle_to_scalar(u, st)
+    if let Some((tid, nidx)) = u.as_tree_node()
+        && let Some(idxs) = tree_array_child_idxs(tid, nidx, st)
     {
-        return Ok(xs.iter().map(|x| st.from_scalar(x)).collect());
+        return Ok(idxs
+            .into_iter()
+            .map(|i| VH::from_tree_node(tid, i))
+            .collect());
+    }
+    if let Some(xs) = super::jq::array_child_handles(u, st)? {
+        return Ok(xs);
     }
     Err(alloc::format!(
         "expected array or sequence, got {}",

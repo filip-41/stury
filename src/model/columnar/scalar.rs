@@ -374,6 +374,21 @@ impl ScalarValue {
         self.heap_size_and_nodes().0
     }
 
+    /// Estimates heap bytes owned by this [`ScalarValue`] beyond `size_of::<Self>()`.
+    #[allow(dead_code)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Utf8(s) => s.len(),
+            Self::Binary(b) | Self::Variant(b) => b.len(),
+            Self::List(_) | Self::Struct(_) => self
+                .heap_size()
+                .saturating_sub(core::mem::size_of::<Self>()),
+            _ => 0,
+        }
+    }
+
     /// Constructs a self-contained [`ScalarValue::Variant`] carrying Parquet VARIANT v1
     /// `metadata` and `value` bytes in length-prefixed framing (`[meta_len: u32 LE][meta][val]`).
     #[must_use]

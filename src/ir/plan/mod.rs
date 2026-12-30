@@ -3,7 +3,7 @@
 
 mod pushdown;
 
-pub(crate) use pushdown::{CrossBoundaryStats, ScanPathHints};
+pub(crate) use pushdown::CrossBoundaryStats;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -131,6 +131,70 @@ pub enum AggOp {
 }
 
 impl AggOp {
+    /// Visits every input column index referenced by this aggregate in place.
+    #[inline]
+    pub fn for_each_col_mut(&mut self, mut f: impl FnMut(&mut usize)) {
+        match self {
+            Self::Count(c)
+            | Self::CountDistinct(c)
+            | Self::Sum(c)
+            | Self::SumDistinct(c)
+            | Self::Min(c)
+            | Self::Max(c)
+            | Self::Avg(c)
+            | Self::AvgDistinct(c)
+            | Self::ApproxCountDistinct(c)
+            | Self::ApproxQuantile { col: c, .. }
+            | Self::ApproxQuantileRel { col: c, .. }
+            | Self::AnyValue(c)
+            | Self::BoolAnd(c)
+            | Self::BoolOr(c)
+            | Self::BitAnd(c)
+            | Self::BitOr(c)
+            | Self::BitXor(c)
+            | Self::StddevSamp(c)
+            | Self::StddevPop(c)
+            | Self::VarSamp(c)
+            | Self::VarPop(c)
+            | Self::Median(c)
+            | Self::QuantileCont { col: c, .. }
+            | Self::QuantileDisc { col: c, .. } => f(c),
+            Self::StringAgg { col, sep } => {
+                f(col);
+                f(sep);
+            }
+            Self::ArrayAgg { col, filter_col } => {
+                f(col);
+                if let Some(fc) = filter_col {
+                    f(fc);
+                }
+            }
+            Self::ArgMin {
+                val,
+                ord,
+                filter_col,
+            }
+            | Self::ArgMax {
+                val,
+                ord,
+                filter_col,
+            } => {
+                f(val);
+                f(ord);
+                if let Some(fc) = filter_col {
+                    f(fc);
+                }
+            }
+            Self::CountStar | Self::Grouping(_) | Self::GroupingOrdered { .. } => {}
+        }
+    }
+
+    /// Visits every input column index referenced by this aggregate.
+    #[inline]
+    pub fn for_each_col(mut self, mut f: impl FnMut(usize)) {
+        self.for_each_col_mut(|c| f(*c));
+    }
+
     /// Returns `true` when this aggregate depends on input row ordering `(batch_seq, batch_sub_seq, row_idx)`.
     #[inline]
     #[must_use]
@@ -1382,11 +1446,11 @@ impl PlanOp {
 /// Node inside a [`PlanArena`], tagged with its [`EvalDialect`], output schema, and optional
 /// output column names.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PlanNode<Op = PlanOp> {
+pub struct PlanNode {
     /// Evaluation dialect governing this operator.
     pub dialect: EvalDialect,
     /// Operator payload.
-    pub op: Op,
+    pub op: PlanOp,
     /// Output logical column schema.
     pub output_schema: Vec<LogicalType>,
     /// Optional output column names parallel to [`Self::output_schema`].
@@ -1394,22 +1458,14 @@ pub struct PlanNode<Op = PlanOp> {
 }
 
 /// Dual-arena query plan DAG storing flat [`PlanNode`]s alongside a flat [`ExprArena`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct PlanArena<Op = PlanOp> {
-    nodes: Vec<PlanNode<Op>>,
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PlanArena {
+    nodes: Vec<PlanNode>,
     exprs: ExprArena,
     root: Option<PlanId>,
-    scan_hints: Vec<(PlanId, ScanPathHints)>,
 }
 
-impl<Op> Default for PlanArena<Op> {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<Op> PlanArena<Op> {
+impl PlanArena {
     /// Creates an empty dual-arena plan DAG.
     #[inline]
     #[must_use]
@@ -1418,7 +1474,6 @@ impl<Op> PlanArena<Op> {
             nodes: Vec::new(),
             exprs: ExprArena::new(),
             root: None,
-            scan_hints: Vec::new(),
         }
     }
 
@@ -1428,7 +1483,7 @@ impl<Op> PlanArena<Op> {
         /// Returns the root [`PlanId`], if any.
         fn root -> Option<PlanId> = |s| s.root;
         /// Returns all nodes stored in this arena.
-        fn nodes -> &[PlanNode<Op>] = |s| &s.nodes;
+        fn nodes -> &[PlanNode] = |s| &s.nodes;
         /// Returns the number of nodes in this plan.
         fn len -> usize = |s| s.nodes.len();
         /// Returns `true` if this plan contains zero nodes.
@@ -1446,7 +1501,7 @@ impl<Op> PlanArena<Op> {
     pub fn add_node(
         &mut self,
         dialect: EvalDialect,
-        op: Op,
+        op: PlanOp,
         output_schema: Vec<LogicalType>,
     ) -> PlanId {
         self.add_named_node(dialect, op, output_schema, Vec::new())
@@ -1456,7 +1511,7 @@ impl<Op> PlanArena<Op> {
     pub fn add_named_node(
         &mut self,
         dialect: EvalDialect,
-        op: Op,
+        op: PlanOp,
         output_schema: Vec<LogicalType>,
         output_names: Vec<String>,
     ) -> PlanId {
@@ -1480,35 +1535,20 @@ impl<Op> PlanArena<Op> {
     /// Returns the [`PlanNode`] at `id`.
     #[inline]
     #[must_use]
-    pub fn node(&self, id: PlanId) -> Option<&PlanNode<Op>> {
+    pub fn node(&self, id: PlanId) -> Option<&PlanNode> {
         self.nodes.get(id.0 as usize)
     }
 
     /// Returns a mutable reference to the [`PlanNode`] at `id`.
     #[inline]
     #[must_use]
-    pub fn node_mut(&mut self, id: PlanId) -> Option<&mut PlanNode<Op>> {
+    pub fn node_mut(&mut self, id: PlanId) -> Option<&mut PlanNode> {
         self.nodes.get_mut(id.0 as usize)
     }
 
-    /// Returns nested/shredded `Variant` and cross-embed pushdown hints for `id`.
-    #[allow(dead_code)]
-    pub(crate) fn scan_path_hints(&self, id: PlanId) -> Option<&ScanPathHints> {
-        self.scan_hints
-            .iter()
-            .find_map(|(p, h)| (*p == id).then_some(h))
-    }
-}
-
-impl PlanArena {
-    /// Runs cross-embed and format-agnostic `Variant`/`Struct` sub-path pushdown over this plan.
+    /// Runs cross-embed predicate and projection pushdown over this plan.
     pub(crate) fn optimize_cross_boundary(&mut self) -> CrossBoundaryStats {
         pushdown::optimize_cross_boundary_plan(self)
-    }
-
-    /// Formats recorded cross-boundary and `Variant`/`Struct` scan hints for `--explain`.
-    pub(crate) fn format_scan_hints(&self) -> String {
-        pushdown::format_plan_scan_hints(self)
     }
 
     /// Computes output `(schema, names)` for a join of `kind` over left and right metadata.

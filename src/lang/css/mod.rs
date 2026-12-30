@@ -126,18 +126,17 @@ fn split_css_trailing_embeds(
                     }
                 }
                 if bytes.get(j) == Some(&b'/') {
-                    j += 1;
-                    while j < bytes.len() {
-                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                            j += 2;
-                            continue;
-                        }
-                        if bytes[j] == b'/' {
-                            j += 1;
-                            break;
-                        }
-                        j += 1;
-                    }
+                    j = match crate::lang::lex_common::scan_slash_regex(
+                        src,
+                        j + 1,
+                        true,
+                        true,
+                        true,
+                        None,
+                    ) {
+                        Ok((_, end)) => end,
+                        Err(_) => bytes.len(),
+                    };
                 }
                 paren += 1;
                 i = j;
@@ -300,27 +299,7 @@ fn compile_complex(c: &Complex, opts: &CssOptions, rooted: bool) -> NavPlan {
     css_plan(ops, opts)
 }
 
-fn fold_balanced<F>(mut items: Vec<NavPred>, combine: F, empty: NavPred) -> NavPred
-where
-    F: Fn(Box<NavPred>, Box<NavPred>) -> NavPred,
-{
-    if items.is_empty() {
-        return empty;
-    }
-    while items.len() > 1 {
-        let mut next = Vec::with_capacity(items.len().div_ceil(2));
-        let mut it = items.into_iter();
-        while let Some(a) = it.next() {
-            if let Some(b) = it.next() {
-                next.push(combine(Box::new(a), Box::new(b)));
-            } else {
-                next.push(a);
-            }
-        }
-        items = next;
-    }
-    items.pop().unwrap()
-}
+use super::fold_balanced;
 
 fn compound_to_pred(c: &Compound) -> NavPred {
     if c.preds.is_empty() {
@@ -738,35 +717,10 @@ impl<'a> Parser<'a> {
         }
         self.pos += 1;
         let pat_start = self.pos;
-        let mut pat = String::new();
-        let mut closed = false;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'\\' && self.pos + 1 < self.bytes.len() {
-                let next = self.bytes[self.pos + 1];
-                if next == b'/' {
-                    pat.push('/');
-                    self.pos += 2;
-                    continue;
-                }
-                let ch = self.src[self.pos + 1..].chars().next().unwrap();
-                pat.push('\\');
-                pat.push(ch);
-                self.pos += 1 + ch.len_utf8();
-                continue;
-            }
-            if b == b'/' {
-                self.pos += 1;
-                closed = true;
-                break;
-            }
-            let ch = self.src[self.pos..].chars().next().unwrap();
-            pat.push(ch);
-            self.pos += ch.len_utf8();
-        }
-        if !closed {
-            return Err(syn(pat_start, "unterminated regex literal in :matches()"));
-        }
+        let (pat, end) =
+            crate::lang::lex_common::scan_slash_regex(self.src, pat_start, true, true, true, None)
+                .map_err(|_| syn(pat_start, "unterminated regex literal in :matches()"))?;
+        self.pos = end;
         let mut case_insensitive = false;
         let mut dot_all = false;
         let mut multiline = false;

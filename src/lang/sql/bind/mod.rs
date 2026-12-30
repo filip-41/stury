@@ -48,6 +48,25 @@ pub(super) fn unbounded_rows_frame() -> WindowFrame {
     )
 }
 
+pub(super) fn expand_order_by_all(
+    order_by_all: Option<(bool, Option<bool>)>,
+    visible_count: usize,
+) -> Option<Vec<OrderByItem>> {
+    let (descending, nulls_first) = order_by_all?;
+    Some(
+        (1..=visible_count)
+            .map(|pos| OrderByItem {
+                expr: SqlExpr {
+                    kind: ExprKind::Lit(ScalarValue::Int64(pos as i64)),
+                    offset: 0,
+                },
+                descending,
+                nulls_first,
+            })
+            .collect(),
+    )
+}
+
 pub(super) type AliasedExpr = (SqlExpr, Option<String>);
 pub(super) type ResolvedOrderKeys = (Vec<SortKey>, Vec<ExprId>, Vec<BoundCol>);
 
@@ -1030,22 +1049,8 @@ impl<'a> Binder<'a> {
         hidden_order_cols: &[Option<usize>],
         visible_count: usize,
     ) -> Result<PlanId, SqlError> {
-        let expanded_all: Vec<OrderByItem>;
-        let eff_order_by = if let Some((descending, nulls_first)) = order_by_all {
-            expanded_all = (1..=visible_count)
-                .map(|pos| OrderByItem {
-                    expr: SqlExpr {
-                        kind: ExprKind::Lit(ScalarValue::Int64(pos as i64)),
-                        offset: 0,
-                    },
-                    descending,
-                    nulls_first,
-                })
-                .collect();
-            &expanded_all
-        } else {
-            order_by
-        };
+        let expanded_all = expand_order_by_all(order_by_all, visible_count);
+        let eff_order_by = expanded_all.as_deref().unwrap_or(order_by);
         let mut work = scope.clone();
         let mut need_limit = limit.is_some() || offset > 0;
         if !eff_order_by.is_empty() {

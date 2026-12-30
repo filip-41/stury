@@ -238,3 +238,103 @@ pub(super) enum ExprKind {
     ListLit(Vec<SqlExpr>),
     Embed(String, String, Option<Box<SqlExpr>>),
 }
+
+macro_rules! walk_expr_children {
+    ($kind:expr, $iter:ident, $opt:ident, $b:ident, $oe:ident, $f:expr) => {
+        match $kind {
+            ExprKind::Unary(_, arg)
+            | ExprKind::Cast(arg, ..)
+            | ExprKind::Extract(_, arg)
+            | ExprKind::InSubquery(arg, _, _)
+            | ExprKind::Quantified(arg, _, _, _) => $f(arg.$b()),
+            ExprKind::Binary(_, lhs, rhs)
+            | ExprKind::Concat(lhs, rhs)
+            | ExprKind::IsDistinctFrom(lhs, rhs, _) => {
+                $f(lhs.$b());
+                $f(rhs.$b());
+            }
+            ExprKind::Between(arg, lo, hi, _) => {
+                for c in [arg.$b(), lo.$b(), hi.$b()] {
+                    $f(c);
+                }
+            }
+            ExprKind::InList(arg, list, _) => {
+                $f(arg.$b());
+                for c in list.$iter() {
+                    $f(c);
+                }
+            }
+            ExprKind::PatternPred(_, arg, pattern, escape, _) => {
+                $f(arg.$b());
+                $f(pattern.$b());
+                if let Some(e) = escape.$opt() {
+                    $f(e.$b());
+                }
+            }
+            ExprKind::Case(operand, when_then, else_expr) => {
+                if let Some(o) = operand.$opt() {
+                    $f(o.$b());
+                }
+                for (w, t) in when_then.$iter() {
+                    $f(w);
+                    $f(t);
+                }
+                if let Some(e) = else_expr.$opt() {
+                    $f(e.$b());
+                }
+            }
+            ExprKind::Call {
+                args, filter, over, ..
+            } => {
+                for c in args.$iter() {
+                    $f(c);
+                }
+                if let Some(flt) = filter.$opt() {
+                    $f(flt.$b());
+                }
+                if let Some(ov) = over.$opt() {
+                    for c in ov.partition_by.$iter() {
+                        $f(c);
+                    }
+                    for o in ov.order_by.$iter() {
+                        $f(o.$oe());
+                    }
+                }
+            }
+            ExprKind::ListLit(items) => {
+                for c in items.$iter() {
+                    $f(c);
+                }
+            }
+            ExprKind::Embed(_, _, Some(target)) => $f(target.$b()),
+            _ => {}
+        }
+    };
+}
+
+impl OrderByItem {
+    #[inline]
+    fn expr_ref(&self) -> &SqlExpr {
+        &self.expr
+    }
+    #[inline]
+    fn expr_mut(&mut self) -> &mut SqlExpr {
+        &mut self.expr
+    }
+}
+
+pub(super) fn visit_sql_expr(expr: &SqlExpr, f: &mut impl FnMut(&SqlExpr) -> bool) {
+    if f(expr) {
+        walk_expr_children!(&expr.kind, iter, as_ref, as_ref, expr_ref, |c| {
+            visit_sql_expr(c, f)
+        });
+    }
+}
+
+pub(super) fn visit_sql_expr_mut(expr: &mut SqlExpr, f: &mut impl FnMut(&mut SqlExpr) -> bool) {
+    if f(expr) {
+        walk_expr_children!(&mut expr.kind, iter_mut, as_mut, as_mut, expr_mut, |c| {
+            visit_sql_expr_mut(c, f);
+        });
+    }
+}

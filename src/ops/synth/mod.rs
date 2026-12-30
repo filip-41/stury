@@ -311,20 +311,6 @@ pub(crate) const fn derive_morsel_seed(base_seed: u64, morsel_idx: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Generates a single JSON row (bytes) from `source` for global row index `row_idx`.
-///
-/// Each row derives its PRNG state purely from `(opts.seed, row_idx)` so single-threaded and
-/// multi-morsel parallel execution are byte-identical!
-pub fn generate_row_json(
-    source: &SynthSource<'_>,
-    opts: &SynthOptions,
-    row_idx: u64,
-    pattern_fallbacks: &mut u64,
-) -> Result<Vec<u8>, SynthError> {
-    let prepared = source.prepare();
-    generate_row_json_prepared(&prepared, opts, row_idx, pattern_fallbacks)
-}
-
 /// Generates a single JSON row (bytes) from a [`PreparedSynthSource`] for global row index
 /// `row_idx`, avoiding repeated profile indexing and [`DdSketch::decode`] calls.
 pub fn generate_row_json_prepared(
@@ -995,7 +981,7 @@ fn emit_profile_path(
                 }
                 push_json_str(out, k);
                 out.push(b':');
-                let child_path = format!("{path}/{}", escape_ptr_seg(k));
+                let child_path = format!("{path}/{}", crate::model::pointer::encode_seg(k));
                 emit_profile_path(prof, &child_path, rng, limits, depth + 1, out)?;
                 emitted += 1;
             }
@@ -1012,18 +998,6 @@ fn sample_ddsketch(p: &PreparedPath<'_>, rng: &mut SplitMix64) -> Option<f64> {
     let sk = p.dd_sketch.as_ref()?;
     let q = (rng.next_word() as f64) / (u64::MAX as f64);
     sk.quantile(q).filter(|v| v.is_finite())
-}
-
-fn escape_ptr_seg(seg: &str) -> String {
-    let mut out = String::with_capacity(seg.len());
-    for ch in seg.chars() {
-        match ch {
-            '~' => out.push_str("~0"),
-            '/' => out.push_str("~1"),
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 fn emit_for_type(t: SchemaType, rng: &mut SplitMix64, limits: &SynthLimits, out: &mut Vec<u8>) {
@@ -1091,13 +1065,9 @@ fn emit_literal(lit: &SchemaLiteral, out: &mut Vec<u8>) {
         SchemaLiteral::Number(d) => out.extend_from_slice(format!("{d}").as_bytes()),
         SchemaLiteral::String(s) => push_json_str(out, s),
         SchemaLiteral::Binary(b) => {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            out.push(b'"');
-            for &byte in b {
-                out.push(HEX[(byte >> 4) as usize]);
-                out.push(HEX[(byte & 0x0f) as usize]);
-            }
-            out.push(b'"');
+            let mut hex = String::with_capacity(b.len() * 2);
+            crate::model::write::encode_hex_lower(b, &mut hex);
+            push_json_str(out, &hex);
         }
         SchemaLiteral::Array(items) => {
             out.push(b'[');
@@ -1203,27 +1173,9 @@ fn gen_format_string(fmt: StringFormat, rng: &mut SplitMix64) -> Option<String> 
     }
 }
 
+#[inline]
 fn push_json_str(out: &mut Vec<u8>, s: &str) {
-    out.push(b'"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\x08' => out.extend_from_slice(b"\\b"),
-            '\x0c' => out.extend_from_slice(b"\\f"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            c if (c as u32) < 0x20 => {
-                out.extend_from_slice(format!("\\u{:04x}", c as u32).as_bytes())
-            }
-            c => {
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-            }
-        }
-    }
-    out.push(b'"');
+    crate::model::write::write_json_escaped_str(s.as_bytes(), false, out);
 }
 
 #[cfg(test)]

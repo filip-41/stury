@@ -1103,10 +1103,7 @@ pub fn scan_markdown_read_at(
     let mut finished_sink = if start_off == 0 {
         run_block_machine_read_at(ra, opts, cancel, machine, true)?
     } else {
-        let sub = SubReadAt {
-            inner: ra,
-            offset: start_off,
-        };
+        let sub = SubReadAt::from_offset(ra, start_off);
         let mut s = run_block_machine_read_at(&sub, opts, cancel, machine, false)?;
         // Shift line numbers & byte offsets past frontmatter.
         let line_shift = start_line - 1;
@@ -1281,24 +1278,55 @@ pub(super) fn probe_frontmatter_read_at(
     Ok(None)
 }
 
-struct SubReadAt<'a> {
+pub(super) struct SubReadAt<'a> {
     inner: &'a dyn ReadAt,
     offset: u64,
+    len: u64,
+}
+
+impl<'a> SubReadAt<'a> {
+    #[inline]
+    pub(super) fn from_offset(inner: &'a dyn ReadAt, offset: u64) -> Self {
+        let start = offset.min(inner.len());
+        Self {
+            inner,
+            offset: start,
+            len: inner.len() - start,
+        }
+    }
+
+    #[cfg(feature = "__columnar")]
+    #[inline]
+    pub(super) fn range(inner: &'a dyn ReadAt, start: u64, end: u64) -> Self {
+        let clamped_end = end.min(inner.len());
+        let clamped_start = start.min(clamped_end);
+        Self {
+            inner,
+            offset: clamped_start,
+            len: clamped_end - clamped_start,
+        }
+    }
 }
 
 impl ReadAt for SubReadAt<'_> {
     fn len(&self) -> u64 {
-        self.inner.len().saturating_sub(self.offset)
+        self.len
     }
 
     fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), crate::host::IoError> {
+        let end = offset
+            .checked_add(dst.len() as u64)
+            .ok_or(crate::host::IoError::UnexpectedEof)?;
+        if end > self.len {
+            return Err(crate::host::IoError::UnexpectedEof);
+        }
         self.inner.read_exact_at(self.offset + offset, dst)
     }
 
     fn as_slice(&self) -> Option<&[u8]> {
-        self.inner
-            .as_slice()
-            .and_then(|s| s.get(self.offset as usize..))
+        let s = usize::try_from(self.offset).ok()?;
+        let e = usize::try_from(self.offset.checked_add(self.len)?).ok()?;
+        self.inner.as_slice()?.get(s..e)
     }
 }
 
@@ -1317,10 +1345,7 @@ pub fn validate_markdown_read_at(
     }
     let machine = BlockMachine::new(ValidateBlockSink, opts.max_depth);
     if let Some((_, body_off, _)) = probe_frontmatter_read_at(ra, opts, total_len)? {
-        let sub = SubReadAt {
-            inner: ra,
-            offset: body_off,
-        };
+        let sub = SubReadAt::from_offset(ra, body_off);
         let _ = run_block_machine_read_at(&sub, opts, cancel, machine, false)?;
     } else {
         let _ = run_block_machine_read_at(ra, opts, cancel, machine, true)?;

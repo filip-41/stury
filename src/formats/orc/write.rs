@@ -62,24 +62,24 @@ impl Default for OrcWriteOptions {
 }
 
 /// Flat column buffer accumulating one stripe of values with zero per-cell heap allocations.
-enum StripeColBuf {
+struct StripeCol {
+    present: Vec<u8>,
+    has_null: bool,
+    kind: StripeColKind,
+}
+
+enum StripeColKind {
     Bool {
-        present: Vec<u8>,
         non_null: Vec<u8>,
-        has_null: bool,
         trues: u64,
     },
     Int {
-        present: Vec<u8>,
         non_null: Vec<i64>,
-        has_null: bool,
         is_i32: bool,
         is_date: bool,
     },
     Float64 {
-        present: Vec<u8>,
         raw: Vec<u8>,
-        has_null: bool,
         min_v: f64,
         max_v: f64,
         sum_v: f64,
@@ -87,240 +87,167 @@ enum StripeColBuf {
         count: u64,
     },
     Timestamp {
-        present: Vec<u8>,
         secs: Vec<i64>,
         nanos: Vec<i64>,
-        has_null: bool,
         instant: bool,
         min_unix_ms: i64,
         max_unix_ms: i64,
     },
     Decimal {
         scale: i8,
-        present: Vec<u8>,
         data_raw: Vec<u8>,
         scales: Vec<i64>,
-        has_null: bool,
         min_v: i128,
         max_v: i128,
         count: u64,
     },
     Bytes {
         is_string: bool,
-        present: Vec<u8>,
         data: Vec<u8>,
         lengths: Vec<i64>,
-        has_null: bool,
     },
     List {
-        present: Vec<u8>,
         lengths: Vec<i64>,
-        has_null: bool,
-        child: alloc::boxed::Box<StripeColBuf>,
+        child: alloc::boxed::Box<StripeCol>,
     },
     Struct {
-        present: Vec<u8>,
-        has_null: bool,
-        fields: Vec<StripeColBuf>,
+        fields: Vec<StripeCol>,
     },
 }
 
-impl StripeColBuf {
+#[inline]
+fn ts_ticks_to_ns(ticks: i64, unit: TimeUnit) -> Result<i64, WriteError> {
+    let mul: i128 = match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    };
+    i64::try_from(i128::from(ticks) * mul)
+        .map_err(|_| WriteError::UnsupportedValue("ORC timestamp overflow"))
+}
+
+impl StripeCol {
     fn new(lt: &LogicalType) -> Self {
-        match lt.unwrap_dict() {
-            LogicalType::Bool => Self::Bool {
-                present: Vec::new(),
+        let kind = match lt.unwrap_dict() {
+            LogicalType::Bool => StripeColKind::Bool {
                 non_null: Vec::new(),
-                has_null: false,
                 trues: 0,
             },
-            LogicalType::Int32 => Self::Int {
-                present: Vec::new(),
+            LogicalType::Int32 => StripeColKind::Int {
                 non_null: Vec::new(),
-                has_null: false,
                 is_i32: true,
                 is_date: false,
             },
-            LogicalType::Int64 | LogicalType::UInt64 => Self::Int {
-                present: Vec::new(),
+            LogicalType::Int64 | LogicalType::UInt64 => StripeColKind::Int {
                 non_null: Vec::new(),
-                has_null: false,
                 is_i32: false,
                 is_date: false,
             },
-            LogicalType::Date32 => Self::Int {
-                present: Vec::new(),
+            LogicalType::Date32 => StripeColKind::Int {
                 non_null: Vec::new(),
-                has_null: false,
                 is_i32: true,
                 is_date: true,
             },
-            LogicalType::Float64 => Self::Float64 {
-                present: Vec::new(),
+            LogicalType::Float64 => StripeColKind::Float64 {
                 raw: Vec::new(),
-                has_null: false,
                 min_v: f64::INFINITY,
                 max_v: f64::NEG_INFINITY,
                 sum_v: 0.0,
                 has_nan: false,
                 count: 0,
             },
-            LogicalType::Timestamp64 { tz_id, .. } => Self::Timestamp {
-                present: Vec::new(),
+            LogicalType::Timestamp64 { tz_id, .. } => StripeColKind::Timestamp {
                 secs: Vec::new(),
                 nanos: Vec::new(),
-                has_null: false,
                 instant: *tz_id != TimezoneTable::NAIVE,
                 min_unix_ms: i64::MAX,
                 max_unix_ms: i64::MIN,
             },
-            LogicalType::Decimal { scale, .. } => Self::Decimal {
+            LogicalType::Decimal { scale, .. } => StripeColKind::Decimal {
                 scale: *scale,
-                present: Vec::new(),
                 data_raw: Vec::new(),
                 scales: Vec::new(),
-                has_null: false,
                 min_v: i128::MAX,
                 max_v: i128::MIN,
                 count: 0,
             },
-            LogicalType::Binary => Self::Bytes {
-                is_string: false,
-                present: Vec::new(),
+            LogicalType::Binary | LogicalType::Utf8 | LogicalType::Null => StripeColKind::Bytes {
+                is_string: !matches!(lt.unwrap_dict(), LogicalType::Binary),
                 data: Vec::new(),
                 lengths: Vec::new(),
-                has_null: false,
             },
-            LogicalType::List(inner) => Self::List {
-                present: Vec::new(),
+            LogicalType::List(inner) => StripeColKind::List {
                 lengths: Vec::new(),
-                has_null: false,
                 child: alloc::boxed::Box::new(Self::new(inner)),
             },
-            LogicalType::Struct(fs) => Self::Struct {
-                present: Vec::new(),
-                has_null: false,
+            LogicalType::Struct(fs) => StripeColKind::Struct {
                 fields: fs.iter().map(|(_, t)| Self::new(t)).collect(),
-            },
-            LogicalType::Utf8 | LogicalType::Null => Self::Bytes {
-                is_string: true,
-                present: Vec::new(),
-                data: Vec::new(),
-                lengths: Vec::new(),
-                has_null: false,
             },
             LogicalType::Variant | LogicalType::Dict { .. } => {
                 unreachable!("validated in OrcBatchWriter::begin")
             }
+        };
+        Self {
+            present: Vec::new(),
+            has_null: false,
+            kind,
         }
     }
 
     fn clear(&mut self) {
-        match self {
-            Self::Bool {
-                present,
-                non_null,
-                has_null,
-                trues,
-            } => {
-                present.clear();
+        self.present.clear();
+        self.has_null = false;
+        match &mut self.kind {
+            StripeColKind::Bool { non_null, trues } => {
                 non_null.clear();
-                *has_null = false;
                 *trues = 0;
             }
-            Self::Int {
-                present,
-                non_null,
-                has_null,
-                ..
-            } => {
-                present.clear();
-                non_null.clear();
-                *has_null = false;
-            }
-            Self::Float64 {
-                present,
+            StripeColKind::Int { non_null, .. } => non_null.clear(),
+            StripeColKind::Float64 {
                 raw,
-                has_null,
                 min_v,
                 max_v,
                 sum_v,
                 has_nan,
                 count,
             } => {
-                present.clear();
                 raw.clear();
-                *has_null = false;
-                *min_v = f64::INFINITY;
-                *max_v = f64::NEG_INFINITY;
-                *sum_v = 0.0;
-                *has_nan = false;
-                *count = 0;
+                (*min_v, *max_v, *sum_v, *has_nan, *count) =
+                    (f64::INFINITY, f64::NEG_INFINITY, 0.0, false, 0);
             }
-            Self::Timestamp {
-                present,
+            StripeColKind::Timestamp {
                 secs,
                 nanos,
-                has_null,
                 min_unix_ms,
                 max_unix_ms,
                 ..
             } => {
-                present.clear();
                 secs.clear();
                 nanos.clear();
-                *has_null = false;
-                *min_unix_ms = i64::MAX;
-                *max_unix_ms = i64::MIN;
+                (*min_unix_ms, *max_unix_ms) = (i64::MAX, i64::MIN);
             }
-            Self::Decimal {
-                present,
+            StripeColKind::Decimal {
                 data_raw,
                 scales,
-                has_null,
                 min_v,
                 max_v,
                 count,
                 ..
             } => {
-                present.clear();
                 data_raw.clear();
                 scales.clear();
-                *has_null = false;
-                *min_v = i128::MAX;
-                *max_v = i128::MIN;
-                *count = 0;
+                (*min_v, *max_v, *count) = (i128::MAX, i128::MIN, 0);
             }
-            Self::Bytes {
-                present,
-                data,
-                lengths,
-                has_null,
-                ..
-            } => {
-                present.clear();
+            StripeColKind::Bytes { data, lengths, .. } => {
                 data.clear();
                 lengths.clear();
-                *has_null = false;
             }
-            Self::List {
-                present,
-                lengths,
-                has_null,
-                child,
-            } => {
-                present.clear();
+            StripeColKind::List { lengths, child } => {
                 lengths.clear();
-                *has_null = false;
                 child.clear();
             }
-            Self::Struct {
-                present,
-                has_null,
-                fields,
-            } => {
-                present.clear();
-                *has_null = false;
+            StripeColKind::Struct { fields } => {
                 for f in fields {
                     f.clear();
                 }
@@ -329,17 +256,22 @@ impl StripeColBuf {
     }
 
     #[inline]
+    fn push_null(&mut self) {
+        self.present.push(0);
+        self.has_null = true;
+    }
+
+    #[inline]
     fn push_ts_ns(&mut self, ns_total: i64) {
-        if let Self::Timestamp {
-            present,
+        if let StripeColKind::Timestamp {
             secs,
             nanos,
             min_unix_ms,
             max_unix_ms,
             ..
-        } = self
+        } = &mut self.kind
         {
-            present.push(1);
+            self.present.push(1);
             let unix_sec = ns_total.div_euclid(1_000_000_000);
             let sub_ns = ns_total.rem_euclid(1_000_000_000) as u64;
             secs.push(unix_sec - ORC_EPOCH_SECONDS);
@@ -352,18 +284,16 @@ impl StripeColBuf {
 
     #[inline]
     fn push_f64(&mut self, x: f64) {
-        if let Self::Float64 {
-            present,
+        if let StripeColKind::Float64 {
             raw,
             min_v,
             max_v,
             sum_v,
             has_nan,
             count,
-            ..
-        } = self
+        } = &mut self.kind
         {
-            present.push(1);
+            self.present.push(1);
             raw.extend_from_slice(&x.to_le_bytes());
             if x.is_nan() {
                 *has_nan = true;
@@ -378,41 +308,34 @@ impl StripeColBuf {
 
     #[inline]
     fn push_dec(&mut self, value: i128, vs: i8) -> Result<(), WriteError> {
-        if let Self::Decimal {
+        if let StripeColKind::Decimal {
             scale,
-            present,
             data_raw,
             scales,
             min_v,
             max_v,
             count,
-            ..
-        } = self
+        } = &mut self.kind
         {
+            let diff_pow = |a: i8, b: i8| -> Result<i128, WriteError> {
+                let d = i16::from(a)
+                    .checked_sub(i16::from(b))
+                    .and_then(|d| u32::try_from(d).ok())
+                    .ok_or(WriteError::UnsupportedValue("ORC decimal scale overflow"))?;
+                10i128
+                    .checked_pow(d)
+                    .ok_or(WriteError::UnsupportedValue("ORC decimal scale overflow"))
+            };
             let rescaled = if vs == *scale {
                 value
             } else if *scale > vs {
-                let diff = i16::from(*scale)
-                    .checked_sub(i16::from(vs))
-                    .and_then(|d| u32::try_from(d).ok())
-                    .ok_or(WriteError::UnsupportedValue("ORC decimal scale overflow"))?;
-                let pow = 10i128
-                    .checked_pow(diff)
-                    .ok_or(WriteError::UnsupportedValue("ORC decimal scale overflow"))?;
                 value
-                    .checked_mul(pow)
+                    .checked_mul(diff_pow(*scale, vs)?)
                     .ok_or(WriteError::UnsupportedValue("ORC decimal overflow"))?
             } else {
-                let diff = i16::from(vs)
-                    .checked_sub(i16::from(*scale))
-                    .and_then(|d| u32::try_from(d).ok())
-                    .ok_or(WriteError::UnsupportedValue("ORC decimal scale overflow"))?;
-                let pow = 10i128
-                    .checked_pow(diff)
-                    .ok_or(WriteError::UnsupportedValue("ORC decimal scale overflow"))?;
-                value / pow
+                value / diff_pow(vs, *scale)?
             };
-            present.push(1);
+            self.present.push(1);
             write_varint_i128(rescaled, data_raw);
             scales.push(i64::from(*scale));
             *min_v = (*min_v).min(rescaled);
@@ -422,40 +345,7 @@ impl StripeColBuf {
         Ok(())
     }
 
-    #[inline]
-    fn push_null(&mut self) {
-        match self {
-            Self::Bool {
-                present, has_null, ..
-            }
-            | Self::Int {
-                present, has_null, ..
-            }
-            | Self::Float64 {
-                present, has_null, ..
-            }
-            | Self::Timestamp {
-                present, has_null, ..
-            }
-            | Self::Decimal {
-                present, has_null, ..
-            }
-            | Self::Bytes {
-                present, has_null, ..
-            }
-            | Self::List {
-                present, has_null, ..
-            }
-            | Self::Struct {
-                present, has_null, ..
-            } => {
-                present.push(0);
-                *has_null = true;
-            }
-        }
-    }
-
-    /// Appends rows `range_start..range_end` (logical indices into `sel` if present, else physical)
+    /// Appends rows `start..end` (logical indices into `sel` if present, else physical)
     /// directly from `col` without constructing `ScalarValue` on primitive/string/dict columns.
     fn append_column_slice(
         &mut self,
@@ -470,112 +360,81 @@ impl StripeColBuf {
         }
         let bm = col.validity();
         let row_at = |i: usize| sel.map_or(i, |s| s[i] as usize);
-        let all_valid = bm.is_none();
+        let dense = bm.is_none() && sel.is_none();
 
-        match (self, &col.data) {
-            (
-                Self::Bool {
-                    present,
-                    non_null,
-                    has_null,
-                    trues,
-                },
-                ColumnData::FlatBool(vals),
-            ) => {
-                present.reserve(len);
-                non_null.reserve(len);
-                if all_valid && sel.is_none() {
-                    present.resize(present.len() + len, 1);
-                    for &b in &vals[start..end] {
-                        let bit = u8::from(b != 0);
-                        non_null.push(bit);
-                        *trues += u64::from(bit);
+        macro_rules! for_valid_rows {
+            ($present:expr, $has_null:expr, $on_row:expr) => {{
+                $present.reserve(len);
+                if dense {
+                    $present.resize($present.len() + len, 1);
+                    for r in start..end {
+                        $on_row(r);
                     }
                 } else {
                     for i in start..end {
                         let r = row_at(i);
                         if bm.is_none_or(|m| m.is_valid(r)) {
-                            let bit = u8::from(vals[r] != 0);
-                            present.push(1);
-                            non_null.push(bit);
-                            *trues += u64::from(bit);
+                            $present.push(1);
+                            $on_row(r);
                         } else {
-                            present.push(0);
-                            *has_null = true;
+                            $present.push(0);
+                            *$has_null = true;
                         }
                     }
                 }
+            }};
+        }
+
+        match (&mut self.kind, &col.data) {
+            (StripeColKind::Bool { non_null, trues }, ColumnData::FlatBool(vals)) => {
+                non_null.reserve(len);
+                for_valid_rows!(self.present, &mut self.has_null, |r: usize| {
+                    let bit = u8::from(vals[r] != 0);
+                    non_null.push(bit);
+                    *trues += u64::from(bit);
+                });
                 Ok(())
             }
             (
-                Self::Int {
-                    present,
+                StripeColKind::Int {
                     non_null,
-                    has_null,
                     is_i32: true,
                     ..
                 },
                 ColumnData::FlatI32(vals),
             ) => {
-                present.reserve(len);
                 non_null.reserve(len);
-                if all_valid && sel.is_none() {
-                    present.resize(present.len() + len, 1);
-                    non_null.extend(vals[start..end].iter().map(|&x| i64::from(x)));
-                } else {
-                    for i in start..end {
-                        let r = row_at(i);
-                        if bm.is_none_or(|m| m.is_valid(r)) {
-                            present.push(1);
-                            non_null.push(i64::from(vals[r]));
-                        } else {
-                            present.push(0);
-                            *has_null = true;
-                        }
-                    }
-                }
+                for_valid_rows!(self.present, &mut self.has_null, |r: usize| non_null
+                    .push(i64::from(vals[r])));
                 Ok(())
             }
             (
-                Self::Int {
-                    present,
+                StripeColKind::Int {
                     non_null,
-                    has_null,
                     is_i32: false,
                     is_date: false,
                 },
                 ColumnData::FlatI64(vals),
             ) => {
-                present.reserve(len);
                 non_null.reserve(len);
-                if all_valid && sel.is_none() {
-                    present.resize(present.len() + len, 1);
+                if dense {
+                    self.present.resize(self.present.len() + len, 1);
                     non_null.extend_from_slice(&vals[start..end]);
                 } else {
-                    for i in start..end {
-                        let r = row_at(i);
-                        if bm.is_none_or(|m| m.is_valid(r)) {
-                            present.push(1);
-                            non_null.push(vals[r]);
-                        } else {
-                            present.push(0);
-                            *has_null = true;
-                        }
-                    }
+                    for_valid_rows!(self.present, &mut self.has_null, |r: usize| non_null
+                        .push(vals[r]));
                 }
                 Ok(())
             }
             (
-                Self::Int {
-                    present,
+                StripeColKind::Int {
                     non_null,
-                    has_null,
                     is_i32: false,
                     is_date: false,
                 },
                 ColumnData::FlatU64(vals),
             ) => {
-                present.reserve(len);
+                self.present.reserve(len);
                 non_null.reserve(len);
                 for i in start..end {
                     let r = row_at(i);
@@ -585,44 +444,29 @@ impl StripeColBuf {
                                 "ORC LONG cannot represent UInt64 > i64::MAX",
                             )
                         })?;
-                        present.push(1);
+                        self.present.push(1);
                         non_null.push(x);
                     } else {
-                        present.push(0);
-                        *has_null = true;
+                        self.present.push(0);
+                        self.has_null = true;
                     }
                 }
                 Ok(())
             }
-            (dst @ Self::Float64 { .. }, ColumnData::FlatF64(vals)) => {
-                if let Self::Float64 {
-                    present,
-                    raw,
-                    has_null,
-                    ..
-                } = dst
-                {
-                    present.reserve(len);
-                    raw.reserve(len * 8);
-                    let _ = has_null;
-                }
-                if all_valid && sel.is_none() {
-                    for &x in &vals[start..end] {
-                        dst.push_f64(x);
-                    }
-                } else {
-                    for i in start..end {
-                        let r = row_at(i);
-                        if bm.is_none_or(|m| m.is_valid(r)) {
-                            dst.push_f64(vals[r]);
-                        } else {
-                            dst.push_null();
-                        }
+            (StripeColKind::Float64 { raw, .. }, ColumnData::FlatF64(vals)) => {
+                self.present.reserve(len);
+                raw.reserve(len * 8);
+                for i in start..end {
+                    let r = row_at(i);
+                    if bm.is_none_or(|m| m.is_valid(r)) {
+                        self.push_f64(vals[r]);
+                    } else {
+                        self.push_null();
                     }
                 }
                 Ok(())
             }
-            (dst @ Self::Timestamp { .. }, ColumnData::FlatI64(vals)) => {
+            (StripeColKind::Timestamp { .. }, ColumnData::FlatI64(vals)) => {
                 let unit = match col.logical_type.unwrap_dict() {
                     LogicalType::Timestamp64 { unit, .. } => *unit,
                     _ => TimeUnit::Nanosecond,
@@ -630,150 +474,84 @@ impl StripeColBuf {
                 for i in start..end {
                     let r = row_at(i);
                     if bm.is_none_or(|m| m.is_valid(r)) {
-                        let ns = match unit {
-                            TimeUnit::Second => i128::from(vals[r]) * 1_000_000_000,
-                            TimeUnit::Millisecond => i128::from(vals[r]) * 1_000_000,
-                            TimeUnit::Microsecond => i128::from(vals[r]) * 1_000,
-                            TimeUnit::Nanosecond => i128::from(vals[r]),
-                        };
-                        let ns64 = i64::try_from(ns)
-                            .map_err(|_| WriteError::UnsupportedValue("ORC timestamp overflow"))?;
-                        dst.push_ts_ns(ns64);
+                        self.push_ts_ns(ts_ticks_to_ns(vals[r], unit)?)
                     } else {
-                        dst.push_null();
-                    }
-                }
-                Ok(())
-            }
-            (dst @ Self::Decimal { .. }, ColumnData::FlatI32(vals)) => {
-                let vs = match col.logical_type.unwrap_dict() {
-                    LogicalType::Decimal { scale, .. } => *scale,
-                    _ => 0,
-                };
-                for i in start..end {
-                    let r = row_at(i);
-                    if bm.is_none_or(|m| m.is_valid(r)) {
-                        dst.push_dec(i128::from(vals[r]), vs)?;
-                    } else {
-                        dst.push_null();
-                    }
-                }
-                Ok(())
-            }
-            (dst @ Self::Decimal { .. }, ColumnData::FlatI64(vals)) => {
-                let vs = match col.logical_type.unwrap_dict() {
-                    LogicalType::Decimal { scale, .. } => *scale,
-                    _ => 0,
-                };
-                for i in start..end {
-                    let r = row_at(i);
-                    if bm.is_none_or(|m| m.is_valid(r)) {
-                        dst.push_dec(i128::from(vals[r]), vs)?;
-                    } else {
-                        dst.push_null();
-                    }
-                }
-                Ok(())
-            }
-            (dst @ Self::Decimal { .. }, ColumnData::FlatI128(vals)) => {
-                let vs = match col.logical_type.unwrap_dict() {
-                    LogicalType::Decimal { scale, .. } => *scale,
-                    _ => 0,
-                };
-                for i in start..end {
-                    let r = row_at(i);
-                    if bm.is_none_or(|m| m.is_valid(r)) {
-                        dst.push_dec(vals[r], vs)?;
-                    } else {
-                        dst.push_null();
+                        self.push_null();
                     }
                 }
                 Ok(())
             }
             (
-                Self::Bytes {
-                    present,
-                    data,
-                    lengths,
-                    has_null,
-                    ..
-                },
+                StripeColKind::Decimal { .. },
+                ColumnData::FlatI32(_) | ColumnData::FlatI64(_) | ColumnData::FlatI128(_),
+            ) => {
+                let vs = match col.logical_type.unwrap_dict() {
+                    LogicalType::Decimal { scale, .. } => *scale,
+                    _ => 0,
+                };
+                for i in start..end {
+                    let r = row_at(i);
+                    if bm.is_none_or(|m| m.is_valid(r)) {
+                        let v = match &col.data {
+                            ColumnData::FlatI32(vals) => i128::from(vals[r]),
+                            ColumnData::FlatI64(vals) => i128::from(vals[r]),
+                            ColumnData::FlatI128(vals) => vals[r],
+                            _ => unreachable!(),
+                        };
+                        self.push_dec(v, vs)?;
+                    } else {
+                        self.push_null();
+                    }
+                }
+                Ok(())
+            }
+            (
+                StripeColKind::Bytes { data, lengths, .. },
                 ColumnData::StringView { views, buffers },
             ) => {
-                present.reserve(len);
                 lengths.reserve(len);
                 let bufs = buffers.as_slice();
-                if all_valid && sel.is_none() {
-                    present.resize(present.len() + len, 1);
-                    for sv in &views[start..end] {
-                        let b = sv.as_bytes(bufs);
+                for_valid_rows!(self.present, &mut self.has_null, |r: usize| {
+                    let b = views[r].as_bytes(bufs);
+                    data.extend_from_slice(b);
+                    lengths.push(b.len() as i64);
+                });
+                Ok(())
+            }
+            (
+                StripeColKind::Bytes { data, lengths, .. },
+                ColumnData::Dictionary { keys, values },
+            ) => {
+                let ColumnData::StringView { views, buffers } = &values.data else {
+                    return Err(WriteError::UnsupportedValue(
+                        "expected string/binary dictionary for ORC STRING/BINARY",
+                    ));
+                };
+                self.present.reserve(len);
+                lengths.reserve(len);
+                let (bufs, dv) = (buffers.as_slice(), values.validity());
+                for i in start..end {
+                    let r = row_at(i);
+                    let k = match keys {
+                        DictKeys::U16(v) => v[r] as usize,
+                        DictKeys::U32(v) => v[r] as usize,
+                    };
+                    if bm.is_none_or(|m| m.is_valid(r)) && dv.is_none_or(|m| m.is_valid(k)) {
+                        let b = views[k].as_bytes(bufs);
+                        self.present.push(1);
                         data.extend_from_slice(b);
                         lengths.push(b.len() as i64);
-                    }
-                } else {
-                    for i in start..end {
-                        let r = row_at(i);
-                        if bm.is_none_or(|m| m.is_valid(r)) {
-                            let b = views[r].as_bytes(bufs);
-                            present.push(1);
-                            data.extend_from_slice(b);
-                            lengths.push(b.len() as i64);
-                        } else {
-                            present.push(0);
-                            *has_null = true;
-                        }
+                    } else {
+                        self.present.push(0);
+                        self.has_null = true;
                     }
                 }
                 Ok(())
             }
-            (
-                Self::Bytes {
-                    present,
-                    data,
-                    lengths,
-                    has_null,
-                    ..
-                },
-                ColumnData::Dictionary { keys, values },
-            ) => {
-                present.reserve(len);
-                lengths.reserve(len);
-                if let ColumnData::StringView { views, buffers } = &values.data {
-                    let bufs = buffers.as_slice();
-                    let dv = values.validity();
-                    for i in start..end {
-                        let r = row_at(i);
-                        if bm.is_none_or(|m| m.is_valid(r)) {
-                            let k = match keys {
-                                DictKeys::U16(v) => v[r] as usize,
-                                DictKeys::U32(v) => v[r] as usize,
-                            };
-                            if dv.is_none_or(|m| m.is_valid(k)) {
-                                let b = views[k].as_bytes(bufs);
-                                present.push(1);
-                                data.extend_from_slice(b);
-                                lengths.push(b.len() as i64);
-                            } else {
-                                present.push(0);
-                                *has_null = true;
-                            }
-                        } else {
-                            present.push(0);
-                            *has_null = true;
-                        }
-                    }
-                    Ok(())
-                } else {
-                    Err(WriteError::UnsupportedValue(
-                        "expected string/binary dictionary for ORC STRING/BINARY",
-                    ))
-                }
-            }
-            (dst, _) => {
+            _ => {
                 for i in start..end {
-                    let r = row_at(i);
-                    let sv = col.slice_row_typed_scalar(r);
-                    dst.push_scalar(&sv)?;
+                    let sv = col.slice_row_typed_scalar(row_at(i));
+                    self.push_scalar(&sv)?;
                 }
                 Ok(())
             }
@@ -785,28 +563,21 @@ impl StripeColBuf {
             self.push_null();
             return Ok(());
         }
-        match self {
-            Self::Bool {
-                present,
-                non_null,
-                trues,
-                ..
-            } => {
+        match &mut self.kind {
+            StripeColKind::Bool { non_null, trues } => {
                 let ScalarValue::Bool(b) = val else {
                     return Err(WriteError::UnsupportedValue(
                         "expected boolean for ORC BOOL",
                     ));
                 };
-                present.push(1);
+                self.present.push(1);
                 non_null.push(u8::from(*b));
                 *trues += u64::from(*b);
             }
-            Self::Int {
-                present,
+            StripeColKind::Int {
                 non_null,
                 is_i32,
                 is_date,
-                ..
             } => {
                 let v = if *is_date {
                     let ScalarValue::Date32(d) = val else {
@@ -840,10 +611,10 @@ impl StripeColBuf {
                         }
                     }
                 };
-                present.push(1);
+                self.present.push(1);
                 non_null.push(v);
             }
-            Self::Float64 { .. } => {
+            StripeColKind::Float64 { .. } => {
                 let x = match val {
                     ScalarValue::Float64(x) => *x,
                     ScalarValue::Int64(x) => *x as f64,
@@ -856,23 +627,15 @@ impl StripeColBuf {
                 };
                 self.push_f64(x);
             }
-            Self::Timestamp { .. } => {
+            StripeColKind::Timestamp { .. } => {
                 let ScalarValue::Timestamp64 { ticks, unit, .. } = val else {
                     return Err(WriteError::UnsupportedValue(
                         "expected timestamp for ORC TIMESTAMP",
                     ));
                 };
-                let ns = match unit {
-                    TimeUnit::Second => i128::from(*ticks) * 1_000_000_000,
-                    TimeUnit::Millisecond => i128::from(*ticks) * 1_000_000,
-                    TimeUnit::Microsecond => i128::from(*ticks) * 1_000,
-                    TimeUnit::Nanosecond => i128::from(*ticks),
-                };
-                let ns64 = i64::try_from(ns)
-                    .map_err(|_| WriteError::UnsupportedValue("ORC timestamp overflow"))?;
-                self.push_ts_ns(ns64);
+                self.push_ts_ns(ts_ticks_to_ns(*ticks, *unit)?);
             }
-            Self::Decimal { .. } => {
+            StripeColKind::Decimal { .. } => {
                 let ScalarValue::Decimal128 {
                     value, scale: vs, ..
                 } = val
@@ -883,38 +646,30 @@ impl StripeColBuf {
                 };
                 self.push_dec(*value, *vs)?;
             }
-            Self::Bytes {
+            StripeColKind::Bytes {
                 is_string,
-                present,
                 data,
                 lengths,
-                ..
             } => {
-                let bytes = if *is_string {
-                    let ScalarValue::Utf8(s) = val else {
+                let bytes = match (*is_string, val) {
+                    (true, ScalarValue::Utf8(s)) => s.as_bytes(),
+                    (false, ScalarValue::Binary(b)) => b.as_slice(),
+                    (true, _) => {
                         return Err(WriteError::UnsupportedValue(
                             "expected utf8 string for ORC STRING",
                         ));
-                    };
-                    s.as_bytes()
-                } else {
-                    let ScalarValue::Binary(b) = val else {
+                    }
+                    (false, _) => {
                         return Err(WriteError::UnsupportedValue(
                             "expected binary for ORC BINARY",
                         ));
-                    };
-                    b.as_slice()
+                    }
                 };
-                present.push(1);
+                self.present.push(1);
                 data.extend_from_slice(bytes);
                 lengths.push(bytes.len() as i64);
             }
-            Self::List {
-                present,
-                lengths,
-                child,
-                ..
-            } => {
+            StripeColKind::List { lengths, child } => {
                 let ScalarValue::List(items) = val else {
                     return Err(WriteError::UnsupportedValue("expected list for ORC LIST"));
                 };
@@ -922,21 +677,19 @@ impl StripeColBuf {
                     u32::try_from(items.len())
                         .map_err(|_| WriteError::UnsupportedValue("ORC list too large"))?,
                 );
-                present.push(1);
+                self.present.push(1);
                 lengths.push(n);
                 for item in items {
                     child.push_scalar(item)?;
                 }
             }
-            Self::Struct {
-                present, fields, ..
-            } => {
+            StripeColKind::Struct { fields } => {
                 let ScalarValue::Struct(pairs) = val else {
                     return Err(WriteError::UnsupportedValue(
                         "expected struct for ORC STRUCT",
                     ));
                 };
-                present.push(1);
+                self.present.push(1);
                 for (fi, fbuf) in fields.iter_mut().enumerate() {
                     if let Some((_, fv)) = pairs.get(fi) {
                         fbuf.push_scalar(fv)?;
@@ -954,7 +707,7 @@ impl StripeColBuf {
 pub struct OrcBatchWriter {
     opts: OrcWriteOptions,
     types: Vec<OrcType>,
-    col_bufs: Vec<StripeColBuf>,
+    col_bufs: Vec<StripeCol>,
     buffered_rows: usize,
     total_rows: u64,
     offset: u64,
@@ -1119,7 +872,7 @@ impl FormatBatchWriter for OrcBatchWriter {
             let cid = append_orc_type(&mut types, lt)?;
             types[0].subtypes.push(cid as u32);
             types[0].field_names.push(String::from(*name));
-            col_bufs.push(StripeColBuf::new(lt));
+            col_bufs.push(StripeCol::new(lt));
         }
         out.write_all(ORC_MAGIC)?;
         self.types = types;
@@ -1424,7 +1177,7 @@ fn try_build_string_dict(data: &[u8], lengths: &[i64]) -> Option<(Vec<u8>, Vec<i
 
 #[allow(clippy::too_many_arguments)]
 fn encode_col_buf(
-    buf: &StripeColBuf,
+    col: &StripeCol,
     next_type_id: &mut usize,
     opts: &OrcWriteOptions,
     streams: &mut Vec<OrcStream>,
@@ -1438,17 +1191,21 @@ fn encode_col_buf(
     let tid = *next_type_id;
     *next_type_id += 1;
     let cid = tid as u32;
+    let has_null = col.has_null;
+    write_present_if_needed(
+        cid,
+        &col.present,
+        has_null,
+        opts,
+        streams,
+        data_bytes,
+        enc_tmp,
+        comp_tmp,
+        scratch,
+    )?;
 
-    match buf {
-        StripeColBuf::Bool {
-            present,
-            non_null,
-            has_null,
-            trues,
-        } => {
-            write_present_if_needed(
-                cid, present, *has_null, opts, streams, data_bytes, enc_tmp, comp_tmp, scratch,
-            )?;
+    match &col.kind {
+        StripeColKind::Bool { non_null, trues } => {
             scratch.clear();
             encode_bool_rle(non_null, scratch);
             push_stream(
@@ -1466,20 +1223,13 @@ fn encode_col_buf(
                 bucket_stats: Some(OrcBucketStats {
                     true_count: Some(*trues),
                 }),
-                has_null: Some(*has_null),
+                has_null: Some(has_null),
                 ..Default::default()
             };
         }
-        StripeColBuf::Int {
-            present,
-            non_null,
-            has_null,
-            is_date,
-            ..
+        StripeColKind::Int {
+            non_null, is_date, ..
         } => {
-            write_present_if_needed(
-                cid, present, *has_null, opts, streams, data_bytes, enc_tmp, comp_tmp, scratch,
-            )?;
             scratch.clear();
             encode_rle_v2(non_null, true, scratch);
             push_stream(
@@ -1509,7 +1259,7 @@ fn encode_col_buf(
                         minimum: Some(min_v),
                         maximum: Some(max_v),
                     }),
-                    has_null: Some(*has_null),
+                    has_null: Some(has_null),
                     ..Default::default()
                 };
             } else {
@@ -1532,24 +1282,19 @@ fn encode_col_buf(
                         maximum: Some(max_v),
                         sum: sum_ok.then_some(sum_v),
                     }),
-                    has_null: Some(*has_null),
+                    has_null: Some(has_null),
                     ..Default::default()
                 };
             }
         }
-        StripeColBuf::Float64 {
-            present,
+        StripeColKind::Float64 {
             raw,
-            has_null,
             min_v,
             max_v,
             sum_v,
             has_nan,
             count,
         } => {
-            write_present_if_needed(
-                cid, present, *has_null, opts, streams, data_bytes, enc_tmp, comp_tmp, scratch,
-            )?;
             push_stream(
                 cid,
                 StreamKind::Data,
@@ -1570,22 +1315,17 @@ fn encode_col_buf(
             stats[tid] = OrcColumnStats {
                 number_of_values: Some(*count),
                 double_stats,
-                has_null: Some(*has_null),
+                has_null: Some(has_null),
                 ..Default::default()
             };
         }
-        StripeColBuf::Timestamp {
-            present,
+        StripeColKind::Timestamp {
             secs,
             nanos,
-            has_null,
             instant,
             min_unix_ms,
             max_unix_ms,
         } => {
-            write_present_if_needed(
-                cid, present, *has_null, opts, streams, data_bytes, enc_tmp, comp_tmp, scratch,
-            )?;
             scratch.clear();
             encode_rle_v2(secs, true, scratch);
             push_stream(
@@ -1621,23 +1361,18 @@ fn encode_col_buf(
             stats[tid] = OrcColumnStats {
                 number_of_values: Some(secs.len() as u64),
                 timestamp_stats,
-                has_null: Some(*has_null),
+                has_null: Some(has_null),
                 ..Default::default()
             };
         }
-        StripeColBuf::Decimal {
+        StripeColKind::Decimal {
             scale,
-            present,
             data_raw,
             scales,
-            has_null,
             min_v,
             max_v,
             count,
         } => {
-            write_present_if_needed(
-                cid, present, *has_null, opts, streams, data_bytes, enc_tmp, comp_tmp, scratch,
-            )?;
             push_stream(
                 cid,
                 StreamKind::Data,
@@ -1674,20 +1409,15 @@ fn encode_col_buf(
             stats[tid] = OrcColumnStats {
                 number_of_values: Some(*count),
                 decimal_stats,
-                has_null: Some(*has_null),
+                has_null: Some(has_null),
                 ..Default::default()
             };
         }
-        StripeColBuf::Bytes {
+        StripeColKind::Bytes {
             is_string,
-            present,
             data,
             lengths,
-            has_null,
         } => {
-            write_present_if_needed(
-                cid, present, *has_null, opts, streams, data_bytes, enc_tmp, comp_tmp, scratch,
-            )?;
             if *is_string {
                 let mut min_s: Option<&[u8]> = None;
                 let mut max_s: Option<&[u8]> = None;
@@ -1774,7 +1504,7 @@ fn encode_col_buf(
                         lower_bound: None,
                         upper_bound: None,
                     }),
-                    has_null: Some(*has_null),
+                    has_null: Some(has_null),
                     ..Default::default()
                 };
             } else {
@@ -1803,20 +1533,12 @@ fn encode_col_buf(
                 stats[tid] = OrcColumnStats {
                     number_of_values: Some(lengths.len() as u64),
                     binary_sum: Some(data.len() as i64),
-                    has_null: Some(*has_null),
+                    has_null: Some(has_null),
                     ..Default::default()
                 };
             }
         }
-        StripeColBuf::List {
-            present,
-            lengths,
-            has_null,
-            child,
-        } => {
-            write_present_if_needed(
-                cid, present, *has_null, opts, streams, data_bytes, enc_tmp, comp_tmp, scratch,
-            )?;
+        StripeColKind::List { lengths, child } => {
             scratch.clear();
             encode_rle_v2(lengths, false, scratch);
             push_stream(
@@ -1831,7 +1553,7 @@ fn encode_col_buf(
             )?;
             stats[tid] = OrcColumnStats {
                 number_of_values: Some(lengths.len() as u64),
-                has_null: Some(*has_null),
+                has_null: Some(has_null),
                 ..Default::default()
             };
             encode_col_buf(
@@ -1847,22 +1569,15 @@ fn encode_col_buf(
                 scratch,
             )?;
         }
-        StripeColBuf::Struct {
-            present,
-            has_null,
-            fields,
-        } => {
-            write_present_if_needed(
-                cid, present, *has_null, opts, streams, data_bytes, enc_tmp, comp_tmp, scratch,
-            )?;
-            let non_null = if *has_null {
-                present.iter().filter(|&&b| b != 0).count() as u64
+        StripeColKind::Struct { fields } => {
+            let non_null = if has_null {
+                col.present.iter().filter(|&&b| b != 0).count() as u64
             } else {
-                present.len() as u64
+                col.present.len() as u64
             };
             stats[tid] = OrcColumnStats {
                 number_of_values: Some(non_null),
-                has_null: Some(*has_null),
+                has_null: Some(has_null),
                 ..Default::default()
             };
             for f in fields {

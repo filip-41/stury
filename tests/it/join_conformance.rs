@@ -1,6 +1,6 @@
 //! Unconditional integration conformance suite covering:
 //! - All 10 join kinds (`Inner`, `Left`, `Right`, `Full`, `Semi`, `Anti`, 3VL `Mark`, `Single`,
-//!   `LeftDelim`, `RightDelim`), `PerfectArrayTable` vs `UnchainedTable`, `SortMergeJoin`,
+//!   `LeftDelim`, `RightDelim`), `PerfectArrayTable` vs `UnchainedTable`,
 //!   95%-skew Grace `ProbeAndSpill` under tight `BudgetPool`, and `PipelineGraph` DAG execution.
 //! - 4-tier `DynamicFilter` pushdown parity over Parquet (RowGroup/PageIndex/dictionary/
 //!   tautological `Between`/late materialization) and CSV (raw-slice pre-parse pushdown).
@@ -15,8 +15,7 @@ use std::sync::Arc;
 use stury::engine::{
     BatchSliceSource, BudgetPool, EngineConfig, EngineError, HashJoinBuildSink, HashJoinProbeOp,
     HashJoinRightEmitSource, JoinBuildArtifact, JoinTableKind, LimitSink, PipelineGraph,
-    PipelineStage, Sink, aggregate_batches, eval_window, hash_join_batches, sort_batches,
-    sort_merge_join_batches,
+    PipelineStage, Sink, aggregate_batches, eval_window, hash_join_batches,
 };
 use stury::formats::csv::{CsvOptions, CsvSchema, CsvSource, sniff_csv};
 use stury::formats::parquet::{ParquetReadOptions, ParquetSource};
@@ -262,11 +261,11 @@ fn ref_nested_loop_single_key(
 }
 
 // ============================================================================
-// 1. All 10 Join Kinds + PerfectArray vs Unchained + SortMergeJoin Parity
+// 1. All 10 Join Kinds + PerfectArray vs Unchained Parity
 // ============================================================================
 
 #[test]
-fn all_ten_join_kinds_match_reference_and_sort_merge_join() {
+fn all_ten_join_kinds_match_reference() {
     let left_rows = vec![
         (Some(1), 10),
         (Some(2), 20),
@@ -287,23 +286,6 @@ fn all_ten_join_kinds_match_reference_and_sort_merge_join() {
     let lb = make_i64_pair_batch(&left_rows);
     let rb = make_i64_pair_batch(&right_rows);
     let pool = BudgetPool::new(usize::MAX, None);
-
-    let ls = sort_batches(
-        std::slice::from_ref(&lb),
-        &[SortKey::asc(0)],
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let rs = sort_batches(
-        std::slice::from_ref(&rb),
-        &[SortKey::asc(0)],
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
 
     for kind in [
         JoinKind::Inner,
@@ -346,21 +328,6 @@ fn all_ten_join_kinds_match_reference_and_sort_merge_join() {
                 );
             }
             (exp, act) => panic!("hash_join mismatch for {kind:?}: exp={exp:?} act={act:?}"),
-        }
-
-        if kind != JoinKind::Mark {
-            let smj = sort_merge_join_batches(&ls, &schema, &rs, &schema, &spec, &NeverCancel);
-            match (expected.as_ref(), smj) {
-                (Err(()), Err(EngineError::CardinalityViolation(_))) => {}
-                (Ok(exp), Ok(batches)) => {
-                    assert_eq!(
-                        collect_rows_sorted(&batches),
-                        *exp,
-                        "sort_merge_join failed for {kind:?}"
-                    );
-                }
-                (exp, act) => panic!("smj mismatch for {kind:?}: exp={exp:?} act={act:?}"),
-            }
         }
     }
 
@@ -1521,96 +1488,6 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
 }
 
 #[test]
-fn sort_merge_join_multi_key_partial_nulls_and_single_parity() {
-    let schema = [LogicalType::Int64, LogicalType::Int64, LogicalType::Int64];
-    let sort_keys = [SortKey::asc(0), SortKey::asc(1)];
-
-    // Single join with null_eq = [true, false]: right has (-1, NULL) before (0, 0).
-    let lb = make_two_key_batch(&[(Some(0), Some(0), 0)]);
-    let rb = make_two_key_batch(&[(Some(-1), None, 1001), (Some(0), Some(0), 1002)]);
-    let ls = sort_batches(
-        &[lb],
-        &sort_keys,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let rs = sort_batches(
-        &[rb],
-        &sort_keys,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let spec_single =
-        JoinSpec::new(JoinKind::Single, vec![0, 1], vec![0, 1]).with_null_eq(vec![true, false]);
-    let smj =
-        sort_merge_join_batches(&ls, &schema, &rs, &schema, &spec_single, &NeverCancel).unwrap();
-    assert_eq!(
-        collect_rows_sorted(&smj),
-        vec![vec![
-            ScalarValue::Int64(0),
-            ScalarValue::Int64(0),
-            ScalarValue::Int64(0),
-            ScalarValue::Int64(0),
-            ScalarValue::Int64(0),
-            ScalarValue::Int64(1002),
-        ]]
-    );
-
-    // Multi-key partial-NULLs on both sides followed by matching (2, 10).
-    let lb2 = make_two_key_batch(&[(Some(1), None, 1), (Some(2), Some(10), 2)]);
-    let rb2 = make_two_key_batch(&[(Some(1), None, 101), (Some(2), Some(10), 102)]);
-    let ls2 = sort_batches(
-        &[lb2],
-        &sort_keys,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let rs2 = sort_batches(
-        &[rb2],
-        &sort_keys,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    for kind in [
-        JoinKind::Inner,
-        JoinKind::Left,
-        JoinKind::Right,
-        JoinKind::Full,
-        JoinKind::Semi,
-        JoinKind::Anti,
-    ] {
-        let spec = JoinSpec::new(kind, vec![0, 1], vec![0, 1]);
-        let (hj, _) = hash_join_batches(
-            &ls2,
-            &schema,
-            &rs2,
-            &schema,
-            &spec,
-            &BudgetPool::new(usize::MAX, None),
-            7,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        let smj2 =
-            sort_merge_join_batches(&ls2, &schema, &rs2, &schema, &spec, &NeverCancel).unwrap();
-        assert_eq!(
-            collect_rows_sorted(&smj2),
-            collect_rows_sorted(&hj),
-            "sort_merge_join vs hash_join mismatch for {kind:?}"
-        );
-    }
-}
-
-#[test]
 fn cross_type_numeric_and_temporal_hash_join_equality() {
     let pool = BudgetPool::new(usize::MAX, None);
     let single_batch = |ty: LogicalType, data: ColumnData<'static>| -> OwnedBatch {
@@ -2165,37 +2042,6 @@ fn mark_join_3vl_null_eq_wide_keys_residual_grace_and_sort_merge() {
         ]
     );
     assert_eq!(spill_io.spill_bytes(), 0);
-
-    // 5. SortMergeJoin Mark: Left=[1], Right=[2, NULL] emits NULL, not FALSE.
-    let lb_smj = make_i64_pair_batch(&[(Some(1), 10)]);
-    let rb_smj = make_i64_pair_batch(&[(Some(2), 20), (None, 30)]);
-    let sk = [SortKey::asc(0)];
-    let ls = sort_batches(
-        &[lb_smj],
-        &sk,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let rs = sort_batches(
-        &[rb_smj],
-        &sk,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let smj_m =
-        sort_merge_join_batches(&ls, &schema1, &rs, &schema1, &spec_m, &NeverCancel).unwrap();
-    assert_eq!(
-        collect_rows(&smj_m),
-        vec![vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Int64(10),
-            ScalarValue::Null,
-        ]]
-    );
 }
 
 #[test]

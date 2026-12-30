@@ -13,17 +13,16 @@ use crate::ir::{BuiltinId, EvalDialect, JqBinOp, JqProgram, Op, SqPatternKind};
 
 use super::super::eval_vm_stdlib_builtin;
 use super::super::jq::{
-    EvalLimits, apply_with_facts, cmp_jq_checked, eval_fact_step, eval_jq_binop, jq_equal,
-    promote_container, type_name_of,
+    EvalLimits, apply_with_facts, eval_fact_step, eval_jq_binop, jq_equal, promote_container,
+    type_name_of,
 };
 use super::super::jq_exec::JqRuntimeHooks;
 use super::super::store::VmStore;
-use super::super::value::{ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT};
+use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as VT};
 use super::{
-    Cx, KNOWN_SQ_FACTS, SqBuiltinOut, SqCheckHost, SqEditHost, SqEvalHost, agg, as_i64, check_host,
-    check_host_mut, eval_host, fast_check, find_entry, make_obj, obj, raw_f64, req_edit_host,
-    req_eval_host, search, tree_array_child_idxs, types, unwrap_anno, unwrap_val, upsert_entry,
-    vh_display_into_limited, vh_obj_get, vh_str, vh_to_arr, vh_to_obj,
+    Cx, KNOWN_SQ_FACTS, SqBuiltinOut, SqHostHook, agg, as_i64, fast_check, find_entry, make_obj,
+    obj, raw_f64, req_sq_host, search, tree_array_child_idxs, types, unwrap_anno, unwrap_val,
+    upsert_entry, vh_display_into_limited, vh_obj_get, vh_str, vh_to_arr, vh_to_obj,
 };
 
 #[rustfmt::skip]
@@ -32,7 +31,10 @@ const fn sq_stdlib_id(id: u16) -> Option<BuiltinId> {
         Op::SQ_BI_LOWER => BuiltinId::Lower, Op::SQ_BI_UPPER => BuiltinId::Upper,
         Op::SQ_BI_TRIM => BuiltinId::Trim, Op::SQ_BI_LTRIM => BuiltinId::LTrim,
         Op::SQ_BI_RTRIM => BuiltinId::RTrim, Op::SQ_BI_REPLACE => BuiltinId::Replace,
+        Op::SQ_BI_SUBSTR => BuiltinId::Substr,
         Op::SQ_BI_SPLIT => BuiltinId::StringSplit, Op::SQ_BI_ABS => BuiltinId::Abs,
+        Op::SQ_BI_FLOOR => BuiltinId::Floor, Op::SQ_BI_CEIL => BuiltinId::Ceil,
+        Op::SQ_BI_TRUNC => BuiltinId::Trunc,
         Op::SQ_BI_STARTS_WITH => BuiltinId::StartsWith, Op::SQ_BI_ENDS_WITH => BuiltinId::EndsWith,
         Op::SQ_BI_CONTAINS => BuiltinId::Contains, Op::SQ_BI_BYTE_LENGTH => BuiltinId::OctetLen,
         Op::SQ_BI_SQRT => BuiltinId::Sqrt, Op::SQ_BI_SIN => BuiltinId::Sin,
@@ -63,9 +65,10 @@ fn eval_stdlib_sq(
     for (i, &a) in args.iter().enumerate() {
         let u = unwrap_val(a, st);
         if matches!(u.tag(), VT::Null | VT::Absent) {
-            if i == 1
+            if (i == 1
                 && args.len() == 2
-                && matches!(bid, BuiltinId::Trim | BuiltinId::LTrim | BuiltinId::RTrim)
+                && matches!(bid, BuiltinId::Trim | BuiltinId::LTrim | BuiltinId::RTrim))
+                || (i == 2 && args.len() == 3 && bid == BuiltinId::Substr)
             {
                 break;
             }
@@ -93,6 +96,11 @@ fn eval_stdlib_sq(
         && let Some(u) = out.as_u64()
     {
         return Ok(SqBuiltinOut::One(VH::from_i64(u as i64)));
+    }
+    if matches!(bid, BuiltinId::Floor | BuiltinId::Ceil | BuiltinId::Trunc)
+        && let Some(f) = out.as_f64()
+    {
+        return Ok(SqBuiltinOut::One(VH::from_i64(f as i64)));
     }
     Ok(SqBuiltinOut::One(out))
 }
@@ -172,106 +180,18 @@ pub(crate) fn eval_sq_builtin_id(
         }
         Op::SQ_BI_PACK => c.ao(args.to_vec()),
         Op::SQ_BI_INPUTS => Ok(SqBuiltinOut::Stream(hooks.extra_inputs.clone())),
-        Op::SQ_BI_SUM_STEP => {
-            let (acc, item) = (args[0], unwrap_val(args[1], c.st));
-            if matches!(item.tag(), VT::Null | VT::Absent) {
-                return one(acc);
-            }
-            let acc_bi = |st: &VmStore<'_>| {
-                acc.arena_slot()
-                    .and_then(|s| st.arena.slot(s))
-                    .and_then(|sl| match &sl.kind {
-                        ASK::BigInt(bi) => Some(bi.clone()),
-                        _ => None,
-                    })
-            };
-            if let Some(i) = as_i64(item, c.st) {
-                if acc.tag() == VT::Absent {
-                    return one(VH::from_i64(i));
-                }
-                if let Some(cur) = acc.as_i64() {
-                    return one(match cur.checked_add(i) {
-                        Some(s) => VH::from_i64(s),
-                        None => {
-                            c.st.alloc_bigint(BigIntVal::from_i128(i128::from(cur) + i128::from(i)))
-                        }
-                    });
-                }
-                if let Some(bi) = acc_bi(c.st) {
-                    if let Some(cur128) = bi.to_i128()
-                        && let Some(sum128) = cur128.checked_add(i128::from(i))
-                    {
-                        return one(match i64::try_from(sum128) {
-                            Ok(v) => VH::from_i64(v),
-                            Err(_) => c.st.alloc_bigint(BigIntVal::from_i128(sum128)),
-                        });
-                    }
-                    return one(VH::from_f64(bi.to_f64() + i as f64));
-                }
-                if let Some(f) = acc.as_f64() {
-                    return one(VH::from_f64(f + i as f64));
-                }
-                return Err(String::from("sum() internal state error"));
-            }
-            if let Some(f) = raw_f64(item, c.st) {
-                let base = if acc.tag() == VT::Absent {
-                    0.0
-                } else if let Some(cur) = acc.as_i64() {
-                    cur as f64
-                } else if let Some(bi) = acc_bi(c.st) {
-                    bi.to_f64()
-                } else {
-                    acc.as_f64().unwrap_or(0.0)
-                };
-                return one(VH::from_f64(base + f));
-            }
-            Err(alloc::format!(
-                "sum() expects numbers, got {}",
-                type_name_of(item, c.st)
-            ))
-        }
-        Op::SQ_BI_SUM_FIN => {
-            let acc = args[0];
-            if acc.tag() == VT::Absent {
-                one(VH::NULL)
-            } else if let Some(ASK::BigInt(bi)) = acc
-                .arena_slot()
-                .and_then(|s| c.st.arena.slot(s))
-                .map(|sl| &sl.kind)
-            {
-                one(bi
-                    .to_i128()
-                    .and_then(|v| i64::try_from(v).ok())
-                    .map_or_else(|| VH::from_f64(bi.to_f64()), VH::from_i64))
-            } else {
-                one(acc)
-            }
-        }
+        Op::SQ_BI_SUM_STEP => agg::sum_step(args[0], args[1], c.st).map(SqBuiltinOut::One),
+        Op::SQ_BI_SUM_FIN => one(agg::sum_fin(args[0], c.st)),
         Op::SQ_BI_MIN_STEP | Op::SQ_BI_MAX_STEP => {
             let want = if id == Op::SQ_BI_MIN_STEP {
                 core::cmp::Ordering::Less
             } else {
                 core::cmp::Ordering::Greater
             };
-            let (acc, raw_item) = (args[0], args[1]);
-            let u = unwrap_val(raw_item, c.st);
-            if matches!(u.tag(), VT::Null | VT::Absent) {
-                one(acc)
-            } else if acc.tag() == VT::Null
-                || cmp_jq_checked(u, unwrap_val(acc, c.st), c.st, None) == Ok(want)
-            {
-                one(raw_item)
-            } else {
-                one(acc)
-            }
+            one(agg::minmax_step(args[0], args[1], want, c.st))
         }
         Op::SQ_BI_BOOL_ELEM => {
-            let u = unwrap_val(args[0], c.st);
-            match u.tag() {
-                VT::Bool => one(VH::from_bool(u.as_bool().unwrap_or(false))),
-                VT::Null | VT::Absent => one(VH::from_bool(false)),
-                _ => Err(String::from("any()/all() require boolean elements")),
-            }
+            agg::bool_elem(args[0], c.st).map(|b| SqBuiltinOut::One(VH::from_bool(b)))
         }
         Op::SQ_BI_AVG_STEP => {
             let (acc, item) = (args[0], unwrap_val(args[1], c.st));
@@ -365,7 +285,8 @@ pub(crate) fn eval_sq_builtin_id(
             agg::eval_sort_by_keys(args, prog.sq_specs(), c.st).map(SqBuiltinOut::One)
         }
         Op::SQ_BI_GROUP_BY_KEYS => {
-            agg::eval_group_by_keys(args, prog.sq_specs(), c.st, hooks).map(SqBuiltinOut::One)
+            agg::eval_group_by_keys(args, prog.sq_specs(), c.st, hooks, limits)
+                .map(SqBuiltinOut::One)
         }
         Op::SQ_BI_EVAL_WINDOW => {
             let spec = prog
@@ -374,7 +295,7 @@ pub(crate) fn eval_sq_builtin_id(
                 .ok_or_else(|| String::from("invalid window spec slot"))?;
             let (pr, or, a0, ex) = (c.arr(1)?, c.arr(2)?, c.arr(3)?, c.arr(4)?);
             let cancel = hooks.cancel;
-            let out = req_eval_host(hooks, "window evaluation requires host bridge")?.eval_window(
+            let out = req_sq_host(hooks, "window evaluation requires host bridge")?.eval_window(
                 (&spec.func, &spec.dirs, spec.ignore_nulls, spec.frame),
                 [&pr, &or, &a0, &ex],
                 c.st,
@@ -400,7 +321,7 @@ pub(crate) fn eval_sq_builtin_id(
                 c.a(4),
                 (c.a(6), c.i(7).and_then(|n| u32::try_from(n).ok())),
             );
-            req_edit_host(hooks, "update intent recording requires host bridge")?
+            req_sq_host(hooks, "update intent recording requires host bridge")?
                 .record_update_intent(
                     op,
                     path,
@@ -413,12 +334,12 @@ pub(crate) fn eval_sq_builtin_id(
         }
         Op::SQ_BI_BEGIN_DOC_UPDATE => {
             let mark =
-                req_edit_host(hooks, "doc update requires CST host bridge")?.begin_doc_update();
+                req_sq_host(hooks, "doc update requires CST host bridge")?.begin_doc_update();
             one(VH::from_i64(mark as i64))
         }
         Op::SQ_BI_FINISH_DOC_UPDATE => {
             let mark = c.i(1).unwrap_or(0).max(0) as usize;
-            req_edit_host(hooks, "doc update requires CST host bridge")?
+            req_sq_host(hooks, "doc update requires CST host bridge")?
                 .finish_doc_update(args[0], mark, c.st)
                 .map(SqBuiltinOut::One)
         }
@@ -614,34 +535,6 @@ pub(crate) fn eval_sq_builtin_id(
             }
             c.so(out.as_bytes())
         }
-        Op::SQ_BI_SUBSTR => {
-            let (chars, start): (Vec<char>, i64) = (
-                c.s(0)?.chars().collect(),
-                c.i(1)
-                    .ok_or_else(|| String::from("substr start must be int"))?,
-            );
-            let len = chars.len() as i64;
-            let st_i = if start < 0 {
-                (len + start).max(0)
-            } else {
-                start.min(len)
-            } as usize;
-            let sub: String = chars
-                .into_iter()
-                .skip(st_i)
-                .take(c.i(2).map_or(len as usize, |n| n.max(0) as usize))
-                .collect();
-            c.so(sub.as_bytes())
-        }
-        Op::SQ_BI_FLOOR | Op::SQ_BI_CEIL | Op::SQ_BI_TRUNC => {
-            let x = c.f(0)?;
-            let f: fn(f64) -> f64 = match id {
-                Op::SQ_BI_FLOOR => libm::floor,
-                Op::SQ_BI_CEIL => libm::ceil,
-                _ => libm::trunc,
-            };
-            one(VH::from_i64(f(x) as i64))
-        }
         Op::SQ_BI_CLAMP => {
             let (x, lo, hi) = (c.f(0)?, c.f(1)?, c.f(2)?);
             if lo > hi {
@@ -732,8 +625,10 @@ pub(crate) fn eval_sq_builtin_id(
                     }
                 })
                 .or_else(|| {
-                    eval_host(hooks)
-                        .and_then(SqEvalHost::doc_meta)
+                    hooks
+                        .sq_host
+                        .as_deref()
+                        .and_then(SqHostHook::doc_meta)
                         .map(|(b, _, _)| b.to_vec())
                 });
             match bytes {
@@ -745,8 +640,10 @@ pub(crate) fn eval_sq_builtin_id(
             let s = types::vh_extract_text(args[0], c.st, limits)?;
             c.so(s.as_bytes())
         }
-        Op::SQ_BI_SOURCE_FORMAT => c.so(eval_host(hooks)
-            .and_then(SqEvalHost::doc_meta)
+        Op::SQ_BI_SOURCE_FORMAT => c.so(hooks
+            .sq_host
+            .as_deref()
+            .and_then(SqHostHook::doc_meta)
             .map_or("unknown", |(_, f, _)| f)
             .as_bytes()),
         _ => Err(alloc::format!("unknown sq builtin '{name}'")),
@@ -758,7 +655,11 @@ fn eval_finding(
     hooks: &mut JqRuntimeHooks<'_>,
 ) -> Result<SqBuiltinOut, String> {
     let (sev, msg) = (c.s(0)?, c.s(1)?);
-    if check_host(hooks).is_some_and(SqCheckHost::has_finding_sink) {
+    if hooks
+        .sq_host
+        .as_deref()
+        .is_some_and(SqHostHook::has_finding_sink)
+    {
         let (loc_t, loc_fmt, loc_file) =
             if let Some((o, l, ln, cl)) = types::tree_node_loc_parts(c.args[2], c.st, hooks) {
                 (Some((o, l, Some(ln), Some(cl))), None, None)
@@ -779,7 +680,7 @@ fn eval_finding(
             } else {
                 (None, None, None)
             };
-        if check_host_mut(hooks).is_some_and(|h| {
+        if hooks.sq_host.as_deref_mut().is_some_and(|h| {
             h.record_finding(
                 sev == "warning",
                 &msg,

@@ -278,54 +278,106 @@ impl TrackedFile {
     }
 }
 
-fn emit_follow_value(
-    v: &ScalarValue,
+pub(super) fn emit_streaming_scalars(
+    vals: &[ScalarValue],
     o: &CliOptions,
     out_fmt: F,
     wo: &stury::model::write::WriteOptions,
-    header_emitted: &mut bool,
+    csv_header: &mut Option<Vec<String>>,
     out: &mut OutWriter,
 ) -> Result<Option<RunExit>, E> {
+    if vals.is_empty() {
+        return Ok(None);
+    }
+    let mut buf = Vec::new();
     if o.raw_output || matches!(o.to, Some(OutputFormat::Raw)) {
-        let w1 = match v {
-            ScalarValue::Utf8(s) => out.write_all(s.as_bytes()),
-            other => out.write_all(compact_json_scalar(other).as_bytes()),
-        };
-        let w2 = if o.raw_output0 {
-            out.write_all(&[0])
-        } else if o.join_output {
-            Ok(())
+        for v in vals {
+            match v {
+                ScalarValue::Utf8(s) => buf.extend_from_slice(s.as_bytes()),
+                other => buf.extend_from_slice(compact_json_scalar(other).as_bytes()),
+            }
+            if o.raw_output0 {
+                buf.push(0);
+            } else if !o.join_output {
+                buf.push(b'\n');
+            }
+        }
+    } else if matches!(o.to, Some(OutputFormat::Table | OutputFormat::Markdown)) {
+        let style = if matches!(o.to, Some(OutputFormat::Markdown)) {
+            super::table::TableStyle::Markdown
         } else {
-            out.write_all(b"\n")
+            super::table::TableStyle::Box
         };
-        return match w1.and(w2).and_then(|()| out.flush()) {
-            Ok(()) => Ok(None),
-            Err(e) => map_write_err(WriteError::Io(e)).map(Some),
-        };
-    }
-    let mut eff_wo = wo.clone();
-    if matches!(out_fmt, F::Csv | F::Tsv) && *header_emitted {
-        eff_wo.write_header = false;
-    }
-    let mut buf = if matches!(out_fmt, F::Csv | F::Tsv) {
-        let mut b = Vec::new();
-        if let Err(e) =
-            super::render::write_scalars_as_table(out_fmt, eff_wo, vec![v.clone()], o, &mut b)
-        {
+        if let Err(e) = super::table::write_scalars_as_display_table_styled(
+            vals,
+            o.sort_keys,
+            false,
+            style,
+            o.max_width,
+            !o.out_no_header,
+            &mut buf,
+        ) {
+            return map_write_err(WriteError::Io(e)).map(Some);
+        }
+    } else if matches!(out_fmt, F::Csv | F::Tsv) {
+        let already_locked = csv_header.is_some();
+        let mut rows = Vec::with_capacity(vals.len());
+        for v in vals {
+            let row_fields: Vec<(&str, &ScalarValue)> = match v {
+                ScalarValue::Struct(fs) => fs.iter().map(|(k, val)| (k.as_ref(), val)).collect(),
+                other => vec![("value", other)],
+            };
+            let hdr = csv_header.get_or_insert_with(|| {
+                let mut h: Vec<String> = row_fields.iter().map(|(k, _)| (*k).to_owned()).collect();
+                if wo.sort_keys {
+                    h.sort();
+                }
+                h
+            });
+            for (k, _) in &row_fields {
+                if !hdr.iter().any(|h| h == k) {
+                    return Err(E::runtime(format!(
+                        "stury: dynamic column '{k}' appeared after {} header was locked",
+                        out_fmt.name()
+                    )));
+                }
+            }
+            let norm = hdr
+                .iter()
+                .map(|col| {
+                    let val = row_fields
+                        .iter()
+                        .find(|(k, _)| k == col)
+                        .map_or(ScalarValue::Null, |(_, v)| (*v).clone());
+                    (Box::from(col.as_str()), val)
+                })
+                .collect();
+            rows.push(ScalarValue::Struct(norm));
+        }
+        let mut eff_wo = wo.clone();
+        eff_wo.sort_keys = false;
+        if already_locked {
+            eff_wo.write_header = false;
+        }
+        if let Err(e) = super::render::write_scalars_as_table(out_fmt, eff_wo, rows, o, &mut buf) {
             return map_write_err(e).map(Some);
         }
-        b
     } else {
-        match write_scalars_to_format(std::slice::from_ref(v), out_fmt, eff_wo) {
-            Ok(b) => b,
-            Err(e) => return map_write_err(e).map(Some),
+        for v in vals {
+            match write_scalars_to_format(std::slice::from_ref(v), out_fmt, wo.clone()) {
+                Ok(mut b) => {
+                    if !super::io::is_binary_format(out_fmt) && !b.is_empty() && !b.ends_with(b"\n")
+                    {
+                        b.push(b'\n');
+                    }
+                    buf.extend_from_slice(&b);
+                }
+                Err(e) => return map_write_err(e).map(Some),
+            }
         }
-    };
-    if matches!(out_fmt, F::Csv | F::Tsv) && wo.write_header && !buf.is_empty() {
-        *header_emitted = true;
     }
-    if !buf.is_empty() && !buf.ends_with(b"\n") {
-        buf.push(b'\n');
+    if buf.is_empty() {
+        return Ok(None);
     }
     match out.write_all(&buf).and_then(|()| out.flush()) {
         Ok(()) => Ok(None),
@@ -360,12 +412,12 @@ pub(crate) fn run_follow(o: &CliOptions) -> Res {
     if matches!(out_fmt, F::Json) && o.explicit_indent.is_none() && !o.tab {
         wo.compact = true;
     }
-    let (mut out, eng, clock, mut events_emitted, mut header_emitted) = (
+    let (mut out, eng, clock, mut events_emitted, mut csv_header) = (
         OutWriter::for_options(o)?,
         QueryEngine::new(),
         MonotonicClock::new(),
         0u64,
-        false,
+        None,
     );
 
     loop {
@@ -405,9 +457,14 @@ pub(crate) fn run_follow(o: &CliOptions) -> Res {
                     }
                 };
                 for v in &vals {
-                    if let Some(exit) =
-                        emit_follow_value(v, o, out_fmt, &wo, &mut header_emitted, &mut out)?
-                    {
+                    if let Some(exit) = emit_streaming_scalars(
+                        std::slice::from_ref(v),
+                        o,
+                        out_fmt,
+                        &wo,
+                        &mut csv_header,
+                        &mut out,
+                    )? {
                         return Ok(exit);
                     }
                     events_emitted += 1;
@@ -448,7 +505,7 @@ mod tests {
         };
         let (out_fmt, wo) = build_write_options(&o);
         let mut out = OutWriter::for_options(&o).unwrap();
-        let mut header_emitted = false;
+        let mut csv_header = None;
 
         let ev1 = ScalarValue::Struct(vec![
             (Box::from("a"), ScalarValue::Int64(1)),
@@ -458,8 +515,24 @@ mod tests {
             (Box::from("a"), ScalarValue::Int64(2)),
             (Box::from("b"), ScalarValue::Utf8("y".into())),
         ]);
-        emit_follow_value(&ev1, &o, out_fmt, &wo, &mut header_emitted, &mut out).unwrap();
-        emit_follow_value(&ev2, &o, out_fmt, &wo, &mut header_emitted, &mut out).unwrap();
+        emit_streaming_scalars(
+            std::slice::from_ref(&ev1),
+            &o,
+            out_fmt,
+            &wo,
+            &mut csv_header,
+            &mut out,
+        )
+        .unwrap();
+        emit_streaming_scalars(
+            std::slice::from_ref(&ev2),
+            &o,
+            out_fmt,
+            &wo,
+            &mut csv_header,
+            &mut out,
+        )
+        .unwrap();
         out.flush_final().unwrap();
 
         let csv = std::fs::read_to_string(&out_path).unwrap();

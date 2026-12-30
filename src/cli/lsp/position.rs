@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use stury::model::cst::editor::TapeProvenance;
 use stury::model::cst::tree::{ChildId, CstTree};
 use stury::model::format::FormatId as F;
-use stury::model::pointer::decode_seg;
+use stury::model::pointer::{decode_seg, lookup_tape, push_seg};
 use stury::model::{NodeKind, NodeRole, TreeTape};
 use stury::ops::edit::EditStep;
 
@@ -87,32 +87,18 @@ pub(super) fn pointer_to_path(ptr: &str, tape: Option<&TreeTape<'_>>) -> Vec<Pat
         return Vec::new();
     }
     let mut segs = Vec::new();
-    let mut cur_node: Option<usize> = tape.and_then(|t| (!t.nodes().is_empty()).then_some(0));
-    let mut buf = Vec::new();
-
+    let mut prefix = String::new();
     for raw in trimmed.split('/') {
         let key = decode_seg(raw).unwrap_or_else(|| raw.to_owned());
-        let as_array_idx = match (tape, cur_node) {
-            (Some(t), Some(nid)) if t.nodes()[nid].kind() == Some(NodeKind::Array) => {
-                key.parse::<usize>().ok()
-            }
-            _ => None,
-        };
-        if let Some(idx) = as_array_idx {
+        let is_arr = tape.and_then(|t| lookup_tape(t, &prefix).map(|nid| t.nodes()[nid].kind()))
+            == Some(Some(NodeKind::Array));
+        if is_arr && let Ok(idx) = key.parse::<usize>() {
             segs.push(PathSeg::Index(idx));
-            if let Some(t) = tape
-                && let Some(nid) = cur_node
-            {
-                cur_node = find_array_elem(t, nid, idx);
-            }
         } else {
-            if let Some(t) = tape
-                && let Some(nid) = cur_node
-            {
-                cur_node = find_object_member_val(t, nid, &key, &mut buf);
-            }
             segs.push(PathSeg::Key(key));
         }
+        prefix.push('/');
+        prefix.push_str(raw);
     }
     segs
 }
@@ -126,63 +112,15 @@ pub(super) fn path_to_edit_steps<'a>(path: &'a [PathSeg]) -> Vec<EditStep<'a>> {
         .collect()
 }
 
-pub(super) fn find_object_member_val(
-    tape: &TreeTape<'_>,
-    obj_idx: usize,
-    target_key: &str,
-    buf: &mut Vec<u8>,
-) -> Option<usize> {
-    let nodes = tape.nodes();
-    if nodes.get(obj_idx)?.kind() != Some(NodeKind::Object) {
-        return None;
-    }
-    let mut cur = obj_idx + 1;
-    let end = tape.next_sibling(obj_idx).min(nodes.len());
-    while cur < end {
-        let kn = nodes[cur];
-        let val_idx = tape.next_sibling(cur);
-        if val_idx >= end {
-            break;
-        }
-        if !kn.is_container() && tape.decode_key_bytes(kn, buf) == target_key.as_bytes() {
-            return Some(val_idx);
-        }
-        cur = tape.next_sibling(val_idx);
-    }
-    None
-}
-
-pub(super) fn find_array_elem(tape: &TreeTape<'_>, arr_idx: usize, target: usize) -> Option<usize> {
-    let nodes = tape.nodes();
-    if nodes.get(arr_idx)?.kind() != Some(NodeKind::Array) {
-        return None;
-    }
-    let mut cur = arr_idx + 1;
-    let end = tape.next_sibling(arr_idx).min(nodes.len());
-    let mut i = 0usize;
-    while cur < end {
-        if i == target {
-            return Some(cur);
-        }
-        cur = tape.next_sibling(cur);
-        i += 1;
-    }
-    None
-}
-
 pub(super) fn resolve_tape_node(tape: &TreeTape<'_>, path: &[PathSeg]) -> Option<usize> {
-    if tape.nodes().is_empty() {
-        return None;
-    }
-    let mut cur = 0usize;
-    let mut buf = Vec::new();
+    let mut ptr = String::new();
     for seg in path {
-        cur = match seg {
-            PathSeg::Key(k) => find_object_member_val(tape, cur, k, &mut buf)?,
-            PathSeg::Index(i) => find_array_elem(tape, cur, *i)?,
-        };
+        match seg {
+            PathSeg::Key(k) => push_seg(&mut ptr, k),
+            PathSeg::Index(i) => push_seg(&mut ptr, &i.to_string()),
+        }
     }
-    Some(cur)
+    lookup_tape(tape, &ptr)
 }
 
 pub(super) fn collect_object_keys_at(tape: &TreeTape<'_>, obj_idx: usize) -> BTreeSet<String> {

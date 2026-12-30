@@ -1580,164 +1580,100 @@ impl TableSource for CsvTableSource {
     }
 }
 
-/// Parquet [`TableSource`] backed by a [`crate::host::ReadAt`] reader with zero-I/O `COUNT(*)`.
-#[cfg(feature = "fmt-parquet")]
-pub struct ParquetTableSource {
-    reader: Arc<dyn crate::host::ReadAt>,
-    file_meta: Arc<crate::formats::parquet::ParquetFileMeta>,
-    table_schema: TableSchema,
-    row_count: u64,
-}
-
-/// Apache ORC v0.12 [`TableSource`] backed by a [`crate::host::ReadAt`] reader with zero-I/O
-/// `COUNT(*)`, exact column projection pushdown, and stripe-level zone-map pruning.
-#[cfg(feature = "fmt-orc")]
-pub struct OrcTableSource {
-    reader: Arc<dyn crate::host::ReadAt>,
-    file_meta: Arc<crate::formats::orc::OrcFileMeta>,
-    table_schema: TableSchema,
-    row_count: u64,
-}
-
-#[cfg(feature = "fmt-orc")]
-impl OrcTableSource {
-    /// Opens an ORC reader by inspecting its tail/footer once and building an [`OrcTableSource`].
-    pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
-        let probe =
-            crate::formats::orc::OrcSource::new(Arc::clone(&reader), None, Vec::new(), None)
+#[cfg(any(feature = "fmt-parquet", feature = "fmt-orc"))]
+macro_rules! impl_meta_columnar_source {
+    ($name:ident, $doc:literal, $fmt_tag:literal, $meta:ty, $src:ty, $opts:ty, $morsel:ty) => {
+        #[doc = $doc]
+        pub struct $name {
+            reader: Arc<dyn crate::host::ReadAt>,
+            file_meta: Arc<$meta>,
+            table_schema: TableSchema,
+            row_count: u64,
+        }
+        impl $name {
+            /// Opens a reader by inspecting its footer once and building the table source.
+            pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
+                let probe = <$src>::new(Arc::clone(&reader), None, Vec::new(), None)
+                    .map_err(SourceError::from)?;
+                let table_schema = TableSchema::from_pairs(
+                    probe
+                        .file_schema()
+                        .iter()
+                        .zip(probe.logical_schema())
+                        .map(|(m, ty)| (m.name.clone(), ty)),
+                );
+                Ok(Self {
+                    reader,
+                    file_meta: probe.file_meta(),
+                    table_schema,
+                    row_count: probe.num_rows(),
+                })
+            }
+        }
+        impl TableSource for $name {
+            impl_table_source_meta!(
+                table_schema,
+                |s: &Self| usize::try_from(s.row_count).ok(),
+                |s: &Self| Some(s.row_count)
+            );
+            fn open_source(
+                &self,
+                projection: Option<&[usize]>,
+                predicates: &[ScanPredicate],
+                dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+                budget: Option<Arc<dyn BudgetAccount>>,
+                exec: &dyn Executor,
+                cancel: &dyn CancelToken,
+            ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+                check_cancel(cancel)?;
+                if let Some(rc) = try_row_count_source(
+                    $fmt_tag,
+                    self.row_count,
+                    projection,
+                    predicates,
+                    &dynamic_filter,
+                ) {
+                    return Ok(rc);
+                }
+                let mut opts = <$opts>::default();
+                opts.projection = projection.map(<[usize]>::to_vec);
+                opts.predicates = predicates.to_vec();
+                opts.budget = budget;
+                opts.target_parallelism = exec.parallelism().max(1);
+                opts.dynamic_filter = dynamic_filter;
+                let src = <$src>::with_file_meta(
+                    Arc::clone(&self.reader),
+                    Arc::clone(&self.file_meta),
+                    opts,
+                )
                 .map_err(SourceError::from)?;
-        let table_schema = TableSchema::from_pairs(
-            probe
-                .file_schema()
-                .iter()
-                .zip(probe.logical_schema())
-                .map(|(m, ty)| (m.name.clone(), ty)),
-        );
-        Ok(Self {
-            reader,
-            file_meta: probe.file_meta(),
-            table_schema,
-            row_count: probe.num_rows(),
-        })
-    }
+                Ok(Box::new(<$morsel>::new(src)))
+            }
+        }
+    };
 }
+
+#[cfg(feature = "fmt-parquet")]
+impl_meta_columnar_source!(
+    ParquetTableSource,
+    "Parquet [`TableSource`] backed by a [`crate::host::ReadAt`] reader with zero-I/O `COUNT(*)`.",
+    "parquet",
+    crate::formats::parquet::ParquetFileMeta,
+    crate::formats::parquet::ParquetSource,
+    crate::formats::parquet::ParquetReadOptions,
+    crate::formats::parquet::ParquetMorselSource
+);
 
 #[cfg(feature = "fmt-orc")]
-impl TableSource for OrcTableSource {
-    impl_table_source_meta!(
-        table_schema,
-        |s: &Self| usize::try_from(s.row_count).ok(),
-        |s: &Self| Some(s.row_count)
-    );
-    fn open_source(
-        &self,
-        projection: Option<&[usize]>,
-        predicates: &[ScanPredicate],
-        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
-        budget: Option<Arc<dyn BudgetAccount>>,
-        exec: &dyn Executor,
-        cancel: &dyn CancelToken,
-    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-        check_cancel(cancel)?;
-        if let Some(rc) = try_row_count_source(
-            "orc",
-            self.row_count,
-            projection,
-            predicates,
-            &dynamic_filter,
-        ) {
-            return Ok(rc);
-        }
-        let opts = crate::formats::orc::OrcReadOptions {
-            projection: projection.map(<[usize]>::to_vec),
-            predicates: predicates.to_vec(),
-            budget,
-            target_parallelism: exec.parallelism().max(1),
-            dynamic_filter,
-            ..Default::default()
-        };
-        let src = crate::formats::orc::OrcSource::with_file_meta(
-            Arc::clone(&self.reader),
-            Arc::clone(&self.file_meta),
-            opts,
-        )
-        .map_err(SourceError::from)?;
-        Ok(Box::new(crate::formats::orc::OrcMorselSource::new(src)))
-    }
-}
-
-#[cfg(feature = "fmt-parquet")]
-impl ParquetTableSource {
-    /// Opens a Parquet reader by inspecting its footer once and building a [`ParquetTableSource`].
-    pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
-        let probe = crate::formats::parquet::ParquetSource::new(
-            Arc::clone(&reader),
-            None,
-            Vec::new(),
-            None,
-        )
-        .map_err(SourceError::from)?;
-        let table_schema = TableSchema::from_pairs(
-            probe
-                .file_schema()
-                .iter()
-                .zip(probe.logical_schema())
-                .map(|(m, ty)| (m.name.clone(), ty)),
-        );
-        Ok(Self {
-            reader,
-            file_meta: probe.file_meta(),
-            table_schema,
-            row_count: probe.num_rows(),
-        })
-    }
-}
-
-#[cfg(feature = "fmt-parquet")]
-impl TableSource for ParquetTableSource {
-    impl_table_source_meta!(
-        table_schema,
-        |s: &Self| usize::try_from(s.row_count).ok(),
-        |s: &Self| Some(s.row_count)
-    );
-    fn open_source(
-        &self,
-        projection: Option<&[usize]>,
-        predicates: &[ScanPredicate],
-        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
-        budget: Option<Arc<dyn BudgetAccount>>,
-        exec: &dyn Executor,
-        cancel: &dyn CancelToken,
-    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
-        check_cancel(cancel)?;
-        if let Some(rc) = try_row_count_source(
-            "parquet",
-            self.row_count,
-            projection,
-            predicates,
-            &dynamic_filter,
-        ) {
-            return Ok(rc);
-        }
-        let opts = crate::formats::parquet::ParquetReadOptions {
-            projection: projection.map(<[usize]>::to_vec),
-            predicates: predicates.to_vec(),
-            budget,
-            target_parallelism: exec.parallelism().max(1),
-            dynamic_filter,
-            ..Default::default()
-        };
-        let src = crate::formats::parquet::ParquetSource::with_file_meta(
-            Arc::clone(&self.reader),
-            Arc::clone(&self.file_meta),
-            opts,
-        )
-        .map_err(SourceError::from)?;
-        Ok(Box::new(crate::formats::parquet::ParquetMorselSource::new(
-            src,
-        )))
-    }
-}
+impl_meta_columnar_source!(
+    OrcTableSource,
+    "Apache ORC v0.12 [`TableSource`] backed by a [`crate::host::ReadAt`] reader with zero-I/O `COUNT(*)`, exact column projection pushdown, and stripe-level zone-map pruning.",
+    "orc",
+    crate::formats::orc::OrcFileMeta,
+    crate::formats::orc::OrcSource,
+    crate::formats::orc::OrcReadOptions,
+    crate::formats::orc::OrcMorselSource
+);
 
 /// NDJSON [`TableSource`] backed by a [`crate::host::ReadAt`] reader (or owned bytes via
 /// [`Self::from_bytes`]), streaming through [`crate::formats::json::NdjsonReadAtSource`].
@@ -1819,33 +1755,13 @@ impl NdjsonTableSource {
         let schema = if let Some(bytes) = reader.as_slice() {
             sniff_json_stream_schema(bytes, delim, 64)?
         } else {
-            let total = reader.len();
-            if total == 0 {
+            let prefix = read_at_delim_prefix(reader.as_ref(), delim, |sl| {
+                sl.split(|&b| b == delim).any(|l| !is_blank_line(l))
+            })?;
+            if prefix.is_empty() {
                 TableSchema::default()
             } else {
-                let mut cap = total.min(64 * 1024) as usize;
-                let mut buf = vec![0u8; cap];
-                reader.read_exact_at(0, &mut buf)?;
-                loop {
-                    let at_end = (buf.len() as u64) >= total || buf.len() >= 16 * 1024 * 1024;
-                    let slice = if at_end {
-                        &buf[..]
-                    } else if let Some(nl) = buf.iter().rposition(|&b| b == delim) {
-                        &buf[..nl]
-                    } else {
-                        &[]
-                    };
-                    let has_rec = slice.split(|&b| b == delim).any(|l| !is_blank_line(l));
-                    if has_rec || at_end {
-                        break sniff_json_stream_schema(slice, delim, 64)?;
-                    }
-                    let old = buf.len();
-                    cap = cap
-                        .saturating_mul(2)
-                        .min(total.min(16 * 1024 * 1024) as usize);
-                    buf.resize(cap, 0);
-                    reader.read_exact_at(old as u64, &mut buf[old..])?;
-                }
+                sniff_json_stream_schema(&prefix, delim, 64)?
             }
         };
         Ok(Self::from_read_at_with_schema_and_framing(
@@ -1854,9 +1770,10 @@ impl NdjsonTableSource {
     }
 }
 
-#[cfg(feature = "fmt-logfmt")]
-fn read_at_line_prefix(
+#[cfg(any(feature = "fmt-json", feature = "fmt-logfmt"))]
+fn read_at_delim_prefix(
     reader: &dyn crate::host::ReadAt,
+    delim: u8,
     mut has_content: impl FnMut(&[u8]) -> bool,
 ) -> Result<Vec<u8>, EngineError> {
     let total = reader.len();
@@ -1870,7 +1787,7 @@ fn read_at_line_prefix(
         let at_end = (buf.len() as u64) >= total || buf.len() >= 16 * 1024 * 1024;
         let sl = if at_end {
             &buf[..]
-        } else if let Some(nl) = buf.iter().rposition(|&b| b == b'\n') {
+        } else if let Some(nl) = buf.iter().rposition(|&b| b == delim) {
             &buf[..nl]
         } else {
             &[]
@@ -2714,7 +2631,7 @@ fn sniff_logfmt_schema(
     let slice = if let Some(bytes) = reader.as_slice() {
         bytes
     } else {
-        owned_buf = read_at_line_prefix(reader, |sl| {
+        owned_buf = read_at_delim_prefix(reader, b'\n', |sl| {
             sl.split(|&b| b == b'\n').any(|l| {
                 let l = l.strip_suffix(b"\r").unwrap_or(l);
                 l.iter()
@@ -3223,27 +3140,7 @@ impl TableSource for SqliteTableSource {
         cancel: &dyn CancelToken,
     ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
         check_cancel(cancel)?;
-        let out_schema = match projection {
-            Some(proj) => proj
-                .iter()
-                .map(|&i| {
-                    self.table_schema
-                        .columns
-                        .get(i)
-                        .map(|c| c.logical_type.clone())
-                        .ok_or(EngineError::ColumnOutOfBounds {
-                            index: i,
-                            num_columns: self.table_schema.columns.len(),
-                        })
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-            None => self
-                .table_schema
-                .columns
-                .iter()
-                .map(|c| c.logical_type.clone())
-                .collect(),
-        };
+        let out_schema = projected_logical_schema(&self.table_schema, projection)?;
         let workers = exec.parallelism().max(1);
         let partition = if workers > 1 && self.table.root_page != 0 && !self.table.is_virtual {
             crate::formats::sqlite::partition_root_subtrees(
@@ -3301,6 +3198,147 @@ impl TableSource for SqliteTableSource {
         };
         Ok(wrap_filtered(src, predicates, dynamic_filter))
     }
+}
+
+fn read_all_from_read_at(reader: &dyn crate::host::ReadAt) -> Result<Vec<u8>, EngineError> {
+    if let Some(sl) = reader.as_slice() {
+        return Ok(sl.to_vec());
+    }
+    let len = usize::try_from(reader.len()).map_err(|_| EngineError::OutOfMemory)?;
+    let mut buf = vec![0u8; len];
+    if len > 0 {
+        reader.read_exact_at(0, &mut buf)?;
+    }
+    Ok(buf)
+}
+
+/// Opens a [`TableSource`] for any enabled tabular, columnar, or tree format backed by `reader`.
+pub fn table_source_from_read_at(
+    reader: Arc<dyn crate::host::ReadAt>,
+    fmt: crate::model::format::FormatId,
+    ro: &crate::formats::dispatch::ReadOptions,
+) -> Result<Arc<dyn TableSource>, EngineError> {
+    #[allow(unused_imports)]
+    use crate::model::format::FormatId as F;
+    match fmt {
+        #[cfg(feature = "fmt-parquet")]
+        F::Parquet => Ok(Arc::new(ParquetTableSource::from_read_at(reader)?)),
+        #[cfg(feature = "fmt-orc")]
+        F::Orc => Ok(Arc::new(OrcTableSource::from_read_at(reader)?)),
+        #[cfg(feature = "fmt-arrow")]
+        F::ArrowIpc => Ok(Arc::new(ArrowTableSource::from_read_at(reader)?)),
+        #[cfg(feature = "fmt-avro")]
+        F::Avro => Ok(Arc::new(AvroTableSource::from_read_at(reader)?)),
+        #[cfg(feature = "fmt-sty")]
+        F::Sty => Ok(Arc::new(StyTableSource::from_read_at(reader)?)),
+        #[cfg(feature = "fmt-csv")]
+        F::Csv | F::Tsv => {
+            let co = crate::formats::csv::CsvOptions {
+                delimiter: ro.delimiter.or((fmt == F::Tsv).then_some(b'\t')),
+                quote: ro.csv_quote.unwrap_or(b'"'),
+                has_header: ro.csv_header,
+                all_strings: ro.csv_all_strings,
+                comment: ro.csv_comment,
+                ..Default::default()
+            };
+            Ok(Arc::new(CsvTableSource::from_read_at_with_options(
+                reader, co,
+            )?))
+        }
+        #[cfg(feature = "fmt-json")]
+        F::Ndjson => Ok(Arc::new(NdjsonTableSource::from_read_at_with_framing(
+            reader,
+            crate::formats::json::Framing::Ndjson,
+        )?)),
+        #[cfg(feature = "fmt-json")]
+        F::Rfc7464 => Ok(Arc::new(NdjsonTableSource::from_read_at_with_framing(
+            reader,
+            crate::formats::json::Framing::Rfc7464,
+        )?)),
+        #[cfg(feature = "fmt-logfmt")]
+        F::Logfmt => {
+            let lo = crate::formats::logfmt::LogfmtOptions {
+                mode: ro.logfmt_mode.unwrap_or_default(),
+                duplicates: crate::formats::dispatch::duplicates_from_u8(
+                    ro.duplicates.unwrap_or(0),
+                ),
+                max_depth: ro.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+                max_nodes: ro.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            Ok(Arc::new(LogfmtTableSource::from_read_at_with_options(
+                reader, lo,
+            )?))
+        }
+        #[cfg(feature = "fmt-sqlite")]
+        F::Sqlite => Ok(Arc::new(SqliteTableSource::from_read_at_with_table(
+            reader,
+            ro.sheet.as_deref(),
+        )?)),
+        #[cfg(feature = "fmt-sheet")]
+        F::Xlsx | F::Ods => {
+            let bytes = read_all_from_read_at(reader.as_ref())?;
+            let sheet = match ro.sheet.as_deref() {
+                None => crate::formats::sheet::SheetSelector::First,
+                Some(s) => s.parse::<usize>().map_or_else(
+                    |_| crate::formats::sheet::SheetSelector::Name(String::from(s)),
+                    crate::formats::sheet::SheetSelector::Index,
+                ),
+            };
+            let sro = crate::formats::sheet::SheetReadOptions {
+                sheet,
+                has_header: ro.csv_header.unwrap_or(true),
+                evaluate_formulas: ro.eval_formulas,
+                ..Default::default()
+            };
+            Ok(Arc::new(SheetTableSource::from_bytes_with_options(
+                &bytes, sro,
+            )?))
+        }
+        #[cfg(feature = "fmt-markdown")]
+        F::Markdown => {
+            let res = crate::formats::dispatch::read_markdown_table_read_at(
+                reader,
+                ro,
+                false,
+                &crate::host::InlineExecutor,
+                &crate::host::NeverCancel,
+            )?;
+            let schema = TableSchema::from_pairs(res.names.into_iter().zip(res.schema));
+            Ok(Arc::new(BatchTableSource::new(schema, res.batches)))
+        }
+        _ => {
+            let bytes = read_all_from_read_at(reader.as_ref())?;
+            let mut docs: Vec<(String, Arc<dyn TableSource>)> = Vec::new();
+            crate::formats::dispatch::for_each_doc_tape::<EngineError>(
+                &bytes,
+                fmt,
+                ro,
+                |tape, _| {
+                    let src = BatchTableSource::from_tree_tape(tape)?;
+                    docs.push((String::new(), Arc::new(src)));
+                    Ok(())
+                },
+            )?;
+            match docs.len() {
+                0 => Ok(Arc::new(BatchTableSource::new(
+                    TableSchema::default(),
+                    Vec::new(),
+                ))),
+                1 => Ok(docs.pop().unwrap().1),
+                _ => Ok(Arc::new(UnionTableSource::new(docs, false, true)?)),
+            }
+        }
+    }
+}
+
+/// Opens a [`TableSource`] for any enabled tabular, columnar, or tree format from owned `bytes`.
+pub fn table_source_from_bytes(
+    bytes: Vec<u8>,
+    fmt: crate::model::format::FormatId,
+    ro: &crate::formats::dispatch::ReadOptions,
+) -> Result<Arc<dyn TableSource>, EngineError> {
+    table_source_from_read_at(Arc::new(crate::host::OwnedReadAt::from_vec(bytes)), fmt, ro)
 }
 
 #[cfg(test)]

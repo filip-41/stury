@@ -19,8 +19,8 @@ use crate::host::NeverCancel;
 use crate::kern::markdown as kern_md;
 
 use super::block::{parse_table_delim, split_table_row};
-use super::frontmatter::{FmValue, parse_frontmatter, unquote_scalar};
-use super::inline_fast::{InlineScratch, extract_plain_text};
+use super::frontmatter::{summarize_frontmatter, unquote_scalar};
+use super::inline_fast::{InlineScratch, extract_plain_and_anchors};
 use super::scan::{MarkdownIndex, scan_markdown_bytes};
 use super::{MarkdownError, MarkdownOptions};
 
@@ -188,6 +188,7 @@ pub fn chunk_markdown_with_index(
         );
         emit_leaf_section_chunks(
             text,
+            index,
             pre_start,
             pre_start,
             pre_end,
@@ -240,6 +241,7 @@ pub fn chunk_markdown_with_index(
 
         emit_leaf_section_chunks(
             text,
+            index,
             sec_start,
             direct_body_start,
             direct_end,
@@ -288,9 +290,6 @@ struct ChunkFrontmatter {
 
 fn parse_chunk_frontmatter(text: &str, index: &MarkdownIndex) -> ChunkFrontmatter {
     let mut out = ChunkFrontmatter::default();
-    let mut seen_tags: BTreeSet<String> = BTreeSet::new();
-    let mut tags_capped = false;
-    let mut meta_capped = false;
     let Some(fm) = &index.frontmatter else {
         return out;
     };
@@ -299,34 +298,18 @@ fn parse_chunk_frontmatter(text: &str, index: &MarkdownIndex) -> ChunkFrontmatte
     let Some(fm_text) = text.get(s..e).filter(|t| !t.is_empty()) else {
         return out;
     };
-    for entry in parse_frontmatter(fm_text, Some(fm.lang)) {
-        let k = entry.key;
-        if k.eq_ignore_ascii_case("title") {
-            if let FmValue::Scalar { text: v, .. } = entry.value
-                && out.title.is_none()
-                && !v.is_empty()
-            {
-                out.title = Some(v);
-            }
-        } else if k.eq_ignore_ascii_case("tags") || k.eq_ignore_ascii_case("aliases") {
-            match entry.value {
-                FmValue::List(items) => {
-                    for item in items {
-                        if tags_capped {
-                            break;
-                        }
-                        push_expanded_tag(&mut out.tags, &mut seen_tags, &mut tags_capped, &item);
-                    }
-                }
-                FmValue::Scalar { text: v, .. } => {
-                    push_expanded_tag(&mut out.tags, &mut seen_tags, &mut tags_capped, &v);
-                }
-                FmValue::Map(_) => {}
-            }
-        } else if let FmValue::Scalar { text: v, .. } = entry.value
-            && !v.is_empty()
-            && push_capped_token(&mut out.meta, &v, &mut meta_capped)
-        {
+    let sum = summarize_frontmatter(fm_text, Some(fm.lang));
+    out.title = sum.title;
+    let mut seen_tags: BTreeSet<String> = BTreeSet::new();
+    let (mut tags_capped, mut meta_capped) = (false, false);
+    for item in sum.tags.iter().chain(&sum.aliases) {
+        if tags_capped {
+            break;
+        }
+        push_expanded_tag(&mut out.tags, &mut seen_tags, &mut tags_capped, item);
+    }
+    for (k, v) in sum.meta_scalars {
+        if push_capped_token(&mut out.meta, &v, &mut meta_capped) {
             let sep = usize::from(!out.meta.is_empty());
             let kv_len = k.len().saturating_add(1).saturating_add(v.len());
             if out.meta.len().saturating_add(sep).saturating_add(kv_len) > MAX_FM_FIELD_BYTES {
@@ -515,161 +498,148 @@ struct RawBlock<'a> {
     text: Cow<'a, str>,
 }
 
-fn parse_fence_start(trimmed: &str) -> Option<(u8, usize, &str)> {
-    let bytes = trimmed.as_bytes();
-    let fch = *bytes.first()?;
-    if !matches!(fch, b'`' | b'~') {
-        return None;
-    }
-    let flen = bytes.iter().take_while(|&&b| b == fch).count();
-    if flen < 3 {
-        return None;
-    }
-    let info = &trimmed[flen..];
-    if fch == b'`' && info.contains('`') {
-        return None;
-    }
-    Some((fch, flen, info))
-}
-
-fn parse_direct_blocks<'a>(body: &'a str, base_byte: usize, base_line: u32) -> Vec<RawBlock<'a>> {
-    let mut blocks = Vec::new();
-    if body.is_empty() {
-        return blocks;
-    }
-    let bytes = body.as_bytes();
-    let mut lines: Vec<(usize, usize, &'a str, u32)> = Vec::new();
-    let mut off = 0usize;
-    let mut line_idx = 0u32;
-    while off < bytes.len() {
-        let ls = kern_md::scan_line_end(&bytes[off..]);
-        let content_end = off + ls.content_len;
-        let end = off + ls.total_len;
-        lines.push((
-            off,
-            end,
-            &body[off..content_end],
-            base_line.saturating_add(line_idx),
-        ));
-        off = end;
-        line_idx = line_idx.saturating_add(1);
-    }
-
-    let mut i = 0usize;
-    while i < lines.len() {
-        let (ls, le, line_s, ln) = lines[i];
-        let trimmed = line_s.trim_start();
-        if trimmed.is_empty() {
-            i += 1;
-            continue;
-        }
-        // Fenced code block (per CommonMark §4.5, backtick fence info strings may not contain `` ` ``).
-        if let Some((fch, flen, info)) = parse_fence_start(trimmed) {
-            let lang = info
-                .trim_start()
-                .split(|c: char| c.is_whitespace() || c == ',')
-                .next()
-                .unwrap_or("");
-            let b_start = ls;
-            let l_start = ln;
-            let inner_start = le;
-            let mut inner_end = le;
-            let mut b_end = le;
-            let mut l_end = ln;
-            i += 1;
-            while i < lines.len() {
-                let (cur_start, cur_end, cur_s, cur_ln) = lines[i];
-                b_end = cur_end;
-                l_end = cur_ln;
-                let ct = cur_s.trim_start();
-                let cflen = ct.bytes().take_while(|&b| b == fch).count();
-                i += 1;
-                if cflen >= flen && ct[cflen..].trim().is_empty() {
-                    inner_end = cur_start;
-                    break;
-                }
-                inner_end = cur_end;
-            }
-            blocks.push(RawBlock {
-                start: base_byte + b_start,
-                end: base_byte + b_end,
-                line_start: l_start,
-                line_end: l_end,
-                is_table: false,
-                is_code: true,
-                code_lang: lang,
-                code_body_range: (
-                    inner_start.saturating_sub(b_start),
-                    inner_end.saturating_sub(b_start),
-                ),
-                text: Cow::Borrowed(&body[b_start..b_end]),
-            });
-            continue;
-        }
-        // GFM pipe table (header row + delimiter row).
-        if i + 1 < lines.len()
-            && line_s.contains('|')
-            && parse_table_delim(lines[i + 1].2).is_some()
-        {
-            let b_start = ls;
-            let l_start = ln;
-            let mut b_end = lines[i + 1].1;
-            let mut l_end = lines[i + 1].3;
-            i += 2;
-            while i < lines.len() {
-                let (_, cur_end, cur_s, cur_ln) = lines[i];
-                if cur_s.trim().is_empty() || !cur_s.contains('|') {
-                    break;
-                }
-                b_end = cur_end;
-                l_end = cur_ln;
-                i += 1;
-            }
-            blocks.push(RawBlock {
-                start: base_byte + b_start,
-                end: base_byte + b_end,
-                line_start: l_start,
-                line_end: l_end,
-                is_table: true,
-                is_code: false,
-                code_lang: "",
-                code_body_range: (0, 0),
-                text: Cow::Borrowed(&body[b_start..b_end]),
-            });
-            continue;
-        }
-        // Regular prose / list / blockquote paragraph block up to blank line, fence, or table.
-        let b_start = ls;
-        let l_start = ln;
-        let mut b_end = le;
-        let mut l_end = ln;
-        i += 1;
-        while i < lines.len() {
-            let (_, cur_end, cur_s, cur_ln) = lines[i];
-            let ct = cur_s.trim_start();
-            if ct.is_empty()
-                || parse_fence_start(ct).is_some()
-                || (i + 1 < lines.len()
-                    && cur_s.contains('|')
-                    && parse_table_delim(lines[i + 1].2).is_some())
-            {
-                break;
-            }
-            b_end = cur_end;
-            l_end = cur_ln;
-            i += 1;
-        }
-        blocks.push(RawBlock {
-            start: base_byte + b_start,
-            end: base_byte + b_end,
-            line_start: l_start,
-            line_end: l_end,
+/// Splits prose `full_text[lo..hi]` on blank lines into non-empty `RawBlock`s, returning the
+/// next 1-based line number after `hi`.
+fn push_prose_blocks<'a>(
+    full_text: &'a str,
+    lo: usize,
+    hi: usize,
+    mut line_num: u32,
+    out: &mut Vec<RawBlock<'a>>,
+) -> u32 {
+    let bytes = full_text.as_bytes();
+    let mut off = lo;
+    let mut active: Option<(usize, usize, u32, u32)> = None;
+    let flush = |out: &mut Vec<RawBlock<'a>>, (s, e, ls, le)| {
+        out.push(RawBlock {
+            start: s,
+            end: e,
+            line_start: ls,
+            line_end: le,
             is_table: false,
             is_code: false,
             code_lang: "",
             code_body_range: (0, 0),
-            text: Cow::Borrowed(&body[b_start..b_end]),
+            text: Cow::Borrowed(&full_text[s..e]),
         });
+    };
+    while off < hi {
+        let ls = kern_md::scan_line_end(&bytes[off..hi]);
+        let end = off + ls.total_len;
+        if bytes[off..off + ls.content_len]
+            .iter()
+            .all(u8::is_ascii_whitespace)
+        {
+            if let Some(a) = active.take() {
+                flush(out, a);
+            }
+        } else if let Some(a) = &mut active {
+            a.1 = end;
+            a.3 = line_num;
+        } else {
+            active = Some((off, end, line_num, line_num));
+        }
+        off = end;
+        line_num = line_num.saturating_add(1);
+    }
+    if let Some(a) = active {
+        flush(out, a);
+    }
+    line_num
+}
+
+/// Partitions `full_text[body_start..body_end]` using pre-indexed `index.code_blocks` and
+/// `index.tables` spans, splitting remaining prose gaps on blank lines.
+fn partition_section_blocks<'a>(
+    full_text: &'a str,
+    index: &'a MarkdownIndex,
+    body_start: usize,
+    body_end: usize,
+    body_line_start: u32,
+) -> Vec<RawBlock<'a>> {
+    let mut blocks = Vec::new();
+    let (mut cb_i, mut tb_i) = (
+        index
+            .code_blocks
+            .partition_point(|c| (c.byte_start as usize) < body_start),
+        index
+            .tables
+            .partition_point(|t| (t.byte_start as usize) < body_start),
+    );
+    let (mut cur_byte, mut cur_line) = (body_start, body_line_start);
+    while cur_byte < body_end {
+        let next_cb = index
+            .code_blocks
+            .get(cb_i)
+            .filter(|c| (c.byte_start as usize) < body_end);
+        let next_tb = index
+            .tables
+            .get(tb_i)
+            .filter(|t| (t.byte_start as usize) < body_end);
+        let take_cb = match (next_cb, next_tb) {
+            (Some(c), Some(t)) => c.byte_start <= t.byte_start,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        let (sp_s, sp_e, ls, le, code_meta) = if take_cb {
+            let c = next_cb.unwrap();
+            cb_i += 1;
+            (
+                c.byte_start as usize,
+                c.byte_end as usize,
+                c.line_start,
+                c.line_end,
+                Some((c.lang.as_str(), c.body_start as usize, c.body_end as usize)),
+            )
+        } else {
+            let t = next_tb.unwrap();
+            tb_i += 1;
+            (
+                t.byte_start as usize,
+                t.byte_end as usize,
+                t.line_start,
+                t.line_end,
+                None,
+            )
+        };
+        let s = sp_s.clamp(cur_byte, body_end);
+        let mut e = sp_e.clamp(s, body_end);
+        if e > s && e < body_end {
+            let rem = &full_text.as_bytes()[e..body_end];
+            e += if rem.starts_with(b"\r\n") {
+                2
+            } else {
+                usize::from(matches!(rem[0], b'\n' | b'\r'))
+            };
+        }
+        if s > cur_byte {
+            cur_line = push_prose_blocks(full_text, cur_byte, s, cur_line, &mut blocks);
+        }
+        if e > s {
+            let (is_code, code_lang, code_body_range) = match code_meta {
+                Some((lang, bs, be)) => {
+                    let b0 = bs.clamp(s, e) - s;
+                    (true, lang, (b0, be.clamp(s + b0, e) - s))
+                }
+                None => (false, "", (0, 0)),
+            };
+            blocks.push(RawBlock {
+                start: s,
+                end: e,
+                line_start: ls,
+                line_end: le,
+                is_table: !is_code,
+                is_code,
+                code_lang,
+                code_body_range,
+                text: Cow::Borrowed(&full_text[s..e]),
+            });
+            (cur_byte, cur_line) = (e, le.saturating_add(1));
+        }
+    }
+    if cur_byte < body_end {
+        push_prose_blocks(full_text, cur_byte, body_end, cur_line, &mut blocks);
     }
     blocks
 }
@@ -757,6 +727,7 @@ fn split_table_block<'a>(blk: &RawBlock<'a>, max_bytes: usize) -> Vec<RawBlock<'
 #[allow(clippy::too_many_arguments)]
 fn emit_leaf_section_chunks(
     full_text: &str,
+    index: &MarkdownIndex,
     sec_start: usize,
     body_start: usize,
     body_end: usize,
@@ -775,13 +746,13 @@ fn emit_leaf_section_chunks(
     plain_buf: &mut String,
     out: &mut Vec<MarkdownSectionChunk>,
 ) {
-    let body = &full_text[body_start..body_end];
     let body_line_start = if level == 0 {
         sec_line_start
     } else {
         heading_line_end.saturating_add(1).min(sec_line_end)
     };
-    let raw_blocks = parse_direct_blocks(body, body_start, body_line_start);
+    let raw_blocks =
+        partition_section_blocks(full_text, index, body_start, body_end, body_line_start);
 
     let mut pieces: Vec<RawBlock<'_>> = Vec::new();
     for blk in raw_blocks {
@@ -868,12 +839,27 @@ fn emit_leaf_section_chunks(
                             }
                         }
                     }
-                    extract_link_anchors(btext, &mut link_anchors);
+                    extract_plain_and_anchors(
+                        scratch,
+                        btext,
+                        None,
+                        None,
+                        None,
+                        Some(&mut link_anchors),
+                    );
+                    extract_wikilink_anchors(btext, &mut link_anchors);
                 } else {
-                    extract_link_anchors(btext, &mut link_anchors);
                     extract_inline_hash_tags(btext, &mut tags_field, &mut seen_tags);
                     plain_buf.clear();
-                    extract_plain_text(scratch, btext, None, None, plain_buf);
+                    extract_plain_and_anchors(
+                        scratch,
+                        btext,
+                        None,
+                        None,
+                        Some(plain_buf),
+                        Some(&mut link_anchors),
+                    );
+                    extract_wikilink_anchors(btext, &mut link_anchors);
                     let pt = plain_buf.trim();
                     if !pt.is_empty() {
                         if !prose.is_empty() {
@@ -916,67 +902,29 @@ fn emit_leaf_section_chunks(
     }
 }
 
-fn extract_link_anchors(text: &str, out: &mut String) {
+fn extract_wikilink_anchors(text: &str, out: &mut String) {
     let bytes = text.as_bytes();
     let mut i = 0usize;
-    let mut no_more_wiki = false;
-    let mut no_more_rparen = false;
-    while let Some(rel_lb) = memchr::memchr(b'[', &bytes[i..]) {
-        let pos = i + rel_lb;
-        // Wikilinks [[target|alias]] or [[target]]
-        if !no_more_wiki && bytes.get(pos + 1) == Some(&b'[') {
-            if let Some(rel) = text[pos + 2..].find("]]") {
-                let inner = &text[pos + 2..pos + 2 + rel];
-                let push_parts = |s: &str, dst: &mut String| {
-                    for seg in s.split(['/', '-', '_', '#']) {
-                        let st = seg.trim();
-                        if !st.is_empty() {
-                            if !dst.is_empty() {
-                                dst.push(' ');
-                            }
-                            dst.push_str(st);
-                        }
-                    }
-                };
-                if let Some((tgt, alias)) = inner.split_once('|') {
-                    push_parts(tgt, out);
-                    push_parts(alias, out);
-                } else {
-                    push_parts(inner, out);
-                }
-                i = pos + 2 + rel + 2;
-                continue;
-            }
-            no_more_wiki = true;
-        }
-        if no_more_rparen {
-            if no_more_wiki {
+    while let Some(rel) = memchr::memchr(b'[', &bytes[i..]) {
+        let pos = i + rel;
+        if bytes.get(pos + 1) == Some(&b'[') {
+            let Some(end_rel) = text[pos + 2..].find("]]") else {
                 break;
-            }
-            i = pos + 1;
-            continue;
-        }
-        // Markdown links [text](url) and images ![alt](url)
-        let Some(rel_rb) = memchr::memchr(b']', &bytes[pos + 1..]) else {
-            break;
-        };
-        let r = pos + 1 + rel_rb;
-        if bytes.get(r + 1) == Some(&b'(') {
-            let Some(rel_rp) = memchr::memchr(b')', &bytes[r + 2..]) else {
-                no_more_rparen = true;
-                i = r + 2;
-                continue;
             };
-            let label = text[pos + 1..r].trim();
-            if !label.is_empty() {
-                if !out.is_empty() {
-                    out.push(' ');
+            for part in text[pos + 2..pos + 2 + end_rel].split('|') {
+                for seg in part.split(['/', '-', '_', '#']) {
+                    let st = seg.trim();
+                    if !st.is_empty() {
+                        if !out.is_empty() {
+                            out.push(' ');
+                        }
+                        out.push_str(st);
+                    }
                 }
-                out.push_str(label);
             }
-            i = r + 2 + rel_rp + 1;
+            i = pos + 2 + end_rel + 2;
         } else {
-            i = r + 1;
+            i = pos + 1;
         }
     }
 }

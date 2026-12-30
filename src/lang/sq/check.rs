@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
 
-use crate::lang::{did_you_mean, validate_module_rel_path};
+use crate::lang::{did_you_mean, load_module_from_dirs, validate_module_rel_path};
 
 use super::ast::*;
 use super::lex::is_contextual_keyword;
@@ -145,6 +145,7 @@ pub(crate) struct CheckedProgram {
     pub imports: Vec<String>,
     pub uses_facts: bool,
     pub std_aliases: BTreeMap<String, String>,
+    pub def_returns_seq: BTreeSet<String>,
 }
 
 const MAX_TOTAL_MODULE_LOADS: usize = 512;
@@ -256,7 +257,12 @@ pub(crate) fn check_and_link(
         ProgramBody::ShapeOnly => {}
     }
 
-    let out = mk!(CheckedProgram, program: prog; shapes; input_type; warnings: ck.warnings; imports: lctx.imports; uses_facts: ck.uses_facts; std_aliases: lctx.std_aliases);
+    let def_returns_seq: BTreeSet<String> = ck
+        .defs
+        .into_iter()
+        .filter_map(|(k, v)| v.returns_seq.then_some(k))
+        .collect();
+    let out = mk!(CheckedProgram, program: prog; shapes; input_type; warnings: ck.warnings; imports: lctx.imports; uses_facts: ck.uses_facts; std_aliases: lctx.std_aliases; def_returns_seq);
     Ok(out)
 }
 
@@ -347,23 +353,11 @@ impl<'a> LinkCtx<'a> {
         } else {
             &[".sq", ""]
         };
-        let mut found = None;
-        for ext in exts {
-            for dir in core::iter::once("").chain(self.opts.search_paths.iter().copied()) {
-                let d = dir.trim_end_matches('/');
-                let j = if d.is_empty() {
-                    format!("{path}{ext}")
-                } else {
-                    format!("{d}/{path}{ext}")
-                };
-                if found.is_none()
-                    && let Some(c) = loader.load(&j)
-                {
-                    found = Some((j, c));
-                }
-            }
-        }
-        let Some((resolved, content)) = found else {
+        let dirs: Vec<&str> = core::iter::once("")
+            .chain(self.opts.search_paths.iter().copied())
+            .collect();
+        let rels: Vec<String> = exts.iter().map(|ext| format!("{path}{ext}")).collect();
+        let Some((resolved, content)) = load_module_from_dirs(&dirs, &rels, Some(loader)) else {
             return Err(merr(format!("module not found: '{path}'")));
         };
         if !self.active.insert(resolved.clone()) {

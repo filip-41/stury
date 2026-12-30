@@ -10,11 +10,10 @@ pub(crate) mod parse;
 pub(crate) mod table;
 pub(crate) mod write;
 
-pub use clf::{ClfRecord, is_clf_line, parse_clf_line};
+pub use clf::is_clf_line;
 pub use parse::{
-    LogfmtPair, LogfmtSummary, LogfmtValue, for_each_logfmt_tape, inspect_logfmt,
-    parse_logfmt_record_pairs, parse_logfmt_tape, stream_logfmt_zero_dom, validate_logfmt,
-    validate_logfmt_with_options,
+    LogfmtSummary, for_each_logfmt_tape, inspect_logfmt, parse_logfmt_tape, stream_logfmt_zero_dom,
+    validate_logfmt, validate_logfmt_with_options,
 };
 #[allow(unused_imports)]
 pub(crate) use parse::{for_each_logfmt_tape_with_bom, is_strict_json_number, is_valid_logfmt_key};
@@ -636,53 +635,36 @@ mod tests {
     }
 
     #[test]
-    fn clf_explicit_mode_validation_and_record_pairs_offsets() {
+    fn clf_explicit_mode_validation_and_error_offsets() {
+        let clf_opts = LogfmtOptions {
+            mode: LogfmtMode::Clf,
+            ..Default::default()
+        };
         // Explicit CLF mode rejects invalid timestamp.
         let bad_ts = br#"127.0.0.1 - - [not-a-timestamp] "GET / HTTP/1.1" 200 10"#;
-        assert!(
-            parse_logfmt_tape(
-                bad_ts,
-                LogfmtOptions {
-                    mode: LogfmtMode::Clf,
-                    ..Default::default()
-                },
-            )
-            .is_err()
-        );
-        // Truncated 8-field Combined line returns UnexpectedEof.
+        assert!(parse_logfmt_tape(bad_ts, clf_opts).is_err());
+        // Truncated 8-field Combined line fails in CLF mode.
         let trunc =
             br#"127.0.0.1 - - [10/Oct/2000:13:55:36 -0700] "GET / HTTP/1.1" 200 10 "https://a""#;
-        let err = parse_clf_line(trunc).unwrap_err();
-        assert_eq!(err.kind, crate::model::ParseErrorKind::UnexpectedEof);
-        // Overflowing status returns InvalidNumber instead of silently turning into None.
-        let ovf = br#"127.0.0.1 - - [10/Oct/2000:13:55:36 -0700] "GET / HTTP/1.1" 99999999999999999999999 10"#;
-        assert_eq!(
-            parse_clf_line(ovf).unwrap_err().kind,
-            crate::model::ParseErrorKind::InvalidNumber
-        );
+        assert!(parse_logfmt_tape(trunc, clf_opts).is_err());
         // Raw DEL inside quoted field is rejected.
         let del = b"127.0.0.1 - - [10/Oct/2000:13:55:36 -0700] \"GET /\x7f HTTP/1.1\" 200 10";
-        assert_eq!(
-            parse_clf_line(del).unwrap_err().kind,
-            crate::model::ParseErrorKind::InvalidControlChar
-        );
-        // parse_logfmt_record_pairs honors BOM, max_depth == 0, and base_off error offsets.
+        assert!(parse_logfmt_tape(del, clf_opts).is_err());
+        // inspect_logfmt honors BOM, max_depth == 0, and byte error offsets.
         let ok_bom = b"\xEF\xBB\xBFa=1 b=2";
-        let pairs = parse_logfmt_record_pairs(ok_bom, 100, LogfmtOptions::default()).unwrap();
-        assert_eq!(pairs.len(), 2);
-        let depth_err = parse_logfmt_record_pairs(
+        let sum = inspect_logfmt(ok_bom, LogfmtOptions::default()).unwrap();
+        assert_eq!(sum.columns.len(), 2);
+        let depth_err = inspect_logfmt(
             b"a=1",
-            50,
             LogfmtOptions {
                 max_depth: 0,
                 ..Default::default()
             },
         )
         .unwrap_err();
-        assert_eq!(depth_err.offset, Some(50));
-        let off_err =
-            parse_logfmt_record_pairs(b"a=\"\xff\"", 200, LogfmtOptions::default()).unwrap_err();
-        assert_eq!(off_err.offset, Some(203));
+        assert_eq!(depth_err.offset, Some(0));
+        let off_err = inspect_logfmt(b"a=\"\xff\"", LogfmtOptions::default()).unwrap_err();
+        assert_eq!(off_err.offset, Some(3));
     }
 
     #[test]

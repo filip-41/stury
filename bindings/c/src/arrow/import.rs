@@ -390,6 +390,11 @@ fn parse_decimal_format(fmt: &str) -> Result<(u8, i8), ArrowFfiError> {
             "unsupported decimal bit-width `{bw}` (only 128-bit supported)"
         )));
     }
+    if parts.next().is_some() {
+        return Err(ArrowFfiError::InvalidArgument(format!(
+            "unexpected extra field in decimal format `{fmt}`"
+        )));
+    }
     if prec == 0 || prec > 38 {
         return Err(ArrowFfiError::InvalidArgument(format!(
             "decimal precision {prec} out of range 1..=38"
@@ -427,6 +432,208 @@ fn parse_timestamp_format(
         .try_intern((!tz.is_empty()).then_some(tz))
         .map_err(|e| ArrowFfiError::InvalidArgument(e.to_string()))?;
     Ok((unit, tz_id))
+}
+
+/// Validates that a struct `ArrowSchema` tagged with `arrow.parquet.variant` has `metadata` and
+/// `value` binary/large-binary/binary-view children (in either order).
+///
+/// # Safety
+/// `schema` must be a valid, unreleased, live `ArrowSchema`.
+unsafe fn validate_variant_struct_children(schema: &ArrowSchema) -> Result<(), ArrowFfiError> {
+    if schema.n_children != 2 || schema.children.is_null() {
+        return Err(ArrowFfiError::InvalidArgument(
+            "arrow.parquet.variant struct must have exactly 2 children (`metadata` and `value`)"
+                .into(),
+        ));
+    }
+    let (mut has_meta, mut has_val) = (false, false);
+    for i in 0..2usize {
+        // SAFETY: Validated `n_children == 2` and non-NULL `children`.
+        let ch_ptr = unsafe { *schema.children.add(i) };
+        if ch_ptr.is_null() {
+            return Err(ArrowFfiError::InvalidArgument(format!(
+                "NULL arrow.parquet.variant child {i}"
+            )));
+        }
+        // SAFETY: `ch_ptr` validated non-NULL.
+        let ch = unsafe { &*ch_ptr };
+        if ch.release.is_none() {
+            return Err(ArrowFfiError::InvalidArgument(format!(
+                "released arrow.parquet.variant child {i}"
+            )));
+        }
+        // SAFETY: `ch` is a live `ArrowSchema`.
+        let name = unsafe { read_cstr(ch.name, "name")? };
+        if !ch.dictionary.is_null() {
+            return Err(ArrowFfiError::InvalidArgument(format!(
+                "arrow.parquet.variant field `{name}` must not be dictionary-encoded"
+            )));
+        }
+        // SAFETY: `ch` is a live `ArrowSchema`.
+        let fmt = unsafe { read_cstr(ch.format, "format")? };
+        if !matches!(fmt, "z" | "Z" | "vz") {
+            return Err(ArrowFfiError::InvalidArgument(format!(
+                "arrow.parquet.variant field `{name}` must be binary, got `{fmt}`"
+            )));
+        }
+        match name {
+            "metadata" => has_meta = true,
+            "value" => has_val = true,
+            other => {
+                return Err(ArrowFfiError::InvalidArgument(format!(
+                    "unexpected arrow.parquet.variant child `{other}`; expected `metadata` and `value`"
+                )));
+            }
+        }
+    }
+    if !(has_meta && has_val) {
+        return Err(ArrowFfiError::InvalidArgument(
+            "arrow.parquet.variant struct must contain both `metadata` and `value` fields".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Parses an Arrow C Data `ArrowSchema` tree directly into a [`LogicalType`] and interns any
+/// timestamp timezone names into `tz`, avoiding any dummy `ArrowArray` allocation.
+///
+/// # Safety
+/// `schema` must be a valid, live, unreleased `ArrowSchema` whose child pointers, dictionary
+/// pointer, format/name C strings, and metadata block conform to the Arrow C Data Interface spec.
+pub unsafe fn parse_arrow_schema_type(
+    schema: &ArrowSchema,
+    tz: &mut TimezoneTable,
+) -> Result<LogicalType, ArrowFfiError> {
+    // SAFETY: Caller guarantees `schema` conforms to the Arrow C Data Interface spec.
+    unsafe { parse_arrow_schema_type_inner(schema, tz, 0) }
+}
+
+unsafe fn parse_arrow_schema_type_inner(
+    schema: &ArrowSchema,
+    tz: &mut TimezoneTable,
+    depth: usize,
+) -> Result<LogicalType, ArrowFfiError> {
+    const MAX_ARROW_FIELDS: usize = 65_536;
+    if schema.release.is_none() {
+        return Err(ArrowFfiError::InvalidArgument(
+            "ArrowSchema has already been released".into(),
+        ));
+    }
+    if depth >= MAX_ARROW_DEPTH {
+        return Err(ArrowFfiError::InvalidArgument(format!(
+            "Arrow schema depth exceeds {MAX_ARROW_DEPTH}"
+        )));
+    }
+    // SAFETY: Caller guarantees `schema` is a live `ArrowSchema`.
+    let fmt = unsafe { read_cstr(schema.format, "format")? };
+    if !schema.dictionary.is_null() {
+        let key_bits: u8 = match fmt {
+            "c" | "C" | "s" | "S" => 16,
+            "i" | "I" | "l" | "L" => 32,
+            other => {
+                return Err(ArrowFfiError::Unsupported(format!(
+                    "unsupported dictionary index format `{other}`"
+                )));
+            }
+        };
+        // SAFETY: `schema.dictionary` validated non-NULL.
+        let val_ty = unsafe { parse_arrow_schema_type_inner(&*schema.dictionary, tz, depth + 1)? };
+        return Ok(LogicalType::Dict {
+            key_bits,
+            value_type: Box::new(val_ty),
+        });
+    }
+    match fmt {
+        "n" => Ok(LogicalType::Null),
+        "b" => Ok(LogicalType::Bool),
+        "c" | "s" | "i" => Ok(LogicalType::Int32),
+        "l" => Ok(LogicalType::Int64),
+        "C" | "S" | "I" | "L" => Ok(LogicalType::UInt64),
+        "f" | "g" => Ok(LogicalType::Float64),
+        "tdD" => Ok(LogicalType::Date32),
+        "u" | "U" | "vu" => Ok(LogicalType::Utf8),
+        "z" | "Z" | "vz" => Ok(LogicalType::Binary),
+        "+l" | "+L" => {
+            if schema.n_children != 1 || schema.children.is_null() {
+                return Err(ArrowFfiError::InvalidArgument(
+                    "Arrow List requires exactly 1 child".into(),
+                ));
+            }
+            // SAFETY: Validated `n_children == 1` and non-NULL `children`.
+            let ch = unsafe { *schema.children };
+            if ch.is_null() {
+                return Err(ArrowFfiError::InvalidArgument(
+                    "NULL Arrow List child".into(),
+                ));
+            }
+            // SAFETY: `ch` validated non-NULL.
+            let elem = unsafe { parse_arrow_schema_type_inner(&*ch, tz, depth + 1)? };
+            Ok(LogicalType::List(Box::new(elem)))
+        }
+        "+s" => {
+            // SAFETY: `schema.metadata` conforms to Arrow spec when non-NULL.
+            let meta = unsafe { parse_arrow_metadata(schema.metadata)? };
+            if meta
+                .iter()
+                .any(|(k, v)| k == VARIANT_EXT_NAME_KEY && v == VARIANT_EXT_NAME_VAL)
+            {
+                if depth == 0 {
+                    return Err(ArrowFfiError::InvalidArgument(
+                        "top-level arrow.parquet.variant schema cannot represent a table".into(),
+                    ));
+                }
+                // SAFETY: `schema` is a valid live `ArrowSchema`.
+                unsafe { validate_variant_struct_children(schema)? };
+                return Ok(LogicalType::Variant);
+            }
+            let n_ch = usize::try_from(schema.n_children).map_err(|_| {
+                ArrowFfiError::InvalidArgument("negative ArrowSchema.n_children".into())
+            })?;
+            if n_ch > MAX_ARROW_FIELDS {
+                return Err(ArrowFfiError::InvalidArgument(format!(
+                    "ArrowSchema field count {n_ch} exceeds limit"
+                )));
+            }
+            if n_ch > 0 && schema.children.is_null() {
+                return Err(ArrowFfiError::InvalidArgument(
+                    "NULL ArrowSchema.children with n_children > 0".into(),
+                ));
+            }
+            let mut fields = Vec::new();
+            fields.try_reserve(n_ch).map_err(|_| {
+                ArrowFfiError::Runtime("out of memory allocating ArrowSchema fields".into())
+            })?;
+            for i in 0..n_ch {
+                // SAFETY: `i < n_ch` and `schema.children` is non-NULL; checked non-NULL child before deref.
+                let ch_ptr = unsafe { *schema.children.add(i) };
+                if ch_ptr.is_null() {
+                    return Err(ArrowFfiError::InvalidArgument(format!(
+                        "NULL ArrowSchema child {i}"
+                    )));
+                }
+                // SAFETY: `ch_ptr` is a valid live child `ArrowSchema`; `parse_arrow_schema_type_inner`
+                // verifies `ch.release.is_some()` before any field pointer (including `ch.name`) is read.
+                let (name, fty) = unsafe {
+                    let ch = &*ch_ptr;
+                    let fty = parse_arrow_schema_type_inner(ch, tz, depth + 1)?;
+                    (read_opt_cstr(ch.name)?, fty)
+                };
+                fields.push((name.into_boxed_str(), fty));
+            }
+            Ok(LogicalType::Struct(fields.into()))
+        }
+        other if other.starts_with("d:") => {
+            let (precision, scale) = parse_decimal_format(other)?;
+            Ok(LogicalType::Decimal { precision, scale })
+        }
+        other if other.starts_with("ts") => {
+            let (unit, tz_id) = parse_timestamp_format(other, tz)?;
+            Ok(LogicalType::Timestamp64 { unit, tz_id })
+        }
+        other => Err(ArrowFfiError::Unsupported(format!(
+            "unsupported Arrow C Data format string `{other}`"
+        ))),
+    }
 }
 
 unsafe fn import_var_bytes(

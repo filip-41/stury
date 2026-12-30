@@ -101,11 +101,7 @@ impl fmt::Debug for EmbedRegistry {
     }
 }
 
-static SQL_BUILTIN_EMBED: SqlEmbedProvider = SqlEmbedProvider;
-static JQ_BUILTIN_EMBED: JqEmbedProvider = JqEmbedProvider;
-static SQ_BUILTIN_EMBED: SqEmbedProvider = SqEmbedProvider;
-static PEG_BUILTIN_EMBED: PegEmbedProvider = PegEmbedProvider;
-static NAV_BUILTIN_EMBED: NavEmbedProvider = NavEmbedProvider;
+static BUILTIN_EMBED: BuiltinEmbedProvider = BuiltinEmbedProvider;
 
 impl EmbedRegistry {
     /// Creates an empty [`EmbedRegistry`].
@@ -147,6 +143,12 @@ impl EmbedRegistry {
         self.custom_langs.contains(&lang.to_ascii_lowercase())
     }
 
+    /// Returns `true` when built-in providers are enabled and `lang` has not been overridden.
+    #[inline]
+    pub(super) fn is_builtin_active(&self, lang: &str) -> bool {
+        self.include_builtins && !self.is_custom(lang)
+    }
+
     /// Resolves a registered provider by case-insensitive language name (custom override first,
     /// then static zero-allocation built-in fallback).
     #[must_use]
@@ -158,14 +160,11 @@ impl EmbedRegistry {
         if !self.include_builtins {
             return None;
         }
-        match key.as_str() {
-            "sql" => Some(&SQL_BUILTIN_EMBED),
-            "jq" => Some(&JQ_BUILTIN_EMBED),
-            "sq" => Some(&SQ_BUILTIN_EMBED),
-            "peg" => Some(&PEG_BUILTIN_EMBED),
-            "jsonpath" | "xpath" | "css" => Some(&NAV_BUILTIN_EMBED),
-            _ => None,
-        }
+        matches!(
+            key.as_str(),
+            "sql" | "jq" | "sq" | "peg" | "jsonpath" | "xpath" | "css"
+        )
+        .then_some(&BUILTIN_EMBED as &dyn EmbedProvider)
     }
 }
 
@@ -212,89 +211,150 @@ pub(super) fn child_for_embed(
 }
 
 // ---------------------------------------------------------------------------
-// Built-in providers + nav DisplaySuffix rendering
+// Built-in provider + nav / peg batch helpers
 // ---------------------------------------------------------------------------
 
-struct JqEmbedProvider;
-impl EmbedProvider for JqEmbedProvider {
+struct BuiltinEmbedProvider;
+impl EmbedProvider for BuiltinEmbedProvider {
     fn eval_embed(
         &self,
-        _: &str,
+        lang: &str,
         body: &str,
         input: &[OwnedBatch],
     ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        let compiled = compile_jq_vars(body, &[]).map_err(QueryError::Embed)?;
-        eval_jq_program_on_batches_at_depth(
-            &compiled.program,
+        let lang_lc = lang.to_ascii_lowercase();
+        eval_builtin_embed_batches(
+            &lang_lc,
+            body,
+            &[],
             &[],
             input,
+            !input.is_empty(),
             None,
-            &EmbedRegistry::with_builtins(),
-            None,
-            None,
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
             1,
             true,
         )
     }
 }
 
-struct SqlEmbedProvider;
-impl EmbedProvider for SqlEmbedProvider {
-    fn eval_embed(
-        &self,
-        _: &str,
-        body: &str,
-        input: &[OwnedBatch],
-    ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        let mut eng = QueryEngine::new();
-        if !input.is_empty() {
-            let schema = table_schema_from_batches(input, &[], &[]);
-            eng = eng.with_primary(Arc::new(BatchTableSource::new(schema, input.to_vec())));
+#[allow(clippy::too_many_arguments)]
+fn eval_builtin_embed_batches(
+    base_lang: &str,
+    body: &str,
+    in_names: &[String],
+    in_schema: &[LogicalType],
+    in_batches: &[OwnedBatch],
+    has_input: bool,
+    engine: Option<&QueryEngine>,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+    clock: &dyn Clock,
+    next_depth: usize,
+    sq_parse_single_json: bool,
+) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
+    let builtin_reg = EmbedRegistry::with_builtins();
+    let reg = engine.map_or(&builtin_reg, QueryEngine::embeds_ref);
+    match base_lang {
+        "jq" => {
+            let vars: Vec<&str> = engine
+                .map(|e| e.params_map().keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            let compiled = compile_jq_vars(body, &vars).map_err(QueryError::Embed)?;
+            eval_jq_program_on_batches_at_depth(
+                &compiled.program,
+                in_names,
+                in_batches,
+                engine,
+                reg,
+                engine.is_some().then_some(clock),
+                engine.is_some().then_some(cancel),
+                next_depth,
+                true,
+            )
         }
-        let res = eng.query_sql_serial(body)?;
-        Ok((res.column_names, res.batches))
-    }
-}
-
-struct SqEmbedProvider;
-impl EmbedProvider for SqEmbedProvider {
-    fn eval_embed(
-        &self,
-        _: &str,
-        body: &str,
-        input: &[OwnedBatch],
-    ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        let eng = QueryEngine::new();
-        let vals = super::sq_wire::batches_to_scalars(input, None, false, false);
-        let opts = SqRunOptions {
-            extra_inputs: vals.clone(),
-            ..SqRunOptions::default()
-        };
-        let doc = match vals.len() {
-            0 => ScalarValue::Null,
-            1 => {
-                let single = vals.into_iter().next().unwrap();
-                #[cfg(feature = "fmt-json")]
-                if let ScalarValue::Utf8(ref s) = single
-                    && matches!(s.trim().as_bytes().first(), Some(b'{' | b'['))
-                    && let Ok(tape) = crate::formats::json::build(s.trim().as_bytes())
-                    && !tape.nodes().is_empty()
-                {
-                    tape.to_scalar(0)
-                } else {
+        "sq" if sq_parse_single_json => {
+            let eng = QueryEngine::new();
+            let vals = super::sq_wire::batches_to_scalars(in_batches, None, false, false);
+            let opts = SqRunOptions {
+                extra_inputs: vals.clone(),
+                ..SqRunOptions::default()
+            };
+            let doc = match vals.len() {
+                0 => ScalarValue::Null,
+                1 => {
+                    let single = vals.into_iter().next().unwrap();
+                    #[cfg(feature = "fmt-json")]
+                    if let ScalarValue::Utf8(ref s) = single
+                        && matches!(s.trim().as_bytes().first(), Some(b'{' | b'['))
+                        && let Ok(tape) = crate::formats::json::build(s.trim().as_bytes())
+                        && !tape.nodes().is_empty()
+                    {
+                        tape.to_scalar(0)
+                    } else {
+                        single
+                    }
+                    #[cfg(not(feature = "fmt-json"))]
                     single
                 }
-                #[cfg(not(feature = "fmt-json"))]
-                single
+                _ => ScalarValue::List(vals),
+            };
+            let compiled = eng.compile_sq_with_options(body, &opts.compile)?;
+            let out = eng.eval_compiled_sq_scalar_at_depth(&compiled, doc, &opts, next_depth)?;
+            Ok((
+                vec![String::from("value")],
+                single_col_batch(LogicalType::Variant, &out.values)?,
+            ))
+        }
+        "sq" => eval_sq_embed_batches_at_depth(
+            body,
+            in_names,
+            in_batches,
+            engine,
+            Some(clock),
+            Some(cancel),
+            next_depth,
+        ),
+        "sql" => {
+            let mut sub_eng = child_for_embed(engine, reg, !has_input, None);
+            if has_input {
+                let schema = table_schema_from_batches(in_batches, in_names, in_schema);
+                sub_eng = sub_eng
+                    .with_primary(Arc::new(BatchTableSource::new(schema, in_batches.to_vec())));
             }
-            _ => ScalarValue::List(vals),
-        };
-        let compiled = eng.compile_sq_with_options(body, &opts.compile)?;
-        let out = eng.eval_compiled_sq_scalar_at_depth(&compiled, doc, &opts, 1)?;
-        Ok((
-            vec![String::from("value")],
-            single_col_batch(LogicalType::Variant, &out.values)?,
-        ))
+            let sub_plan = sub_eng.compile_sql(body)?;
+            let sub_res = super::exec::execute_plan_at_depth(
+                &sub_eng, &sub_plan, exec, cancel, clock, next_depth,
+            )?;
+            Ok((sub_res.column_names, sub_res.batches))
+        }
+        "jsonpath" | "xpath" | "css" => {
+            let xpath_ns: &[(String, String)] =
+                engine.map_or(&[], |e| e.options_ref().xpath_ns.as_slice());
+            eval_nav_on_batches(
+                base_lang,
+                body,
+                xpath_ns,
+                in_batches,
+                engine,
+                engine.is_some().then_some(clock),
+                engine.is_some().then_some(cancel),
+                next_depth,
+            )
+        }
+        "peg" => eval_peg_on_batches(
+            body,
+            in_batches,
+            engine,
+            engine.is_some().then_some(clock),
+            engine.is_some().then_some(cancel),
+            next_depth,
+        ),
+        other => Err(QueryError::Embed(alloc::format!(
+            "no embed provider registered for '~{other}{{...}}'"
+        ))),
     }
 }
 
@@ -331,6 +391,35 @@ fn eval_peg_str(
     Ok(())
 }
 
+fn eval_str_batches(
+    input: &[OwnedBatch],
+    empty_default: &str,
+    col_name: &str,
+    cancel: Option<&dyn CancelToken>,
+    mut f: impl FnMut(&str, &mut Vec<ScalarValue>) -> Result<(), QueryError>,
+) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
+    let mut results = Vec::new();
+    if input.is_empty() {
+        f(empty_default, &mut results)?;
+    } else {
+        for b in input.iter().filter(|b| !b.columns.is_empty()) {
+            for r in 0..b.len() {
+                if cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(QueryError::Engine(crate::engine::EngineError::Cancelled));
+                }
+                let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+                if let ScalarValue::Utf8(s) = b.columns[0].slice_row_typed_scalar(phys) {
+                    f(&s, &mut results)?;
+                }
+            }
+        }
+    }
+    Ok((
+        vec![String::from(col_name)],
+        single_col_batch(LogicalType::Variant, &results)?,
+    ))
+}
+
 fn eval_peg_on_batches(
     body: &str,
     input: &[OwnedBatch],
@@ -347,38 +436,9 @@ fn eval_peg_on_batches(
     }
     .with_runtime(DEFAULT_WIRE_CFG, clock, cancel)
     .with_embed_depth(embed_depth);
-    let mut results = Vec::new();
-    if input.is_empty() {
-        eval_peg_str(&eng, &mut hook, "", &mut results)?;
-    } else {
-        for b in input.iter().filter(|b| !b.columns.is_empty()) {
-            for r in 0..b.len() {
-                if cancel.is_some_and(CancelToken::is_cancelled) {
-                    return Err(QueryError::Engine(crate::engine::EngineError::Cancelled));
-                }
-                let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-                if let ScalarValue::Utf8(s) = b.columns[0].slice_row_typed_scalar(phys) {
-                    eval_peg_str(&eng, &mut hook, &s, &mut results)?;
-                }
-            }
-        }
-    }
-    Ok((
-        vec![String::from("match")],
-        single_col_batch(LogicalType::Variant, &results)?,
-    ))
-}
-
-struct PegEmbedProvider;
-impl EmbedProvider for PegEmbedProvider {
-    fn eval_embed(
-        &self,
-        _: &str,
-        body: &str,
-        input: &[OwnedBatch],
-    ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        eval_peg_on_batches(body, input, None, None, None, 1)
-    }
+    eval_str_batches(input, "", "match", cancel, |s, out| {
+        eval_peg_str(&eng, &mut hook, s, out)
+    })
 }
 
 fn compile_nav_plan(
@@ -491,54 +551,13 @@ fn eval_nav_on_batches(
     }
     .with_runtime(DEFAULT_WIRE_CFG, clock, cancel)
     .with_embed_depth(embed_depth);
-    let mut results = Vec::new();
-    if input.is_empty() {
-        eval_nav_doc_bytes(
-            lang_lc,
-            &plan,
-            if is_markup { b"<root/>" } else { b"{}" },
-            &mut hook,
-            &mut results,
-        )?;
-    } else {
-        for b in input.iter().filter(|b| !b.columns.is_empty()) {
-            for r in 0..b.len() {
-                if cancel.is_some_and(CancelToken::is_cancelled) {
-                    return Err(QueryError::Engine(crate::engine::EngineError::Cancelled));
-                }
-                let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-                if let ScalarValue::Utf8(s) = b.columns[0].slice_row_typed_scalar(phys) {
-                    eval_nav_doc_bytes(lang_lc, &plan, s.as_bytes(), &mut hook, &mut results)?;
-                }
-            }
-        }
-    }
-    Ok((
-        vec![String::from("value")],
-        single_col_batch(LogicalType::Variant, &results)?,
-    ))
-}
-
-struct NavEmbedProvider;
-
-impl EmbedProvider for NavEmbedProvider {
-    fn eval_embed(
-        &self,
-        lang: &str,
-        body: &str,
-        input: &[OwnedBatch],
-    ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        eval_nav_on_batches(
-            &lang.to_ascii_lowercase(),
-            body,
-            &[],
-            input,
-            None,
-            None,
-            None,
-            1,
-        )
-    }
+    eval_str_batches(
+        input,
+        if is_markup { "<root/>" } else { "{}" },
+        "value",
+        cancel,
+        |s, out| eval_nav_doc_bytes(lang_lc, &plan, s.as_bytes(), &mut hook, out),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -943,63 +962,28 @@ pub(super) fn eval_plan_embed(
     check_embed_depth(embed_depth)?;
     let (base_lang, mode) = validate_embed_tag(lang)?;
     let next_depth = embed_depth + 1;
-    let is_custom = engine.embeds_ref().is_custom(&base_lang);
-    let (names, batches) = match base_lang.as_str() {
-        "jq" if !is_custom => {
-            let vars: Vec<&str> = engine.params_map().keys().map(String::as_str).collect();
-            let compiled = compile_jq_vars(body, &vars).map_err(QueryError::Embed)?;
-            eval_jq_program_on_batches_at_depth(
-                &compiled.program,
-                in_names,
-                &in_batches,
-                Some(engine),
-                engine.embeds_ref(),
-                Some(clock),
-                Some(cancel),
-                next_depth,
-                true,
-            )?
-        }
-        "sq" if !is_custom => eval_sq_embed_batches_at_depth(
-            body,
-            in_names,
-            &in_batches,
-            Some(engine),
-            Some(clock),
-            Some(cancel),
-            next_depth,
-        )?,
-        "sql" if !is_custom => {
-            let mut sub_eng = child_for_embed(Some(engine), engine.embeds_ref(), !has_input, None);
-            if has_input {
-                let schema = table_schema_from_batches(&in_batches, in_names, in_schema);
-                sub_eng = sub_eng.with_primary(Arc::new(BatchTableSource::new(schema, in_batches)));
-            }
-            let sub_plan = sub_eng.compile_sql(body)?;
-            let sub_res = super::exec::execute_plan_at_depth(
-                &sub_eng, &sub_plan, exec, cancel, clock, next_depth,
-            )?;
-            (sub_res.column_names, sub_res.batches)
-        }
-        "jsonpath" | "xpath" | "css" if !is_custom => eval_nav_on_batches(
+    let use_builtin = engine.embeds_ref().is_builtin_active(&base_lang);
+    let (names, batches) = if use_builtin
+        && matches!(
+            base_lang.as_str(),
+            "jq" | "sq" | "sql" | "jsonpath" | "xpath" | "css" | "peg"
+        ) {
+        eval_builtin_embed_batches(
             &base_lang,
             body,
-            &engine.options_ref().xpath_ns,
+            in_names,
+            in_schema,
             &in_batches,
+            has_input,
             Some(engine),
-            Some(clock),
-            Some(cancel),
+            exec,
+            cancel,
+            clock,
             next_depth,
-        )?,
-        "peg" if !is_custom => eval_peg_on_batches(
-            body,
-            &in_batches,
-            Some(engine),
-            Some(clock),
-            Some(cancel),
-            next_depth,
-        )?,
-        _ => engine
+            false,
+        )?
+    } else {
+        engine
             .embeds_ref()
             .get(&base_lang)
             .ok_or_else(|| {
@@ -1007,7 +991,7 @@ pub(super) fn eval_plan_embed(
                     "no embed provider registered for '~{base_lang}{{...}}'"
                 ))
             })?
-            .eval_embed(&base_lang, body, &in_batches)?,
+            .eval_embed(&base_lang, body, &in_batches)?
     };
     apply_sql_embed_mode(mode, names, batches)
 }
@@ -1525,8 +1509,8 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
                 _ => return Err(String::from("embed bindings argument must be an object")),
             }
         }
-        let is_custom = self.registry.is_custom(&lang);
-        if lang == "sql" && !is_custom {
+        let use_builtin = self.registry.is_builtin_active(&lang);
+        if lang == "sql" && use_builtin {
             let sc = handle_to_scalar_checked(input, store, byte_lim, work_lim, self.cancel)?;
             let src = BatchTableSource::from_scalar(sc).map_err(|e| alloc::format!("{e}"))?;
             let eng = child_for_embed(self.engine, self.registry, false, Some(params))
@@ -1552,7 +1536,7 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
                 store,
             );
         }
-        if lang == "sq" && !is_custom {
+        if lang == "sq" && use_builtin {
             let in_sv = handle_to_scalar_checked(input, store, byte_lim, work_lim, self.cancel)?;
             let param_names: Vec<String> = params.keys().cloned().collect();
             let sub_eng = child_for_embed(self.engine, self.registry, false, Some(params));
@@ -1583,7 +1567,7 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
             let outs: Vec<VH> = res.values.iter().map(|v| store.from_scalar(v)).collect();
             return project_embed_handles(spec.mode, outs, self.cfg, self.cancel, store);
         }
-        if lang == "jq" && !is_custom {
+        if lang == "jq" && use_builtin {
             let param_names: Vec<String> = params.keys().cloned().collect();
             let compiled = self.get_or_compile_jq(&spec.body, param_names)?;
             let vars = params
@@ -1607,27 +1591,22 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
             }
             return project_embed_handles(spec.mode, out.outputs, cfg, cancel, store);
         }
-        if matches!(lang.as_str(), "jsonpath" | "xpath" | "css") && !is_custom {
-            let plan = self.get_or_compile_nav(&lang, &spec.body)?;
+        if matches!(lang.as_str(), "jsonpath" | "xpath" | "css" | "peg") && use_builtin {
             let text = handle_as_embed_text(input, store, self.cfg, self.cancel)?;
             let mut results = Vec::new();
-            self.embed_depth += 1;
-            let res = eval_nav_doc_bytes(&lang, &plan, text.as_bytes(), self, &mut results);
-            self.embed_depth -= 1;
-            res.map_err(|e| alloc::format!("{e}"))?;
-            let outs: Vec<VH> = results
-                .iter()
-                .map(|v| scalar_to_jq_handle(v, store))
-                .collect();
-            return project_embed_handles(spec.mode, outs, self.cfg, self.cancel, store);
-        }
-        if lang == "peg" && !is_custom {
-            let eng = self.get_or_compile_peg(&spec.body)?;
-            let text = handle_as_embed_text(input, store, self.cfg, self.cancel)?;
-            let mut results = Vec::new();
-            self.embed_depth += 1;
-            let res = eval_peg_str(&eng, self, &text, &mut results);
-            self.embed_depth -= 1;
+            let res = if lang == "peg" {
+                let eng = self.get_or_compile_peg(&spec.body)?;
+                self.embed_depth += 1;
+                let r = eval_peg_str(&eng, self, &text, &mut results);
+                self.embed_depth -= 1;
+                r
+            } else {
+                let plan = self.get_or_compile_nav(&lang, &spec.body)?;
+                self.embed_depth += 1;
+                let r = eval_nav_doc_bytes(&lang, &plan, text.as_bytes(), self, &mut results);
+                self.embed_depth -= 1;
+                r
+            };
             res.map_err(|e| alloc::format!("{e}"))?;
             let outs: Vec<VH> = results
                 .iter()

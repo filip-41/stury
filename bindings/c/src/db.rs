@@ -13,14 +13,14 @@ use stury::host::OsStoreVfs;
 use stury::model::columnar::{LogicalType, ScalarValue, TimeUnit};
 use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::store::{
-    ColumnSpec, DbEngine, DbOptions, EngineState, IndexDef, IndexKind, ReadTx, SearchOptions,
-    TableDef, TxError, WriteTx, attach_db_tables, decode_key_scalar,
+    ColumnSpec, DbEngine, DbOptions, IndexDef, IndexKind, ReadTx, SearchOptions, TableDef, TxError,
+    WriteTx, attach_db_tables, decode_key_scalar,
 };
 
 use crate::arrow::ArrowArrayStream;
 use crate::arrow::stream::stream_from_query_plan;
 use crate::bytes::{
-    SturyBytes, check_out_ptr, opt_bytes, push_u64s, req_bytes, req_str, write_json_out, write_out,
+    SturyBytes, check_out_ptr, opt_bytes, req_bytes, req_str, write_json_out, write_out,
 };
 use crate::error::{FfiError, PoisonableHandle, STURY_ERR_SYNTAX, SturyErr};
 use crate::ops::{STURY_LANG_JQ, STURY_LANG_SQ, SturyLang, scalar_to_json_bytes};
@@ -83,37 +83,7 @@ pub fn decode_index_key_scalar(
 }
 
 pub fn decode_row_scalar(def: &TableDef, raw: ScalarValue) -> Result<Vec<ScalarValue>, FfiError> {
-    match raw {
-        ScalarValue::List(xs) => {
-            if xs.len() != def.columns.len() {
-                return Err(FfiError::invalid_arg(format!(
-                    "row array length {} != table columns {}",
-                    xs.len(),
-                    def.columns.len()
-                )));
-            }
-            xs.into_iter()
-                .zip(&def.columns)
-                .map(|(v, c)| coerce_scalar_to_col(v, c))
-                .collect()
-        }
-        ScalarValue::Struct(fields) => {
-            let mut row = Vec::with_capacity(def.columns.len());
-            for col in &def.columns {
-                let found = fields
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k.as_ref() == col.name.as_str())
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or(ScalarValue::Null);
-                row.push(coerce_scalar_to_col(found, col)?);
-            }
-            Ok(row)
-        }
-        _ => Err(FfiError::invalid_arg(
-            "row must be a mapping/object or sequence/array",
-        )),
-    }
+    stury::ops::store::decode_row_scalar(def, raw, true).map_err(FfiError::from)
 }
 
 fn decode_row_values(def: &TableDef, row_json: &[u8]) -> Result<Vec<ScalarValue>, FfiError> {
@@ -678,33 +648,6 @@ fn row_to_struct(def: &TableDef, row: Vec<ScalarValue>) -> ScalarValue {
     )
 }
 
-fn indexes_scalar(st: &stury::ops::store::DbStatus) -> Vec<ScalarValue> {
-    st.indexes
-        .iter()
-        .map(|idx| {
-            let tbl = st
-                .tables
-                .iter()
-                .find(|t| t.def.table_id == idx.table_id)
-                .map(|t| &t.def);
-            let cols: Vec<_> = idx
-                .cols
-                .iter()
-                .filter_map(|&i| {
-                    tbl.and_then(|t| t.columns.get(i))
-                        .map(|c| ScalarValue::Utf8(c.name.clone()))
-                })
-                .collect();
-            let kind = idx.kind.as_str();
-            sv_obj!(
-                "index_id" => idx.index_id, "table_id" => idx.table_id,
-                "table" => tbl.map_or("", |t| t.name.as_str()),
-                "name" => idx.name.as_str(), "kind" => kind, "columns" => cols
-            )
-        })
-        .collect()
-}
-
 macro_rules! db_ref_fns {
     ($($f:ident($($a:ident: $t:ty),*) => |$d:ident| $b:expr;)*) => {$(
         /// # Safety
@@ -766,8 +709,17 @@ db_ref_fns! {
     };
     stury_db_index_ls_json(out_json: *mut SturyBytes) => |d| {
         check_out_ptr(out_json, "out_json")?;
+        let st = d.engine.status();
+        let items: Vec<_> = st
+            .indexes
+            .iter()
+            .map(|idx| {
+                let tbl = st.tables.iter().find(|t| t.def.table_id == idx.table_id).map(|t| &t.def);
+                idx.to_scalar_with_table(tbl)
+            })
+            .collect();
         // SAFETY: `out_json` validated non-NULL above.
-        unsafe { write_json_out(out_json, &ScalarValue::List(indexes_scalar(&d.engine.status())), "out_json") }
+        unsafe { write_json_out(out_json, &ScalarValue::List(items), "out_json") }
     };
     stury_db_search_json(table: *const c_char, tlen: usize, idx_name: *const c_char, ilen: usize, query: *const c_char, qlen: usize, limit: u32, out_json: *mut SturyBytes) => |d| {
         check_out_ptr(out_json, "out_json")?;
@@ -790,54 +742,20 @@ db_ref_fns! {
     stury_db_compact(out_stats_opt: *mut SturyBytes) => |d| {
         let s = d.engine.compact_all()?;
         if !out_stats_opt.is_null() {
-            let mut fs = Vec::new();
-            push_u64s(&mut fs, &[("flushed_rows", s.flushed_rows), ("merged_segments", s.merged_segments as u64), ("reclaimed_pages", s.reclaimed_pages), ("vlog_relocated_bytes", s.vlog_relocated_bytes), ("unlinked_files", s.unlinked_files as u64)]);
             // SAFETY: Caller guarantees non-NULL `out_stats_opt` is writable.
-            unsafe { write_json_out(out_stats_opt, &ScalarValue::Struct(fs), "out_stats_json_opt")? };
+            unsafe { write_json_out(out_stats_opt, &s.to_scalar(), "out_stats_json_opt")? };
         }
         Ok(())
     };
     stury_db_stat_json(out_json: *mut SturyBytes) => |d| {
         check_out_ptr(out_json, "out_json")?;
-        let st = d.engine.status();
-        let state = match st.state {
-            EngineState::Ready => "ready", EngineState::ReadOnly => "read_only",
-            EngineState::IoPoisoned => "io_poisoned", EngineState::Closed => "closed",
-            _ => "unknown",
-        };
-        let tables: Vec<_> = st.tables.iter().map(|t| sv_obj!("table_id" => t.def.table_id, "name" => t.def.name.as_str(), "segment_count" => t.segment_count, "row_count_estimate" => t.row_count_estimate)).collect();
-        let mut fs: Vec<(Box<str>, ScalarValue)> = vec![("state".into(), ScalarValue::Utf8(state.into()))];
-        push_u64s(&mut fs, &[
-            ("generation", st.generation), ("checkpoint_commit_seq", st.checkpoint_commit_seq),
-            ("published_commit_seq", st.published_commit_seq), ("active_snapshots", st.active_snapshots as u64),
-            ("live_rows_estimate", st.live_rows_estimate), ("live_sty_segments", st.live_sty_segments as u64),
-            ("live_sidx_segments", st.live_sidx_segments as u64), ("live_wal_segments", st.live_wal_segments as u64),
-            ("live_vlog_segments", st.live_vlog_segments as u64), ("vlog_total_bytes", st.vlog_total_bytes),
-            ("vlog_dead_bytes", st.vlog_dead_bytes),
-        ]);
-        fs.push(("tables".into(), ScalarValue::List(tables)));
-        fs.push(("indexes".into(), ScalarValue::List(indexes_scalar(&st))));
         // SAFETY: `out_json` validated non-NULL above.
-        unsafe { write_json_out(out_json, &ScalarValue::Struct(fs), "out_json") }
+        unsafe { write_json_out(out_json, &d.engine.status().to_scalar(), "out_json") }
     };
     stury_db_verify_json(out_json: *mut SturyBytes) => |d| {
         check_out_ptr(out_json, "out_json")?;
         let r = d.engine.verify()?;
-        let mut fs: Vec<(Box<str>, ScalarValue)> =
-            vec![("status".into(), ScalarValue::Utf8("ok".into()))];
-        push_u64s(
-            &mut fs,
-            &[
-                ("generation", r.generation),
-                ("verified_sty_segments", r.verified_sty_segments as u64),
-                ("verified_sidx_segments", r.verified_sidx_segments as u64),
-                ("verified_vlog_segments", r.verified_vlog_segments as u64),
-                ("verified_index_pages", r.verified_index_pages),
-                ("free_index_pages", r.free_index_pages),
-                ("live_tables", r.live_tables as u64),
-            ],
-        );
         // SAFETY: `out_json` validated non-NULL above.
-        unsafe { write_json_out(out_json, &ScalarValue::Struct(fs), "out_json") }
+        unsafe { write_json_out(out_json, &r.to_scalar(), "out_json") }
     };
 }

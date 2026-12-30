@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use stury::formats::json as fjson;
+use stury::formats::yaml::cst::{QuotingPolicy, needs_quoting as yaml_needs_quoting};
 use stury::model::columnar::ScalarValue as SV;
 use stury::model::format::FormatId as F;
 use stury::model::pointer::decode_seg;
@@ -525,7 +526,7 @@ pub(super) fn format_value_for_format(v: &SV, fmt: F, in_quotes: bool) -> String
             }
             match fmt {
                 F::Yaml => {
-                    if needs_yaml_quoting(s) {
+                    if yaml_needs_quoting(s, true, false, QuotingPolicy::Yaml11Safe) {
                         quote_json_string(s)
                     } else {
                         s.clone()
@@ -547,40 +548,6 @@ pub(super) fn quote_json_string(s: &str) -> String {
     let mut escaped = Vec::with_capacity(s.len() + 2);
     write_json_escaped_str(s.as_bytes(), false, &mut escaped);
     String::from_utf8(escaped).unwrap_or_else(|_| format!("\"{s}\""))
-}
-
-fn needs_yaml_quoting(s: &str) -> bool {
-    s.is_empty()
-        || matches!(
-            s.to_ascii_lowercase().as_str(),
-            "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
-        )
-        || s.bytes().any(|b| {
-            matches!(
-                b,
-                b':' | b'#'
-                    | b'\n'
-                    | b'\r'
-                    | b'\t'
-                    | b'"'
-                    | b'\''
-                    | b'{'
-                    | b'}'
-                    | b'['
-                    | b']'
-                    | b','
-                    | b'&'
-                    | b'*'
-                    | b'!'
-                    | b'|'
-                    | b'>'
-                    | b'%'
-                    | b'@'
-                    | b'`'
-            )
-        })
-        || s.starts_with(' ')
-        || s.ends_with(' ')
 }
 
 /// Resolves an offline-only local `$schema` reference strictly inside the jailed workspace root(s)

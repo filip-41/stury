@@ -681,87 +681,30 @@ impl NamespaceTable {
         }
         active
     }
-}
-
-/// Sparse read-only XML namespace scope table attached to [`crate::model::TreeTape`].
-///
-/// Maps preorder element indices to their enclosing namespace declarations and supports O(depth)
-/// prefix resolution and in-scope namespace enumeration for XPath virtual namespace axes.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct NsScopeTable {
-    table: NamespaceTable,
-}
-
-impl NsScopeTable {
-    /// Wraps a finalized [`NamespaceTable`] as a read-only [`NsScopeTable`].
-    #[inline]
-    #[must_use]
-    pub(crate) const fn from_table(table: NamespaceTable) -> Self {
-        Self { table }
-    }
-
-    crate::model::ref_getters!(
-        /// Returns `true` when zero namespace scopes are recorded.
-        fn is_empty -> bool = |s| s.table.is_empty();
-        /// Returns all recorded preorder namespace scopes.
-        fn scopes -> &[NsScope] = |s| s.table.scopes();
-    );
-
-    /// Returns the innermost [`NsScope`] enclosing `elem_idx`, if any.
-    #[inline]
-    #[must_use]
-    pub fn scope_at(&self, elem_idx: u32) -> Option<&NsScope> {
-        self.table
-            .scopes()
-            .get(self.table.scope_at(elem_idx)? as usize)
-    }
 
     /// Returns the bindings declared directly on `elem_idx` (empty if `elem_idx` declares none).
     #[inline]
     #[must_use]
     pub(crate) fn declared_bindings(&self, elem_idx: u32) -> &[NsBinding] {
-        match self.table.scope_at(elem_idx) {
+        match self.scope_at(elem_idx) {
             Some(id)
                 if self
-                    .table
-                    .scopes()
+                    .scopes
                     .get(id as usize)
                     .is_some_and(|s| s.node == elem_idx) =>
             {
-                self.table.scope_bindings(id)
+                self.scope_bindings(id)
             }
             _ => &[],
         }
     }
-
-    /// Resolves `prefix` in scope at `elem_idx`, returning `None` if unbound or undeclared.
-    #[inline]
-    #[must_use]
-    pub fn resolve_in_scope(&self, elem_idx: u32, prefix: &[u8]) -> Option<NamespaceId> {
-        self.table.resolve_in_scope(elem_idx, prefix)
-    }
-
-    /// Returns all active in-scope `(PrefixId, NamespaceId)` bindings at `elem_idx`.
-    #[inline]
-    #[must_use]
-    pub fn in_scope_namespaces(&self, elem_idx: u32) -> Vec<(PrefixId, NamespaceId)> {
-        self.table.in_scope_namespaces(elem_idx)
-    }
-
-    /// Returns raw prefix bytes for `id`, or `None` if invalid or [`PrefixId::NONE`].
-    #[inline]
-    #[must_use]
-    pub fn prefix_bytes(&self, id: PrefixId) -> Option<&[u8]> {
-        self.table.prefix_bytes(id)
-    }
-
-    /// Returns raw URI bytes for `id`, or `None` if out of bounds.
-    #[inline]
-    #[must_use]
-    pub fn uri_bytes(&self, id: NamespaceId) -> Option<&[u8]> {
-        self.table.uri_bytes(id)
-    }
 }
+
+/// Sparse read-only XML namespace scope table attached to [`crate::model::TreeTape`].
+///
+/// Alias for [`NamespaceTable`] mapping preorder element indices to their enclosing namespace
+/// declarations for O(depth) prefix resolution and XPath virtual namespace axes.
+pub type NsScopeTable = NamespaceTable;
 
 /// Spelling style hint recorded for a scalar or container node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -922,13 +865,13 @@ impl FactsNamespaces {
     fn as_table(&self) -> &NamespaceTable {
         match self {
             Self::Owned(ns) => ns,
-            Self::Shared(arc) => &arc.table,
+            Self::Shared(arc) => arc,
         }
     }
     #[inline]
     fn as_table_mut(&mut self) -> &mut NamespaceTable {
         if let Self::Shared(arc) = self {
-            *self = Self::Owned(arc.table.clone());
+            *self = Self::Owned((**arc).clone());
         }
         match self {
             Self::Owned(ns) => ns,
@@ -1057,7 +1000,7 @@ impl TreeFacts {
                 ) else {
                     unreachable!()
                 };
-                let arc = Arc::new(NsScopeTable::from_table(table));
+                let arc = Arc::new(table);
                 *slot = FactsNamespaces::Shared(Arc::clone(&arc));
                 Some(arc)
             }
@@ -1231,7 +1174,7 @@ mod tests {
         assert_eq!(ns.resolve_default(s2), Some(u_root));
         assert_eq!(ns.resolve_prefix(s2, p_a), Some(u_a1));
 
-        let scope_table = NsScopeTable::from_table(ns.clone());
+        let scope_table: NsScopeTable = ns.clone();
         assert!(!scope_table.is_empty());
         assert_eq!(scope_table.resolve_in_scope(0, b""), Some(u_root));
         assert_eq!(scope_table.resolve_in_scope(0, b"a"), Some(u_a1));

@@ -2,7 +2,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use stury::formats::logfmt::{
-    LogfmtMode, LogfmtOptions, LogfmtWriter, inspect_logfmt, parse_clf_line, parse_logfmt_tape,
+    LogfmtMode, LogfmtOptions, LogfmtWriter, inspect_logfmt, parse_logfmt_tape,
     read_logfmt_table_batches, read_logfmt_table_batches_parallel, sniff_logfmt_schema,
     stream_logfmt_zero_dom, validate_logfmt_with_options,
 };
@@ -45,12 +45,7 @@ fuzz_target!(|data: &[u8]| {
     let s_ok = stream_logfmt_zero_dom(bytes, opts, &mut sink).is_ok();
     assert_eq!(v_ok, s_ok, "validate_logfmt vs ValidateSink disagreement");
 
-    // 2. CLF single-line parser + inspect.
-    if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
-        let _ = parse_clf_line(&bytes[..nl]);
-    } else {
-        let _ = parse_clf_line(bytes);
-    }
+    // 2. Inspect stream metadata.
     let _ = inspect_logfmt(bytes, opts);
 
     // 3. TreeTape parse -> LogfmtWriter roundtrip.

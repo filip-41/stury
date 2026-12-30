@@ -755,6 +755,7 @@ pub fn outline_markdown_index(
             preview: Some(l.title.clone()),
             samples: Vec::new(),
             omitted_children: if l.is_fold { l.count as u64 } else { 0 },
+            node_idx: 0,
         })
         .collect();
 
@@ -865,25 +866,13 @@ pub(super) fn render_markdown_json(md: &MarkdownOutline, budget: usize) -> (Stri
     if full.len() <= budget {
         return (full, truncated);
     }
-    if !md.lines.is_empty() {
-        let mut lo = 0usize;
-        let mut hi = md.lines.len().saturating_sub(1);
-        let mut best = None;
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
+    if !md.lines.is_empty()
+        && let Some((_, s)) = super::render::bsearch_fit(md.lines.len() - 1, |mid| {
             let cand = build(mid);
-            if cand.len() <= budget {
-                best = Some(cand);
-                lo = mid + 1;
-            } else if mid == 0 {
-                break;
-            } else {
-                hi = mid - 1;
-            }
-        }
-        if let Some(s) = best {
-            return (s, true);
-        }
+            (cand.len() <= budget).then_some(cand)
+        })
+    {
+        return (s, true);
     }
     let tiny = format!(
         "{{\"view\":\"outline\",\"format\":\"markdown\",\"budget_bytes\":{},\"used_bytes\":{},\"truncated\":true}}",

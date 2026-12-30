@@ -16,7 +16,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use stury::host::{InlineExecutor, NeverCancel, NoopClock, OwnedReadAt};
+use stury::formats::dispatch::ReadOptions;
+use stury::host::{InlineExecutor, NeverCancel, NoopClock};
 use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
 use stury::lang::sq::CompiledSq;
 use stury::model::columnar::ScalarValue;
@@ -24,19 +25,12 @@ use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::{WriteOptions, format_scalar_json, write_json_escaped_str};
 use stury::ops::diff::{ConflictStrategy, MergeOptions, MergeResult, merge_cst};
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_bytes};
-#[cfg(feature = "all")]
-use stury::ops::query::{
-    ArrowTableSource, AvroTableSource, OrcTableSource, ParquetTableSource, SheetTableSource,
-    SqliteTableSource, StyTableSource,
-};
-use stury::ops::query::{
-    CsvTableSource, LogfmtTableSource, NdjsonTableSource, QueryEngine, SqRunOptions, TableSource,
-};
+use stury::ops::query::{QueryEngine, SqRunOptions, TableSource, table_source_from_bytes};
 use stury::ops::schema::codegen::{CodegenOptions, CodegenTarget, emit as codegen_emit};
 use stury::ops::schema::{
-    CompatMode, EmptyResolver, InferOptions, SchemaDoc, SchemaInferrer, SchemaLoadOptions,
-    SubsumptionOptions, ValidateOptions, ValidateScratch, analyze_impact, load_ddl_schema,
-    load_dtd_schema, load_json_schema, load_xsd_schema, validate_json_bytes, validate_xml_bytes,
+    CompatMode, EmptyResolver, InferOptions, SchemaDialect, SchemaDoc, SchemaInferrer,
+    SchemaLoadOptions, SubsumptionOptions, ValidateOptions, ValidateScratch, analyze_impact,
+    load_schema, sniff_schema_dialect, validate_json_bytes, validate_xml_bytes,
 };
 use wasm_bindgen::prelude::*;
 
@@ -232,85 +226,12 @@ fn sql_table_source(
     from_fmt: FormatId,
     max_depth: usize,
 ) -> Result<Arc<dyn TableSource>, JsValue> {
-    let parse_err = |e: &dyn core::fmt::Display| err_json("parse", &e.to_string());
-    match from_fmt {
-        FormatId::Ndjson => Ok(Arc::new(
-            NdjsonTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
-        )),
-        FormatId::Rfc7464 => Ok(Arc::new(
-            NdjsonTableSource::from_bytes_with_framing(
-                input.to_vec(),
-                stury::formats::json::Framing::Rfc7464,
-            )
-            .map_err(|e| parse_err(&e))?,
-        )),
-        FormatId::Csv | FormatId::Tsv => {
-            let mut opts = stury::formats::csv::CsvOptions::default();
-            if from_fmt == FormatId::Tsv {
-                opts.delimiter = Some(b'\t');
-            }
-            let r = Arc::new(OwnedReadAt::from_vec(input.to_vec()));
-            Ok(Arc::new(
-                CsvTableSource::from_read_at_with_options(r, opts).map_err(|e| parse_err(&e))?,
-            ))
-        }
-        FormatId::Logfmt => Ok(Arc::new(
-            LogfmtTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
-        )),
-        #[cfg(feature = "all")]
-        FormatId::Parquet => Ok(Arc::new(
-            ParquetTableSource::from_read_at(Arc::new(OwnedReadAt::from_vec(input.to_vec())))
-                .map_err(|e| parse_err(&e))?,
-        )),
-        #[cfg(feature = "all")]
-        FormatId::Orc => Ok(Arc::new(
-            OrcTableSource::from_read_at(Arc::new(OwnedReadAt::from_vec(input.to_vec())))
-                .map_err(|e| parse_err(&e))?,
-        )),
-        #[cfg(feature = "all")]
-        FormatId::ArrowIpc => Ok(Arc::new(
-            ArrowTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
-        )),
-        #[cfg(feature = "all")]
-        FormatId::Avro => Ok(Arc::new(
-            AvroTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
-        )),
-        #[cfg(feature = "all")]
-        FormatId::Sty => Ok(Arc::new(
-            StyTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
-        )),
-        #[cfg(feature = "all")]
-        FormatId::Sqlite => Ok(Arc::new(
-            SqliteTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
-        )),
-        #[cfg(feature = "all")]
-        FormatId::Xlsx | FormatId::Ods => Ok(Arc::new(
-            SheetTableSource::from_bytes(input, Some(from_fmt), true).map_err(|e| parse_err(&e))?,
-        )),
-        _ => {
-            let sc = decode_to_scalar(input, from_fmt, max_depth)?;
-            let mut buf = Vec::new();
-            match sc {
-                ScalarValue::List(xs) => {
-                    for x in &xs {
-                        let mut s = String::new();
-                        format_scalar_json(x, &mut s);
-                        buf.extend_from_slice(s.as_bytes());
-                        buf.push(b'\n');
-                    }
-                }
-                other => {
-                    let mut s = String::new();
-                    format_scalar_json(&other, &mut s);
-                    buf.extend_from_slice(s.as_bytes());
-                    buf.push(b'\n');
-                }
-            }
-            Ok(Arc::new(
-                NdjsonTableSource::from_bytes(buf).map_err(|e| parse_err(&e))?,
-            ))
-        }
+    let mut ro = ReadOptions::default();
+    if max_depth > 0 {
+        ro.max_depth = Some(max_depth);
     }
+    table_source_from_bytes(input.to_vec(), from_fmt, &ro)
+        .map_err(|e| err_json("parse", &e.to_string()))
 }
 
 enum CompiledQueryInner {
@@ -454,103 +375,20 @@ pub struct CompiledSchema {
     is_xml: bool,
 }
 
-fn skip_leading_bom_ws_and_comments(mut s: &[u8]) -> &[u8] {
-    if let Some(rest) = s.strip_prefix(b"\xEF\xBB\xBF") {
-        s = rest;
-    }
-    loop {
-        s = s.trim_ascii_start();
-        if let Some(rest) = s.strip_prefix(b"<!--") {
-            match rest.windows(3).position(|w| w == b"-->") {
-                Some(pos) => s = &rest[pos + 3..],
-                None => break,
-            }
-        } else if let Some(rest) = s.strip_prefix(b"<?") {
-            match rest.windows(2).position(|w| w == b"?>") {
-                Some(pos) => s = &rest[pos + 2..],
-                None => break,
-            }
-        } else if let Some(rest) = s.strip_prefix(b"/*") {
-            match rest.windows(2).position(|w| w == b"*/") {
-                Some(pos) => s = &rest[pos + 2..],
-                None => break,
-            }
-        } else if let Some(rest) = s.strip_prefix(b"--") {
-            match rest.iter().position(|&b| matches!(b, b'\n' | b'\r')) {
-                Some(pos) => s = &rest[pos + 1..],
-                None => {
-                    s = b"";
-                    break;
-                }
-            }
-        } else {
-            break;
-        }
-    }
-    s
-}
-
-fn sniff_schema_dialect(schema: &[u8]) -> &'static str {
-    let trimmed = skip_leading_bom_ws_and_comments(schema);
-    if trimmed.starts_with(b"<!") {
-        let upper_prefix: Vec<u8> = trimmed
-            .iter()
-            .take(10)
-            .map(u8::to_ascii_uppercase)
-            .collect();
-        if upper_prefix.starts_with(b"<!DOCTYPE")
-            || upper_prefix.starts_with(b"<!ELEMENT")
-            || upper_prefix.starts_with(b"<!ATTLIST")
-            || upper_prefix.starts_with(b"<!ENTITY")
-        {
-            return "dtd";
-        }
-    }
-    if trimmed.starts_with(b"<") {
-        return "xsd";
-    }
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case(b"CREATE") {
-        return "ddl";
-    }
-    "json"
-}
-
 fn load_schema_doc(schema: &[u8], dialect: &str) -> Result<(SchemaDoc, bool), JsValue> {
     let schema = schema.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(schema);
-    let opts = SchemaLoadOptions::default();
-    let resolver = EmptyResolver;
-    let lowered = dialect.to_ascii_lowercase();
-    let eff = match lowered.as_str() {
-        "" | "auto" => sniff_schema_dialect(schema),
-        other => other,
+    let d = match dialect.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => sniff_schema_dialect(schema, None),
+        other => SchemaDialect::from_name(other).ok_or_else(|| {
+            err_json(
+                "usage",
+                &format!("unsupported schema dialect '{other}' (expected json, ddl, xsd, or dtd)"),
+            )
+        })?,
     };
-    match eff {
-        "json" | "json-schema" => {
-            let doc = load_json_schema(schema, &opts, &resolver)
-                .map_err(|e| err_json("schema", &e.to_string()))?;
-            Ok((doc, false))
-        }
-        "ddl" | "sql" => {
-            let s = core::str::from_utf8(schema)
-                .map_err(|e| err_json("parse", &format!("DDL schema must be UTF-8: {e}")))?;
-            let doc = load_ddl_schema(s).map_err(|e| err_json("schema", &e.to_string()))?;
-            Ok((doc, false))
-        }
-        "xsd" => {
-            let doc = load_xsd_schema(schema, &opts, &resolver)
-                .map_err(|e| err_json("schema", &e.to_string()))?;
-            Ok((doc, true))
-        }
-        "dtd" => {
-            let doc =
-                load_dtd_schema(schema, &opts).map_err(|e| err_json("schema", &e.to_string()))?;
-            Ok((doc, true))
-        }
-        other => Err(err_json(
-            "usage",
-            &format!("unsupported schema dialect '{other}' (expected json, ddl, xsd, or dtd)"),
-        )),
-    }
+    let doc = load_schema(schema, d, &SchemaLoadOptions::default(), &EmptyResolver)
+        .map_err(|e| err_json("schema", &e.to_string()))?;
+    Ok((doc, d.is_xml()))
 }
 
 #[wasm_bindgen]
@@ -933,46 +771,56 @@ pub fn schema_diff_json(
 
 #[cfg(test)]
 mod tests {
-    use super::{load_schema_doc, sniff_schema_dialect};
+    use super::{SchemaDialect, load_schema_doc, sniff_schema_dialect};
 
     #[test]
     fn sniff_schema_dialect_strips_bom_and_comments() {
         assert_eq!(
-            sniff_schema_dialect(b"\xEF\xBB\xBF<!-- header -->\n<xs:schema/>"),
-            "xsd"
+            sniff_schema_dialect(b"\xEF\xBB\xBF<!-- header -->\n<xs:schema/>", None),
+            SchemaDialect::Xsd10
         );
         assert_eq!(
-            sniff_schema_dialect(b"<!-- doc -->\n<!ELEMENT root EMPTY>"),
-            "dtd"
+            sniff_schema_dialect(b"<!-- doc -->\n<!ELEMENT root EMPTY>", None),
+            SchemaDialect::XmlDtd
         );
         assert_eq!(
             sniff_schema_dialect(
-                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!ELEMENT root EMPTY>"
+                b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!ELEMENT root EMPTY>",
+                None
             ),
-            "dtd"
+            SchemaDialect::XmlDtd
         );
         assert_eq!(
-            sniff_schema_dialect(b"<?xml version=\"1.0\"?>\n<xs:schema/>"),
-            "xsd"
-        );
-        assert_eq!(sniff_schema_dialect(b"<?unterminated"), "xsd");
-        assert_eq!(
-            sniff_schema_dialect(b"\xEF\xBB\xBF-- schema\n/* note */\nCREATE TABLE t (a INT);"),
-            "ddl"
+            sniff_schema_dialect(b"<?xml version=\"1.0\"?>\n<xs:schema/>", None),
+            SchemaDialect::Xsd10
         );
         assert_eq!(
-            sniff_schema_dialect(b"-- header\rCREATE TABLE t (a INT);"),
-            "ddl"
+            sniff_schema_dialect(b"<?unterminated", None),
+            SchemaDialect::Xsd10
         );
         assert_eq!(
-            sniff_schema_dialect(b"-- header\r\nCREATE TABLE t (a INT);"),
-            "ddl"
+            sniff_schema_dialect(
+                b"\xEF\xBB\xBF-- schema\n/* note */\nCREATE TABLE t (a INT);",
+                None
+            ),
+            SchemaDialect::SqlDdl
         );
         assert_eq!(
-            sniff_schema_dialect(b"\xEF\xBB\xBF{\"type\":\"object\"}"),
-            "json"
+            sniff_schema_dialect(b"-- header\rCREATE TABLE t (a INT);", None),
+            SchemaDialect::SqlDdl
         );
-        assert_eq!(sniff_schema_dialect(b"<!-- unterminated"), "xsd");
+        assert_eq!(
+            sniff_schema_dialect(b"-- header\r\nCREATE TABLE t (a INT);", None),
+            SchemaDialect::SqlDdl
+        );
+        assert_eq!(
+            sniff_schema_dialect(b"\xEF\xBB\xBF{\"type\":\"object\"}", None),
+            SchemaDialect::JsonDraft202012
+        );
+        assert_eq!(
+            sniff_schema_dialect(b"<!-- unterminated", None),
+            SchemaDialect::Xsd10
+        );
     }
 
     #[test]

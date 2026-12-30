@@ -218,7 +218,6 @@ pub struct JqSession<'a> {
     pub(super) globals: Vec<VH>,
     uses_globals: bool,
     pub(super) uses_path: bool,
-    globals_in_wm: bool,
     inited: u8,
     consts_gen: u64,
     globals_reset_gen: u64,
@@ -257,7 +256,6 @@ impl<'a> JqSession<'a> {
             globals: Vec::new(),
             uses_globals: false,
             uses_path: false,
-            globals_in_wm: false,
             inited: 0,
             consts_gen: 0,
             globals_reset_gen: 0,
@@ -287,7 +285,6 @@ impl<'a> JqSession<'a> {
                 .iter()
                 .any(|ins| ins.op == Op::PathBegin && ins.flags == 0);
             self.consts_gen = store.consts_gen;
-            self.globals_in_wm = false;
             self.inited = 1;
         }
     }
@@ -297,26 +294,6 @@ impl<'a> JqSession<'a> {
     #[inline]
     pub fn prepare(&mut self, store: &mut VmStore<'_>) -> VmConstWatermark {
         self.init_consts(store);
-        store.const_watermark()
-    }
-
-    /// Interns program constants, keys, and immutable session globals (`$ENV`, module data
-    /// `global_inits`) into `store` once and returns a [`VmConstWatermark`] for zero-alloc
-    /// per-row NDJSON execution via [`VmStore::reset_row_keeping_consts`].
-    #[inline]
-    pub fn prepare_with_hooks(
-        &mut self,
-        store: &mut VmStore<'_>,
-        hooks: &JqRuntimeHooks<'_>,
-    ) -> VmConstWatermark {
-        self.init_consts(store);
-        if self.uses_globals {
-            let prog = self.program.clone();
-            sync_globals(prog.as_ref(), &mut self.globals, store, hooks, true);
-            self.globals_in_wm = true;
-            self.globals_reset_gen = store.row_resets;
-        }
-        self.inited |= 2;
         store.const_watermark()
     }
 
@@ -339,8 +316,7 @@ impl<'a> JqSession<'a> {
     pub(crate) fn reset_for_row(&mut self, store: &mut VmStore<'_>, hooks: &JqRuntimeHooks<'_>) {
         self.init_consts(store);
         if self.uses_globals {
-            let init = (self.inited & 2) == 0
-                || (!self.globals_in_wm && self.globals_reset_gen != store.row_resets);
+            let init = (self.inited & 2) == 0 || self.globals_reset_gen != store.row_resets;
             let prog = self.program.clone();
             sync_globals(prog.as_ref(), &mut self.globals, store, hooks, init);
             if init {
@@ -447,34 +423,6 @@ impl<'a> JqSession<'a> {
                 ForkKind::EmbedStream(es) => es.1.iter_mut().for_each(&mut visit),
                 _ => {}
             }
-        }
-    }
-
-    /// Evaluates one input value in this session, appending yielded handles directly into the
-    /// caller-reused `outputs` buffer (zero per-row `Vec` allocation).
-    pub fn eval_row_into(
-        &mut self,
-        mut input: ValueHandle,
-        store: &mut VmStore<'_>,
-        cfg: JqRunConfig,
-        hooks: &mut JqRuntimeHooks<'_>,
-        outputs: &mut Vec<ValueHandle>,
-    ) -> Result<(), JqEvalError> {
-        outputs.clear();
-        self.reset_for_row(store, hooks);
-        match self.step_row(
-            &mut input,
-            outputs,
-            usize::MAX,
-            store,
-            cfg,
-            hooks,
-            None,
-            &mut [],
-        ) {
-            Ok(_) => Ok(()),
-            Err(err) if matches!(err.kind, JqEvalErrorKind::Halt(0)) => Ok(()),
-            Err(err) => Err(err),
         }
     }
 

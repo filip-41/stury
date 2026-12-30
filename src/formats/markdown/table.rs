@@ -26,13 +26,13 @@ use super::block::{
     BlockMachine, BlockSink, LineMeta, RefDefCollectSink, run_block_machine_read_at,
     split_table_row,
 };
-use super::frontmatter::{FmValue, parse_frontmatter};
+use super::frontmatter::summarize_frontmatter;
 use super::inline::{RefLinkMap, sanitize_nul_cow};
 use super::inline_fast::{
     InlineEmitSink, InlineScratch, extract_plain_text, push_normalized_code_span,
 };
 use super::scan::{
-    MarkdownIndex, MdLines, has_inline_markup, is_blank, read_markdown_slice,
+    MarkdownIndex, MdLines, SubReadAt, has_inline_markup, is_blank, read_markdown_slice,
     scan_markdown_read_at, strip_blockquote_prefix_at, strip_indent_cols,
     strip_indent_cols_counted,
 };
@@ -344,12 +344,12 @@ impl Utf8ColBuilder {
     }
 }
 
-struct OptI64ColBuilder {
-    vals: Vec<i64>,
+struct OptFlatBuilder<T> {
+    vals: Vec<T>,
     valid: Option<ValidityBitmap>,
 }
 
-impl OptI64ColBuilder {
+impl<T: Default> OptFlatBuilder<T> {
     fn with_capacity(cap: usize) -> Self {
         Self {
             vals: Vec::with_capacity(cap),
@@ -357,7 +357,7 @@ impl OptI64ColBuilder {
         }
     }
 
-    fn push(&mut self, opt: Option<i64>) {
+    fn push(&mut self, opt: Option<T>) {
         match opt {
             Some(v) => {
                 self.vals.push(v);
@@ -371,17 +371,124 @@ impl OptI64ColBuilder {
                     .valid
                     .get_or_insert_with(|| ValidityBitmap::all_valid(cur));
                 bm.push(false);
-                self.vals.push(0);
+                self.vals.push(T::default());
             }
         }
     }
 
+    fn finish_with(
+        self,
+        ty: LogicalType,
+        wrap: impl FnOnce(Vec<T>) -> ColumnData<'static>,
+    ) -> ColumnVector<'static> {
+        ColumnVector::with_validity(ty, wrap(self.vals), self.valid)
+    }
+}
+
+enum ColBuilder {
+    I64(Vec<i64>),
+    I32(Vec<i32>),
+    OptI64(OptFlatBuilder<i64>),
+    Utf8(Utf8ColBuilder),
+}
+
+impl ColBuilder {
+    fn new(ty: &LogicalType, nullable_i64: bool, cap: usize) -> Self {
+        match ty {
+            LogicalType::Int64 if nullable_i64 => Self::OptI64(OptFlatBuilder::with_capacity(cap)),
+            LogicalType::Int64 => Self::I64(Vec::with_capacity(cap)),
+            LogicalType::Int32 => Self::I32(Vec::with_capacity(cap)),
+            _ => Self::Utf8(Utf8ColBuilder::with_capacity(cap)),
+        }
+    }
+
     fn finish(self) -> ColumnVector<'static> {
-        ColumnVector::with_validity(
-            LogicalType::Int64,
-            ColumnData::FlatI64(self.vals),
-            self.valid,
-        )
+        match self {
+            Self::I64(v) => ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v)),
+            Self::I32(v) => ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v)),
+            Self::OptI64(b) => b.finish_with(LogicalType::Int64, ColumnData::FlatI64),
+            Self::Utf8(b) => b.finish(),
+        }
+    }
+}
+
+struct ProjectedCols<const N: usize> {
+    slots: [Option<ColBuilder>; N],
+}
+
+impl<const N: usize> ProjectedCols<N> {
+    fn new(
+        cols: &[(&str, LogicalType)],
+        nullable_i64_mask: u32,
+        projection: &[usize],
+        cap: usize,
+    ) -> Self {
+        let mut slots = [const { None }; N];
+        for &ci in projection {
+            if ci < N && slots[ci].is_none() {
+                slots[ci] = Some(ColBuilder::new(
+                    &cols[ci].1,
+                    (nullable_i64_mask & (1u32 << ci)) != 0,
+                    cap,
+                ));
+            }
+        }
+        Self { slots }
+    }
+
+    #[inline]
+    fn has(&self, col: usize) -> bool {
+        self.slots[col].is_some()
+    }
+
+    #[inline]
+    fn i64(&mut self, col: usize, v: i64) {
+        if let Some(ColBuilder::I64(vec)) = &mut self.slots[col] {
+            vec.push(v);
+        }
+    }
+
+    #[inline]
+    fn i32(&mut self, col: usize, v: i32) {
+        if let Some(ColBuilder::I32(vec)) = &mut self.slots[col] {
+            vec.push(v);
+        }
+    }
+
+    #[inline]
+    fn opt_i64(&mut self, col: usize, v: Option<i64>) {
+        if let Some(ColBuilder::OptI64(b)) = &mut self.slots[col] {
+            b.push(v);
+        }
+    }
+
+    #[inline]
+    fn str(&mut self, col: usize, s: &str) -> Result<(), SourceError> {
+        if let Some(ColBuilder::Utf8(b)) = &mut self.slots[col] {
+            b.push_str(s)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn opt_str(&mut self, col: usize, s: Option<&str>) -> Result<(), SourceError> {
+        if let Some(ColBuilder::Utf8(b)) = &mut self.slots[col] {
+            b.push_opt_str(s)?;
+        }
+        Ok(())
+    }
+
+    fn finish_into(
+        self,
+        projection: &[usize],
+        out: &mut VectorBatch<'static>,
+        nrows: usize,
+        batch_seq: u64,
+        batch_sub_seq: u32,
+    ) {
+        let mut built = self.slots.map(|o| o.map(ColBuilder::finish));
+        let columns = take_projected_columns(&mut built, projection);
+        set_batch(out, columns, nrows, batch_seq, batch_sub_seq);
     }
 }
 
@@ -1101,106 +1208,7 @@ impl MarkdownMorselSource {
         batch_sub_seq: u32,
         cancel: &dyn CancelToken,
     ) -> Result<usize, SourceError> {
-        let mut c_sec_idx = self
-            .projection
-            .contains(&COL_SEC_IDX)
-            .then(|| Vec::with_capacity(64));
-        let mut c_level = self
-            .projection
-            .contains(&COL_SEC_LEVEL)
-            .then(|| Vec::with_capacity(64));
-        let mut c_slug = self
-            .projection
-            .contains(&COL_SEC_SLUG)
-            .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_heading = self
-            .projection
-            .contains(&COL_SEC_HEADING)
-            .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_path = self
-            .projection
-            .contains(&COL_SEC_PATH)
-            .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_body = self
-            .projection
-            .contains(&COL_SEC_BODY)
-            .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_fm = self
-            .projection
-            .contains(&COL_SEC_FRONTMATTER)
-            .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_bstart = self
-            .projection
-            .contains(&COL_SEC_BYTE_START)
-            .then(|| Vec::with_capacity(64));
-        let mut c_bend = self
-            .projection
-            .contains(&COL_SEC_BYTE_END)
-            .then(|| Vec::with_capacity(64));
-        let mut c_lstart = self
-            .projection
-            .contains(&COL_SEC_LINE_START)
-            .then(|| Vec::with_capacity(64));
-        let mut c_lend = self
-            .projection
-            .contains(&COL_SEC_LINE_END)
-            .then(|| Vec::with_capacity(64));
-        let mut c_cblocks = self
-            .projection
-            .contains(&COL_SEC_CODE_BLOCKS)
-            .then(|| Vec::with_capacity(64));
-        let mut c_tables = self
-            .projection
-            .contains(&COL_SEC_TABLES)
-            .then(|| Vec::with_capacity(64));
-        let mut c_parent_slug = self
-            .projection
-            .contains(&COL_SEC_PARENT_SLUG)
-            .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_pre = self
-            .projection
-            .contains(&COL_SEC_PRE)
-            .then(|| Vec::with_capacity(64));
-        let mut c_post = self
-            .projection
-            .contains(&COL_SEC_POST)
-            .then(|| Vec::with_capacity(64));
-        let mut c_plain = self
-            .projection
-            .contains(&COL_SEC_PLAIN_TEXT)
-            .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_doc_title = self
-            .projection
-            .contains(&COL_SEC_DOC_TITLE)
-            .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_tags = self
-            .projection
-            .contains(&COL_SEC_TAGS)
-            .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_fm_fmt = self
-            .projection
-            .contains(&COL_SEC_FM_FORMAT)
-            .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_fm_keys = self
-            .projection
-            .contains(&COL_SEC_FM_KEYS)
-            .then(|| Utf8ColBuilder::with_capacity(64));
-        let mut c_task_open = self
-            .projection
-            .contains(&COL_SEC_TASK_OPEN)
-            .then(|| Vec::with_capacity(64));
-        let mut c_task_done = self
-            .projection
-            .contains(&COL_SEC_TASK_DONE)
-            .then(|| Vec::with_capacity(64));
-        let mut c_link_cnt = self
-            .projection
-            .contains(&COL_SEC_LINK_COUNT)
-            .then(|| Vec::with_capacity(64));
-        let mut c_hash = self
-            .projection
-            .contains(&COL_SEC_CONTENT_HASH)
-            .then(|| Utf8ColBuilder::with_capacity(64));
+        let mut cols = ProjectedCols::<25>::new(SECTIONS_COLS, 0, &self.projection, 64);
 
         let mut nrows = 0usize;
         while *cursor < end && nrows < BATCH_SIZE {
@@ -1281,62 +1289,26 @@ impl MarkdownMorselSource {
                     )
                 };
 
-            if let Some(v) = &mut c_sec_idx {
-                v.push(item.section_idx);
-            }
-            if let Some(v) = &mut c_level {
-                v.push(item.level);
-            }
-            if let Some(b) = &mut c_slug {
-                b.push_str(&item.slug)?;
-            }
-            if let Some(b) = &mut c_heading {
-                b.push_str(&item.heading)?;
-            }
-            if let Some(b) = &mut c_path {
-                b.push_str(&item.heading_path)?;
-            }
-            if let Some(b) = &mut c_body {
-                b.push_str(row_body.as_deref().unwrap_or(""))?;
-            }
-            if let Some(b) = &mut c_fm {
-                b.push_opt_str(sp.frontmatter.as_deref())?;
-            }
-            if let Some(v) = &mut c_bstart {
-                v.push(row_bstart);
-            }
-            if let Some(v) = &mut c_bend {
-                v.push(row_bend);
-            }
-            if let Some(v) = &mut c_lstart {
-                v.push(row_lstart);
-            }
-            if let Some(v) = &mut c_lend {
-                v.push(row_lend);
-            }
-            if let Some(v) = &mut c_cblocks {
-                v.push(item.code_blocks);
-            }
-            if let Some(v) = &mut c_tables {
-                v.push(item.tables);
-            }
-            if let Some(b) = &mut c_parent_slug {
-                b.push_opt_str(item.parent_slug.as_deref())?;
-            }
-            if let Some(v) = &mut c_pre {
-                v.push(item.pre);
-            }
-            if let Some(v) = &mut c_post {
-                v.push(item.post);
-            }
+            cols.i64(COL_SEC_IDX, item.section_idx);
+            cols.i32(COL_SEC_LEVEL, item.level);
+            cols.str(COL_SEC_SLUG, &item.slug)?;
+            cols.str(COL_SEC_HEADING, &item.heading)?;
+            cols.str(COL_SEC_PATH, &item.heading_path)?;
+            cols.str(COL_SEC_BODY, row_body.as_deref().unwrap_or(""))?;
+            cols.opt_str(COL_SEC_FRONTMATTER, sp.frontmatter.as_deref())?;
+            cols.i64(COL_SEC_BYTE_START, row_bstart);
+            cols.i64(COL_SEC_BYTE_END, row_bend);
+            cols.i64(COL_SEC_LINE_START, row_lstart);
+            cols.i64(COL_SEC_LINE_END, row_lend);
+            cols.i32(COL_SEC_CODE_BLOCKS, item.code_blocks);
+            cols.i32(COL_SEC_TABLES, item.tables);
+            cols.opt_str(COL_SEC_PARENT_SLUG, item.parent_slug.as_deref())?;
+            cols.i32(COL_SEC_PRE, item.pre);
+            cols.i32(COL_SEC_POST, item.post);
             if sp.need_direct_body {
                 if let Some((p_opt, h_opt)) = cached_direct.as_ref() {
-                    if let Some(b) = &mut c_plain {
-                        b.push_str(p_opt.as_deref().unwrap_or(""))?;
-                    }
-                    if let Some(b) = &mut c_hash {
-                        b.push_str(h_opt.as_deref().unwrap_or(""))?;
-                    }
+                    cols.str(COL_SEC_PLAIN_TEXT, p_opt.as_deref().unwrap_or(""))?;
+                    cols.str(COL_SEC_CONTENT_HASH, h_opt.as_deref().unwrap_or(""))?;
                 } else {
                     let slice_cand = active_buf
                         .as_deref()
@@ -1375,47 +1347,35 @@ impl MarkdownMorselSource {
                                 .map_or_else(|_| String::from_utf8_lossy(raw_direct), Cow::Borrowed)
                         }
                     };
-                    if let Some(b) = &mut c_plain {
+                    if cols.has(COL_SEC_PLAIN_TEXT) {
                         state.plain_buf.clear();
                         let sc = state.plain_scratch.get_or_insert_with(InlineScratch::new);
                         extract_plain_text(sc, &direct_str, None, None, &mut state.plain_buf);
-                        b.push_str(state.plain_buf.trim())?;
+                        cols.str(COL_SEC_PLAIN_TEXT, state.plain_buf.trim())?;
                     }
-                    if let Some(b) = &mut c_hash {
+                    if cols.has(COL_SEC_CONTENT_HASH) {
                         let norm = normalize_direct_body(&direct_str);
                         write_sha256_hex(norm.as_bytes(), &mut state.hex_buf);
-                        b.push_str(&state.hex_buf)?;
+                        cols.str(COL_SEC_CONTENT_HASH, &state.hex_buf)?;
                     }
                     if !advance_item {
-                        let plain_val = c_plain
-                            .is_some()
+                        let plain_val = cols
+                            .has(COL_SEC_PLAIN_TEXT)
                             .then(|| String::from(state.plain_buf.trim()));
-                        let hash_val = c_hash.is_some().then(|| state.hex_buf.clone());
+                        let hash_val = cols
+                            .has(COL_SEC_CONTENT_HASH)
+                            .then(|| state.hex_buf.clone());
                         *cached_direct = Some((plain_val, hash_val));
                     }
                 }
             }
-            if let Some(b) = &mut c_doc_title {
-                b.push_str(&sp.doc_title)?;
-            }
-            if let Some(b) = &mut c_tags {
-                b.push_str(&sp.tags_json)?;
-            }
-            if let Some(b) = &mut c_fm_fmt {
-                b.push_opt_str(sp.fm_format)?;
-            }
-            if let Some(b) = &mut c_fm_keys {
-                b.push_str(&sp.fm_keys_json)?;
-            }
-            if let Some(v) = &mut c_task_open {
-                v.push(item.task_open);
-            }
-            if let Some(v) = &mut c_task_done {
-                v.push(item.task_done);
-            }
-            if let Some(v) = &mut c_link_cnt {
-                v.push(item.link_count);
-            }
+            cols.str(COL_SEC_DOC_TITLE, &sp.doc_title)?;
+            cols.str(COL_SEC_TAGS, &sp.tags_json)?;
+            cols.opt_str(COL_SEC_FM_FORMAT, sp.fm_format)?;
+            cols.str(COL_SEC_FM_KEYS, &sp.fm_keys_json)?;
+            cols.i32(COL_SEC_TASK_OPEN, item.task_open);
+            cols.i32(COL_SEC_TASK_DONE, item.task_done);
+            cols.i32(COL_SEC_LINK_COUNT, item.link_count);
             nrows += 1;
             if advance_item {
                 *cached_direct = None;
@@ -1427,35 +1387,7 @@ impl MarkdownMorselSource {
             return Ok(0);
         }
 
-        let mut built: [Option<ColumnVector<'static>>; 25] = [
-            c_sec_idx.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_level.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-            c_slug.map(Utf8ColBuilder::finish),
-            c_heading.map(Utf8ColBuilder::finish),
-            c_path.map(Utf8ColBuilder::finish),
-            c_body.map(Utf8ColBuilder::finish),
-            c_fm.map(Utf8ColBuilder::finish),
-            c_bstart.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_bend.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_lstart.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_lend.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_cblocks.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-            c_tables.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-            c_parent_slug.map(Utf8ColBuilder::finish),
-            c_pre.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-            c_post.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-            c_plain.map(Utf8ColBuilder::finish),
-            c_doc_title.map(Utf8ColBuilder::finish),
-            c_tags.map(Utf8ColBuilder::finish),
-            c_fm_fmt.map(Utf8ColBuilder::finish),
-            c_fm_keys.map(Utf8ColBuilder::finish),
-            c_task_open.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-            c_task_done.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-            c_link_cnt.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-            c_hash.map(Utf8ColBuilder::finish),
-        ];
-        let columns = take_projected_columns(&mut built, &self.projection);
-        set_batch(out, columns, nrows, batch_seq, batch_sub_seq);
+        cols.finish_into(&self.projection, out, nrows, batch_seq, batch_sub_seq);
         Ok(nrows)
     }
 
@@ -1475,78 +1407,22 @@ impl MarkdownMorselSource {
         if nrows == 0 {
             return Ok(0);
         }
-        let mut c_idx = self
-            .projection
-            .contains(&COL_CODE_IDX)
-            .then(|| Vec::with_capacity(nrows));
-        let mut c_lang = self
-            .projection
-            .contains(&COL_CODE_LANG)
-            .then(|| Utf8ColBuilder::with_capacity(nrows));
-        let mut c_info = self
-            .projection
-            .contains(&COL_CODE_INFO)
-            .then(|| Utf8ColBuilder::with_capacity(nrows));
-        let mut c_body = self
-            .projection
-            .contains(&COL_CODE_BODY)
-            .then(|| Utf8ColBuilder::with_capacity(nrows));
-        let mut c_sidx = self
-            .projection
-            .contains(&COL_CODE_SECTION_IDX)
-            .then(|| OptI64ColBuilder::with_capacity(nrows));
-        let mut c_sslug = self
-            .projection
-            .contains(&COL_CODE_SECTION_SLUG)
-            .then(|| Utf8ColBuilder::with_capacity(nrows));
-        let mut c_hpath = self
-            .projection
-            .contains(&COL_CODE_PATH)
-            .then(|| Utf8ColBuilder::with_capacity(nrows));
-        let mut c_bstart = self
-            .projection
-            .contains(&COL_CODE_BYTE_START)
-            .then(|| Vec::with_capacity(nrows));
-        let mut c_bend = self
-            .projection
-            .contains(&COL_CODE_BYTE_END)
-            .then(|| Vec::with_capacity(nrows));
-        let mut c_lstart = self
-            .projection
-            .contains(&COL_CODE_LINE_START)
-            .then(|| Vec::with_capacity(nrows));
-        let mut c_lend = self
-            .projection
-            .contains(&COL_CODE_LINE_END)
-            .then(|| Vec::with_capacity(nrows));
-        let mut c_pre = self
-            .projection
-            .contains(&COL_CODE_PRE)
-            .then(|| Vec::with_capacity(nrows));
-        let mut c_post = self
-            .projection
-            .contains(&COL_CODE_POST)
-            .then(|| Vec::with_capacity(nrows));
-        let mut c_hash = self
-            .projection
-            .contains(&COL_CODE_HASH)
-            .then(|| Utf8ColBuilder::with_capacity(nrows));
-        let need_code_body = c_body.is_some() || c_hash.is_some();
+        let mut cols = ProjectedCols::<14>::new(
+            CODE_COLS,
+            1 << COL_CODE_SECTION_IDX,
+            &self.projection,
+            nrows,
+        );
+        let need_code_body = cols.has(COL_CODE_BODY) || cols.has(COL_CODE_HASH);
 
         for i in start..end {
             if ((i - start) & 63) == 0 && cancel.is_cancelled() {
                 return Err(md_cancelled());
             }
             let cb = &self.index.code_blocks[i];
-            if let Some(v) = &mut c_idx {
-                v.push(i as i64);
-            }
-            if let Some(b) = &mut c_lang {
-                b.push_str(&cb.lang)?;
-            }
-            if let Some(b) = &mut c_info {
-                b.push_str(&cb.info)?;
-            }
+            cols.i64(COL_CODE_IDX, i as i64);
+            cols.str(COL_CODE_LANG, &cb.lang)?;
+            cols.str(COL_CODE_INFO, &cb.info)?;
             if need_code_body {
                 let raw = read_range_into(
                     self.ra.as_ref(),
@@ -1581,12 +1457,10 @@ impl MarkdownMorselSource {
                     raw_cow
                 };
                 let sanitized = sanitize_nul_cow(body);
-                if let Some(b) = &mut c_body {
-                    b.push_str(&sanitized)?;
-                }
-                if let Some(b) = &mut c_hash {
+                cols.str(COL_CODE_BODY, &sanitized)?;
+                if cols.has(COL_CODE_HASH) {
                     write_sha256_hex(sanitized.as_bytes(), &mut state.hex_buf);
-                    b.push_str(&state.hex_buf)?;
+                    cols.str(COL_CODE_HASH, &state.hex_buf)?;
                 }
             }
             let sec_meta = match cb.section_idx {
@@ -1600,57 +1474,22 @@ impl MarkdownMorselSource {
                 None if cp.has_preamble => Some((0, "", "")),
                 None => None,
             };
-            if let Some(b) = &mut c_sidx {
-                b.push(sec_meta.map(|(idx, _, _)| idx));
-            }
-            if let Some(b) = &mut c_sslug {
-                b.push_opt_str(sec_meta.map(|(_, s, _)| s))?;
-            }
-            if let Some(b) = &mut c_hpath {
-                b.push_opt_str(sec_meta.map(|(_, _, p)| p))?;
-            }
-            if let Some(v) = &mut c_bstart {
-                v.push(cb.byte_start as i64);
-            }
-            if let Some(v) = &mut c_bend {
-                v.push(cb.byte_end as i64);
-            }
-            if let Some(v) = &mut c_lstart {
-                v.push(i64::from(cb.line_start));
-            }
-            if let Some(v) = &mut c_lend {
-                v.push(i64::from(cb.line_end));
-            }
+            cols.opt_i64(COL_CODE_SECTION_IDX, sec_meta.map(|(idx, _, _)| idx));
+            cols.opt_str(COL_CODE_SECTION_SLUG, sec_meta.map(|(_, s, _)| s))?;
+            cols.opt_str(COL_CODE_PATH, sec_meta.map(|(_, _, p)| p))?;
+            cols.i64(COL_CODE_BYTE_START, cb.byte_start as i64);
+            cols.i64(COL_CODE_BYTE_END, cb.byte_end as i64);
+            cols.i64(COL_CODE_LINE_START, i64::from(cb.line_start));
+            cols.i64(COL_CODE_LINE_END, i64::from(cb.line_end));
             let (pre, post) = match cb.section_idx {
                 Some(si) => cp.heading_slots.get(si).copied().unwrap_or((0, 0)),
                 None => cp.preamble_slot.unwrap_or((0, 0)),
             };
-            if let Some(v) = &mut c_pre {
-                v.push(pre);
-            }
-            if let Some(v) = &mut c_post {
-                v.push(post);
-            }
+            cols.i32(COL_CODE_PRE, pre);
+            cols.i32(COL_CODE_POST, post);
         }
 
-        let mut built: [Option<ColumnVector<'static>>; 14] = [
-            c_idx.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_lang.map(Utf8ColBuilder::finish),
-            c_info.map(Utf8ColBuilder::finish),
-            c_body.map(Utf8ColBuilder::finish),
-            c_sidx.map(OptI64ColBuilder::finish),
-            c_sslug.map(Utf8ColBuilder::finish),
-            c_hpath.map(Utf8ColBuilder::finish),
-            c_bstart.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_bend.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_lstart.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_lend.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_pre.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-            c_post.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-            c_hash.map(Utf8ColBuilder::finish),
-        ];
-        let columns = take_projected_columns(&mut built, &self.projection);
-        set_batch(out, columns, nrows, batch_seq, batch_sub_seq);
+        cols.finish_into(&self.projection, out, nrows, batch_seq, batch_sub_seq);
         Ok(nrows)
     }
 
@@ -1757,94 +1596,27 @@ impl MarkdownMorselSource {
         let chunk = &pending[*pending_pos..*pending_pos + take];
         *pending_pos += take;
 
-        let mut c_idx = self
-            .projection
-            .contains(&COL_LINK_IDX)
-            .then(|| Vec::with_capacity(take));
-        let mut c_kind = self
-            .projection
-            .contains(&COL_LINK_KIND)
-            .then(|| Utf8ColBuilder::with_capacity(take));
-        let mut c_text = self
-            .projection
-            .contains(&COL_LINK_TEXT)
-            .then(|| Utf8ColBuilder::with_capacity(take));
-        let mut c_href = self
-            .projection
-            .contains(&COL_LINK_HREF)
-            .then(|| Utf8ColBuilder::with_capacity(take));
-        let mut c_title = self
-            .projection
-            .contains(&COL_LINK_TITLE)
-            .then(|| Utf8ColBuilder::with_capacity(take));
-        let mut c_sidx = self
-            .projection
-            .contains(&COL_LINK_SECTION_IDX)
-            .then(|| OptI64ColBuilder::with_capacity(take));
-        let mut c_sslug = self
-            .projection
-            .contains(&COL_LINK_SECTION_SLUG)
-            .then(|| Utf8ColBuilder::with_capacity(take));
-        let mut c_line = self
-            .projection
-            .contains(&COL_LINK_LINE)
-            .then(|| Vec::with_capacity(take));
-        let mut c_pre = self
-            .projection
-            .contains(&COL_LINK_PRE)
-            .then(|| Vec::with_capacity(take));
-        let mut c_post = self
-            .projection
-            .contains(&COL_LINK_POST)
-            .then(|| Vec::with_capacity(take));
+        let mut cols = ProjectedCols::<10>::new(
+            LINKS_COLS,
+            1 << COL_LINK_SECTION_IDX,
+            &self.projection,
+            take,
+        );
 
         for l in chunk {
-            if let Some(v) = &mut c_idx {
-                v.push(l.link_idx);
-            }
-            if let Some(b) = &mut c_kind {
-                b.push_str(l.kind)?;
-            }
-            if let Some(b) = &mut c_text {
-                b.push_str(&l.text)?;
-            }
-            if let Some(b) = &mut c_href {
-                b.push_str(&l.href)?;
-            }
-            if let Some(b) = &mut c_title {
-                b.push_opt_str(l.title.as_deref())?;
-            }
-            if let Some(b) = &mut c_sidx {
-                b.push(l.section_idx);
-            }
-            if let Some(b) = &mut c_sslug {
-                b.push_opt_str(l.section_slug.as_deref())?;
-            }
-            if let Some(v) = &mut c_line {
-                v.push(l.line);
-            }
-            if let Some(v) = &mut c_pre {
-                v.push(l.pre);
-            }
-            if let Some(v) = &mut c_post {
-                v.push(l.post);
-            }
+            cols.i64(COL_LINK_IDX, l.link_idx);
+            cols.str(COL_LINK_KIND, l.kind)?;
+            cols.str(COL_LINK_TEXT, &l.text)?;
+            cols.str(COL_LINK_HREF, &l.href)?;
+            cols.opt_str(COL_LINK_TITLE, l.title.as_deref())?;
+            cols.opt_i64(COL_LINK_SECTION_IDX, l.section_idx);
+            cols.opt_str(COL_LINK_SECTION_SLUG, l.section_slug.as_deref())?;
+            cols.i64(COL_LINK_LINE, l.line);
+            cols.i32(COL_LINK_PRE, l.pre);
+            cols.i32(COL_LINK_POST, l.post);
         }
 
-        let mut built: [Option<ColumnVector<'static>>; 10] = [
-            c_idx.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_kind.map(Utf8ColBuilder::finish),
-            c_text.map(Utf8ColBuilder::finish),
-            c_href.map(Utf8ColBuilder::finish),
-            c_title.map(Utf8ColBuilder::finish),
-            c_sidx.map(OptI64ColBuilder::finish),
-            c_sslug.map(Utf8ColBuilder::finish),
-            c_line.map(|v| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))),
-            c_pre.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-            c_post.map(|v| ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))),
-        ];
-        let columns = take_projected_columns(&mut built, &self.projection);
-        set_batch(out, columns, take, batch_seq, batch_sub_seq);
+        cols.finish_into(&self.projection, out, take, batch_seq, batch_sub_seq);
         Ok(take)
     }
 }
@@ -2121,45 +1893,24 @@ fn extract_doc_fm_metadata(
     fm_format: Option<&'static str>,
     first_h1: Option<&str>,
 ) -> (String, String, String) {
-    let mut title: Option<String> = None;
+    let mut sum = fm_text
+        .map(|t| summarize_frontmatter(t, fm_format))
+        .unwrap_or_default();
     let mut tags: Vec<String> = Vec::new();
     let mut seen_tags: BTreeSet<String> = BTreeSet::new();
-    let mut keys: Vec<String> = Vec::new();
-
-    if let Some(text) = fm_text {
-        for entry in parse_frontmatter(text, fm_format) {
-            keys.push(entry.key.clone());
-            if entry.key.eq_ignore_ascii_case("title") && title.is_none() {
-                if let FmValue::Scalar { text: t, .. } = entry.value
-                    && !t.is_empty()
-                {
-                    title = Some(t);
-                }
-            } else if entry.key.eq_ignore_ascii_case("tags") {
-                match entry.value {
-                    FmValue::List(items) => {
-                        for item in items {
-                            push_unique_tag(&mut tags, &mut seen_tags, &item);
-                        }
-                    }
-                    FmValue::Scalar { text: t, .. } => {
-                        push_unique_tag(&mut tags, &mut seen_tags, &t);
-                    }
-                    FmValue::Map(_) => {}
-                }
-            }
-        }
+    for t in &sum.tags {
+        push_unique_tag(&mut tags, &mut seen_tags, t);
     }
-
-    keys.sort();
-    let doc_title = title
+    sum.keys.sort();
+    let doc_title = sum
+        .title
         .filter(|t| !t.is_empty())
         .or_else(|| first_h1.map(String::from))
         .unwrap_or_default();
     (
         doc_title,
         format_json_str_array(&tags),
-        format_json_str_array(&keys),
+        format_json_str_array(&sum.keys),
     )
 }
 
@@ -2743,73 +2494,45 @@ fn build_table_data_column(
             Ok(b.finish())
         }
         LogicalType::Int64 => {
-            let mut b = OptI64ColBuilder::with_capacity(nrows);
+            let mut b = OptFlatBuilder::with_capacity(nrows);
             for r in rows {
-                let v = r
-                    .cells
-                    .get(data_ci)
-                    .and_then(|c| c.as_deref())
-                    .and_then(|s| parse_i64_fast(s.as_bytes()));
-                b.push(v);
+                b.push(
+                    r.cells
+                        .get(data_ci)
+                        .and_then(|c| c.as_deref())
+                        .and_then(|s| parse_i64_fast(s.as_bytes())),
+                );
             }
-            Ok(b.finish())
+            Ok(b.finish_with(LogicalType::Int64, ColumnData::FlatI64))
         }
         LogicalType::Float64 => {
-            let mut vals = Vec::with_capacity(nrows);
-            let mut valid: Option<ValidityBitmap> = None;
-            for (i, r) in rows.iter().enumerate() {
-                if let Some(f) = r
-                    .cells
-                    .get(data_ci)
-                    .and_then(|c| c.as_deref())
-                    .and_then(|s| parse_f64_fast(s.as_bytes()))
-                    .filter(|f| f.is_finite())
-                {
-                    vals.push(f);
-                    if let Some(bm) = &mut valid {
-                        bm.push(true);
-                    }
-                } else {
-                    let bm = valid.get_or_insert_with(|| ValidityBitmap::all_valid(i));
-                    bm.push(false);
-                    vals.push(0.0);
-                }
+            let mut b = OptFlatBuilder::with_capacity(nrows);
+            for r in rows {
+                b.push(
+                    r.cells
+                        .get(data_ci)
+                        .and_then(|c| c.as_deref())
+                        .and_then(|s| parse_f64_fast(s.as_bytes()))
+                        .filter(|f| f.is_finite()),
+                );
             }
-            Ok(ColumnVector::with_validity(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vals),
-                valid,
-            ))
+            Ok(b.finish_with(LogicalType::Float64, ColumnData::FlatF64))
         }
         LogicalType::Bool => {
-            let mut vals = Vec::with_capacity(nrows);
-            let mut valid: Option<ValidityBitmap> = None;
-            for (i, r) in rows.iter().enumerate() {
-                let parsed =
+            let mut b = OptFlatBuilder::with_capacity(nrows);
+            for r in rows {
+                b.push(
                     r.cells
                         .get(data_ci)
                         .and_then(|c| c.as_deref())
                         .and_then(|s| match s {
-                            "true" | "TRUE" => Some(true),
-                            "false" | "FALSE" => Some(false),
+                            "true" | "TRUE" => Some(1u8),
+                            "false" | "FALSE" => Some(0u8),
                             _ => None,
-                        });
-                if let Some(b) = parsed {
-                    vals.push(u8::from(b));
-                    if let Some(bm) = &mut valid {
-                        bm.push(true);
-                    }
-                } else {
-                    let bm = valid.get_or_insert_with(|| ValidityBitmap::all_valid(i));
-                    bm.push(false);
-                    vals.push(0);
-                }
+                        }),
+                );
             }
-            Ok(ColumnVector::with_validity(
-                LogicalType::Bool,
-                ColumnData::FlatBool(vals),
-                valid,
-            ))
+            Ok(b.finish_with(LogicalType::Bool, ColumnData::FlatBool))
         }
         other => {
             let mut scalars = Vec::with_capacity(nrows);
@@ -2852,47 +2575,6 @@ fn build_table_data_column(
 // Links view helpers (streaming ref-def pass + exclusion-zone-aware extraction)
 // ---------------------------------------------------------------------------
 
-/// Byte-range [`ReadAt`] adapter exposing `[start, end)` from an inner [`ReadAt`] without copying.
-struct RangeReadAt<'a> {
-    inner: &'a dyn ReadAt,
-    start: u64,
-    len: u64,
-}
-
-impl<'a> RangeReadAt<'a> {
-    fn new(inner: &'a dyn ReadAt, start: u64, end: u64) -> Self {
-        let clamped_end = end.min(inner.len());
-        let clamped_start = start.min(clamped_end);
-        Self {
-            inner,
-            start: clamped_start,
-            len: clamped_end - clamped_start,
-        }
-    }
-}
-
-impl ReadAt for RangeReadAt<'_> {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), crate::host::IoError> {
-        let end = offset
-            .checked_add(dst.len() as u64)
-            .ok_or(crate::host::IoError::UnexpectedEof)?;
-        if end > self.len {
-            return Err(crate::host::IoError::UnexpectedEof);
-        }
-        self.inner.read_exact_at(self.start + offset, dst)
-    }
-
-    fn as_slice(&self) -> Option<&[u8]> {
-        let s = usize::try_from(self.start).ok()?;
-        let e = usize::try_from(self.start.checked_add(self.len)?).ok()?;
-        self.inner.as_slice()?.get(s..e)
-    }
-}
-
 fn collect_streaming_ref_defs(
     ra: &dyn ReadAt,
     index: &MarkdownIndex,
@@ -2908,7 +2590,7 @@ fn collect_streaming_ref_defs(
         return Ok(RefLinkMap::new());
     }
 
-    let sub = RangeReadAt::new(ra, start, total);
+    let sub = SubReadAt::range(ra, start, total);
     let machine = BlockMachine::new(RefDefCollectSink::new(), md_opts.max_depth);
     let sink = run_block_machine_read_at(&sub, md_opts, cancel, machine, strip_bom)
         .map_err(SourceError::from)?;
@@ -3201,7 +2883,7 @@ fn extract_links_in_slice(
     }
     let mut scratch = InlineScratch::new();
     scratch.set_ref_expand_budget(*ref_expand_remaining);
-    let sub = RangeReadAt::new(ra, sl.byte_start, sl.byte_end);
+    let sub = SubReadAt::range(ra, sl.byte_start, sl.byte_end);
     let machine = BlockMachine::new(
         LinkLineSink {
             sl,

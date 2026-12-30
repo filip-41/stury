@@ -6,7 +6,10 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use super::{TF, TK, count_leading_spaces, has_nl_byte, is_flow_indicator, is_hws, is_nl};
+use super::{
+    TF, TK, count_leading_spaces, has_nl_byte, is_flow_indicator, is_hws, is_nl,
+    is_yaml_anchor_char,
+};
 use crate::formats::yaml::YamlSchema;
 use crate::model::diag::{EditError as EE, canonical_decimal, eol_len, radix_to_decimal};
 use crate::model::hex_nibble;
@@ -1341,25 +1344,55 @@ pub(crate) fn format_literal_block_scalar(
     Some(out)
 }
 
+/// Formats a YAML 1.2 float into `buf` (`.nan`, `.inf`, `-.inf`, or decimal with `.0` suffix
+/// when no `.`/`e`/`E` is present).
+pub(crate) fn write_yaml_f64_bytes(v: f64, buf: &mut Vec<u8>) {
+    if !v.is_finite() {
+        buf.extend_from_slice(if v.is_nan() {
+            b".nan"
+        } else if v.is_sign_negative() {
+            b"-.inf"
+        } else {
+            b".inf"
+        });
+        return;
+    }
+    let start = buf.len();
+    crate::model::write::write_f64_display_bytes(v, buf);
+    if !buf[start..]
+        .iter()
+        .any(|&b| matches!(b, b'.' | b'e' | b'E'))
+    {
+        buf.extend_from_slice(b".0");
+    }
+}
+
 #[cfg(feature = "cst")]
 #[must_use]
 pub(crate) fn format_yaml_f64(v: f64) -> Vec<u8> {
-    if v.is_nan() {
-        return b".nan".to_vec();
-    }
-    if v.is_infinite() {
-        return if v.is_sign_negative() {
-            b"-.inf".as_slice()
-        } else {
-            b".inf"
-        }
-        .to_vec();
-    }
-    let mut s = alloc::format!("{v}");
-    if !s.contains(['.', 'e', 'E']) {
-        s.push_str(".0");
-    }
-    s.into_bytes()
+    let mut buf = Vec::with_capacity(24);
+    write_yaml_f64_bytes(v, &mut buf);
+    buf
+}
+
+/// Returns `true` when `s` is a valid non-empty YAML 1.2 anchor name.
+#[inline]
+pub(crate) fn is_valid_yaml_anchor_str(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(is_yaml_anchor_char)
+}
+
+/// Returns `true` when `s` contains only YAML 1.2 comment-safe printable characters
+/// (rejecting C0/C1 controls other than `\t`/`\n`/`\r`, `U+2028`/`U+2029`, and BOM/noncharacters).
+#[inline]
+pub(crate) fn is_valid_yaml_comment_str(s: &str) -> bool {
+    !s.chars().any(|c| {
+        ((c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r'))
+            || matches!(
+                c,
+                '\x7F'
+                    ..='\u{009F}' | '\u{2028}' | '\u{2029}' | '\u{FEFF}' | '\u{FFFE}' | '\u{FFFF}'
+            )
+    })
 }
 
 fn fold_break_at(raw: &[u8], i: &mut usize, out: &mut Vec<u8>, min_trim: usize) {

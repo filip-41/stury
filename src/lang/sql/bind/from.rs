@@ -13,7 +13,7 @@ use crate::model::columnar::{LogicalType, ScalarValue, TimeUnit};
 
 use super::super::ast::*;
 use super::super::{SqlError, is_primary_placeholder};
-use super::expr::visit_sql_expr;
+use super::expr::{ConstVal, eval_const_expr};
 use super::{Binder, BoundCol, Scope, sem};
 
 fn apply_table_aliases(scope: &mut Scope, alias: &Option<String>, col_aliases: &[String]) {
@@ -486,220 +486,96 @@ impl<'a> Binder<'a> {
                 "generate_series expects 2 or 3 arguments (start, stop[, step])",
             ));
         }
-        enum GsArg {
-            Val(ScalarValue),
-            Interval(FrameInterval),
-        }
-        fn eval_gs_arg(e: &SqlExpr) -> Result<GsArg, SqlError> {
-            match &e.kind {
-                ExprKind::Lit(v) => Ok(GsArg::Val(v.clone())),
-                ExprKind::Interval(iv) => Ok(GsArg::Interval(*iv)),
-                ExprKind::Unary(crate::ir::UnaryOp::Neg, inner) => match eval_gs_arg(inner)? {
-                    GsArg::Val(ScalarValue::Int64(x)) => Ok(GsArg::Val(ScalarValue::Int64(
-                        x.checked_neg()
-                            .ok_or_else(|| sem(e.offset, "generate_series integer overflow"))?,
-                    ))),
-                    GsArg::Val(ScalarValue::Int32(x)) => {
-                        Ok(GsArg::Val(ScalarValue::Int64(-i64::from(x))))
-                    }
-                    GsArg::Val(ScalarValue::Float64(x)) => Ok(GsArg::Val(ScalarValue::Float64(-x))),
-                    GsArg::Interval(iv) => Ok(GsArg::Interval(FrameInterval::new(
-                        iv.months
-                            .checked_neg()
-                            .ok_or_else(|| sem(e.offset, "generate_series interval overflow"))?,
-                        iv.days
-                            .checked_neg()
-                            .ok_or_else(|| sem(e.offset, "generate_series interval overflow"))?,
-                        iv.nanos
-                            .checked_neg()
-                            .ok_or_else(|| sem(e.offset, "generate_series interval overflow"))?,
-                    ))),
-                    _ => Err(sem(e.offset, "invalid negated argument to generate_series")),
-                },
-                ExprKind::Cast(inner, ty, _) => {
-                    let GsArg::Val(v) = eval_gs_arg(inner)? else {
-                        return Err(sem(e.offset, "invalid CAST in generate_series"));
-                    };
-                    match (v, ty) {
-                        (ScalarValue::Utf8(s), LogicalType::Date32) => {
-                            let d = crate::model::columnar::parse_num::parse_date32_ymd(
-                                s.trim().as_bytes(),
-                            )
-                            .ok_or_else(|| {
-                                sem(e.offset, "invalid DATE literal in generate_series")
-                            })?;
-                            Ok(GsArg::Val(ScalarValue::Date32(d)))
-                        }
-                        (ScalarValue::Utf8(s), LogicalType::Timestamp64 { unit, tz_id }) => {
-                            let ts = crate::model::columnar::parse_num::parse_timestamp64_iso8601(
-                                s.trim().as_bytes(),
-                                *unit,
-                                false,
-                            )
-                            .ok_or_else(|| {
-                                sem(e.offset, "invalid TIMESTAMP literal in generate_series")
-                            })?;
-                            Ok(GsArg::Val(ScalarValue::Timestamp64 {
-                                ticks: ts,
-                                tz_id: *tz_id,
-                                unit: *unit,
-                            }))
-                        }
-                        (ScalarValue::Null, _) => Ok(GsArg::Val(ScalarValue::Null)),
-                        (val, LogicalType::Float64) => match val {
-                            ScalarValue::Int64(i) => Ok(GsArg::Val(ScalarValue::Float64(i as f64))),
-                            ScalarValue::Int32(i) => {
-                                Ok(GsArg::Val(ScalarValue::Float64(f64::from(i))))
-                            }
-                            ScalarValue::Float64(f) => Ok(GsArg::Val(ScalarValue::Float64(f))),
-                            _ => Err(sem(e.offset, "invalid CAST in generate_series")),
-                        },
-                        (val, LogicalType::Int64) => match val {
-                            ScalarValue::Int64(i) => Ok(GsArg::Val(ScalarValue::Int64(i))),
-                            ScalarValue::Int32(i) => {
-                                Ok(GsArg::Val(ScalarValue::Int64(i64::from(i))))
-                            }
-                            _ => Err(sem(e.offset, "invalid CAST in generate_series")),
-                        },
-                        _ => Err(sem(e.offset, "unsupported CAST type in generate_series")),
-                    }
-                }
-                ExprKind::Call { name, args: ca, .. } if ca.len() == 1 => {
-                    if name.eq_ignore_ascii_case("date")
-                        && let ExprKind::Lit(ScalarValue::Utf8(s)) = &ca[0].kind
-                    {
-                        let d = crate::model::columnar::parse_num::parse_date32_ymd(
-                            s.trim().as_bytes(),
-                        )
-                        .ok_or_else(|| sem(e.offset, "invalid DATE in generate_series"))?;
-                        Ok(GsArg::Val(ScalarValue::Date32(d)))
-                    } else if name.eq_ignore_ascii_case("timestamp")
-                        && let ExprKind::Lit(ScalarValue::Utf8(s)) = &ca[0].kind
-                    {
-                        let ts = crate::model::columnar::parse_num::parse_timestamp64_iso8601(
-                            s.trim().as_bytes(),
-                            TimeUnit::Microsecond,
-                            false,
-                        )
-                        .ok_or_else(|| sem(e.offset, "invalid TIMESTAMP in generate_series"))?;
-                        Ok(GsArg::Val(ScalarValue::Timestamp64 {
-                            ticks: ts,
-                            tz_id: 0,
-                            unit: TimeUnit::Microsecond,
-                        }))
-                    } else {
-                        Err(sem(
-                            e.offset,
-                            "generate_series arguments must be constant literals",
-                        ))
-                    }
-                }
-                _ => Err(sem(
-                    e.offset,
-                    "generate_series arguments must be constant literals",
-                )),
-            }
-        }
-        let a0 = eval_gs_arg(&args[0])?;
-        let a1 = eval_gs_arg(&args[1])?;
-        let a2 = args.get(2).map(eval_gs_arg).transpose()?;
+        let a0 = eval_const_expr(&args[0], "generate_series arguments")?;
+        let a1 = eval_const_expr(&args[1], "generate_series arguments")?;
+        let a2 = args
+            .get(2)
+            .map(|e| eval_const_expr(e, "generate_series arguments"))
+            .transpose()?;
 
-        let (start, stop) = match (a0, a1) {
-            (GsArg::Val(s), GsArg::Val(e)) => (s, e),
-            _ => {
-                return Err(sem(
-                    offset,
-                    "generate_series start and stop must be scalar values",
-                ));
-            }
+        let (ConstVal::Scalar(start), ConstVal::Scalar(stop)) = (a0, a1) else {
+            return Err(sem(
+                offset,
+                "generate_series start and stop must be scalar values",
+            ));
         };
-        let is_num = |v: &ScalarValue| {
+        let is_concrete_num = |v: &ScalarValue| {
             matches!(
                 v,
                 ScalarValue::Int32(_) | ScalarValue::Int64(_) | ScalarValue::Float64(_)
             )
         };
-        let is_temporal =
-            matches!(
+        let is_temporal = matches!(
+            (&start, &stop),
+            (ScalarValue::Date32(_) | ScalarValue::Timestamp64 { .. }, _)
+                | (_, ScalarValue::Date32(_) | ScalarValue::Timestamp64 { .. })
+        ) || (matches!(a2, Some(ConstVal::Interval(_)))
+            && !is_concrete_num(&start)
+            && !is_concrete_num(&stop));
+        let (start, stop, step, step_interval, output_type) = if is_temporal {
+            let both_dates = matches!(
                 (&start, &stop),
-                (ScalarValue::Date32(_) | ScalarValue::Timestamp64 { .. }, _)
-                    | (_, ScalarValue::Date32(_) | ScalarValue::Timestamp64 { .. })
-            ) || (matches!(a2, Some(GsArg::Interval(_))) && !is_num(&start) && !is_num(&stop));
-        let (step, step_interval, output_type) = if is_temporal {
-            let iv = match a2 {
-                None => FrameInterval::from_days(1),
-                Some(GsArg::Interval(iv)) => iv,
-                Some(GsArg::Val(ScalarValue::Utf8(s))) => {
-                    FrameInterval::parse_str(&s).map_err(|m| sem(args[2].offset, m))?
-                }
-                Some(GsArg::Val(ScalarValue::Null)) => {
-                    let out_ty = if matches!(&start, ScalarValue::Date32(_))
-                        && matches!(&stop, ScalarValue::Date32(_))
-                    {
+                (ScalarValue::Date32(_), ScalarValue::Date32(_))
+            );
+            let ts_ty = LogicalType::Timestamp64 {
+                unit: TimeUnit::Microsecond,
+                tz_id: 0,
+            };
+            match a2 {
+                Some(ConstVal::Scalar(ScalarValue::Null)) => (
+                    ScalarValue::Null,
+                    ScalarValue::Null,
+                    Some(ScalarValue::Null),
+                    None,
+                    if both_dates {
                         LogicalType::Date32
                     } else {
-                        LogicalType::Timestamp64 {
-                            unit: TimeUnit::Microsecond,
-                            tz_id: 0,
+                        ts_ty
+                    },
+                ),
+                other => {
+                    let iv = match other {
+                        None => FrameInterval::from_days(1),
+                        Some(ConstVal::Interval(iv)) => iv,
+                        Some(ConstVal::Scalar(ScalarValue::Utf8(s))) => {
+                            FrameInterval::parse_str(&s).map_err(|m| sem(args[2].offset, m))?
+                        }
+                        _ => {
+                            return Err(sem(
+                                args[2].offset,
+                                "temporal generate_series step must be an INTERVAL or interval string",
+                            ));
                         }
                     };
-                    let scope = Scope::from_bare(&[("generate_series", out_ty.clone())]);
-                    return Ok((
-                        self.add(
-                            PlanOp::GenerateSeries {
-                                spec: GenerateSeriesSpec {
-                                    start: ScalarValue::Null,
-                                    stop: ScalarValue::Null,
-                                    step: Some(ScalarValue::Null),
-                                    step_interval: None,
-                                    output_type: out_ty,
-                                },
-                            },
-                            &scope,
-                        ),
-                        scope,
-                    ));
+                    let step_off = args.get(2).map_or(offset, |a| a.offset);
+                    if iv.nanos % 1_000 != 0 {
+                        return Err(sem(
+                            step_off,
+                            "generate_series step interval cannot have sub-microsecond precision",
+                        ));
+                    }
+                    let has_pos = iv.months > 0 || iv.days > 0 || iv.nanos > 0;
+                    let has_neg = iv.months < 0 || iv.days < 0 || iv.nanos < 0;
+                    if has_pos && has_neg {
+                        return Err(sem(
+                            step_off,
+                            "generate_series step interval cannot mix positive and negative components",
+                        ));
+                    }
+                    if !has_pos && !has_neg {
+                        return Err(sem(
+                            step_off,
+                            "generate_series step interval cannot be zero",
+                        ));
+                    }
+                    let out_ty = if both_dates && iv.nanos == 0 {
+                        LogicalType::Date32
+                    } else {
+                        ts_ty
+                    };
+                    (start, stop, None, Some(iv), out_ty)
                 }
-                _ => {
-                    return Err(sem(
-                        args[2].offset,
-                        "temporal generate_series step must be an INTERVAL or interval string",
-                    ));
-                }
-            };
-            let step_off = args.get(2).map_or(offset, |a| a.offset);
-            if iv.nanos % 1_000 != 0 {
-                return Err(sem(
-                    step_off,
-                    "generate_series step interval cannot have sub-microsecond precision",
-                ));
             }
-            let has_pos = iv.months > 0 || iv.days > 0 || iv.nanos > 0;
-            let has_neg = iv.months < 0 || iv.days < 0 || iv.nanos < 0;
-            if has_pos && has_neg {
-                return Err(sem(
-                    step_off,
-                    "generate_series step interval cannot mix positive and negative components",
-                ));
-            }
-            if !has_pos && !has_neg {
-                return Err(sem(
-                    step_off,
-                    "generate_series step interval cannot be zero",
-                ));
-            }
-            let out_ty = if matches!(&start, ScalarValue::Date32(_))
-                && matches!(&stop, ScalarValue::Date32(_))
-                && iv.nanos == 0
-            {
-                LogicalType::Date32
-            } else {
-                LogicalType::Timestamp64 {
-                    unit: TimeUnit::Microsecond,
-                    tz_id: 0,
-                }
-            };
-            (None, Some(iv), out_ty)
         } else {
             let is_num = |v: &ScalarValue| {
                 matches!(
@@ -724,33 +600,20 @@ impl<'a> Binder<'a> {
                 ));
             }
             let st_val = match a2 {
-                Some(GsArg::Val(v)) => {
-                    if !is_num(&v) {
-                        return Err(sem(
-                            args[2].offset,
-                            "numeric generate_series step must be numeric",
-                        ));
-                    }
-                    Some(v)
+                Some(ConstVal::Scalar(v)) if is_num(&v) => Some(v),
+                Some(ConstVal::Scalar(_)) => {
+                    return Err(sem(
+                        args[2].offset,
+                        "numeric generate_series step must be numeric",
+                    ));
                 }
-                None => None,
-                Some(GsArg::Interval(_)) => {
+                Some(ConstVal::Interval(_)) => {
                     return Err(sem(
                         args[2].offset,
                         "numeric generate_series step cannot be an interval",
                     ));
                 }
-            };
-            let is_float = matches!(
-                (&start, &stop, &st_val),
-                (ScalarValue::Float64(_), _, _)
-                    | (_, ScalarValue::Float64(_), _)
-                    | (_, _, Some(ScalarValue::Float64(_)))
-            );
-            let out_ty = if is_float {
-                LogicalType::Float64
-            } else {
-                LogicalType::Int64
+                None => None,
             };
             if let Some(st) = &st_val {
                 match st {
@@ -766,7 +629,17 @@ impl<'a> Binder<'a> {
                     _ => {}
                 }
             }
-            (st_val, None, out_ty)
+            let out_ty = if matches!(
+                (&start, &stop, &st_val),
+                (ScalarValue::Float64(_), _, _)
+                    | (_, ScalarValue::Float64(_), _)
+                    | (_, _, Some(ScalarValue::Float64(_)))
+            ) {
+                LogicalType::Float64
+            } else {
+                LogicalType::Int64
+            };
+            (start, stop, st_val, None, out_ty)
         };
         let scope = Scope::from_bare(&[("generate_series", output_type.clone())]);
         let id = self.add(
@@ -944,12 +817,9 @@ impl<'a> Binder<'a> {
                     if let (Some(ExprNode::Col(ColId(cl))), Some(ExprNode::Col(ColId(cr)))) =
                         (self.plan.exprs().node(el), self.plan.exprs().node(er))
                     {
-                        let (cl, cr) = (cl as usize, cr as usize);
-                        let (lc, rc, cmp) = if cl < l_len && cr >= l_len {
-                            (cl, cr - l_len, bin_to_asof_cmp(op))
-                        } else if cr < l_len && cl >= l_len {
-                            (cr, cl - l_len, flip_asof_cmp(bin_to_asof_cmp(op)))
-                        } else {
+                        let Some((lc, rc, cmp)) =
+                            orient_cross_side_cmp(op, cl as usize, cr as usize, l_len)
+                        else {
                             return Err(sem(
                                 offset,
                                 "ASOF JOIN inequality must compare a left column and a right column",
@@ -1064,23 +934,31 @@ impl<'a> Binder<'a> {
 }
 
 #[inline]
-fn bin_to_asof_cmp(op: BinaryOp) -> AsofCmp {
-    match op {
+fn orient_cross_side_cmp(
+    op: BinaryOp,
+    ca: usize,
+    cb: usize,
+    l_len: usize,
+) -> Option<(usize, usize, AsofCmp)> {
+    let cmp = match op {
         BinaryOp::Ge => AsofCmp::Ge,
         BinaryOp::Gt => AsofCmp::Gt,
         BinaryOp::Le => AsofCmp::Le,
         BinaryOp::Lt => AsofCmp::Lt,
-        _ => unreachable!(),
-    }
-}
-
-#[inline]
-fn flip_asof_cmp(cmp: AsofCmp) -> AsofCmp {
-    match cmp {
-        AsofCmp::Ge => AsofCmp::Le,
-        AsofCmp::Gt => AsofCmp::Lt,
-        AsofCmp::Le => AsofCmp::Ge,
-        AsofCmp::Lt => AsofCmp::Gt,
+        _ => return None,
+    };
+    if ca < l_len && cb >= l_len {
+        Some((ca, cb - l_len, cmp))
+    } else if cb < l_len && ca >= l_len {
+        let flipped = match cmp {
+            AsofCmp::Ge => AsofCmp::Le,
+            AsofCmp::Gt => AsofCmp::Lt,
+            AsofCmp::Le => AsofCmp::Ge,
+            AsofCmp::Lt => AsofCmp::Gt,
+        };
+        Some((cb, ca - l_len, flipped))
+    } else {
+        None
     }
 }
 
@@ -1198,15 +1076,8 @@ fn detect_between_range_spec(
         )) = arena.node(p)
             && let (Some(ExprNode::Col(ColId(ca))), Some(ExprNode::Col(ColId(cb)))) =
                 (arena.node(a), arena.node(b))
+            && let Some((lx, rc, cmp)) = orient_cross_side_cmp(op, ca as usize, cb as usize, l_len)
         {
-            let (ca, cb) = (ca as usize, cb as usize);
-            let (lx, rc, cmp) = if ca < l_len && cb >= l_len {
-                (ca, cb - l_len, bin_to_asof_cmp(op))
-            } else if cb < l_len && ca >= l_len {
-                (cb, ca - l_len, flip_asof_cmp(bin_to_asof_cmp(op)))
-            } else {
-                continue;
-            };
             if !range_types_compatible(&[&l_scope.cols[lx].ty, &r_scope.cols[rc].ty]) {
                 continue;
             }

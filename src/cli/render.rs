@@ -3,14 +3,12 @@
 
 #![forbid(unsafe_code)]
 
-use stury::engine::nav::{
-    NavResult, NavValue, extract_display_node, extract_display_text, node_pup_json, node_text,
-};
+use stury::engine::nav::{NavResult, NavValue};
 use stury::engine::vm::{
     ValueHandle, ValueTag, VmStore, handle_to_scalar, write_handle_json_checked,
 };
 use stury::engine::{BatchSink, EngineError, WriterBatchSink};
-use stury::host::{ByteWrite, Executor, InlineExecutor, IoError};
+use stury::host::{ByteWrite, Executor, InlineExecutor, IoError, NeverCancel};
 use stury::ir::nav::DisplaySuffix;
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{ColumnVector, LogicalType, OwnedBatch, ScalarValue, VectorBatch};
@@ -190,35 +188,21 @@ impl HandleFormatter {
     }
 }
 
-/// Emits a [`NavResult`] into `sink`/`out` reusing `stury::engine::nav` display helpers.
+/// Emits a [`NavResult`] into `sink`/`out` via `collect_nav_scalars_with`.
 pub(crate) fn write_nav_result(
     res: &NavResult,
     tape: &TreeTape<'_>,
-    fmt: FormatId,
+    _fmt: FormatId,
     opts: &WriteOptions,
     sink: &mut SqValueSink,
     out: &mut OutWriter,
 ) -> Result<(u64, Option<bool>), WriteError> {
-    let (mut em, mut tr) = (0u64, None);
-    let handles = match &res.value {
-        NavValue::NodeSet(h) => h,
-        scalar => {
-            let (sc, b) = match scalar {
-                NavValue::Boolean(b) => (ScalarValue::Bool(*b), *b),
-                NavValue::Number(n) => (ScalarValue::Float64(*n), true),
-                NavValue::String(s) => (ScalarValue::Utf8(s.clone()), true),
-                NavValue::NodeSet(_) => unreachable!(),
-            };
-            sink.emit_values(&[sc], out, &mut em, &mut tr)?;
-            return Ok((em, Some(b)));
-        }
-    };
-    let is_tree = matches!(sink, SqValueSink::Tree { .. });
     #[cfg(feature = "fmt-markdown")]
-    if let SqValueSink::Tree {
-        writer,
-        redact_ptrs,
-    } = sink
+    if let NavValue::NodeSet(handles) = &res.value
+        && let SqValueSink::Tree {
+            writer,
+            redact_ptrs,
+        } = sink
         && writer.format() == FormatId::Markdown
         && res.display_suffix == DisplaySuffix::Default
         && redact_ptrs.is_empty()
@@ -239,62 +223,26 @@ pub(crate) fn write_nav_result(
             emitted.then_some(true),
         ));
     }
-    let emit_line = |text: &str, out: &mut OutWriter, em: &mut u64, tr: &mut Option<bool>| {
-        out.write_all(text.as_bytes())?;
-        out.write_all(b"\n")?;
-        out.maybe_flush()?;
-        (*em, *tr) = (*em + 1, Some(true));
-        Ok::<(), WriteError>(())
-    };
-    for &h in handles {
-        let idx = h as usize;
-        if idx >= tape.nodes().len() {
-            continue;
-        }
-        match &res.display_suffix {
-            DisplaySuffix::Table => {
-                if let Some(ScalarValue::List(rows)) =
-                    extract_display_node(tape, idx, &DisplaySuffix::Table)
-                {
-                    sink.emit_values(&rows, out, &mut em, &mut tr)?;
-                }
-            }
-            DisplaySuffix::Text | DisplaySuffix::Attr(_) | DisplaySuffix::Html => {
-                let Some(text) = extract_display_text(tape, idx, &res.display_suffix) else {
-                    continue;
-                };
-                if is_tree {
-                    emit_line(&text, out, &mut em, &mut tr)?;
-                } else {
-                    sink.emit_values(&[ScalarValue::Utf8(text)], out, &mut em, &mut tr)?;
-                }
-            }
-            DisplaySuffix::Json => {
-                sink.emit_values(&[node_pup_json(tape, idx)], out, &mut em, &mut tr)?;
-            }
-            DisplaySuffix::Default => {
-                let kind = tape.nodes()[idx].kind();
-                if opts.raw_output && kind == Some(NodeKind::Element) {
-                    let txt = node_text(tape, idx);
-                    if is_tree
-                        && !opts.nul_terminated
-                        && !opts.join_output
-                        && matches!(fmt, FormatId::Json | FormatId::Ndjson)
-                    {
-                        emit_line(&txt, out, &mut em, &mut tr)?;
-                    } else {
-                        sink.emit_values(&[ScalarValue::Utf8(txt)], out, &mut em, &mut tr)?;
-                    }
-                } else {
-                    let val = match kind {
-                        Some(NodeKind::Element) => node_pup_json(tape, idx),
-                        Some(NodeKind::Attr) => ScalarValue::Utf8(node_text(tape, idx)),
-                        _ => tape.to_scalar(idx),
-                    };
-                    sink.emit_values(&[val], out, &mut em, &mut tr)?;
-                }
+    let mut vals = Vec::new();
+    super::eval::collect_nav_scalars_with(res, tape, opts.raw_output, &mut vals, &NeverCancel);
+    let (mut em, mut tr) = (0u64, None);
+    let raw_lines = matches!(res.value, NavValue::NodeSet(_))
+        && matches!(sink, SqValueSink::Tree { .. })
+        && matches!(
+            res.display_suffix,
+            DisplaySuffix::Text | DisplaySuffix::Attr(_) | DisplaySuffix::Html
+        );
+    if raw_lines {
+        for v in &vals {
+            if let ScalarValue::Utf8(text) = v {
+                out.write_all(text.as_bytes())?;
+                out.write_all(b"\n")?;
+                out.maybe_flush()?;
+                (em, tr) = (em + 1, Some(true));
             }
         }
+    } else {
+        sink.emit_values(&vals, out, &mut em, &mut tr)?;
     }
     Ok((em, tr))
 }

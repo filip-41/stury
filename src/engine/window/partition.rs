@@ -2,7 +2,7 @@
 //! SQL `WINDOW` (`PARTITION BY ...`) queries backed by shared [`RadixPartitionStore`].
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use core::sync::atomic::AtomicU64;
 
 use crate::host::{CancelToken, Executor, SyncLock};
 use crate::ir::{CmpMode, WindowSpec};
@@ -662,12 +662,18 @@ pub(crate) fn eval_window_partitioned_into_sink(
         sink: &locked_sink,
     });
 
-    let eval_one_bucket = |b_id: usize,
-                           pool: &mut ChunkVecPool,
-                           scratch: &mut BucketScratch|
-     -> Result<(), EngineError> {
+    let prepare_bucket = |b_id: usize,
+                          mut pool: Option<&mut ChunkVecPool>,
+                          scratch: &mut BucketScratch|
+     -> Result<
+        Option<(OwnedBatch, Option<MemoryReservation>)>,
+        EngineError,
+    > {
         let pairs = per_bucket[b_id].with(core::mem::take);
-        let (mut staged, mut freed) = (Vec::with_capacity(pairs.len()), Vec::new());
+        let (mut staged, mut freed) = (
+            Vec::with_capacity(pairs.len()),
+            Vec::with_capacity(pairs.len()),
+        );
         for (w_idx, sb) in pairs {
             if sb.in_memory_bytes() > 0 {
                 freed.push((w_idx, sb.in_memory_bytes()));
@@ -684,18 +690,11 @@ pub(crate) fn eval_window_partitioned_into_sink(
             for (w_idx, bytes) in freed {
                 input_reservations[w_idx].release(bytes);
             }
-            return sctx.eval_bucket(
-                staged,
-                bucket_totals[b_id],
-                seed,
-                0,
-                true,
-                Some(pool),
-                scratch,
-            );
+            sctx.eval_bucket(staged, bucket_totals[b_id], seed, 0, true, pool, scratch)?;
+            return Ok(None);
         }
         let (bucket_batch, concat_res) =
-            match materialize_buckets_owned(staged, &schema, bounded, Some(pool))? {
+            match materialize_buckets_owned(staged, &schema, bounded, pool.as_deref_mut())? {
                 MaterializedBucket::Combined(b, r) => (b, r),
                 MaterializedBucket::NeedsSpill(batches) => {
                     if let Some(sctx) = sctx_opt
@@ -705,16 +704,17 @@ pub(crate) fn eval_window_partitioned_into_sink(
                         for (w_idx, bytes) in freed {
                             transfer_or_release(&input_reservations[w_idx], bytes, &mut held_res);
                         }
-                        return sctx.eval_batches(
+                        sctx.eval_batches(
                             batches,
                             Some(held_res),
                             bucket_totals[b_id],
                             seed,
                             0,
                             true,
-                            Some(pool),
+                            pool,
                             scratch,
-                        );
+                        )?;
+                        return Ok(None);
                     }
                     for (w_idx, bytes) in freed {
                         input_reservations[w_idx].release(bytes);
@@ -722,8 +722,8 @@ pub(crate) fn eval_window_partitioned_into_sink(
                     return Err(EngineError::OutOfMemory);
                 }
             };
-        if let Some(sctx) = sctx_opt {
-            let res = match concat_res {
+        let res = if let Some(b) = bounded {
+            Some(match concat_res {
                 Some(res) => {
                     for (w_idx, bytes) in freed {
                         input_reservations[w_idx].release(bytes);
@@ -731,17 +731,31 @@ pub(crate) fn eval_window_partitioned_into_sink(
                     res
                 }
                 None => {
-                    let mut res = sctx.budget.register_reservation(0);
+                    let mut res = b.register_reservation(0);
                     for (w_idx, bytes) in freed {
                         transfer_or_release(&input_reservations[w_idx], bytes, &mut res);
                     }
                     res
                 }
-            };
+            })
+        } else {
+            for (w_idx, bytes) in freed {
+                input_reservations[w_idx].release(bytes);
+            }
+            None
+        };
+        Ok(Some((bucket_batch, res)))
+    };
+
+    let eval_one_bucket = |b_id: usize,
+                           pool: &mut ChunkVecPool,
+                           scratch: &mut BucketScratch|
+     -> Result<(), EngineError> {
+        let Some((bucket_batch, res)) = prepare_bucket(b_id, Some(pool), scratch)? else {
+            return Ok(());
+        };
+        if let (Some(sctx), Some(res)) = (sctx_opt, res) {
             return sctx.eval_checked(bucket_batch, res, seed, 0, true, Some(pool), scratch);
-        }
-        for (w_idx, bytes) in freed {
-            input_reservations[w_idx].release(bytes);
         }
         let single_group = group_bucket_rows(&bucket_batch, spec, seed, scratch);
         eval_materialized_bucket_into_sink(
@@ -760,62 +774,14 @@ pub(crate) fn eval_window_partitioned_into_sink(
     };
 
     let run_wave = |bucket_ids: &[usize], wave_workers: usize| -> Result<(), EngineError> {
-        if bucket_ids.is_empty() {
-            return Ok(());
-        }
-        if wave_workers <= 1 {
-            let (mut pool, mut scratch) = (ChunkVecPool::default(), BucketScratch::default());
-            for &b_id in bucket_ids {
-                if cancel.is_cancelled() {
-                    return Err(EngineError::Cancelled);
-                }
-                eval_one_bucket(b_id, &mut pool, &mut scratch)?;
-            }
-            return Ok(());
-        }
-        let first_err: SyncLock<Option<EngineError>> = SyncLock::new(None);
-        let (next_idx, aborted, worker_cancelled) = (
-            AtomicUsize::new(0),
-            AtomicBool::new(false),
-            AtomicBool::new(false),
-        );
-        exec.run_parallel(wave_workers, &|_, _| {
-            let (mut pool, mut scratch) = (ChunkVecPool::default(), BucketScratch::default());
-            loop {
-                if aborted.load(AtomicOrdering::Relaxed)
-                    || worker_cancelled.load(AtomicOrdering::Acquire)
-                {
-                    break;
-                }
-                if cancel.is_cancelled() {
-                    worker_cancelled.store(true, AtomicOrdering::Release);
-                    break;
-                }
-                let work_i = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
-                let Some(&b_id) = bucket_ids.get(work_i) else {
-                    break;
-                };
-                match eval_one_bucket(b_id, &mut pool, &mut scratch) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        aborted.store(true, AtomicOrdering::Relaxed);
-                        first_err.with(|slot| {
-                            if slot.is_none() {
-                                *slot = Some(e);
-                            }
-                        });
-                        break;
-                    }
-                }
-            }
-        });
-        if let Some(err) = first_err.into_inner() {
-            return Err(err);
-        }
-        if worker_cancelled.load(AtomicOrdering::Acquire) || cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        Ok(())
+        super::super::run_work_stealing(
+            bucket_ids.len(),
+            wave_workers,
+            exec,
+            cancel,
+            || (ChunkVecPool::default(), BucketScratch::default()),
+            |(pool, scratch), idx| eval_one_bucket(bucket_ids[idx], pool, scratch),
+        )
     };
 
     // Wave 1: evaluate unspilled buckets at full concurrency first, streaming outputs and freeing
@@ -868,72 +834,18 @@ pub(crate) fn eval_window_partitioned_into_sink(
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        let pairs = per_bucket[hb].with(core::mem::take);
-        let (mut staged, mut freed) = (
-            Vec::with_capacity(pairs.len()),
-            Vec::with_capacity(pairs.len()),
-        );
-        for (w_idx, sb) in pairs {
-            if sb.in_memory_bytes() > 0 {
-                freed.push((w_idx, sb.in_memory_bytes()));
-            }
-            staged.push(sb);
-        }
+        let mut scratch = BucketScratch::default();
+        let Some((bucket_batch, reload_res)) = prepare_bucket(hb, None, &mut scratch)? else {
+            return Ok(());
+        };
         drop(per_bucket);
-        let (bucket_batch, concat_res) =
-            match materialize_buckets_owned(staged, &schema, bounded, None)? {
-                MaterializedBucket::Combined(b, r) => (b, r),
-                MaterializedBucket::NeedsSpill(batches) => {
-                    if let Some(sctx) = sctx_opt
-                        && sctx.budget.spill_io().is_some()
-                    {
-                        let mut held_res = sctx.budget.register_reservation(0);
-                        for (w_idx, bytes) in freed {
-                            transfer_or_release(&input_reservations[w_idx], bytes, &mut held_res);
-                        }
-                        drop(input_reservations);
-                        let mut scratch = BucketScratch::default();
-                        return sctx.eval_batches(
-                            batches,
-                            Some(held_res),
-                            bucket_totals[hb],
-                            seed,
-                            0,
-                            true,
-                            None,
-                            &mut scratch,
-                        );
-                    }
-                    for (w_idx, bytes) in freed {
-                        input_reservations[w_idx].release(bytes);
-                    }
-                    drop(input_reservations);
-                    return Err(EngineError::OutOfMemory);
-                }
-            };
-        let reload_res = if let Some(b) = bounded {
+        drop(input_reservations);
+        let reload_res = if let Some(mut res) = reload_res {
             let bucket_bytes = estimate_batch_untracked_bytes(&bucket_batch);
-            let mut res = match concat_res {
-                Some(res) => {
-                    for (w_idx, bytes) in freed {
-                        input_reservations[w_idx].release(bytes);
-                    }
-                    res
-                }
-                None => {
-                    let mut res = b.register_reservation(0);
-                    for (w_idx, bytes) in freed {
-                        transfer_or_release(&input_reservations[w_idx], bytes, &mut res);
-                    }
-                    res
-                }
-            };
-            drop(input_reservations);
             if let Err(e) = res.set_usage(bucket_bytes) {
                 if let Some(sctx) = sctx_opt
                     && sctx.budget.spill_io().is_some()
                 {
-                    let mut scratch = BucketScratch::default();
                     return sctx.eval_checked(bucket_batch, res, seed, 0, true, None, &mut scratch);
                 }
                 return Err(e);
@@ -941,10 +853,6 @@ pub(crate) fn eval_window_partitioned_into_sink(
             res.shrink_to_fit();
             Some(res)
         } else {
-            for (w_idx, bytes) in freed {
-                input_reservations[w_idx].release(bytes);
-            }
-            drop(input_reservations);
             None
         };
         let in_est = reload_res
@@ -994,6 +902,7 @@ mod tests {
     use crate::model::columnar::{ColumnVector, ScalarValue};
     use alloc::sync::Arc;
     use alloc::vec;
+    use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     fn extract_win_rows(batches: &[OwnedBatch]) -> Vec<(i64, i64, i64, i128)> {
         let mut out = Vec::new();

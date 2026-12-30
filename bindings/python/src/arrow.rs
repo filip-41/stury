@@ -18,14 +18,14 @@ use stury::lang::sql::{ColumnDef, TableSchema};
 use stury::model::columnar::{
     BudgetAccount, ColumnData, ColumnPredicate, ColumnVector, DynMorselSource, DynamicFilter,
     DynamicFilterSlot, LogicalType, MorselSource, OwnedBatch, ScalarValue, ScanPredicate,
-    SelectivityGate, TimeUnit, TimezoneTable, VectorBatch, apply_dynamic_filters_to_batch,
-    concat_batches, eval_column_predicate,
+    SelectivityGate, TimezoneTable, VectorBatch, apply_dynamic_filters_to_batch, concat_batches,
+    eval_column_predicate,
 };
 use stury::model::{SourceError, SourceErrorKind};
 use stury::ops::query::{QueryEngine, TableSource};
 use stury_c::arrow::export::{export_batch_schema_with_tz, export_batch_with_tz};
 use stury_c::arrow::import::{
-    MAX_ARROW_DEPTH, import_batch_consuming_array_with_tz, import_batch_consuming_with_tz,
+    import_batch_consuming_array_with_tz, import_batch_consuming_with_tz, parse_arrow_schema_type,
 };
 use stury_c::arrow::stream::{
     StreamNext, stream_from_batches_with_tz, stream_from_query_plan_with_cancel_with_tz,
@@ -398,290 +398,6 @@ pub(crate) fn try_extract_table_parts(
     Ok(None)
 }
 
-/// Reads a required UTF-8 C string field from an Arrow C Data Interface schema.
-///
-/// # Safety
-/// Non-NULL `ptr` must point to a live NUL-terminated C string.
-unsafe fn read_schema_cstr<'a>(
-    ptr: *const std::ffi::c_char,
-    what: &str,
-) -> Result<&'a str, String> {
-    if ptr.is_null() {
-        return Err(format!("ArrowSchema `{what}` is NULL"));
-    }
-    // SAFETY: Caller guarantees non-NULL `ptr` is a valid NUL-terminated C string.
-    unsafe { CStr::from_ptr(ptr) }
-        .to_str()
-        .map_err(|_| format!("ArrowSchema `{what}` is not UTF-8"))
-}
-
-/// Checks whether an Arrow C Data metadata buffer declares `ARROW:extension:name = arrow.parquet.variant`.
-///
-/// Returns `Err` if the metadata block is malformed (negative counts/lengths, exceeds 16 MiB cap,
-/// or truncates a key/value entry).
-///
-/// # Safety
-/// Non-NULL `ptr` must point to a live, readable Arrow C Data Interface metadata block.
-unsafe fn schema_is_variant_ext(ptr: *const std::ffi::c_char) -> Result<bool, String> {
-    const MAX_META_BYTES: usize = 16 * 1024 * 1024;
-    if ptr.is_null() {
-        return Ok(false);
-    }
-    let base = ptr.cast::<u8>();
-    // SAFETY: Arrow metadata starts with an unaligned little-endian `i32` pair count.
-    let n_pairs = i32::from_le_bytes(unsafe { ptr::read_unaligned(base.cast::<[u8; 4]>()) });
-    if !(0..=16_384).contains(&n_pairs) {
-        return Err(format!("invalid Arrow metadata pair count {n_pairs}"));
-    }
-    let mut off = 4usize;
-    let mut read_bytes = || -> Result<&[u8], String> {
-        let end = off
-            .checked_add(4)
-            .ok_or_else(|| String::from("Arrow metadata offset overflow"))?;
-        if end > MAX_META_BYTES {
-            return Err(String::from("Arrow metadata exceeds 16 MiB limit"));
-        }
-        // SAFETY: Checked `off + 4` within Arrow metadata cap; `read_unaligned` tolerates unaligned blocks.
-        let n = i32::from_le_bytes(unsafe { ptr::read_unaligned(base.add(off).cast::<[u8; 4]>()) });
-        let len =
-            usize::try_from(n).map_err(|_| format!("negative Arrow metadata entry length {n}"))?;
-        let data_end = end
-            .checked_add(len)
-            .ok_or_else(|| String::from("Arrow metadata length overflow"))?;
-        if data_end > MAX_META_BYTES {
-            return Err(String::from("Arrow metadata exceeds 16 MiB limit"));
-        }
-        off = data_end;
-        // SAFETY: Valid metadata byte slice within Arrow metadata block.
-        Ok(unsafe { std::slice::from_raw_parts(base.add(end), len) })
-    };
-    let mut found = false;
-    for _ in 0..n_pairs {
-        let k = read_bytes()?;
-        let v = read_bytes()?;
-        if k == b"ARROW:extension:name" && v == b"arrow.parquet.variant" {
-            found = true;
-        }
-    }
-    Ok(found)
-}
-
-/// Validates that a struct `ArrowSchema` tagged with `arrow.parquet.variant` has `metadata` and
-/// `value` binary/large-binary/binary-view children (in either order).
-///
-/// # Safety
-/// `schema` must be a valid, unreleased, live `ArrowSchema`.
-unsafe fn validate_variant_struct_children(schema: &ArrowSchema) -> Result<(), String> {
-    if schema.n_children != 2 || schema.children.is_null() {
-        return Err(String::from(
-            "arrow.parquet.variant struct must have exactly 2 children (`metadata` and `value`)",
-        ));
-    }
-    let mut has_meta = false;
-    let mut has_val = false;
-    for i in 0..2usize {
-        // SAFETY: Validated `n_children == 2` and non-NULL `children`.
-        let ch_ptr = unsafe { *schema.children.add(i) };
-        if ch_ptr.is_null() {
-            return Err(format!("NULL arrow.parquet.variant child {i}"));
-        }
-        // SAFETY: `ch_ptr` validated non-NULL.
-        let ch = unsafe { &*ch_ptr };
-        if ch.release.is_none() {
-            return Err(format!("released arrow.parquet.variant child {i}"));
-        }
-        // SAFETY: `ch` is a live `ArrowSchema`.
-        let name = unsafe { read_schema_cstr(ch.name, "name")? };
-        if !ch.dictionary.is_null() {
-            return Err(format!(
-                "arrow.parquet.variant field `{name}` must not be dictionary-encoded"
-            ));
-        }
-        // SAFETY: `ch` is a live `ArrowSchema`.
-        let fmt = unsafe { read_schema_cstr(ch.format, "format")? };
-        if !matches!(fmt, "z" | "Z" | "vz") {
-            return Err(format!(
-                "arrow.parquet.variant field `{name}` must be binary, got `{fmt}`"
-            ));
-        }
-        match name {
-            "metadata" => has_meta = true,
-            "value" => has_val = true,
-            other => {
-                return Err(format!(
-                    "unexpected arrow.parquet.variant child `{other}`; expected `metadata` and `value`"
-                ));
-            }
-        }
-    }
-    if !(has_meta && has_val) {
-        return Err(String::from(
-            "arrow.parquet.variant struct must contain both `metadata` and `value` fields",
-        ));
-    }
-    Ok(())
-}
-
-/// Parses an Arrow C Data `ArrowSchema` tree directly into a [`LogicalType`] and interns any
-/// timestamp timezone names into `tz`, avoiding any dummy `ArrowArray` allocation.
-///
-/// # Safety
-/// `schema` must be a valid, live, unreleased `ArrowSchema` whose child pointers, dictionary
-/// pointer, format/name C strings, and metadata block conform to the Arrow C Data Interface spec.
-unsafe fn parse_arrow_schema_type(
-    schema: &ArrowSchema,
-    tz: &mut TimezoneTable,
-    depth: usize,
-) -> Result<LogicalType, String> {
-    const MAX_ARROW_FIELDS: usize = 65_536;
-    if schema.release.is_none() {
-        return Err(String::from("ArrowSchema has already been released"));
-    }
-    if depth >= MAX_ARROW_DEPTH {
-        return Err(format!("Arrow schema depth exceeds {MAX_ARROW_DEPTH}"));
-    }
-    // SAFETY: Caller guarantees `schema` is a live `ArrowSchema`.
-    let fmt = unsafe { read_schema_cstr(schema.format, "format")? };
-    if !schema.dictionary.is_null() {
-        // Note: `import_dict_column` dynamically narrows dictionary keys per batch via
-        // `DictKeys::from_u32_vec` (16-bit when `dict_vals.len() <= u16::MAX`, else 32-bit),
-        // which cannot be inferred from an empty `ArrowSchema` alone. Both `key_bits: 16`
-        // and `key_bits: 32` widen to Arrow `"i"` (int32) in `export_field_schema_with_tz`
-        // and `export_dict_keys` (`fixed_stream_schema = true`), keeping 0-batch schemas and
-        // imported batches ABI-consistent across streams.
-        let key_bits: u8 = match fmt {
-            "c" | "C" | "s" | "S" => 16,
-            "i" | "I" | "l" | "L" => 32,
-            other => return Err(format!("unsupported dictionary index format `{other}`")),
-        };
-        // SAFETY: `schema.dictionary` validated non-NULL.
-        let val_ty = unsafe { parse_arrow_schema_type(&*schema.dictionary, tz, depth + 1)? };
-        return Ok(LogicalType::Dict {
-            key_bits,
-            value_type: Box::new(val_ty),
-        });
-    }
-    match fmt {
-        "n" => Ok(LogicalType::Null),
-        "b" => Ok(LogicalType::Bool),
-        "c" | "s" | "i" => Ok(LogicalType::Int32),
-        "l" => Ok(LogicalType::Int64),
-        "C" | "S" | "I" | "L" => Ok(LogicalType::UInt64),
-        "f" | "g" => Ok(LogicalType::Float64),
-        "tdD" => Ok(LogicalType::Date32),
-        "u" | "U" | "vu" => Ok(LogicalType::Utf8),
-        "z" | "Z" | "vz" => Ok(LogicalType::Binary),
-        "+l" | "+L" => {
-            if schema.n_children != 1 || schema.children.is_null() {
-                return Err(String::from("Arrow List requires exactly 1 child"));
-            }
-            // SAFETY: Validated `n_children == 1` and non-NULL `children`.
-            let ch = unsafe { *schema.children };
-            if ch.is_null() {
-                return Err(String::from("NULL Arrow List child"));
-            }
-            // SAFETY: `ch` validated non-NULL.
-            let elem = unsafe { parse_arrow_schema_type(&*ch, tz, depth + 1)? };
-            Ok(LogicalType::List(Box::new(elem)))
-        }
-        "+s" => {
-            // SAFETY: `schema.metadata` conforms to Arrow spec when non-NULL.
-            let is_variant = unsafe { schema_is_variant_ext(schema.metadata)? };
-            if is_variant {
-                if depth == 0 {
-                    return Err(String::from(
-                        "top-level arrow.parquet.variant schema cannot represent a table",
-                    ));
-                }
-                // SAFETY: `schema` is a valid live `ArrowSchema`.
-                unsafe { validate_variant_struct_children(schema)? };
-                return Ok(LogicalType::Variant);
-            }
-            let n_ch = usize::try_from(schema.n_children)
-                .map_err(|_| String::from("negative ArrowSchema.n_children"))?;
-            if n_ch > MAX_ARROW_FIELDS {
-                return Err(format!("ArrowSchema field count {n_ch} exceeds limit"));
-            }
-            if n_ch > 0 && schema.children.is_null() {
-                return Err(String::from(
-                    "NULL ArrowSchema.children with n_children > 0",
-                ));
-            }
-            let mut fields = Vec::new();
-            fields
-                .try_reserve(n_ch)
-                .map_err(|_| String::from("out of memory allocating ArrowSchema fields"))?;
-            for i in 0..n_ch {
-                // SAFETY: `i < n_ch` and `schema.children` is non-NULL; checked non-NULL child before deref.
-                let ch_ptr = unsafe { *schema.children.add(i) };
-                if ch_ptr.is_null() {
-                    return Err(format!("NULL ArrowSchema child {i}"));
-                }
-                // SAFETY: `ch_ptr` is a valid live child `ArrowSchema`; `parse_arrow_schema_type`
-                // verifies `ch.release.is_some()` before any field pointer (including `ch.name`) is read.
-                let (name, fty) = unsafe {
-                    let ch = &*ch_ptr;
-                    let fty = parse_arrow_schema_type(ch, tz, depth + 1)?;
-                    let n = if ch.name.is_null() {
-                        String::new()
-                    } else {
-                        read_schema_cstr(ch.name, "name")?.to_owned()
-                    };
-                    (n, fty)
-                };
-                fields.push((name.into_boxed_str(), fty));
-            }
-            Ok(LogicalType::Struct(fields.into()))
-        }
-        other if other.starts_with("d:") => {
-            let mut parts = other[2..].split(',');
-            let precision: u8 = parts
-                .next()
-                .ok_or_else(|| String::from("missing decimal precision"))?
-                .parse()
-                .map_err(|_| String::from("invalid decimal precision"))?;
-            let scale: i8 = parts
-                .next()
-                .ok_or_else(|| String::from("missing decimal scale"))?
-                .parse()
-                .map_err(|_| String::from("invalid decimal scale"))?;
-            if let Some(bw) = parts.next()
-                && bw != "128"
-            {
-                return Err(format!("unsupported decimal bit-width `{bw}`"));
-            }
-            if parts.next().is_some() {
-                return Err(format!(
-                    "unexpected extra field in decimal format `{other}`"
-                ));
-            }
-            if precision == 0 || precision > 38 {
-                return Err(format!("decimal precision {precision} out of range 1..=38"));
-            }
-            Ok(LogicalType::Decimal { precision, scale })
-        }
-        other if other.starts_with("ts") => {
-            let mut chars = other[2..].chars();
-            let unit = match chars.next() {
-                Some('s') => TimeUnit::Second,
-                Some('m') => TimeUnit::Millisecond,
-                Some('u') => TimeUnit::Microsecond,
-                Some('n') => TimeUnit::Nanosecond,
-                _ => return Err(format!("invalid timestamp unit in `{other}`")),
-            };
-            if chars.next() != Some(':') {
-                return Err(format!("missing ':' in timestamp format `{other}`"));
-            }
-            let tz_str = chars.as_str();
-            let tz_id = tz
-                .try_intern((!tz_str.is_empty()).then_some(tz_str))
-                .map_err(|e| e.to_string())?;
-            Ok(LogicalType::Timestamp64 { unit, tz_id })
-        }
-        other => Err(format!("unsupported Arrow C Data format string `{other}`")),
-    }
-}
-
 struct StreamOwner {
     stream: OwnedArrow<ArrowArrayStream>,
     schema: OwnedArrow<ArrowSchema>,
@@ -714,7 +430,7 @@ fn schema_to_names_types_tz_into(
     tz: &mut TimezoneTable,
 ) -> PyResult<(Vec<String>, Vec<LogicalType>)> {
     // SAFETY: `schema` is a live `ArrowSchema`.
-    let root_ty = unsafe { parse_arrow_schema_type(schema, tz, 0) }
+    let root_ty = unsafe { parse_arrow_schema_type(schema, tz) }
         .map_err(|e| SturyError::new_err(format!("invalid Arrow stream schema: {e}")))?;
     match root_ty {
         LogicalType::Struct(fields) => {
@@ -1069,21 +785,103 @@ impl RecordBatch {
     }
 }
 
-#[pymethods]
 impl RecordBatch {
+    fn batches_slice(&self) -> &[OwnedBatch] {
+        std::slice::from_ref(&self.batch)
+    }
+    fn batches_vec(&self) -> Vec<OwnedBatch> {
+        vec![self.batch.clone()]
+    }
+    fn batches_arc(&self) -> Arc<[OwnedBatch]> {
+        Arc::from([self.batch.clone()])
+    }
+}
+
+macro_rules! impl_arrow_tabular_methods {
+    ($ty:ty, { $($extra:item)* }) => {
+        #[pymethods]
+        impl $ty {
+            #[getter]
+            fn num_columns(&self) -> usize {
+                self.names.len()
+            }
+            #[getter]
+            fn column_names(&self) -> Vec<String> {
+                self.names.to_vec()
+            }
+            fn __len__(&self) -> usize {
+                self.num_rows()
+            }
+            fn __arrow_c_schema__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+                export_schema_capsule(py, &self.names, &self.schema, &self.tz_table)
+            }
+            #[pyo3(signature = (requested_schema=None))]
+            fn __arrow_c_stream__(
+                &self,
+                py: Python<'_>,
+                requested_schema: Option<&Bound<'_, PyAny>>,
+            ) -> PyResult<Py<PyAny>> {
+                export_stream_capsule(
+                    py,
+                    &self.names,
+                    &self.schema,
+                    self.batches_vec(),
+                    &self.tz_table,
+                    requested_schema,
+                )
+            }
+            fn to_pydict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+                batches_to_pydict(py, &self.names, self.batches_slice(), &self.tz_table)
+            }
+            pub fn to_pylist(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+                batches_to_pylist(py, &self.names, self.batches_slice(), &self.tz_table)
+            }
+            #[pyo3(signature = (format, *, compact=false, sort_keys=false, ascii=false, tab=false, refuse_facts=false))]
+            #[allow(clippy::too_many_arguments)]
+            fn to_bytes<'py>(
+                &self,
+                py: Python<'py>,
+                format: &str,
+                compact: bool,
+                sort_keys: bool,
+                ascii: bool,
+                tab: bool,
+                refuse_facts: bool,
+            ) -> PyResult<Bound<'py, PyBytes>> {
+                batches_to_bytes(
+                    py,
+                    Arc::clone(&self.names),
+                    Arc::clone(&self.schema),
+                    self.batches_arc(),
+                    Arc::clone(&self.tz_table),
+                    format,
+                    compact,
+                    sort_keys,
+                    ascii,
+                    tab,
+                    refuse_facts,
+                )
+            }
+            #[pyo3(signature = (expr, lang="sql"))]
+            fn query_arrow(&self, py: Python<'_>, expr: &str, lang: &str) -> PyResult<RecordBatchStream> {
+                query_batches_arrow(
+                    py,
+                    Arc::clone(&self.names),
+                    Arc::clone(&self.schema),
+                    self.batches_arc(),
+                    Arc::clone(&self.tz_table),
+                    expr,
+                    lang,
+                )
+            }
+            $($extra)*
+        }
+    };
+}
+
+impl_arrow_tabular_methods!(RecordBatch, {
     #[getter]
     fn num_rows(&self) -> usize {
-        self.batch.len()
-    }
-    #[getter]
-    fn num_columns(&self) -> usize {
-        self.names.len()
-    }
-    #[getter]
-    fn column_names(&self) -> Vec<String> {
-        self.names.to_vec()
-    }
-    fn __len__(&self) -> usize {
         self.batch.len()
     }
     fn __repr__(&self) -> String {
@@ -1093,11 +891,6 @@ impl RecordBatch {
             &*self.names
         )
     }
-
-    fn __arrow_c_schema__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        export_schema_capsule(py, &self.names, &self.schema, &self.tz_table)
-    }
-
     #[pyo3(signature = (requested_schema=None))]
     fn __arrow_c_array__(
         &self,
@@ -1118,81 +911,7 @@ impl RecordBatch {
         .into_any()
         .unbind())
     }
-
-    #[pyo3(signature = (requested_schema=None))]
-    fn __arrow_c_stream__(
-        &self,
-        py: Python<'_>,
-        requested_schema: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        export_stream_capsule(
-            py,
-            &self.names,
-            &self.schema,
-            vec![self.batch.clone()],
-            &self.tz_table,
-            requested_schema,
-        )
-    }
-
-    fn to_pydict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        batches_to_pydict(
-            py,
-            &self.names,
-            std::slice::from_ref(&self.batch),
-            &self.tz_table,
-        )
-    }
-
-    fn to_pylist(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        batches_to_pylist(
-            py,
-            &self.names,
-            std::slice::from_ref(&self.batch),
-            &self.tz_table,
-        )
-    }
-
-    #[pyo3(signature = (format, *, compact=false, sort_keys=false, ascii=false, tab=false, refuse_facts=false))]
-    #[allow(clippy::too_many_arguments)]
-    fn to_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        format: &str,
-        compact: bool,
-        sort_keys: bool,
-        ascii: bool,
-        tab: bool,
-        refuse_facts: bool,
-    ) -> PyResult<Bound<'py, PyBytes>> {
-        batches_to_bytes(
-            py,
-            Arc::clone(&self.names),
-            Arc::clone(&self.schema),
-            Arc::from([self.batch.clone()]),
-            Arc::clone(&self.tz_table),
-            format,
-            compact,
-            sort_keys,
-            ascii,
-            tab,
-            refuse_facts,
-        )
-    }
-
-    #[pyo3(signature = (expr, lang="sql"))]
-    fn query_arrow(&self, py: Python<'_>, expr: &str, lang: &str) -> PyResult<RecordBatchStream> {
-        query_batches_arrow(
-            py,
-            Arc::clone(&self.names),
-            Arc::clone(&self.schema),
-            Arc::from([self.batch.clone()]),
-            Arc::clone(&self.tz_table),
-            expr,
-            lang,
-        )
-    }
-}
+});
 
 /// Immutable multi-batch columnar table implementing the Apache Arrow PyCapsule Interface.
 #[pyclass(frozen, module = "stury")]
@@ -1217,21 +936,21 @@ impl Table {
             tz_table,
         }
     }
+    fn batches_slice(&self) -> &[OwnedBatch] {
+        &self.batches
+    }
+    fn batches_vec(&self) -> Vec<OwnedBatch> {
+        self.batches.to_vec()
+    }
+    fn batches_arc(&self) -> Arc<[OwnedBatch]> {
+        Arc::clone(&self.batches)
+    }
 }
 
-#[pymethods]
-impl Table {
+impl_arrow_tabular_methods!(Table, {
     #[getter]
     fn num_rows(&self) -> usize {
         self.batches.iter().map(OwnedBatch::len).sum()
-    }
-    #[getter]
-    fn num_columns(&self) -> usize {
-        self.names.len()
-    }
-    #[getter]
-    fn column_names(&self) -> Vec<String> {
-        self.names.to_vec()
     }
     #[getter]
     fn num_batches(&self) -> usize {
@@ -1248,9 +967,6 @@ impl Table {
             })
             .collect()
     }
-    fn __len__(&self) -> usize {
-        self.num_rows()
-    }
     fn __repr__(&self) -> String {
         format!(
             "Table(rows={}, batches={}, columns={:?})",
@@ -1259,27 +975,6 @@ impl Table {
             &*self.names
         )
     }
-
-    fn __arrow_c_schema__(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        export_schema_capsule(py, &self.names, &self.schema, &self.tz_table)
-    }
-
-    #[pyo3(signature = (requested_schema=None))]
-    fn __arrow_c_stream__(
-        &self,
-        py: Python<'_>,
-        requested_schema: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Py<PyAny>> {
-        export_stream_capsule(
-            py,
-            &self.names,
-            &self.schema,
-            self.batches.to_vec(),
-            &self.tz_table,
-            requested_schema,
-        )
-    }
-
     #[pyo3(signature = (requested_schema=None))]
     fn __arrow_c_array__(
         &self,
@@ -1312,62 +1007,13 @@ impl Table {
         .into_any()
         .unbind())
     }
-
-    fn to_pydict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        batches_to_pydict(py, &self.names, &self.batches, &self.tz_table)
-    }
-
-    pub fn to_pylist(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        batches_to_pylist(py, &self.names, &self.batches, &self.tz_table)
-    }
-
-    #[pyo3(signature = (format, *, compact=false, sort_keys=false, ascii=false, tab=false, refuse_facts=false))]
-    #[allow(clippy::too_many_arguments)]
-    fn to_bytes<'py>(
-        &self,
-        py: Python<'py>,
-        format: &str,
-        compact: bool,
-        sort_keys: bool,
-        ascii: bool,
-        tab: bool,
-        refuse_facts: bool,
-    ) -> PyResult<Bound<'py, PyBytes>> {
-        batches_to_bytes(
-            py,
-            Arc::clone(&self.names),
-            Arc::clone(&self.schema),
-            Arc::clone(&self.batches),
-            Arc::clone(&self.tz_table),
-            format,
-            compact,
-            sort_keys,
-            ascii,
-            tab,
-            refuse_facts,
-        )
-    }
-
     #[pyo3(signature = (expr, lang="sql"))]
     fn query(&self, py: Python<'_>, expr: &str, lang: &str) -> PyResult<Py<PyAny>> {
         self.query_arrow(py, expr, lang)?
             .read_all(py)?
             .to_pylist(py)
     }
-
-    #[pyo3(signature = (expr, lang="sql"))]
-    fn query_arrow(&self, py: Python<'_>, expr: &str, lang: &str) -> PyResult<RecordBatchStream> {
-        query_batches_arrow(
-            py,
-            Arc::clone(&self.names),
-            Arc::clone(&self.schema),
-            Arc::clone(&self.batches),
-            Arc::clone(&self.tz_table),
-            expr,
-            lang,
-        )
-    }
-}
+});
 
 struct StreamInner {
     stream: Option<OwnedArrow<ArrowArrayStream>>,

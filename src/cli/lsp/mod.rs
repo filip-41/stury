@@ -32,11 +32,11 @@ use stury::model::columnar::ScalarValue as SV;
 use stury::model::cst::editor::TapeProvenance;
 use stury::model::cst::tree::CstTree;
 use stury::model::format::FormatId as F;
-use stury::model::{NodeKind, SourceError, SourceErrorKind, TreeTape, node_flags};
+use stury::model::{NodeKind, NodeRole, SourceError, SourceErrorKind, TreeTape, node_flags};
 use stury::ops::edit::EditSession;
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_tape};
 use stury::ops::schema::{
-    EmptyResolver, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch,
+    EmptyResolver, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch, load_schema,
 };
 
 use self::position::prov_byte_span;
@@ -1105,8 +1105,6 @@ impl LspState {
         };
         let build_syms = |tape: &TreeTape<'_>, prov_ctx: Option<(&CstTree, &[TapeProvenance])>| {
             let report = outline_tape(doc.format.name(), tape, &opts);
-            let mut spans = HashMap::new();
-            collect_symbol_spans(tape, prov_ctx, &mut spans);
             let list: Vec<SV> = report
                 .entries
                 .into_iter()
@@ -1120,8 +1118,17 @@ impl LspState {
                         "bool" => 17,                            // Boolean
                         _ => 21,                                 // Null
                     };
-                    let r = match spans.get(&entry.path) {
-                        Some(&(s, e)) => {
+                    let idx = entry.node_idx;
+                    let val_span = tape_node_byte_span(tape, idx, prov_ctx);
+                    let span = if idx > 0
+                        && tape.nodes().get(idx - 1).and_then(|n| n.role()) == Some(NodeRole::Key)
+                    {
+                        merge_spans(tape_node_byte_span(tape, idx - 1, prov_ctx), val_span)
+                    } else {
+                        val_span
+                    };
+                    let r = match span {
+                        Some((s, e)) => {
                             let (sl, sc) = doc.line_index.to_position(&doc.text, s, enc);
                             let (el, ec) = doc.line_index.to_position(&doc.text, e, enc);
                             lsp_range(sl, sc, el, ec)
@@ -1339,7 +1346,7 @@ fn load_schema_from_raw(o: &CliOptions, path: &str, raw: &[u8]) -> Result<Schema
         opts.max_nodes = n;
     }
     let dialect = super::schema::detect_schema_dialect(path, raw, o.schema_draft, o.schema_dtd);
-    super::schema::load_schema_bytes(raw, dialect, &opts, &EmptyResolver)
+    load_schema(raw, dialect, &opts, &EmptyResolver)
         .map_err(|e| E::usage(format!("stury: {path}: {e}")))
 }
 
@@ -1465,46 +1472,6 @@ fn zero_range() -> SV {
     lsp_range(0, 0, 0, 0)
 }
 
-fn is_jq_ident(s: &str) -> bool {
-    let mut bs = s.bytes();
-    let Some(first) = bs.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_')
-        && bs.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn join_jq_key(parent: &str, key: &str) -> String {
-    let mut out = String::with_capacity(parent.len() + key.len() + 4);
-    if parent == "." {
-        out.push('.');
-    } else {
-        out.push_str(parent);
-        out.push('.');
-    }
-    if is_jq_ident(key) {
-        out.push_str(key);
-    } else {
-        out.push('"');
-        for ch in key.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => {
-                    let _ =
-                        std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
-                }
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-    }
-    out
-}
-
 fn merge_spans(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> Option<(usize, usize)> {
     match (a, b) {
         (Some((as_, ae)), Some((bs, be))) => Some((as_.min(bs), ae.max(be))),
@@ -1556,169 +1523,6 @@ fn tape_node_byte_span(
         span = merge_spans(span, tape_leaf_span(n));
     }
     span
-}
-
-fn collect_symbol_spans(
-    tape: &TreeTape<'_>,
-    prov_ctx: Option<(&CstTree, &[TapeProvenance])>,
-    out: &mut HashMap<String, (usize, usize)>,
-) {
-    let nodes = tape.nodes();
-    if nodes.is_empty() {
-        return;
-    }
-    let root_idx = if nodes[0].kind() == Some(NodeKind::Document) {
-        let end = tape.next_sibling(0).min(nodes.len());
-        let mut cur = 1usize;
-        let mut elem_count = 0usize;
-        let mut single_elem = None;
-        let mut other = false;
-        while cur < end {
-            let cn = nodes[cur];
-            match cn.kind() {
-                Some(NodeKind::Element) => {
-                    elem_count += 1;
-                    single_elem = Some(cur);
-                }
-                Some(NodeKind::Text) if cn.is_ws_only() => {}
-                Some(NodeKind::Comment | NodeKind::Doctype) => {}
-                _ => other = true,
-            }
-            cur = tape.next_sibling(cur);
-        }
-        if elem_count == 1 && !other {
-            single_elem.unwrap_or(0)
-        } else {
-            0
-        }
-    } else {
-        0
-    };
-
-    let mut stack: Vec<(usize, String, usize)> = vec![(root_idx, ".".into(), 0)];
-    let mut key_buf = Vec::new();
-    while let Some((idx, path, depth)) = stack.pop() {
-        if out.len() >= MAX_SYMBOLS * 2 {
-            break;
-        }
-        if let Some(sp) = tape_node_byte_span(tape, idx, prov_ctx) {
-            out.entry(path.clone()).or_insert(sp);
-        }
-        if depth >= 12 {
-            continue;
-        }
-        let end = tape.next_sibling(idx).min(nodes.len());
-        match nodes[idx].kind() {
-            Some(NodeKind::Object) => {
-                let mut cur = idx + 1;
-                let mut children = Vec::new();
-                while cur < end {
-                    let kn = nodes[cur];
-                    let val_idx = tape.next_sibling(cur);
-                    if val_idx >= end {
-                        break;
-                    }
-                    if !kn.is_container()
-                        && let Ok(ks) =
-                            core::str::from_utf8(tape.decode_key_bytes(kn, &mut key_buf))
-                    {
-                        let child_path = join_jq_key(&path, ks);
-                        let member_span = merge_spans(
-                            tape_node_byte_span(tape, cur, prov_ctx),
-                            tape_node_byte_span(tape, val_idx, prov_ctx),
-                        );
-                        if let Some(sp) = member_span {
-                            out.entry(child_path.clone()).or_insert(sp);
-                        }
-                        children.push((val_idx, child_path, depth + 1));
-                    }
-                    cur = tape.next_sibling(val_idx);
-                }
-                for c in children.into_iter().rev() {
-                    stack.push(c);
-                }
-            }
-            Some(NodeKind::Array) => {
-                let mut cur = idx + 1;
-                let mut i = 0usize;
-                let mut children = Vec::new();
-                while cur < end {
-                    let child_path = format!("{path}[{i}]");
-                    children.push((cur, child_path, depth + 1));
-                    cur = tape.next_sibling(cur);
-                    i += 1;
-                }
-                for c in children.into_iter().rev() {
-                    stack.push(c);
-                }
-            }
-            Some(NodeKind::Element) => {
-                let mut cur = idx + 1;
-                // Skip tag name node if present.
-                if cur < end && nodes[cur].kind() == Some(NodeKind::String) {
-                    cur = tape.next_sibling(cur);
-                }
-                let mut children = Vec::new();
-                let mut tag_counts: HashMap<String, usize> = HashMap::new();
-                let mut scan = cur;
-                while scan < end {
-                    if nodes[scan].kind() == Some(NodeKind::Element)
-                        && scan + 1 < end
-                        && let Ok(tn) = core::str::from_utf8(
-                            tape.decode_key_bytes(nodes[scan + 1], &mut key_buf),
-                        )
-                    {
-                        *tag_counts.entry(tn.to_owned()).or_insert(0) += 1;
-                    }
-                    scan = tape.next_sibling(scan);
-                }
-                let mut tag_seen: HashMap<String, usize> = HashMap::new();
-                while cur < end {
-                    match nodes[cur].kind() {
-                        Some(NodeKind::Attr) => {
-                            let attr_end = tape.next_sibling(cur).min(end);
-                            if cur + 1 < attr_end
-                                && let Ok(an) = core::str::from_utf8(
-                                    tape.decode_key_bytes(nodes[cur + 1], &mut key_buf),
-                                )
-                            {
-                                let key = format!("@{an}");
-                                let child_path = join_jq_key(&path, &key);
-                                if let Some(sp) = tape_node_byte_span(tape, cur, prov_ctx) {
-                                    out.entry(child_path).or_insert(sp);
-                                }
-                            }
-                        }
-                        Some(NodeKind::Element) => {
-                            if cur + 1 < end
-                                && let Ok(tn) = core::str::from_utf8(
-                                    tape.decode_key_bytes(nodes[cur + 1], &mut key_buf),
-                                )
-                            {
-                                let base = join_jq_key(&path, tn);
-                                let total = tag_counts.get(tn).copied().unwrap_or(1);
-                                let child_path = if total > 1 {
-                                    let entry = tag_seen.entry(tn.to_owned()).or_insert(0);
-                                    let idx_n = *entry;
-                                    *entry += 1;
-                                    format!("{base}[{idx_n}]")
-                                } else {
-                                    base
-                                };
-                                children.push((cur, child_path, depth + 1));
-                            }
-                        }
-                        _ => {}
-                    }
-                    cur = tape.next_sibling(cur);
-                }
-                for c in children.into_iter().rev() {
-                    stack.push(c);
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 fn lsp_diag(sl: u32, sc: u32, el: u32, ec: u32, severity: i64, source: &str, msg: &str) -> SV {

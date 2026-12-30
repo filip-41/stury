@@ -44,6 +44,7 @@ fn push_trivia(
     }
 }
 
+#[cfg_attr(not(any(feature = "cst", test)), allow(dead_code))]
 pub(crate) const DEFAULT_YAML_MAX_DEPTH: usize = 128;
 pub(crate) const MAX_TAG_HANDLES_PER_DOC: usize = 64;
 pub(crate) const MAX_TAG_PREFIX_BYTES: usize = 4096;
@@ -545,66 +546,41 @@ pub(crate) fn parse_yaml_cst_with_depth_offset(
 /// Strictly validates a YAML 1.2 document or multi-document stream without building a CST or
 /// tape, enforcing the default maximum container nesting depth (`128`).
 pub fn validate_yaml(src: &[u8]) -> Result<(), EE> {
-    validate_yaml_with_depth(src, DEFAULT_YAML_MAX_DEPTH)
-}
-
-/// Strictly validates a YAML 1.2 document or multi-document stream without building a CST or
-/// tape, enforcing `max_depth`.
-pub fn validate_yaml_with_depth(src: &[u8], max_depth: usize) -> Result<(), EE> {
-    validate_yaml_with_depth_and_schema(src, max_depth, YamlSchema::Core)
-}
-
-/// Strictly validates a YAML document or multi-document stream under `schema`, enforcing
-/// `max_depth`.
-pub fn validate_yaml_with_depth_and_schema(
-    src: &[u8],
-    max_depth: usize,
-    schema: YamlSchema,
-) -> Result<(), EE> {
-    validate_yaml_with_depth_schema_dups_offset(
+    validate_yaml_with_opts(
         src,
-        max_depth,
-        super::project::DuplicateKeyPolicy::Last,
-        schema,
+        super::project::YamlReadOptions::for_source_len(src.len()),
     )
-    .map_err(|e| e.err)
 }
 
-/// Strictly validates a YAML 1.2 document or stream with explicit [`super::YamlProjectionLimits`].
+#[cfg(test)]
+pub(crate) fn validate_yaml_with_depth(src: &[u8], max_depth: usize) -> Result<(), EE> {
+    validate_yaml_with_opts(
+        src,
+        super::project::YamlReadOptions::with_depth(src.len(), max_depth),
+    )
+}
+
 pub fn validate_yaml_with_limits(
     src: &[u8],
     limits: super::project::YamlProjectionLimits,
 ) -> Result<(), EE> {
-    validate_yaml_with_limits_and_schema(src, limits, YamlSchema::Core)
+    let mut opts = super::project::YamlReadOptions::for_source_len(src.len());
+    opts.limits = limits;
+    validate_yaml_with_opts(src, opts)
 }
 
-/// Strictly validates a YAML document or stream with explicit [`super::YamlProjectionLimits`]
-/// and `schema`.
-pub fn validate_yaml_with_limits_and_schema(
+pub fn validate_yaml_with_opts(
     src: &[u8],
-    limits: super::project::YamlProjectionLimits,
-    schema: YamlSchema,
+    opts: super::project::YamlReadOptions,
 ) -> Result<(), EE> {
-    validate_yaml_with_limits_schema_dups_offset(
+    validate_yaml_with_limits_schema_dups_and_seed_offset(
         src,
-        limits,
-        super::project::DuplicateKeyPolicy::Last,
-        schema,
+        opts.limits,
+        opts.dup_policy,
+        opts.schema,
+        opts.seed,
     )
     .map_err(|e| e.err)
-}
-
-pub(crate) fn validate_yaml_with_depth_schema_dups_offset(
-    src: &[u8],
-    max_depth: usize,
-    dup_policy: super::project::DuplicateKeyPolicy,
-    schema: YamlSchema,
-) -> Result<(), super::project::YamlErrorInfo> {
-    let limits = super::project::YamlProjectionLimits {
-        max_depth,
-        ..super::project::YamlProjectionLimits::for_source_len(src.len())
-    };
-    validate_yaml_with_limits_schema_dups_offset(src, limits, dup_policy, schema)
 }
 
 pub(crate) fn validate_yaml_with_depth_schema_dups_and_seed_offset(
@@ -614,25 +590,14 @@ pub(crate) fn validate_yaml_with_depth_schema_dups_and_seed_offset(
     schema: YamlSchema,
     seed: u64,
 ) -> Result<(), super::project::YamlErrorInfo> {
-    let limits = super::project::YamlProjectionLimits {
-        max_depth,
-        ..super::project::YamlProjectionLimits::for_source_len(src.len())
-    };
-    validate_yaml_with_limits_schema_dups_and_seed_offset(src, limits, dup_policy, schema, seed)
-}
-
-fn validate_yaml_with_limits_schema_dups_offset(
-    src: &[u8],
-    limits: super::project::YamlProjectionLimits,
-    dup_policy: super::project::DuplicateKeyPolicy,
-    schema: YamlSchema,
-) -> Result<(), super::project::YamlErrorInfo> {
+    let mut opts = super::project::YamlReadOptions::with_depth(src.len(), max_depth);
+    (opts.dup_policy, opts.schema, opts.seed) = (dup_policy, schema, seed);
     validate_yaml_with_limits_schema_dups_and_seed_offset(
         src,
-        limits,
-        dup_policy,
-        schema,
-        0x9E37_79B9_7F4A_7C15,
+        opts.limits,
+        opts.dup_policy,
+        opts.schema,
+        opts.seed,
     )
 }
 

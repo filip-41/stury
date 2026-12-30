@@ -14,12 +14,10 @@ use crate::host::ByteWrite;
 use crate::model::facts::FactMask;
 use crate::model::facts::{FactKind, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
-#[cfg(not(feature = "__columnar"))]
-use crate::model::write::write_quoted_escaped_str;
 use crate::model::write::{
     FormatWriter, WriteError, WriteOptions, WriteReport, decode_tape_str_bytes,
     encode_base64_std_sink, finish_report, present_facts, validate_indent, write_f64_display_bytes,
-    write_single_doc, write_tape_num_bool, write_tape_temporal,
+    write_single_doc, write_tape_json_at, write_tape_num_bool, write_tape_temporal,
 };
 use crate::model::{DEFAULT_MAX_DEPTH, NodeKind, NodeRole, TreeTape, node_flags};
 
@@ -526,18 +524,15 @@ impl MarkdownBatchWriter {
             return Ok(());
         }
         let mut hdr = String::new();
-        hdr.push('|');
-        for &ci in &self.cols.order {
-            hdr.push(' ');
-            push_escaped_cell_inner(&mut hdr, &self.cols.names[ci], true);
-            hdr.push_str(" |");
-        }
-        hdr.push('\n');
-        hdr.push('|');
-        for _ in &self.cols.order {
-            hdr.push_str(" --- |");
-        }
-        hdr.push('\n');
+        push_pipe_row(
+            &mut hdr,
+            self.cols
+                .order
+                .iter()
+                .map(|&ci| self.cols.names[ci].as_str()),
+            true,
+        );
+        push_pipe_sep(&mut hdr, self.cols.order.len());
         self.header_written = true;
         self.write_str(&hdr, out)
     }
@@ -595,32 +590,24 @@ impl FormatBatchWriter for MarkdownBatchWriter {
                 {
                     match (&col.logical_type, &col.data) {
                         (LogicalType::Int32, ColumnData::FlatI32(v)) => {
-                            scratch.clear();
-                            write_i64_bytes(i64::from(v[phys]), &mut scratch);
-                            if let Ok(s) = core::str::from_utf8(&scratch) {
-                                buf.push_str(s);
-                            }
+                            push_fmt_bytes(&mut buf, &mut scratch, |sc| {
+                                write_i64_bytes(i64::from(v[phys]), sc)
+                            });
                         }
                         (LogicalType::Int64, ColumnData::FlatI64(v)) => {
-                            scratch.clear();
-                            write_i64_bytes(v[phys], &mut scratch);
-                            if let Ok(s) = core::str::from_utf8(&scratch) {
-                                buf.push_str(s);
-                            }
+                            push_fmt_bytes(&mut buf, &mut scratch, |sc| {
+                                write_i64_bytes(v[phys], sc)
+                            });
                         }
                         (LogicalType::UInt64, ColumnData::FlatU64(v)) => {
-                            scratch.clear();
-                            write_u64_bytes(v[phys], &mut scratch);
-                            if let Ok(s) = core::str::from_utf8(&scratch) {
-                                buf.push_str(s);
-                            }
+                            push_fmt_bytes(&mut buf, &mut scratch, |sc| {
+                                write_u64_bytes(v[phys], sc)
+                            });
                         }
                         (LogicalType::Float64, ColumnData::FlatF64(v)) => {
-                            scratch.clear();
-                            write_f64_display_bytes(v[phys], &mut scratch);
-                            if let Ok(s) = core::str::from_utf8(&scratch) {
-                                buf.push_str(s);
-                            }
+                            push_fmt_bytes(&mut buf, &mut scratch, |sc| {
+                                write_f64_display_bytes(v[phys], sc)
+                            });
                         }
                         (LogicalType::Bool, ColumnData::FlatBool(bits)) => {
                             buf.push_str(if bits[phys] != 0 { "true" } else { "false" });
@@ -2673,31 +2660,47 @@ pub(super) fn push_escaped_cell_inner(out: &mut String, cell: &str, escape_html:
     }
 }
 
+fn push_pipe_row<'a>(
+    out: &mut String,
+    cells: impl IntoIterator<Item = &'a str>,
+    escape_html: bool,
+) {
+    out.push('|');
+    for cell in cells {
+        out.push(' ');
+        push_escaped_cell_inner(out, cell, escape_html);
+        out.push_str(" |");
+    }
+    out.push('\n');
+}
+
+fn push_pipe_sep(out: &mut String, ncols: usize) {
+    out.push('|');
+    for _ in 0..ncols {
+        out.push_str(" --- |");
+    }
+    out.push('\n');
+}
+
+#[cfg(feature = "__columnar")]
+#[inline]
+fn push_fmt_bytes(out: &mut String, scratch: &mut Vec<u8>, f: impl FnOnce(&mut Vec<u8>)) {
+    scratch.clear();
+    f(scratch);
+    if let Ok(s) = core::str::from_utf8(scratch) {
+        out.push_str(s);
+    }
+}
+
 #[cfg(feature = "__columnar")]
 fn push_scalar_data_cell(out: &mut String, val: &ScalarValue, scratch: &mut Vec<u8>) {
     match val {
         ScalarValue::Null => {}
         ScalarValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        ScalarValue::Int64(v) => {
-            scratch.clear();
-            write_i64_bytes(*v, scratch);
-            if let Ok(s) = core::str::from_utf8(scratch) {
-                out.push_str(s);
-            }
-        }
-        ScalarValue::UInt64(v) => {
-            scratch.clear();
-            write_u64_bytes(*v, scratch);
-            if let Ok(s) = core::str::from_utf8(scratch) {
-                out.push_str(s);
-            }
-        }
+        ScalarValue::Int64(v) => push_fmt_bytes(out, scratch, |sc| write_i64_bytes(*v, sc)),
+        ScalarValue::UInt64(v) => push_fmt_bytes(out, scratch, |sc| write_u64_bytes(*v, sc)),
         ScalarValue::Float64(v) => {
-            scratch.clear();
-            write_f64_display_bytes(*v, scratch);
-            if let Ok(s) = core::str::from_utf8(scratch) {
-                out.push_str(s);
-            }
+            push_fmt_bytes(out, scratch, |sc| write_f64_display_bytes(*v, sc))
         }
         ScalarValue::Utf8(s) => push_escaped_cell_inner(out, s, true),
         other => {
@@ -2718,25 +2721,9 @@ fn render_structured_table(tape: &TreeTape<'_>, root: usize, sort_keys: bool, s:
             if pairs.is_empty() {
                 return;
             }
-            s.push('|');
-            for (k, _) in &pairs {
-                s.push(' ');
-                push_escaped_cell_inner(s, k, true);
-                s.push_str(" |");
-            }
-            s.push('\n');
-            s.push('|');
-            for _ in &pairs {
-                s.push_str(" --- |");
-            }
-            s.push('\n');
-            s.push('|');
-            for (_, v) in &pairs {
-                s.push(' ');
-                push_escaped_cell_inner(s, v, true);
-                s.push_str(" |");
-            }
-            s.push('\n');
+            push_pipe_row(s, pairs.iter().map(|(k, _)| k.as_str()), true);
+            push_pipe_sep(s, pairs.len());
+            push_pipe_row(s, pairs.iter().map(|(_, v)| v.as_str()), true);
         }
         Some(NodeKind::Array) => {
             let mut cur = root + 1;
@@ -2753,18 +2740,16 @@ fn render_structured_table(tape: &TreeTape<'_>, root: usize, sort_keys: bool, s:
             if elems.is_empty() {
                 return;
             }
-            let all_objects = elems
+            if !elems
                 .iter()
-                .all(|&e| nodes[e].kind() == Some(NodeKind::Object));
-            if !all_objects {
+                .all(|&e| nodes[e].kind() == Some(NodeKind::Object))
+            {
                 s.push_str("| value |\n| --- |\n");
                 let mut cell = String::new();
                 for e in elems {
                     cell.clear();
                     scalar_node_to_string(tape, e, &mut cell);
-                    s.push_str("| ");
-                    push_escaped_cell_inner(s, &cell, true);
-                    s.push_str(" |\n");
+                    push_pipe_row(s, [cell.as_str()], true);
                 }
                 return;
             }
@@ -2794,18 +2779,8 @@ fn render_structured_table(tape: &TreeTape<'_>, root: usize, sort_keys: bool, s:
             if cols.is_empty() {
                 return;
             }
-            s.push('|');
-            for c in &cols {
-                s.push(' ');
-                push_escaped_cell_inner(s, c, true);
-                s.push_str(" |");
-            }
-            s.push('\n');
-            s.push('|');
-            for _ in &cols {
-                s.push_str(" --- |");
-            }
-            s.push('\n');
+            push_pipe_row(s, cols.iter().map(String::as_str), true);
+            push_pipe_sep(s, cols.len());
             for r in rows {
                 let mut cells = alloc::vec![String::new(); cols.len()];
                 for (k, v) in r {
@@ -2813,13 +2788,7 @@ fn render_structured_table(tape: &TreeTape<'_>, root: usize, sort_keys: bool, s:
                         cells[ci] = v;
                     }
                 }
-                s.push('|');
-                for cell in cells {
-                    s.push(' ');
-                    push_escaped_cell_inner(s, &cell, true);
-                    s.push_str(" |");
-                }
-                s.push('\n');
+                push_pipe_row(s, cells.iter().map(String::as_str), true);
             }
         }
         _ => {}
@@ -2890,94 +2859,14 @@ fn scalar_node_to_string(tape: &TreeTape<'_>, idx: usize, out: &mut String) {
             out.push_str(&String::from_utf8_lossy(&buf));
         }
         Some(NodeKind::Array | NodeKind::Object) => {
-            #[cfg(feature = "__columnar")]
-            {
-                let sv = tape.to_scalar(idx);
-                format_scalar_json(&sv, out);
-            }
-            #[cfg(not(feature = "__columnar"))]
-            {
-                write_tape_json_no_col(tape, idx, 0, &mut buf);
-                out.push_str(&String::from_utf8_lossy(&buf));
-            }
+            let opts = WriteOptions {
+                compact: true,
+                join_output: true,
+                ..WriteOptions::default()
+            };
+            let _ = write_tape_json_at(tape, idx, &opts, &mut buf);
+            out.push_str(&String::from_utf8_lossy(&buf));
         }
         _ => {}
-    }
-}
-
-#[cfg(not(feature = "__columnar"))]
-fn write_tape_json_no_col(tape: &TreeTape<'_>, idx: usize, depth: usize, out: &mut Vec<u8>) {
-    if depth > DEFAULT_MAX_DEPTH {
-        return;
-    }
-    let nodes = tape.nodes();
-    let Some(&n) = nodes.get(idx) else {
-        return;
-    };
-    match n.kind() {
-        Some(NodeKind::Null) => out.extend_from_slice(b"null"),
-        Some(NodeKind::True) => out.extend_from_slice(b"true"),
-        Some(NodeKind::False) => out.extend_from_slice(b"false"),
-        Some(NodeKind::Number) => out.extend_from_slice(tape.raw_bytes(n).unwrap_or(b"0")),
-        Some(NodeKind::Float) => write_f64_display_bytes(f64::from_bits(n.lo()), out),
-        Some(NodeKind::String | NodeKind::Text) => {
-            let mut sc = Vec::new();
-            let raw = decode_tape_str_bytes(tape, n, &mut sc);
-            write_quoted_escaped_str(raw, b'"', false, out);
-        }
-        Some(NodeKind::Bytes) => {
-            let raw = tape.raw_bytes(n).unwrap_or(&[]);
-            out.push(b'"');
-            encode_base64_std_sink(raw, out);
-            out.push(b'"');
-        }
-        Some(NodeKind::Array) => {
-            out.push(b'[');
-            let end = idx.saturating_add(n.n().max(1) as usize).min(nodes.len());
-            let mut cur = idx + 1;
-            let mut first = true;
-            while cur < end {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                write_tape_json_no_col(tape, cur, depth + 1, out);
-                cur = if nodes[cur].is_container() {
-                    cur.saturating_add(nodes[cur].n().max(1) as usize).min(end)
-                } else {
-                    cur + 1
-                };
-            }
-            out.push(b']');
-        }
-        Some(NodeKind::Object) => {
-            out.push(b'{');
-            let end = idx.saturating_add(n.n().max(1) as usize).min(nodes.len());
-            let mut ki = idx + 1;
-            let mut first = true;
-            while ki + 1 < end {
-                let vi = ki + 1;
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                let mut sc = Vec::new();
-                let kb = decode_tape_str_bytes(tape, nodes[ki], &mut sc);
-                write_quoted_escaped_str(kb, b'"', false, out);
-                out.push(b':');
-                write_tape_json_no_col(tape, vi, depth + 1, out);
-                ki = if nodes[vi].is_container() {
-                    vi.saturating_add(nodes[vi].n().max(1) as usize).min(end)
-                } else {
-                    vi + 1
-                };
-            }
-            out.push(b'}');
-        }
-        _ => {
-            if !write_tape_num_bool(n, true, out) && !write_tape_temporal(n, true, out) {
-                out.extend_from_slice(b"null");
-            }
-        }
     }
 }

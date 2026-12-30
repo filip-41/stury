@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::common::{FoundSpan, find_first_key, find_first_key_with_tier};
+use crate::common::{find_first_key, find_first_key_with_tier};
 use stury::formats::json::{
     ParseOptions, build, build_parallel, build_parallel_with_tier_and_chunk, build_with_options,
     build_with_tier, parse_with_tier, validate_parallel, validate_parallel_with_tier_and_chunk,
@@ -13,8 +13,7 @@ use stury::formats::json::{
 use stury::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
 use stury::kern::IsaTier;
 use stury::model::{
-    DEFAULT_MAX_DEPTH, DemandSink, NodeKind, NodeRole, ParseErrorKind, SinkAction, ValidateSink,
-    node_flags,
+    DEFAULT_MAX_DEPTH, DemandSink, NodeKind, NodeRole, ParseErrorKind, SinkAction, node_flags,
 };
 
 const INLINE_DEPTH: usize = 1024;
@@ -440,63 +439,14 @@ fn real_fixtures_simd_matches_portable() {
 
 #[test]
 fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
-    use stury::formats::json::{
-        Framing, JsonChunkCtx, PrefilterMode, StreamOptions, StreamVisitor,
-        process_stream_with_tier, validate_stream_with_tier,
-    };
+    use stury::formats::json::{Framing, PrefilterMode, StreamOptions, validate_stream_with_tier};
     use stury::host::{
         AtomicCancelToken, Executor, InlineExecutor, NeverCancel, ThreadPoolExecutor,
     };
 
-    // Custom zero-DOM StreamVisitor extracting the `"id"` field span of every record in order.
-    struct IdProjector;
-    impl<'src> StreamVisitor<'src> for IdProjector {
-        type ChunkAcc = Vec<Option<FoundSpan>>;
-        type Output = Vec<Option<FoundSpan>>;
-
-        fn new_chunk(
-            &self,
-            _chunk_seq: usize,
-            _chunk_start: usize,
-            _chunk_slice: &'src [u8],
-        ) -> Self::ChunkAcc {
-            Vec::new()
-        }
-
-        fn visit_record(
-            &self,
-            acc: &mut Self::ChunkAcc,
-            ctx: &mut JsonChunkCtx<'_, 'src>,
-            rec: &'src [u8],
-            rec_lo: u64,
-            parse_opts: ParseOptions,
-            tier: IsaTier,
-        ) -> Result<(u64, bool), stury::model::ParseError> {
-            // Exercise `ctx.parse` (worker-local `MemberGaps` reuse) for full strict validation.
-            let mut vs = ValidateSink;
-            let consumed = ctx.parse(rec, rec_lo, &mut vs, tier, parse_opts)?;
-            let mut found = find_first_key_with_tier(rec, b"id", tier, parse_opts)?;
-            if let Some(ref mut span) = found {
-                span.lo += rec_lo;
-                span.end += rec_lo;
-            }
-            acc.push(found);
-            Ok((consumed, true))
-        }
-
-        fn truncate_chunk(&self, acc: &mut Self::ChunkAcc, keep: usize) {
-            acc.truncate(keep);
-        }
-
-        fn combine_chunk(&self, out: &mut Self::Output, mut acc: Self::ChunkAcc) {
-            out.append(&mut acc);
-        }
-    }
-
     // Build a 200-line NDJSON corpus including a giant > 512 B single-line record, CRLF, and blank lines.
     let mut ndjson = Vec::new();
     let mut rfc7464 = Vec::new();
-    let mut expected_ids: Vec<String> = Vec::new();
     for i in 0..200u32 {
         let pad = if i == 77 {
             "x".repeat(600)
@@ -504,7 +454,6 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
             String::new()
         };
         let line = format!("{{\"id\":{i},\"pad\":\"{pad}\",\"ok\":true}}");
-        expected_ids.push(i.to_string());
         ndjson.extend_from_slice(line.as_bytes());
         if i % 3 == 0 {
             ndjson.extend_from_slice(b"\r\n\n");
@@ -549,7 +498,7 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
         }
     }
 
-    // 2. Deterministic ordered projection + LIMIT (including discarding mid-chunk & later-chunk errors).
+    // 2. Deterministic error reporting + LIMIT (including discarding mid-chunk & later-chunk errors).
     let mut err_ndjson = Vec::new();
     let mut err_offsets = Vec::new();
     for i in 0..120u32 {
@@ -563,12 +512,10 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
     }
     let first_err_off = err_offsets[0];
 
-    let proj = IdProjector;
     for &cs in &[1usize, 13, 64, 256, 4096] {
         for &exec in &execs {
             // Without limit: MUST deterministically report the FIRST error (`i == 40`), never `i == 90`.
-            let mut out = Vec::new();
-            let err = process_stream_with_tier(
+            let err = validate_stream_with_tier(
                 &err_ndjson,
                 Framing::Ndjson,
                 StreamOptions {
@@ -578,17 +525,14 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
                 stury::kern::detect_tier(),
                 exec,
                 &NeverCancel,
-                &proj,
-                &mut out,
             )
             .unwrap_err();
             assert_eq!(err.offset, first_err_off, "cs={cs}");
             assert_eq!(err.kind, ParseErrorKind::UnexpectedByte);
 
             // With limit == 40 (exact boundary right before the first error, possibly mid-chunk):
-            // MUST succeed with exact IDs 0..40 and discard the trailing error at record 40!
-            let mut out_lim = Vec::new();
-            let st = process_stream_with_tier(
+            // MUST succeed with exact count 40 and discard the trailing error at record 40!
+            let st = validate_stream_with_tier(
                 &err_ndjson,
                 Framing::Ndjson,
                 StreamOptions {
@@ -599,21 +543,12 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
                 stury::kern::detect_tier(),
                 exec,
                 &NeverCancel,
-                &proj,
-                &mut out_lim,
             )
             .unwrap_or_else(|e| panic!("limit=40 cs={cs} should discard err at rec 40: {e:?}"));
             assert_eq!(st.emitted, 40);
-            assert_eq!(out_lim.len(), 40);
-            for (idx, span) in out_lim.iter().enumerate() {
-                let s = span.expect("id span");
-                let text = &err_ndjson[s.lo as usize..s.end as usize];
-                assert_eq!(text, idx.to_string().as_bytes(), "order mismatch at {idx}");
-            }
 
             // With limit == 41: MUST fail at exact `first_err_off`.
-            let mut out_41 = Vec::new();
-            let err41 = process_stream_with_tier(
+            let err41 = validate_stream_with_tier(
                 &err_ndjson,
                 Framing::Ndjson,
                 StreamOptions {
@@ -624,8 +559,6 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
                 stury::kern::detect_tier(),
                 exec,
                 &NeverCancel,
-                &proj,
-                &mut out_41,
             )
             .unwrap_err();
             assert_eq!(err41.offset, first_err_off, "limit=41 cs={cs}");

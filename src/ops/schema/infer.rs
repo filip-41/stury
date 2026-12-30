@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 use super::ir::{
     ArraySpec, Decimal128, NodeKind, NumSpec, ObjectSpec, PropEntry, SchemaDoc, SchemaLiteral,
-    SchemaNodeId, SchemaType as ST, StrSpec, StringFormat, WhiteSpaceMode,
+    SchemaNodeId, SchemaType as ST, StrSpec, StringFormat, WhiteSpaceMode, push_json_pointer_seg,
 };
 use super::validate::{ValidateOptions, ValidateScratch, validate_json_bytes};
 use super::{SchemaDialect, SchemaError};
@@ -2185,21 +2185,12 @@ pub fn infer_batches(
 fn format_path_key(key: &[PathSeg]) -> String {
     let mut out = String::new();
     for seg in key {
-        out.push('/');
         match seg {
-            PathSeg::Prop(p) => {
-                for ch in p.chars() {
-                    match ch {
-                        '~' => out.push_str("~0"),
-                        '/' => out.push_str("~1"),
-                        other => out.push(other),
-                    }
-                }
-            }
-            PathSeg::Elem => out.push('*'),
-            PathSeg::MapVal => out.push_str("{*}"),
+            PathSeg::Prop(p) => push_json_pointer_seg(&mut out, p),
+            PathSeg::Elem => out.push_str("/*"),
+            PathSeg::MapVal => out.push_str("/{*}"),
             PathSeg::TupleIdx(i) => {
-                out.push('[');
+                out.push_str("/[");
                 let _ = core::fmt::Write::write_fmt(&mut out, format_args!("{i}"));
                 out.push(']');
             }

@@ -1,6 +1,6 @@
-//! Lossless HCL2 Concrete Syntax Tree (CST) parser, zero-CST validator, and surgical scalar
-//! fast-edit byte splicer (`no_std + alloc`, `#![forbid(unsafe_code)]`), unified behind a single
-//! `HclParser<S: HclParseSink>` engine with an explicit heap container stack.
+//! Lossless HCL2 Concrete Syntax Tree (CST) parser and zero-CST validator (`no_std + alloc`,
+//! `#![forbid(unsafe_code)]`), unified behind a single `HclParser<S: HclParseSink>` engine with
+//! an explicit heap container stack.
 
 #![forbid(unsafe_code)]
 
@@ -8,19 +8,17 @@ use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::model::cst::driver::{EditStep, ValueSpec};
-use crate::model::cst::editor::TextEdit;
 use crate::model::cst::helpers::{LINEAR_NAME_LIMIT, NameIndex};
 use crate::model::cst::layout::EditError;
-use crate::model::cst::source::{SourceBuf, SourceEncoding, SpanRef};
+use crate::model::cst::source::{SourceBuf, SpanRef};
 use crate::model::cst::tree::{
     CstBuilder, CstSnapshot, CstTree, TriviaKind as TrK, node_flags as NF, token_flags as TF,
 };
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind as SK, TokenKind as TK};
 
 use super::scalar::{
-    decode_hcl_string, format_hcl_scalar, is_ident_start_ascii, scan_hcl_heredoc_budgeted,
-    scan_hcl_quoted_budgeted, scan_ident_end, step_eol_at,
+    decode_hcl_string, is_ident_start_ascii, scan_hcl_heredoc_budgeted, scan_hcl_quoted_budgeted,
+    scan_ident_end, step_eol_at,
 };
 use super::{
     HclLimits, SK_ATTR, SK_BLOCK, SK_BLOCK_SEG, SK_EXPR, SK_HEREDOC, TF_HEREDOC_INDENTED,
@@ -28,18 +26,6 @@ use super::{
 };
 
 const ATTR_TAG: u32 = u32::MAX;
-const MAX_FAST_OPS: usize = 64;
-
-/// Result of a zero-CST surgical [`fast_edit`] on HCL2 bytes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HclFastEdit {
-    /// Final normalized UTF-8 document bytes.
-    pub bytes: Vec<u8>,
-    /// Minimal sorted non-overlapping byte-range edits relative to epoch-0 UTF-8 source.
-    pub edits: Vec<TextEdit>,
-    /// Original document encoding and BOM state.
-    pub encoding: SourceEncoding,
-}
 
 macro_rules! fwd { ($($i:item)*) => { $($i)* }; }
 fwd! {
@@ -60,7 +46,7 @@ fwd! {
         if let Err(e) = core::str::from_utf8(src) {
             return Err((EditError::Limit(CstLimitError::InvalidUtf8), e.valid_up_to()));
         }
-        let mut p = HclParser::new(ValidateOrSpanSink::new(src, &[]), limits);
+        let mut p = HclParser::new(ValidateSink(src), limits);
         p.parse_root().map_err(|e| (e, p.st.pos))
     }
     #[derive(Clone, Copy)] struct KeyEntry(u32, u32, u32, u8, bool);
@@ -68,124 +54,6 @@ fwd! {
         #[inline(always)] fn bytes<'a>(self, src: &'a [u8], arena: &'a [u8]) -> &'a [u8] { let base = if self.4 { arena } else { src }; &base[self.0 as usize..self.0 as usize + self.1 as usize] }
     }
     #[derive(Clone, Copy)] struct ExprSnap<Snap: Copy>(usize, usize, u32, u32, Snap);
-}
-
-/// Attempts a zero-CST surgical byte-span patch on HCL2 `raw` bytes for static scalar `Set` ops.
-pub fn fast_edit(
-    raw: &[u8],
-    sets: &[(&[EditStep<'_>], &ValueSpec)],
-) -> Result<Option<HclFastEdit>, EditError> {
-    if sets.is_empty()
-        || sets.len() > MAX_FAST_OPS
-        || sets.iter().any(|(p, _)| p.is_empty())
-        || (0..sets.len()).any(|i| sets[i + 1..].iter().any(|(p, _)| *p == sets[i].0))
-    {
-        return Ok(None);
-    }
-    let Some(repls) = sets
-        .iter()
-        .map(|(_, v)| {
-            matches!(
-                v,
-                ValueSpec::Null
-                    | ValueSpec::Bool(_)
-                    | ValueSpec::Int(_)
-                    | ValueSpec::Float(_)
-                    | ValueSpec::String(_)
-            )
-            .then(|| format_hcl_scalar(v).ok().map(|(_, _, b)| b))
-            .flatten()
-        })
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
-    };
-    let enc = SourceBuf::detect_encoding(raw);
-    let (src_utf8, encoding) = if matches!(enc, SourceEncoding::Utf8 { has_bom: false }) {
-        if raw.len() > u32::MAX as usize {
-            return Err(EditError::Limit(CstLimitError::SourceTooLarge));
-        }
-        core::str::from_utf8(raw).map_err(|_| EditError::Limit(CstLimitError::InvalidUtf8))?;
-        (Cow::Borrowed(raw), enc)
-    } else {
-        let sbuf = SourceBuf::from_encoded(raw, enc)?;
-        (Cow::Owned(sbuf.as_bytes().to_vec()), sbuf.encoding())
-    };
-    let src = src_utf8.as_ref();
-    if src.len() > SpanRef::MAX_LEN {
-        return Ok(None);
-    }
-    let paths: Vec<&[EditStep<'_>]> = sets.iter().map(|(p, _)| *p).collect();
-    let mut parser = HclParser::new(ValidateOrSpanSink::new(src, &paths), HclLimits::default());
-    parser.parse_root()?;
-    if parser.sink.fallback || parser.sink.spans.iter().any(Option::is_none) {
-        return Ok(None);
-    }
-    let raw_edits = parser
-        .sink
-        .spans
-        .into_iter()
-        .zip(repls)
-        .map(|(sp, r)| {
-            let (s, e) = sp.unwrap();
-            (s, e, r)
-        })
-        .collect();
-    Ok(splice_edits(src, raw_edits, encoding))
-}
-
-fn splice_edits(
-    src: &[u8],
-    mut raw: Vec<(usize, usize, Vec<u8>)>,
-    encoding: SourceEncoding,
-) -> Option<HclFastEdit> {
-    crate::model::sort_by_cold(&mut raw, &mut |a, b| a.0.cmp(&b.0));
-    if raw.windows(2).any(|w| w[0].1 >= w[1].0) {
-        return None;
-    }
-    let cont = |b: Option<&u8>| b.is_some_and(|&x| (x & 0xC0) == 0x80);
-    let (mut edits, mut flen) = (Vec::with_capacity(raw.len()), src.len());
-    for (mut s, mut e, mut r) in raw {
-        if let Some(orig) = src.get(s..e) {
-            let mut pfx = orig.iter().zip(&r).take_while(|(a, b)| a == b).count();
-            while pfx > 0 && (cont(orig.get(pfx)) || cont(r.get(pfx))) {
-                pfx -= 1;
-            }
-            (s, _) = (s + pfx, r.drain(..pfx));
-            let orig = &src[s..e];
-            let mut sfx = orig
-                .iter()
-                .rev()
-                .zip(r.iter().rev())
-                .take_while(|(a, b)| a == b)
-                .count();
-            while sfx > 0 && (cont(orig.get(orig.len() - sfx)) || cont(r.get(r.len() - sfx))) {
-                sfx -= 1;
-            }
-            e -= sfx;
-            r.truncate(r.len() - sfx);
-        }
-        if s != e || !r.is_empty() {
-            flen = flen - (e - s) + r.len();
-            edits.push(TextEdit {
-                start: s,
-                end: e,
-                replacement: r,
-            });
-        }
-    }
-    let (mut bytes, mut cur) = (Vec::with_capacity(flen), 0usize);
-    for ed in &edits {
-        bytes.extend_from_slice(&src[cur..ed.start]);
-        bytes.extend_from_slice(&ed.replacement);
-        cur = ed.end;
-    }
-    bytes.extend_from_slice(&src[cur..]);
-    Some(HclFastEdit {
-        bytes,
-        edits,
-        encoding,
-    })
 }
 
 struct NameTable {
@@ -293,9 +161,6 @@ type LabelSpan = (TK, u8, usize, usize, u32, u32);
 trait HclParseSink {
     const COLLECT_TRIVIA: bool;
     type Snap: Copy;
-    type Body;
-    type ValMatch: Copy;
-    type Cont;
 
     fn src(&self) -> &[u8];
     fn mark(&self) -> u32 {
@@ -304,69 +169,60 @@ trait HclParseSink {
     fn trivia_builder(&mut self) -> Option<&mut CstBuilder> {
         None
     }
-    fn start_root(&mut self) -> Result<Self::Body, EditError>;
+    fn start_root(&mut self) -> Result<(), EditError> {
+        Ok(())
+    }
     fn finish_eof(&mut self, _p: usize, _tr: Tr) -> Result<(), EditError> {
         Ok(())
     }
     fn finish_node(&mut self) -> Result<(), EditError> {
         Ok(())
     }
-    fn close_block(&mut self, _cp: usize, _tr: Tr, _b: Self::Body) -> Result<(), EditError> {
+    fn close_block(&mut self, _cp: usize, _tr: Tr) -> Result<(), EditError> {
         Ok(())
     }
-    fn attr_open(
-        &mut self,
-        id: Span,
-        eq: usize,
-        it: Tr,
-        et: Tr,
-        b: &Self::Body,
-    ) -> Result<Self::ValMatch, EditError>;
+    fn attr_open(&mut self, _id: Span, _eq: usize, _it: Tr, _et: Tr) -> Result<(), EditError> {
+        Ok(())
+    }
     fn block_open(
         &mut self,
-        id: Span,
-        ls: &[LabelSpan],
-        op: usize,
-        it: Tr,
-        ot: Tr,
-        b: &Self::Body,
-    ) -> Result<Self::Body, EditError>;
-    fn tuple_item(&mut self, idx: usize, c: &Self::Cont) -> Result<Self::ValMatch, EditError>;
-    #[allow(clippy::too_many_arguments)]
+        _id: Span,
+        _ls: &[LabelSpan],
+        _op: usize,
+        _it: Tr,
+        _ot: Tr,
+    ) -> Result<(), EditError> {
+        Ok(())
+    }
+    fn tuple_item(&mut self) -> Result<(), EditError> {
+        Ok(())
+    }
     fn obj_member(
         &mut self,
-        key: KeyEntry,
-        arena: &[u8],
-        kt: (TK, u8, Span),
-        sp: usize,
-        kt_tr: Tr,
-        st: Tr,
-        c: &Self::Cont,
-    ) -> Result<Self::ValMatch, EditError>;
+        _kt: (TK, u8, Span),
+        _sp: usize,
+        _kt_tr: Tr,
+        _st: Tr,
+    ) -> Result<(), EditError> {
+        Ok(())
+    }
     fn comma_close(&mut self, _cp: usize, _tr: Tr) -> Result<(), EditError> {
         Ok(())
     }
-    fn delim_open(
-        &mut self,
-        is_obj: bool,
-        vm: Self::ValMatch,
-    ) -> Result<(Self::Snap, Self::Cont), EditError>;
+    fn delim_open(&mut self, _is_obj: bool) -> Result<Self::Snap, EditError>;
     fn delim_punct(&mut self, _s: usize, _tr: Tr) -> Result<(), EditError> {
         Ok(())
     }
-    fn leaf_val(
-        &mut self,
-        sk: SK,
-        tk: TK,
-        fl: u8,
-        sp: Span,
-        tr: Tr,
-        vm: Self::ValMatch,
-    ) -> Result<(), EditError>;
-    fn delim_close(&mut self, cp: usize, es: usize, tr: Tr, c: Self::Cont)
-    -> Result<(), EditError>;
-    fn delim_rollback(&mut self, snap: Self::Snap, c: &mut Self::Cont);
-    fn delim_expr(&mut self, sp: Span, tr: Tr, c: Self::Cont) -> Result<(), EditError>;
+    fn leaf_val(&mut self, _sk: SK, _tk: TK, _fl: u8, _sp: Span, _tr: Tr) -> Result<(), EditError> {
+        Ok(())
+    }
+    fn delim_close(&mut self, _cp: usize, _tr: Tr) -> Result<(), EditError> {
+        Ok(())
+    }
+    fn delim_rollback(&mut self, _snap: Self::Snap) {}
+    fn delim_expr(&mut self, _sp: Span, _tr: Tr) -> Result<(), EditError> {
+        Ok(())
+    }
 }
 
 struct CstSink {
@@ -403,9 +259,6 @@ impl CstSink {
 impl HclParseSink for CstSink {
     const COLLECT_TRIVIA: bool = true;
     type Snap = CstSnapshot;
-    type Body = ();
-    type ValMatch = ();
-    type Cont = ();
 
     #[inline(always)]
     fn src(&self) -> &[u8] {
@@ -432,18 +285,11 @@ impl HclParseSink for CstSink {
         self.builder.finish_node()?;
         Ok(())
     }
-    fn close_block(&mut self, cp: usize, tr: Tr, (): ()) -> Result<(), EditError> {
+    fn close_block(&mut self, cp: usize, tr: Tr) -> Result<(), EditError> {
         self.punct(cp, tr)?;
         self.finish_node()
     }
-    fn attr_open(
-        &mut self,
-        (s, e): Span,
-        eq: usize,
-        it: Tr,
-        et: Tr,
-        (): &(),
-    ) -> Result<(), EditError> {
+    fn attr_open(&mut self, (s, e): Span, eq: usize, it: Tr, et: Tr) -> Result<(), EditError> {
         self.builder.start_node(SK_ATTR, 0, 0)?;
         self.tok(TK::IDENT, 0, (s, e - s), it)?;
         self.punct(eq, et)
@@ -455,7 +301,6 @@ impl HclParseSink for CstSink {
         op: usize,
         it: Tr,
         ot: Tr,
-        (): &(),
     ) -> Result<(), EditError> {
         self.builder.start_node(SK_BLOCK, 0, 0)?;
         if ls.is_empty() {
@@ -468,19 +313,16 @@ impl HclParseSink for CstSink {
         }
         self.punct(op, ot)
     }
-    fn tuple_item(&mut self, _: usize, (): &()) -> Result<(), EditError> {
+    fn tuple_item(&mut self) -> Result<(), EditError> {
         self.builder.start_node(SK::ITEM, NF::FLOW, 0)?;
         Ok(())
     }
     fn obj_member(
         &mut self,
-        _: KeyEntry,
-        _: &[u8],
         (ktk, ktf, (ks, ke)): (TK, u8, Span),
         sp: usize,
         kt: Tr,
         st: Tr,
-        (): &(),
     ) -> Result<(), EditError> {
         self.builder.start_node(SK::MEMBER, NF::FLOW, 0)?;
         self.tok(ktk, ktf, (ks, ke - ks), kt)?;
@@ -490,269 +332,41 @@ impl HclParseSink for CstSink {
         self.punct(cp, tr)?;
         self.finish_node()
     }
-    fn delim_open(&mut self, is_obj: bool, (): ()) -> Result<(CstSnapshot, ()), EditError> {
+    fn delim_open(&mut self, is_obj: bool) -> Result<CstSnapshot, EditError> {
         let snap = self.builder.snapshot();
         self.builder
             .start_node(if is_obj { SK::OBJECT } else { SK::ARRAY }, NF::FLOW, 0)?;
-        Ok((snap, ()))
+        Ok(snap)
     }
     fn delim_punct(&mut self, s: usize, tr: Tr) -> Result<(), EditError> {
         self.punct(s, tr)
     }
-    fn leaf_val(
-        &mut self,
-        sk: SK,
-        tk: TK,
-        fl: u8,
-        (s, e): Span,
-        tr: Tr,
-        (): (),
-    ) -> Result<(), EditError> {
+    fn leaf_val(&mut self, sk: SK, tk: TK, fl: u8, (s, e): Span, tr: Tr) -> Result<(), EditError> {
         self.leaf(sk, 0, tk, fl, (s, e - s), tr)
     }
-    fn delim_close(&mut self, cp: usize, _: usize, tr: Tr, (): ()) -> Result<(), EditError> {
+    fn delim_close(&mut self, cp: usize, tr: Tr) -> Result<(), EditError> {
         self.punct(cp, tr)?;
         self.finish_node()
     }
-    fn delim_rollback(&mut self, snap: CstSnapshot, (): &mut ()) {
+    fn delim_rollback(&mut self, snap: CstSnapshot) {
         self.builder.rollback(snap);
     }
-    fn delim_expr(&mut self, (s, e): Span, tr: Tr, (): ()) -> Result<(), EditError> {
+    fn delim_expr(&mut self, (s, e): Span, tr: Tr) -> Result<(), EditError> {
         self.leaf(SK_EXPR, 0, TK::SCALAR, 0, (s, e - s), tr)
     }
 }
 
-struct ValidateOrSpanSink<'a> {
-    src: &'a [u8],
-    paths: &'a [&'a [EditStep<'a>]],
-    op_step: [u16; MAX_FAST_OPS],
-    block_occ: [usize; MAX_FAST_OPS],
-    spans: Vec<Option<Span>>,
-    fallback: bool,
-}
+struct ValidateSink<'a>(&'a [u8]);
 
-impl<'a> ValidateOrSpanSink<'a> {
-    fn new(src: &'a [u8], paths: &'a [&'a [EditStep<'a>]]) -> Self {
-        Self {
-            src,
-            paths,
-            op_step: [0; MAX_FAST_OPS],
-            block_occ: [0; MAX_FAST_OPS],
-            spans: vec![None; paths.len()],
-            fallback: false,
-        }
-    }
-    #[inline]
-    fn match_step(&self, mut mask: u64, key: Option<&[u8]>, idx: usize) -> (u64, u64) {
-        let (mut tm, mut dm) = (0u64, 0u64);
-        while mask != 0 {
-            let oi = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            let st = self.op_step[oi] as usize;
-            let hit = match (key, self.paths[oi].get(st)) {
-                (Some(kb), Some(EditStep::Key(k))) => k.as_bytes() == kb,
-                (None, Some(EditStep::Index(i))) => *i == idx,
-                _ => false,
-            };
-            if hit {
-                if st + 1 == self.paths[oi].len() {
-                    tm |= 1u64 << oi;
-                } else {
-                    dm |= 1u64 << oi;
-                }
-            }
-        }
-        (tm, dm)
-    }
-    #[inline]
-    fn set_spans(&mut self, mut mask: u64, val: Option<Span>) {
-        while mask != 0 {
-            let oi = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            self.spans[oi] = val;
-        }
-    }
-    fn close_cont(&mut self, sp: Span, (tm, _, saved): (u64, u64, Vec<(u8, u16)>)) {
-        if tm != 0 {
-            self.set_spans(tm, Some(sp));
-        }
-        for (oi, st) in saved {
-            self.op_step[oi as usize] = st;
-        }
-    }
-}
-
-#[inline]
-fn label_eq(src: &[u8], quoted: bool, ls: usize, le: usize, want: &str) -> Result<bool, EditError> {
-    if !quoted {
-        return Ok(&src[ls..le] == want.as_bytes());
-    }
-    let body = &src[ls + 1..le - 1];
-    if memchr::memchr3(b'\\', b'$', b'%', body).is_none() {
-        return Ok(body == want.as_bytes());
-    }
-    Ok(decode_hcl_string(&src[ls..le])?.as_bytes() == want.as_bytes())
-}
-
-impl HclParseSink for ValidateOrSpanSink<'_> {
+impl HclParseSink for ValidateSink<'_> {
     const COLLECT_TRIVIA: bool = false;
     type Snap = ();
-    type Body = (u64, Vec<(u8, u16, usize)>);
-    type ValMatch = (u64, u64);
-    type Cont = (u64, u64, Vec<(u8, u16)>);
 
     #[inline(always)]
     fn src(&self) -> &[u8] {
-        self.src
+        self.0
     }
-    fn start_root(&mut self) -> Result<Self::Body, EditError> {
-        let act = if self.paths.len() == MAX_FAST_OPS {
-            u64::MAX
-        } else {
-            (1u64 << self.paths.len()) - 1
-        };
-        Ok((act, Vec::new()))
-    }
-    fn close_block(&mut self, _: usize, _: Tr, (_, saved): Self::Body) -> Result<(), EditError> {
-        for (oi, st, occ) in saved {
-            (self.op_step[oi as usize], self.block_occ[oi as usize]) = (st, occ);
-        }
-        Ok(())
-    }
-    fn attr_open(
-        &mut self,
-        (s, e): Span,
-        _: usize,
-        _: Tr,
-        _: Tr,
-        &(act, _): &Self::Body,
-    ) -> Result<Self::ValMatch, EditError> {
-        Ok(if act != 0 {
-            self.match_step(act, Some(&self.src[s..e]), 0)
-        } else {
-            (0, 0)
-        })
-    }
-    fn block_open(
-        &mut self,
-        (s, e): Span,
-        ls: &[LabelSpan],
-        _: usize,
-        _: Tr,
-        _: Tr,
-        &(mut m, _): &Self::Body,
-    ) -> Result<Self::Body, EditError> {
-        if m == 0 {
-            return Ok((0, Vec::new()));
-        }
-        let (btype, arity, mut c_act, mut c_sv) = (&self.src[s..e], ls.len(), 0u64, Vec::new());
-        while m != 0 {
-            let oi = m.trailing_zeros() as usize;
-            m &= m - 1;
-            let (st, path) = (self.op_step[oi] as usize, self.paths[oi]);
-            if !matches!(path.get(st), Some(EditStep::Key(k)) if k.as_bytes() == btype) {
-                continue;
-            }
-            let mut ok = true;
-            for (j, &(tk, _, l_s, l_n, _, _)) in ls.iter().take(path.len() - (st + 1)).enumerate() {
-                if !matches!(path[st + 1 + j], EditStep::Key(w) if label_eq(self.src, tk == TK::STRING, l_s, l_s + l_n, w)?)
-                {
-                    ok = false;
-                    break;
-                }
-            }
-            if !ok {
-                continue;
-            }
-            let next = st + 1 + arity;
-            if next >= path.len() {
-                self.fallback = true;
-            } else if let EditStep::Index(want) = path[next] {
-                let occ = self.block_occ[oi];
-                self.block_occ[oi] = occ + 1;
-                if occ == want {
-                    if next + 1 == path.len() {
-                        self.fallback = true;
-                    } else {
-                        c_act |= 1u64 << oi;
-                        c_sv.push((oi as u8, st as u16, occ + 1));
-                        (self.op_step[oi], self.block_occ[oi]) = ((next + 1) as u16, 0);
-                    }
-                }
-            } else if self.block_occ[oi] == 0 {
-                c_act |= 1u64 << oi;
-                c_sv.push((oi as u8, st as u16, 1));
-                (self.op_step[oi], self.block_occ[oi]) = (next as u16, 0);
-            }
-        }
-        Ok((c_act, c_sv))
-    }
-    fn tuple_item(
-        &mut self,
-        idx: usize,
-        &(_, dm, _): &Self::Cont,
-    ) -> Result<Self::ValMatch, EditError> {
-        Ok(if dm != 0 {
-            self.match_step(dm, None, idx)
-        } else {
-            (0, 0)
-        })
-    }
-    fn obj_member(
-        &mut self,
-        key: KeyEntry,
-        arena: &[u8],
-        _: (TK, u8, Span),
-        _: usize,
-        _: Tr,
-        _: Tr,
-        &(_, dm, _): &Self::Cont,
-    ) -> Result<Self::ValMatch, EditError> {
-        Ok(if dm != 0 {
-            self.match_step(dm, Some(key.bytes(self.src, arena)), 0)
-        } else {
-            (0, 0)
-        })
-    }
-    fn delim_open(
-        &mut self,
-        _: bool,
-        (tm, dm): Self::ValMatch,
-    ) -> Result<((), Self::Cont), EditError> {
-        let (mut sv, mut m) = (Vec::new(), dm);
-        while m != 0 {
-            let oi = m.trailing_zeros() as usize;
-            m &= m - 1;
-            sv.push((oi as u8, self.op_step[oi]));
-            self.op_step[oi] += 1;
-        }
-        Ok(((), (tm, dm, sv)))
-    }
-    fn leaf_val(
-        &mut self,
-        _: SK,
-        _: TK,
-        _: u8,
-        sp: Span,
-        _: Tr,
-        (tm, _): Self::ValMatch,
-    ) -> Result<(), EditError> {
-        if tm != 0 {
-            self.set_spans(tm, Some(sp));
-        }
-        Ok(())
-    }
-    fn delim_close(&mut self, cp: usize, es: usize, _: Tr, c: Self::Cont) -> Result<(), EditError> {
-        self.close_cont((es, cp + 1), c);
-        Ok(())
-    }
-    fn delim_rollback(&mut self, (): (), (_, dm, _): &mut Self::Cont) {
-        if *dm != 0 {
-            self.set_spans(*dm, None);
-        }
-    }
-    fn delim_expr(&mut self, sp: Span, _: Tr, c: Self::Cont) -> Result<(), EditError> {
-        self.close_cont(sp, c);
+    fn delim_open(&mut self, _: bool) -> Result<(), EditError> {
         Ok(())
     }
 }
@@ -780,8 +394,8 @@ pub(crate) fn parse_hcl_cst_with_limits_offset(
 }
 
 enum ParseFrame<S: HclParseSink> {
-    Body(bool, usize, Option<NameIndex>, bool, usize, S::Body),
-    Tuple(bool, bool, bool, usize, usize, ExprSnap<S::Snap>, S::Cont),
+    Body(bool, usize, Option<NameIndex>, bool, usize),
+    Tuple(bool, bool, bool, usize, ExprSnap<S::Snap>),
     Object(
         bool,
         bool,
@@ -791,7 +405,6 @@ enum ParseFrame<S: HclParseSink> {
         Option<usize>,
         usize,
         ExprSnap<S::Snap>,
-        S::Cont,
     ),
 }
 
@@ -864,7 +477,7 @@ impl HclState {
         idx: &mut Option<NameIndex>,
         c: u8,
         depth: usize,
-    ) -> Result<(TK, u8, usize, usize, KeyEntry), EditError> {
+    ) -> Result<(TK, u8, usize, usize), EditError> {
         self.bump()?;
         let ks = self.pos;
         let (ktk, ktf, ke) = scan_obj_key_raw(
@@ -890,7 +503,7 @@ impl HclState {
             return Err(EditError::SyntaxError);
         }
         self.names.push(src, es, idx, ke_entry);
-        Ok((ktk, ktf, ks, ke, ke_entry))
+        Ok((ktk, ktf, ks, ke))
     }
 }
 
@@ -907,23 +520,23 @@ impl<S: HclParseSink> HclParser<S> {
 
     fwd! {
         #[inline(always)] fn src(&self) -> &[u8] { self.sink.src() }
-        #[cold] fn rollback_to_expr(&mut self, ExprSnap(sp, nc, l0, l1, bsnap): ExprSnap<S::Snap>, mut cont: S::Cont, se: bool, ab: bool, depth: usize) -> Result<(), EditError> {
-            self.sink.delim_rollback(bsnap, &mut cont);
+        #[cold] fn rollback_to_expr(&mut self, ExprSnap(sp, nc, l0, l1, bsnap): ExprSnap<S::Snap>, se: bool, ab: bool, depth: usize) -> Result<(), EditError> {
+            self.sink.delim_rollback(bsnap);
             (self.st.pos, self.st.node_count) = (sp, nc);
             let end = scan_general_expr_raw(self.sink.src(), &mut self.st.pos, se, depth, self.st.limits.max_depth, &mut self.st.rescan_budget)?;
             self.st.charge_rescan(end.saturating_sub(sp))?;
             self.finish_val_trailing(se, ab)?;
             let t1 = self.sink.mark();
-            self.sink.delim_expr((sp, end), (l0, l1, t1), cont)
+            self.sink.delim_expr((sp, end), (l0, l1, t1))
         }
         #[allow(clippy::too_many_arguments)]
-        fn close_delim(&mut self, l0: u32, l1: u32, se: bool, ab: bool, depth: usize, snap: ExprSnap<S::Snap>, cont: S::Cont) -> Result<(), EditError> {
+        fn close_delim(&mut self, l0: u32, l1: u32, se: bool, ab: bool, depth: usize, snap: ExprSnap<S::Snap>) -> Result<(), EditError> {
             let cp = self.st.pos;
-            if has_expr_cont(self.src(), cp + 1, se) { return self.rollback_to_expr(snap, cont, se, ab, depth); }
+            if has_expr_cont(self.src(), cp + 1, se) { return self.rollback_to_expr(snap, se, ab, depth); }
             self.st.pos = cp + 1;
             self.finish_val_trailing(se, ab)?;
             let t1 = self.sink.mark();
-            self.sink.delim_close(cp, snap.0, (l0, l1, t1), cont)
+            self.sink.delim_close(cp, (l0, l1, t1))
         }
         fn finish_comma_item(&mut self, p0: u32, p1: u32) -> Result<(), EditError> {
             let cp = self.st.pos;
@@ -935,7 +548,7 @@ impl<S: HclParseSink> HclParser<S> {
     }
 
     fn parse_root(&mut self) -> Result<(), EditError> {
-        let root_state = self.sink.start_root()?;
+        self.sink.start_root()?;
         let mut has_bom = false;
         if self.src().starts_with(&[0xEF, 0xBB, 0xBF]) {
             if S::COLLECT_TRIVIA
@@ -946,11 +559,11 @@ impl<S: HclParseSink> HclParser<S> {
             self.st.pos = 3;
             has_bom = true;
         }
-        let mut stack = vec![ParseFrame::Body(false, 0, None, false, 0, root_state)];
+        let mut stack = vec![ParseFrame::Body(false, 0, None, false, 0)];
         while !stack.is_empty() {
             let (frame_idx, parent_in_blk) = (stack.len() - 1, stack.len() >= 3);
             match stack.last_mut().unwrap() {
-                ParseFrame::Body(in_blk, estart, idx, after_attr, body_depth, bstate) => {
+                ParseFrame::Body(in_blk, estart, idx, after_attr, body_depth) => {
                     if *after_attr {
                         *after_attr = false;
                         self.sink.finish_node()?;
@@ -980,10 +593,8 @@ impl<S: HclParseSink> HclParser<S> {
                             return Err(EditError::SyntaxError);
                         }
                         let t1 = self.sink.mark();
-                        let Some(ParseFrame::Body(_, _, _, _, _, bs)) = stack.pop() else {
-                            unreachable!()
-                        };
-                        self.sink.close_block(cp, (l0, l1, t1), bs)?;
+                        stack.pop();
+                        self.sink.close_block(cp, (l0, l1, t1))?;
                         self.st.names.entries.truncate(es);
                         continue;
                     }
@@ -1002,16 +613,11 @@ impl<S: HclParseSink> HclParser<S> {
                         let eq0 = self.sink.mark();
                         self.collect_hws_bc()?;
                         let eq1 = self.sink.mark();
-                        let vm = self.sink.attr_open(
-                            (start, ie),
-                            eq,
-                            (l0, l1, aid1),
-                            (eq0, eq0, eq1),
-                            bstate,
-                        )?;
+                        self.sink
+                            .attr_open((start, ie), eq, (l0, l1, aid1), (eq0, eq0, eq1))?;
                         let e0 = self.sink.mark();
-                        if self.start_expr(e0, e0, true, ib, depth + 1, vm, &mut stack)? {
-                            if let ParseFrame::Body(_, _, _, aa, _, _) = &mut stack[frame_idx] {
+                        if self.start_expr(e0, e0, true, ib, depth + 1, &mut stack)? {
+                            if let ParseFrame::Body(_, _, _, aa, _) = &mut stack[frame_idx] {
                                 *aa = true;
                             }
                         } else {
@@ -1062,13 +668,12 @@ impl<S: HclParseSink> HclParser<S> {
                         let o0 = self.sink.mark();
                         let _ = self.collect_stmt_tail(true)?;
                         let o1 = self.sink.mark();
-                        let child_state = self.sink.block_open(
+                        self.sink.block_open(
                             (start, ie),
                             &self.st.labels,
                             op,
                             (l0, l1, aid1),
                             (o0, o0, o1),
-                            bstate,
                         )?;
                         stack.push(ParseFrame::Body(
                             true,
@@ -1076,11 +681,10 @@ impl<S: HclParseSink> HclParser<S> {
                             None,
                             false,
                             next_depth,
-                            child_state,
                         ));
                     }
                 }
-                ParseFrame::Tuple(se, ab, after_item, tup_depth, item_i, snap, cstate) => {
+                ParseFrame::Tuple(se, ab, after_item, tup_depth, snap) => {
                     let (se, ab, depth, snap) = (*se, *ab, *tup_depth, *snap);
                     if *after_item {
                         *after_item = false;
@@ -1091,11 +695,8 @@ impl<S: HclParseSink> HclParser<S> {
                             Some(b',') => self.finish_comma_item(p0, p1)?,
                             Some(b']') => {
                                 self.sink.finish_node()?;
-                                let Some(ParseFrame::Tuple(_, _, _, _, _, _, cs)) = stack.pop()
-                                else {
-                                    unreachable!()
-                                };
-                                self.close_delim(p0, p1, se, ab, depth, snap, cs)?;
+                                stack.pop();
+                                self.close_delim(p0, p1, se, ab, depth, snap)?;
                                 continue;
                             }
                             _ => return Err(EditError::SyntaxError),
@@ -1106,33 +707,19 @@ impl<S: HclParseSink> HclParser<S> {
                     let i1 = self.sink.mark();
                     match *self.src().get(self.st.pos).ok_or(EditError::SyntaxError)? {
                         b']' => {
-                            let Some(ParseFrame::Tuple(_, _, _, _, _, _, cs)) = stack.pop() else {
-                                unreachable!()
-                            };
-                            self.close_delim(i0, i1, se, ab, depth, snap, cs)?;
+                            stack.pop();
+                            self.close_delim(i0, i1, se, ab, depth, snap)?;
                         }
                         b',' => return Err(EditError::SyntaxError),
                         _ => {
                             self.st.bump()?;
-                            let idx = *item_i;
-                            (*item_i, *after_item) = (idx + 1, true);
-                            let vm = self.sink.tuple_item(idx, cstate)?;
-                            let _ =
-                                self.start_expr(i0, i1, false, false, depth + 1, vm, &mut stack)?;
+                            *after_item = true;
+                            self.sink.tuple_item()?;
+                            let _ = self.start_expr(i0, i1, false, false, depth + 1, &mut stack)?;
                         }
                     }
                 }
-                ParseFrame::Object(
-                    se,
-                    ab,
-                    estart,
-                    astart,
-                    idx,
-                    val_start,
-                    obj_depth,
-                    snap,
-                    cstate,
-                ) => {
+                ParseFrame::Object(se, ab, estart, astart, idx, val_start, obj_depth, snap) => {
                     let (se, ab, es, as_, depth, snap) =
                         (*se, *ab, *estart, *astart, *obj_depth, *snap);
                     let mut m0 = self.sink.mark();
@@ -1150,12 +737,8 @@ impl<S: HclParseSink> HclParser<S> {
                                 self.sink.finish_node()?;
                                 self.st.names.entries.truncate(es);
                                 self.st.names.arena.truncate(as_);
-                                let Some(ParseFrame::Object(_, _, _, _, _, _, _, _, cs)) =
-                                    stack.pop()
-                                else {
-                                    unreachable!()
-                                };
-                                self.close_delim(m0, p1, se, ab, depth, snap, cs)?;
+                                stack.pop();
+                                self.close_delim(m0, p1, se, ab, depth, snap)?;
                                 continue;
                             }
                             _ if pnl || vnl => self.sink.finish_node()?,
@@ -1168,17 +751,14 @@ impl<S: HclParseSink> HclParser<S> {
                     if c == b'}' {
                         self.st.names.entries.truncate(es);
                         self.st.names.arena.truncate(as_);
-                        let Some(ParseFrame::Object(_, _, _, _, _, _, _, _, cs)) = stack.pop()
-                        else {
-                            unreachable!()
-                        };
-                        self.close_delim(m0, m1, se, ab, depth, snap, cs)?;
+                        stack.pop();
+                        self.close_delim(m0, m1, se, ab, depth, snap)?;
                         continue;
                     }
                     if c == b',' {
                         return Err(EditError::SyntaxError);
                     }
-                    let (ktk, ktf, ks, ke, ke_entry) =
+                    let (ktk, ktf, ks, ke) =
                         self.st
                             .scan_and_check_obj_key(self.sink.src(), es, idx, c, depth + 1)?;
                     let _ = self.collect_ws_nl()?;
@@ -1194,18 +774,11 @@ impl<S: HclParseSink> HclParser<S> {
                     let s0 = self.sink.mark();
                     let _ = self.collect_ws_nl()?;
                     let s1 = self.sink.mark();
-                    let vm = self.sink.obj_member(
-                        ke_entry,
-                        &self.st.names.arena,
-                        (ktk, ktf, (ks, ke)),
-                        sp,
-                        (m0, m1, ak1),
-                        (s0, s0, s1),
-                        cstate,
-                    )?;
+                    self.sink
+                        .obj_member((ktk, ktf, (ks, ke)), sp, (m0, m1, ak1), (s0, s0, s1))?;
                     *val_start = Some(self.st.pos);
                     let e0 = self.sink.mark();
-                    let _ = self.start_expr(e0, e0, false, true, depth + 1, vm, &mut stack)?;
+                    let _ = self.start_expr(e0, e0, false, true, depth + 1, &mut stack)?;
                 }
             }
         }
@@ -1222,7 +795,6 @@ impl<S: HclParseSink> HclParser<S> {
         se: bool,
         ab: bool,
         d: usize,
-        vm: S::ValMatch,
         stack: &mut Vec<ParseFrame<S>>,
     ) -> Result<bool, EditError> {
         self.st.check_depth(d)?;
@@ -1231,7 +803,7 @@ impl<S: HclParseSink> HclParser<S> {
         if matches!(b, b'[' | b'{') && !looks_like_for(self.src(), s + 1, b) {
             let is_obj = b == b'{';
             let saved_nc = self.st.node_count;
-            let (bsnap, cstate) = self.sink.delim_open(is_obj, vm)?;
+            let bsnap = self.sink.delim_open(is_obj)?;
             let snap = ExprSnap(s, saved_nc, l0, l1, bsnap);
             self.st.bump()?;
             self.st.pos += 1;
@@ -1239,7 +811,7 @@ impl<S: HclParseSink> HclParser<S> {
             let t1 = self.sink.mark();
             self.sink.delim_punct(s, (l0, l1, t1))?;
             stack.push(if !is_obj {
-                ParseFrame::Tuple(se, ab, false, d, 0, snap, cstate)
+                ParseFrame::Tuple(se, ab, false, d, snap)
             } else {
                 ParseFrame::Object(
                     se,
@@ -1250,7 +822,6 @@ impl<S: HclParseSink> HclParser<S> {
                     None,
                     d,
                     snap,
-                    cstate,
                 )
             });
             return Ok(true);
@@ -1267,7 +838,7 @@ impl<S: HclParseSink> HclParser<S> {
         )?;
         self.finish_val_trailing(se, ab)?;
         let t1 = self.sink.mark();
-        self.sink.leaf_val(sk, tk, fl, (s, end), (l0, l1, t1), vm)?;
+        self.sink.leaf_val(sk, tk, fl, (s, end), (l0, l1, t1))?;
         Ok(false)
     }
 

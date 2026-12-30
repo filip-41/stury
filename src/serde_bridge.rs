@@ -21,12 +21,11 @@ use serde::ser::{
 use crate::formats::json::{JsonCursor, JsonEncoder, JsonKind, ParseOptions, SturyDecode as _};
 use crate::host::ByteWrite;
 use crate::model::typed_model::TapeBuilder;
-use crate::model::write::{
-    FormatWriter, WriteReport, write_date32_bytes, write_decimal128_bytes,
-    write_timestamp64_raw_bytes,
-};
+use crate::model::write::{FormatWriter, WriteReport, format_tape_date_ts_dec};
+#[cfg(feature = "__columnar")]
+use crate::model::write::{write_date32_bytes, write_decimal128_bytes};
 use crate::model::{
-    DocElemRoots, Node, NodeKind, NodeRole, ParseError, ParseErrorKind, TreeTape, node_flags,
+    DocElemRoots, Node, NodeKind, ParseError, ParseErrorKind, TreeTape, node_flags,
 };
 
 /// Default maximum container nesting depth for recursive [`TapeDeserializer`] calls.
@@ -180,20 +179,6 @@ fn visit_enum_str<'de, V: Visitor<'de>>(s: Cow<'de, str>, v: V) -> Result<V::Val
         Cow::Borrowed(b) => v.visit_enum(b.into_deserializer()),
         Cow::Owned(o) => v.visit_enum(o.into_deserializer()),
     }
-}
-fn format_date_ts_dec(kind: NodeKind, lo: u64, n: u32) -> String {
-    let mut s = String::new();
-    match kind {
-        NodeKind::Date32 => write_date32_bytes(lo as i32, &mut s),
-        NodeKind::Timestamp64 => write_timestamp64_raw_bytes(
-            lo as i64,
-            ((n >> 16) & 3) as u8,
-            (n & 0xFFFF) as u16,
-            &mut s,
-        ),
-        _ => write_decimal128_bytes(i128::from(lo as i64), ((n >> 8) & 0xFF) as i8, &mut s),
-    }
-    s
 }
 
 macro_rules! de_small {
@@ -559,8 +544,8 @@ impl<'de> TapeDeserializer<'de> {
                     .map(Cow::Owned)
                     .map_err(|_| msg("invalid UTF-8"))
             }
-            Some(k @ (NodeKind::Date32 | NodeKind::Timestamp64 | NodeKind::Decimal64)) => {
-                Ok(Cow::Owned(format_date_ts_dec(k, node.lo(), node.n())))
+            Some(NodeKind::Date32 | NodeKind::Timestamp64 | NodeKind::Decimal64) => {
+                Ok(Cow::Owned(format_tape_date_ts_dec(node)))
             }
             _ => Err(msg("expected string node in tape")),
         }
@@ -584,11 +569,9 @@ impl<'de> TapeDeserializer<'de> {
             .ok()
             .and_then(|s| s.parse::<T>().ok())
             .ok_or_else(|| msg("invalid number"))?,
-            Some(NodeKind::Decimal64) => {
-                format_date_ts_dec(NodeKind::Decimal64, node.lo(), node.n())
-                    .parse::<T>()
-                    .map_err(|_| msg("invalid decimal"))?
-            }
+            Some(NodeKind::Decimal64) => format_tape_date_ts_dec(node)
+                .parse::<T>()
+                .map_err(|_| msg("invalid decimal"))?,
             _ => return Ok(None),
         }))
     }
@@ -630,7 +613,7 @@ impl<'de> de::Deserializer<'de> for TapeDeserializer<'de> {
                 visitor,
             ),
             Some(NodeKind::Decimal64) => {
-                let s = format_date_ts_dec(NodeKind::Decimal64, node.lo(), node.n());
+                let s = format_tape_date_ts_dec(node);
                 if let Ok(f) = s.parse::<f64>()
                     && f.is_finite()
                 {
@@ -655,11 +638,7 @@ impl<'de> de::Deserializer<'de> for TapeDeserializer<'de> {
             Some(NodeKind::Object) => visitor.visit_map(self.enter_iter(idx, node)?),
             Some(NodeKind::Document) => {
                 if self.tape.doc_element_roots(idx) == DocElemRoots::Multi {
-                    match TapeElementMap::build_document(
-                        self.child(idx)?,
-                        idx,
-                        self.subtree_end(idx, node),
-                    ) {
+                    match TapeElementMap::build_inner(self.child(idx)?, idx, true) {
                         Ok(m) => visitor.visit_map(m),
                         Err(t) => visitor.visit_string(t),
                     }
@@ -668,7 +647,7 @@ impl<'de> de::Deserializer<'de> for TapeDeserializer<'de> {
                 }
             }
             Some(NodeKind::Element) => {
-                match TapeElementMap::build(self.child(idx)?, idx, self.subtree_end(idx, node)) {
+                match TapeElementMap::build_inner(self.child(idx)?, idx, false) {
                     Ok(m) => visitor.visit_map(m),
                     Err(t) => visitor.visit_string(t),
                 }
@@ -678,7 +657,7 @@ impl<'de> de::Deserializer<'de> for TapeDeserializer<'de> {
     }
     serde::forward_to_deserialize_any! { bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 char bytes byte_buf unit unit_struct map struct identifier }
     de_small! {
-        deserialize_str() => |s, v| match s.resolve()?.1 { n if n.kind() == Some(NodeKind::Decimal64) => v.visit_string(format_date_ts_dec(NodeKind::Decimal64, n.lo(), n.n())), _ => s.deserialize_any(v) },
+        deserialize_str() => |s, v| match s.resolve()?.1 { n if n.kind() == Some(NodeKind::Decimal64) => v.visit_string(format_tape_date_ts_dec(n)), _ => s.deserialize_any(v) },
         deserialize_string() => |s, v| s.deserialize_str(v),
         deserialize_f64() => |s, v| {
             let node = s.resolve()?.1;
@@ -723,26 +702,18 @@ impl<'de> de::Deserializer<'de> for TapeDeserializer<'de> {
                     if ki >= end || vi >= end || s.tape.next_sibling(vi) < end { return Err(msg("expected single-entry enum object")); }
                     v.visit_enum(TapeEnumAccess { key: s.child(ki)?, val: s.child(vi)? })
                 }
-                Some(NodeKind::Document) => {
-                    if s.tape.doc_element_roots(idx) == DocElemRoots::Multi {
-                        let cde = s.child(idx)?;
-                        match TapeElementMap::build_document(cde, idx, s.subtree_end(idx, node)) {
-                            Err(t) => visit_enum_str(Cow::Owned(t), v),
-                            Ok(mut m) if m.entries.len() == 1 => {
-                                let (key, val) = m.entries.next().unwrap();
-                                v.visit_enum(TapeElemEnumAccess { de: cde, key, val })
-                            }
-                            Ok(_) => Err(msg("expected single-entry enum document")),
-                        }
-                    } else {
-                        Err(msg("expected string or object for enum"))
+                Some(k @ (NodeKind::Document | NodeKind::Element)) => {
+                    let is_doc = k == NodeKind::Document;
+                    if is_doc && s.tape.doc_element_roots(idx) != DocElemRoots::Multi {
+                        return Err(msg("expected string or object for enum"));
                     }
-                }
-                Some(NodeKind::Element) => {
                     let cde = s.child(idx)?;
-                    match TapeElementMap::build(cde, idx, s.subtree_end(idx, node)) {
+                    match TapeElementMap::build_inner(cde, idx, is_doc) {
                         Err(t) => visit_enum_str(Cow::Owned(t), v),
-                        Ok(mut m) if m.entries.len() == 1 => { let (key, val) = m.entries.next().unwrap(); v.visit_enum(TapeElemEnumAccess { de: cde, key, val }) }
+                        Ok(mut m) if m.entries.len() == 1 => {
+                            let (key, val) = m.entries.next().unwrap();
+                            v.visit_enum(TapeElemEnumAccess { de: cde, key, val })
+                        }
                         Ok(_) => Err(msg("expected single-entry enum element")),
                     }
                 }
@@ -866,81 +837,40 @@ impl<'de> MapAccess<'de> for TapeElementMap<'de> {
 }
 
 impl<'de> TapeElementMap<'de> {
-    fn build(de: TapeDeserializer<'de>, idx: usize, end: usize) -> Result<Self, String> {
-        Self::build_inner(de, idx, end, false)
-    }
-
-    fn build_document(de: TapeDeserializer<'de>, idx: usize, end: usize) -> Result<Self, String> {
-        Self::build_inner(de, idx, end, true)
-    }
-
-    fn build_inner(
-        de: TapeDeserializer<'de>,
-        idx: usize,
-        end: usize,
-        is_doc: bool,
-    ) -> Result<Self, String> {
+    fn build_inner(de: TapeDeserializer<'de>, idx: usize, is_doc: bool) -> Result<Self, String> {
         let tape = de.tape;
-        let (mut entries, mut kids, mut raw, mut non_ws, mut cur) = (
-            Vec::new(),
-            crate::model::TagGroups::<&[u8]>::new(),
-            String::new(),
-            String::new(),
-            idx + if is_doc { 1 } else { 2 },
-        );
+        let nodes = tape.nodes();
+        let m = tape.collect_markup_entries(idx, is_doc, Some(&[]));
         let lossy = |n| {
             tape.raw_bytes(n)
                 .map_or_else(String::new, |b| String::from_utf8_lossy(b).into_owned())
         };
-        while cur < end {
-            let n = tape.nodes()[cur];
-            match n.kind() {
-                Some(NodeKind::String)
-                    if n.role() == Some(NodeRole::Key)
-                        && cur + 1 < end
-                        && tape.nodes()[cur + 1].kind() == Some(NodeKind::Pi) =>
-                {
-                    cur += 2;
-                }
-                Some(NodeKind::String)
-                    if !is_doc
-                        && cur + 1 < end
-                        && tape.nodes()[cur + 1].kind() == Some(NodeKind::Attr) =>
-                {
-                    entries.push((alloc::format!("@{}", lossy(n)), ElemVal::Node(cur + 1)));
-                    cur += 2;
-                }
-                Some(NodeKind::Element) => {
-                    let tag = tape
-                        .nodes()
-                        .get(cur + 1)
-                        .and_then(|&t| tape.raw_bytes(t))
-                        .unwrap_or(&[]);
-                    kids.push(tag, cur);
-                    cur = tape.next_sibling(cur);
-                }
-                Some(NodeKind::Text) => {
-                    let s = de
-                        .decode_node_str(n)
-                        .map(Cow::into_owned)
-                        .unwrap_or_else(|_| lossy(n));
-                    raw.push_str(&s);
-                    if !n.is_ws_only() {
-                        non_ws.push_str(&s);
-                    }
-                    cur += 1;
-                }
-                _ => cur = tape.next_sibling(cur),
+        let (mut raw, mut non_ws) = (String::new(), String::new());
+        for ti in m.text_nodes {
+            let n = nodes[ti];
+            let s = de
+                .decode_node_str(n)
+                .map(Cow::into_owned)
+                .unwrap_or_else(|_| lossy(n));
+            if !is_doc {
+                raw.push_str(&s);
+            }
+            if !n.is_ws_only() {
+                non_ws.push_str(&s);
             }
         }
-        let kids = kids.into_vec();
-        if entries.is_empty() && kids.is_empty() {
+        if m.attrs.is_empty() && m.children.is_empty() {
             return Err(if is_doc { non_ws } else { raw });
+        }
+        let mut entries =
+            Vec::with_capacity(m.attrs.len() + m.children.len() + usize::from(!non_ws.is_empty()));
+        for (ki, vi) in m.attrs {
+            entries.push((alloc::format!("@{}", lossy(nodes[ki])), ElemVal::Node(vi)));
         }
         if !non_ws.is_empty() {
             entries.push((String::from("#text"), ElemVal::Text(non_ws)));
         }
-        entries.extend(kids.into_iter().map(|(t, l)| {
+        entries.extend(m.children.into_iter().map(|(t, l)| {
             (
                 String::from_utf8_lossy(t).into_owned(),
                 if l.len() == 1 {
@@ -1248,6 +1178,58 @@ fn ser_fmt_str<S: serde::Serializer>(s: S, f: impl FnOnce(&mut String)) -> Resul
 }
 
 #[cfg(feature = "__columnar")]
+fn serialize_value_view<S: serde::Serializer>(
+    view: crate::model::value_view::ValueView<'_>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    use crate::model::columnar::{VariantRef, decode_variant_framed};
+    use crate::model::value_view::ValueView as VV;
+    use serde::ser::{SerializeMap as _, SerializeSeq as _};
+    match view {
+        VV::Null | VV::Absent => s.serialize_unit(),
+        VV::Bool(b) => s.serialize_bool(b),
+        VV::Int32(v) => s.serialize_i32(v),
+        VV::Int64(v) => s.serialize_i64(v),
+        VV::UInt64(v) => s.serialize_u64(v),
+        VV::Int128(v) => s.serialize_i128(v.get()),
+        VV::Float64(f) => s.serialize_f64(f),
+        VV::Decimal128 { value, scale, .. } => {
+            ser_fmt_str(s, |b| write_decimal128_bytes(value.get(), scale, b))
+        }
+        VV::Date32(d) => ser_fmt_str(s, |b| write_date32_bytes(d, b)),
+        VV::Timestamp64 { ticks, unit, tz_id } => ser_fmt_str(s, |b| {
+            crate::model::write::format_timestamp64(ticks, unit, tz_id, b)
+        }),
+        VV::Utf8(bytes) => match core::str::from_utf8(bytes) {
+            Ok(st) => s.serialize_str(st),
+            Err(_) => s.serialize_str(&String::from_utf8_lossy(bytes)),
+        },
+        VV::Binary(b) => s.serialize_bytes(b),
+        VV::Variant(raw) => match decode_variant_framed(raw) {
+            Some((m, v)) => {
+                serde::Serialize::serialize(&VariantSer(m, VariantRef::decode(m, v), 0), s)
+            }
+            None => s.serialize_unit(),
+        },
+        VV::List(items) => {
+            let mut seq = s.serialize_seq(Some(items.len()))?;
+            for x in items {
+                seq.serialize_element(x)?;
+            }
+            seq.end()
+        }
+        VV::Struct(fields) => {
+            let mut map = s.serialize_map(Some(fields.len()))?;
+            for (k, v) in fields {
+                map.serialize_entry(k.as_ref(), v)?;
+            }
+            map.end()
+        }
+        VV::BigInt { .. } => s.serialize_unit(),
+    }
+}
+
+#[cfg(feature = "__columnar")]
 struct VariantSer<'a>(
     &'a [u8],
     Option<crate::model::columnar::VariantRef<'a>>,
@@ -1264,29 +1246,10 @@ impl serde::Serialize for VariantSer<'_> {
         if self.2 >= MAX_VARIANT_DEPTH {
             return Err(S::Error::custom("variant depth limit exceeded"));
         }
+        if let Some(vv) = vr.as_value_view() {
+            return serialize_value_view(vv, s);
+        }
         match vr {
-            VariantRef::Null => s.serialize_unit(),
-            VariantRef::Bool(b) => s.serialize_bool(b),
-            VariantRef::Int8(v) => s.serialize_i8(v),
-            VariantRef::Int16(v) => s.serialize_i16(v),
-            VariantRef::Int32(v) => s.serialize_i32(v),
-            VariantRef::Int64(v) => s.serialize_i64(v),
-            VariantRef::Float64(f) => s.serialize_f64(f),
-            VariantRef::Decimal4 { value, scale } => {
-                ser_fmt_str(s, |b| write_decimal128_bytes(i128::from(value), scale, b))
-            }
-            VariantRef::Decimal8 { value, scale } => {
-                ser_fmt_str(s, |b| write_decimal128_bytes(i128::from(value), scale, b))
-            }
-            VariantRef::Decimal16 { value, scale } => {
-                ser_fmt_str(s, |b| write_decimal128_bytes(value, scale, b))
-            }
-            VariantRef::Date32(d) => ser_fmt_str(s, |b| write_date32_bytes(d, b)),
-            VariantRef::Timestamp64 { ticks, tz_id, unit } => ser_fmt_str(s, |b| {
-                crate::model::write::format_timestamp64(ticks, unit, tz_id, b)
-            }),
-            VariantRef::Str(b) => s.serialize_str(&String::from_utf8_lossy(b)),
-            VariantRef::Binary(b) => s.serialize_bytes(b),
             VariantRef::Array(a) => {
                 let mut seq = s.serialize_seq(Some(a.len()))?;
                 for i in 0..a.len() {
@@ -1308,51 +1271,16 @@ impl serde::Serialize for VariantSer<'_> {
                 }
                 map.end()
             }
+            _ => unreachable!(),
         }
     }
 }
 
 #[cfg(feature = "__columnar")]
 impl serde::Serialize for crate::model::columnar::ScalarValue {
+    #[inline]
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use crate::model::columnar::{ScalarValue as SV, VariantRef, decode_variant_framed};
-        use serde::ser::{SerializeMap as _, SerializeSeq as _};
-        match self {
-            SV::Null | SV::Absent => s.serialize_unit(),
-            SV::Bool(b) => s.serialize_bool(*b),
-            SV::Int32(v) => s.serialize_i32(*v),
-            SV::Int64(v) => s.serialize_i64(*v),
-            SV::UInt64(v) => s.serialize_u64(*v),
-            SV::Int128(v) => s.serialize_i128(*v),
-            SV::Float64(f) => s.serialize_f64(*f),
-            SV::Decimal128 { value, scale, .. } => {
-                ser_fmt_str(s, |b| write_decimal128_bytes(*value, *scale, b))
-            }
-            SV::Date32(d) => ser_fmt_str(s, |b| write_date32_bytes(*d, b)),
-            SV::Timestamp64 { ticks, tz_id, unit } => ser_fmt_str(s, |b| {
-                crate::model::write::format_timestamp64(*ticks, *unit, *tz_id, b)
-            }),
-            SV::Utf8(st) => s.serialize_str(st),
-            SV::Binary(b) => s.serialize_bytes(b),
-            SV::Variant(raw) => match decode_variant_framed(raw) {
-                Some((m, v)) => VariantSer(m, VariantRef::decode(m, v), 0).serialize(s),
-                None => s.serialize_unit(),
-            },
-            SV::List(items) => {
-                let mut seq = s.serialize_seq(Some(items.len()))?;
-                for x in items {
-                    seq.serialize_element(x)?;
-                }
-                seq.end()
-            }
-            SV::Struct(fields) => {
-                let mut map = s.serialize_map(Some(fields.len()))?;
-                for (k, v) in fields {
-                    map.serialize_entry(k.as_ref(), v)?;
-                }
-                map.end()
-            }
-        }
+        serialize_value_view(self.as_view(), s)
     }
 }
 
@@ -1612,7 +1540,8 @@ mod tests {
     mod derive_typed_model_tests {
         use crate::formats::json::JsonWriter;
         use crate::model::typed_model::{
-            DumpOptions, IssueList, SturyModel, ValidationIssue, redact_json_value,
+            DumpOptions, IssueList, SturyModel, ValidationIssue, filter_and_redact_tape,
+            tape_to_compact_json,
         };
         use crate::model::write::WriteOptions;
         use alloc::string::String;
@@ -1802,14 +1731,19 @@ mod tests {
             assert_eq!(u.name, "grace_9");
             assert_eq!(u.port, 8080);
 
-            let red = redact_json_value(
-                &tape,
-                &DumpOptions {
-                    exclude_none: true,
-                    exclude_defaults: false,
-                    redact_paths: &["/password", "/auth/token"],
-                    redaction_mask: "***",
-                },
+            let red = tape_to_compact_json(
+                &filter_and_redact_tape(
+                    &tape,
+                    &DumpOptions {
+                        exclude_none: true,
+                        exclude_defaults: false,
+                        redact_paths: &["/password", "/auth/token"],
+                        redaction_mask: "***",
+                    },
+                    &[],
+                    &[],
+                )
+                .unwrap(),
             );
             assert!(!red.contains("nickname"));
             assert!(red.contains(r#""password":"***""#));

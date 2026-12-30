@@ -46,23 +46,23 @@ pub(crate) fn write_html_escaped_all(
     escape_html(out, bytes, true, true, escape_nbsp)
 }
 
-/// Returns `true` if `name` is safe to serialize as an HTML tag name without markup injection.
-#[inline]
-pub(crate) fn is_valid_html_tag_name(name: &[u8]) -> bool {
-    !name.is_empty()
-        && name[0].is_ascii_alphabetic()
-        && !name
-            .iter()
-            .any(|&b| is_html_ws(b) || matches!(b, b'<' | b'>' | b'/' | b'=' | b'"' | b'\'' | 0))
-}
-
-/// Returns `true` if `name` is safe to serialize as an HTML attribute name without markup injection.
+/// Returns `true` if `name` is safe to serialize as an HTML attribute name without markup or
+/// control-character injection (strict `< 0x20 | 0x7F` + HTML delimiters rule).
 #[inline]
 pub(crate) fn is_valid_html_attr_name(name: &[u8]) -> bool {
     !name.is_empty()
-        && !name
-            .iter()
-            .any(|&b| is_html_ws(b) || matches!(b, b'<' | b'>' | b'/' | b'=' | b'"' | b'\'' | 0))
+        && !name.iter().any(|&b| {
+            b < 0x20
+                || b == 0x7F
+                || is_html_ws(b)
+                || matches!(b, b'<' | b'>' | b'/' | b'=' | b'"' | b'\'')
+        })
+}
+
+/// Returns `true` if `name` is safe to serialize as an HTML tag name without markup injection.
+#[inline]
+pub(crate) fn is_valid_html_tag_name(name: &[u8]) -> bool {
+    name.first().is_some_and(u8::is_ascii_alphabetic) && is_valid_html_attr_name(name)
 }
 
 /// Streaming HTML5 serializer targeting any [`ByteWrite`] (`FormatWriter`).

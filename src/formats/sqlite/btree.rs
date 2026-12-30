@@ -6,7 +6,7 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::host::{CancelToken, IoError, ReadAt};
+use crate::host::{CancelToken, ReadAt};
 use crate::model::MAX_SCALAR_LEN;
 
 use super::SqliteError;
@@ -218,24 +218,6 @@ impl BtreePartition {
             Arc::new(self.visited_interior.clone()),
             Arc::new(self.seen_overflow.clone()),
         )
-    }
-}
-
-/// Thin adapter allowing borrowed `&R` readers to share `BtreeCore<R>` with owned readers.
-struct BorrowReadAt<'a, R: ReadAt + ?Sized>(&'a R);
-
-impl<R: ReadAt + ?Sized> ReadAt for BorrowReadAt<'_, R> {
-    #[inline]
-    fn len(&self) -> u64 {
-        self.0.len()
-    }
-    #[inline]
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        self.0.read_exact_at(offset, buf)
-    }
-    #[inline]
-    fn as_slice(&self) -> Option<&[u8]> {
-        self.0.as_slice()
     }
 }
 
@@ -1455,19 +1437,18 @@ impl<R: ReadAt> BtreeCore<R> {
 
 /// Iterative, streaming, cycle-checked B-tree cursor supporting both table B-trees (`0x05`/`0x0D`)
 /// and index B-trees (`0x02`/`0x0A`, used by `WITHOUT ROWID` tables).
-pub struct BtreeCursor<'a, R: ReadAt + ?Sized> {
-    core: BtreeCore<BorrowReadAt<'a, R>>,
-}
-
-/// Owned, `'static`-compatible variant of [`BtreeCursor`] for streaming [`crate::model::columnar::MorselSource`]s.
-pub struct OwnedBtreeCursor<R: ReadAt> {
+pub struct BtreeCursor<R: ReadAt> {
     core: BtreeCore<R>,
 }
 
-impl<'a, R: ReadAt + ?Sized> BtreeCursor<'a, R> {
+/// Owned, `'static`-compatible alias of [`BtreeCursor`] for streaming
+/// [`crate::model::columnar::MorselSource`]s.
+pub type OwnedBtreeCursor<R> = BtreeCursor<R>;
+
+impl<R: ReadAt> BtreeCursor<R> {
     /// Opens a streaming B-tree cursor rooted at `root_page`.
     pub fn open(
-        reader: &'a R,
+        reader: R,
         header: SqliteHeader,
         max_pages: u32,
         root_page: u32,
@@ -1487,7 +1468,7 @@ impl<'a, R: ReadAt + ?Sized> BtreeCursor<'a, R> {
     /// Opens a streaming B-tree cursor carrying pre-populated visited B-tree and overflow page
     /// bitsets (used by full-database validation to detect cross-table/index page reuse).
     pub(crate) fn open_with_sets(
-        reader: &'a R,
+        reader: R,
         header: SqliteHeader,
         max_pages: u32,
         root_page: u32,
@@ -1497,7 +1478,7 @@ impl<'a, R: ReadAt + ?Sized> BtreeCursor<'a, R> {
     ) -> Result<Self, SqliteError> {
         Ok(Self {
             core: BtreeCore::open_with_base(
-                BorrowReadAt(reader),
+                reader,
                 header,
                 max_pages,
                 root_page,
@@ -1511,74 +1492,6 @@ impl<'a, R: ReadAt + ?Sized> BtreeCursor<'a, R> {
     }
 
     /// Opens a streaming B-tree cursor checking immutable base visited/overflow sets (from root
-    /// partitioning) while recording only newly visited pages into its own bitsets.
-    pub(crate) fn open_with_base(
-        reader: &'a R,
-        header: SqliteHeader,
-        max_pages: u32,
-        root_page: u32,
-        is_index: bool,
-        base_visited: Option<Arc<PageBitset>>,
-        base_overflow: Option<Arc<PageBitset>>,
-    ) -> Result<Self, SqliteError> {
-        Ok(Self {
-            core: BtreeCore::open_with_base(
-                BorrowReadAt(reader),
-                header,
-                max_pages,
-                root_page,
-                is_index,
-                PageBitset::new(),
-                PageBitset::new(),
-                base_visited,
-                base_overflow,
-            )?,
-        })
-    }
-
-    /// Re-roots this cursor at `root_page`, reusing pooled stack frames and cell caches while
-    /// preserving accumulated `visited` / `seen_overflow` bitsets for cross-subtree cycle checks.
-    pub(crate) fn reset_root(&mut self, root_page: u32) -> Result<(), SqliteError> {
-        while !self.core.stack.is_empty() {
-            self.core.pop_frame();
-        }
-        self.core.push_page(root_page)
-    }
-
-    /// Consumes this cursor and returns its accumulated visited B-tree and overflow page bitsets.
-    pub(crate) fn into_sets(self) -> (PageBitset, PageBitset) {
-        (self.core.visited, self.core.seen_overflow)
-    }
-
-    /// Returns the next B-tree cell borrowed from the cached page frame or overflow buffer.
-    #[inline]
-    pub fn next_cell_ref(&mut self) -> Result<Option<BtreeCellRef<'_>>, SqliteError> {
-        self.core.next_cell_ref()
-    }
-
-    /// Returns the next B-tree cell as an owned payload in sorted key/rowid order, or `Ok(None)`.
-    #[inline]
-    pub fn next_cell(&mut self) -> Result<Option<BtreeCell>, SqliteError> {
-        Ok(self.core.next_cell_ref()?.map(|c| BtreeCell {
-            rowid: c.rowid,
-            payload: c.payload.to_vec(),
-        }))
-    }
-}
-
-impl<R: ReadAt> OwnedBtreeCursor<R> {
-    /// Opens an owned `'static`-compatible B-tree cursor rooted at `root_page`.
-    pub fn open(
-        reader: R,
-        header: SqliteHeader,
-        max_pages: u32,
-        root_page: u32,
-        is_index: bool,
-    ) -> Result<Self, SqliteError> {
-        Self::open_with_base(reader, header, max_pages, root_page, is_index, None, None)
-    }
-
-    /// Opens an owned B-tree cursor checking immutable base visited/overflow sets (from root
     /// partitioning) while recording only newly visited pages into its own bitsets.
     pub(crate) fn open_with_base(
         reader: R,
@@ -1606,7 +1519,6 @@ impl<R: ReadAt> OwnedBtreeCursor<R> {
 
     /// Re-roots this cursor at `root_page`, reusing pooled stack frames and cell caches while
     /// preserving accumulated `visited` / `seen_overflow` bitsets for cross-subtree cycle checks.
-    #[allow(dead_code)]
     pub(crate) fn reset_root(&mut self, root_page: u32) -> Result<(), SqliteError> {
         while !self.core.stack.is_empty() {
             self.core.pop_frame();
@@ -1615,7 +1527,6 @@ impl<R: ReadAt> OwnedBtreeCursor<R> {
     }
 
     /// Consumes this cursor and returns its accumulated visited B-tree and overflow page bitsets.
-    #[allow(dead_code)]
     pub(crate) fn into_sets(self) -> (PageBitset, PageBitset) {
         (self.core.visited, self.core.seen_overflow)
     }

@@ -31,6 +31,15 @@ pub const fn pow10_i128(exp: u32) -> Option<i128> {
     }
 }
 
+/// Returns `true` iff `val` fits strictly within a signed decimal of `prec` (`1..=38`) digits.
+#[allow(dead_code)]
+#[inline]
+#[must_use]
+pub(crate) const fn fits_decimal_precision(val: i128, prec: u8) -> bool {
+    let limit = POW10_I128[if prec < 38 { prec as usize } else { 38 }];
+    val > -limit && val < limit
+}
+
 /// Rescales `val * 10^(-src_scale)` to `dst_scale`, truncating toward zero when reducing scale.
 ///
 /// Upscaling past `10^38` returns `None` (unless `val == 0`); downscaling past `10^38` returns

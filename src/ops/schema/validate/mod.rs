@@ -43,7 +43,8 @@ use super::ir::{
     BinSpec, BinaryEncoding, Constraint, Decimal128, ExecTier, NodeKind, NormalizedPattern,
     NumSpec, POW10_U128, RegexDialect, SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId,
     SchemaType, StrSpec, StringFormat, SymbolId, WhiteSpaceMode, hash_decimal_parts, node_flags,
-    normalize_pattern, push_json_pointer_seg, splitmix64, splitmix64_bytes,
+    normalize_pattern, push_json_pointer_seg, splitmix64, splitmix64_bytes, tape_children,
+    tape_obj_entries,
 };
 
 #[cfg(feature = "__columnar")]
@@ -469,23 +470,15 @@ pub(crate) fn cancelled_report(max_tier_used: ExecTier) -> Rep {
     }
 }
 
-pub(crate) fn validate_json_node_with_cancel(
+fn validate_json_tape_bytes(
     doc: &SchemaDoc,
     root: SchemaNodeId,
     src: &[u8],
     opts: &ValidateOptions,
     scratch: &mut ValidateScratch,
     cancel: Option<&dyn CancelToken>,
+    syntax_prefix: &str,
 ) -> ValidationReport {
-    if root.is_none() || doc.nodes.is_empty() {
-        return ok_report(ExecTier::Tier1Stream, ValidationStats::default());
-    }
-    if cancel.is_some_and(CancelToken::is_cancelled) {
-        return cancelled_report(ExecTier::Tier1Stream);
-    }
-    if can_stream_node(doc, root) {
-        return validate_json_tier1(doc, root, src, opts, scratch, cancel);
-    }
     let po = ParseOptions {
         max_depth: opts.max_depth.max(1),
         ..ParseOptions::default()
@@ -511,9 +504,29 @@ pub(crate) fn validate_json_node_with_cancel(
             opts,
             "json",
             usize::try_from(e.offset).unwrap_or(usize::MAX),
-            &format!("JSON syntax error: {e}"),
+            &format!("{syntax_prefix}{e}"),
         ),
     }
+}
+
+pub(crate) fn validate_json_node_with_cancel(
+    doc: &SchemaDoc,
+    root: SchemaNodeId,
+    src: &[u8],
+    opts: &ValidateOptions,
+    scratch: &mut ValidateScratch,
+    cancel: Option<&dyn CancelToken>,
+) -> ValidationReport {
+    if root.is_none() || doc.nodes.is_empty() {
+        return ok_report(ExecTier::Tier1Stream, ValidationStats::default());
+    }
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return cancelled_report(ExecTier::Tier1Stream);
+    }
+    if can_stream_node(doc, root) {
+        return validate_json_tier1(doc, root, src, opts, scratch, cancel);
+    }
+    validate_json_tape_bytes(doc, root, src, opts, scratch, cancel, "JSON syntax error: ")
 }
 
 fn empty_tape_err(opts: &Opts, fmt: &'static str, root: Id) -> Rep {
@@ -4250,29 +4263,6 @@ fn classify_tape(tape: &TreeTape<'_>, tn: Node) -> (SchemaType, Option<Decimal12
         _ => (SchemaType::EMPTY, None),
     }
 }
-fn tape_children(tape: &TreeTape<'_>, idx: usize) -> Vec<usize> {
-    let end = idx.saturating_add((tape.nodes()[idx].n() as usize).max(1));
-    let (mut out, mut c) = (Vec::new(), idx + 1);
-    while c < end {
-        out.push(c);
-        c = tape.next_sibling(c);
-    }
-    out
-}
-fn tape_obj_entries(t: &TreeTape<'_>, st: usize, b: &mut Vec<u8>) -> Vec<(String, usize, usize)> {
-    let end = st.saturating_add((t.nodes()[st].n() as usize).max(1));
-    let (mut out, mut c) = (Vec::new(), st + 1);
-    while c + 1 < end {
-        let k = t.decode_string_lossy(t.nodes()[c], b);
-        let vi = t.next_sibling(c);
-        if vi >= end {
-            break;
-        }
-        out.push((k, c, vi));
-        c = t.next_sibling(vi);
-    }
-    out
-}
 fn tape_obj_map(tape: &TreeTape<'_>, st: usize, buf: &mut Vec<u8>) -> BTreeMap<String, usize> {
     tape_obj_entries(tape, st, buf)
         .into_iter()
@@ -4691,34 +4681,7 @@ impl BatchCtx<'_> {
     ) -> Rep {
         b.clear();
         Self::row_json(c, r, b);
-        let po = ParseOptions {
-            max_depth: o.max_depth.max(1),
-            ..ParseOptions::default()
-        };
-        match json::build_with_options_capped(b, po, o.max_nodes) {
-            Ok(t) => validate_tape_node(d, s, &t, 0, o, sc, 0, "", cancel),
-            Err(e) if o.max_nodes.is_some() && e.kind == ParseErrorKind::NodeLimitExceeded => {
-                max_nodes_err(
-                    o,
-                    "json",
-                    usize::try_from(e.offset).unwrap_or(usize::MAX),
-                    ExecTier::Tier2TapeVec,
-                )
-            }
-            Err(e) if e.kind == ParseErrorKind::DepthExceeded => {
-                let mut diag = Diag::new(o, "json");
-                diag.truncated = true;
-                let off = usize::try_from(e.offset).unwrap_or(usize::MAX);
-                diag.err("max-depth", Id::NONE, Some((off, 1)), "max depth exceeded");
-                diag.finish(ExecTier::Tier2TapeVec, ValidationStats::default())
-            }
-            Err(e) => syntax_err(
-                o,
-                "json",
-                usize::try_from(e.offset).unwrap_or(usize::MAX),
-                &format!("{e}"),
-            ),
-        }
+        validate_json_tape_bytes(d, s, b, o, sc, cancel, "")
     }
     fn eval_null_cell(
         d: &Doc,
@@ -4727,27 +4690,24 @@ impl BatchCtx<'_> {
         sc: &mut Sc,
         cancel: Option<&dyn CancelToken>,
     ) -> Rep {
-        let po = ParseOptions {
-            max_depth: o.max_depth.max(1),
-            ..ParseOptions::default()
+        validate_json_tape_bytes(d, s, b"null", o, sc, cancel, "")
+    }
+    fn eval_cell_classified(
+        &mut self,
+        psid: Id,
+        src: Option<(&Col<'_>, usize)>,
+        ff: &mut Opts,
+        sc: &mut Sc,
+        buf: &mut Vec<u8>,
+    ) -> CellEval {
+        ff.max_steps = self.opts.max_steps.saturating_sub(self.stats.steps);
+        let rep = match src {
+            None => Self::eval_null_cell(self.doc, psid, ff, sc, self.cancel),
+            Some((c, r)) => Self::eval_cell(self.doc, psid, c, r, ff, sc, buf, self.cancel),
         };
-        match json::build_with_options_capped(b"null", po, o.max_nodes) {
-            Ok(t) => validate_tape_node(d, s, &t, 0, o, sc, 0, "", cancel),
-            Err(e) if o.max_nodes.is_some() && e.kind == ParseErrorKind::NodeLimitExceeded => {
-                max_nodes_err(
-                    o,
-                    "json",
-                    usize::try_from(e.offset).unwrap_or(usize::MAX),
-                    ExecTier::Tier2TapeVec,
-                )
-            }
-            Err(e) => syntax_err(
-                o,
-                "json",
-                usize::try_from(e.offset).unwrap_or(usize::MAX),
-                &format!("{e}"),
-            ),
-        }
+        self.tier = self.tier.max(rep.max_tier_used);
+        self.stats.steps = self.stats.steps.saturating_add(rep.stats.steps.max(1));
+        classify_cell_rep(rep)
     }
     fn fast_obj(
         &mut self,
@@ -4811,61 +4771,130 @@ impl BatchCtx<'_> {
             });
         }
     }
-    fn emit_const_errors(
-        &mut self,
-        col: &Col<'_>,
-        cn: &str,
-        sid: Id,
-        max_idx: Option<usize>,
-        null_err: Option<&'static str>,
-        val_err: bool,
-    ) {
-        self.for_rows_indexed(max_idx, |s, _, r| {
-            if col.is_absent(r) {
-                return;
-            }
-            if !col.is_valid(r) {
-                if let Some(rule) = null_err {
-                    s.diag.err_row(r, Some(cn), rule, sid);
-                }
-            } else if val_err {
-                s.diag.err_row(r, Some(cn), "constraint", sid);
-            }
-        });
-    }
     #[allow(clippy::too_many_arguments)]
-    fn emit_dict_errors(
+    fn validate_col_distinct(
         &mut self,
-        col: &Col<'_>,
-        keys: &DictKeys,
-        values: &Col<'_>,
-        cn: &str,
+        psid: Id,
         sid: Id,
-        max_idx: Option<usize>,
-        null_err: Option<&'static str>,
-        code_err: &[u8],
+        cn: &str,
+        col: &Col<'_>,
+        dict: Option<(&DictKeys, &Col<'_>)>,
+        items: &[(Option<usize>, usize, usize)],
+        is_simple_leaf: bool,
+        leaf_null_ok: bool,
+        leaf_null_rule: &'static str,
+        sc: &mut Sc,
     ) {
-        self.for_rows_indexed(max_idx, |s, _, r| {
-            if col.is_absent(r) {
-                return;
-            }
-            if !col.is_valid(r) {
-                if let Some(rule) = null_err {
-                    s.diag.err_row(r, Some(cn), rule, sid);
+        if self.diag.cancelled || items.is_empty() {
+            return;
+        }
+        let val_col = dict.map_or(col, |(_, v)| v);
+        let mut ff = self.opts.clone();
+        ff.fail_fast = true;
+        ff.max_errors = 1;
+        let mut b = Vec::new();
+        let mut null_err: Option<&'static str> = None;
+        let mut val_err = false;
+        let mut code_err: Vec<u8> = Vec::new();
+        let mut has_err = false;
+        let stop_on_first = self.opts.fail_fast
+            || self
+                .diag
+                .max_errors
+                .saturating_sub(self.diag.result.error_count)
+                <= 1;
+        let emit_errors = |s: &mut Self,
+                           max_idx: Option<usize>,
+                           null_err: Option<&'static str>,
+                           val_err: bool,
+                           code_err: &[u8]| {
+            s.for_rows_indexed(max_idx, |s, _, r| {
+                if col.is_absent(r) {
+                    return;
                 }
-                return;
-            }
-            let c = keys.get(r);
-            if c < values.len() && !values.is_absent(c) {
-                if values.is_null(c) {
+                if !col.is_valid(r) {
                     if let Some(rule) = null_err {
                         s.diag.err_row(r, Some(cn), rule, sid);
                     }
-                } else if code_err.get(c).copied().unwrap_or(0) != 0 {
+                    return;
+                }
+                if let Some((keys, values)) = dict {
+                    let c = keys.get(r);
+                    if c < values.len() && !values.is_absent(c) {
+                        if values.is_null(c) {
+                            if let Some(rule) = null_err {
+                                s.diag.err_row(r, Some(cn), rule, sid);
+                            }
+                        } else if code_err.get(c).copied().unwrap_or(0) != 0 {
+                            s.diag.err_row(r, Some(cn), "constraint", sid);
+                        }
+                    }
+                } else if val_err {
                     s.diag.err_row(r, Some(cn), "constraint", sid);
                 }
+            });
+        };
+        for &(item, r0, pos0) in items {
+            if stop_on_first && has_err {
+                break;
             }
-        });
+            if self.check_cancel() {
+                return;
+            }
+            if self.stats.steps >= self.opts.max_steps {
+                if has_err {
+                    emit_errors(self, Some(pos0), null_err, val_err, &code_err);
+                }
+                if !self.diag.at_limit() {
+                    self.stats.steps = self.stats.steps.saturating_add(1);
+                    self.emit_max_steps(r0, Some(cn));
+                }
+                self.diag.truncated = true;
+                return;
+            }
+            if item.is_none() && is_simple_leaf {
+                self.stats.steps = self.stats.steps.saturating_add(1);
+                if !leaf_null_ok {
+                    null_err = Some(leaf_null_rule);
+                    has_err = true;
+                }
+                continue;
+            }
+            match self.eval_cell_classified(psid, item.map(|i| (val_col, i)), &mut ff, sc, &mut b) {
+                CellEval::Cancelled => {
+                    self.diag.cancelled = true;
+                    self.diag.truncated = true;
+                    return;
+                }
+                CellEval::Limit(rep) => {
+                    if has_err {
+                        emit_errors(self, Some(pos0), null_err, val_err, &code_err);
+                    }
+                    if !self.diag.at_limit() {
+                        self.diag.merge(rep, Some((r0, Some(cn))));
+                    }
+                    self.diag.truncated = true;
+                    return;
+                }
+                CellEval::Ok => {}
+                CellEval::Fail(rule) => {
+                    has_err = true;
+                    match item {
+                        None => null_err = Some(rule),
+                        Some(c) if dict.is_some() => {
+                            if code_err.is_empty() {
+                                code_err.resize(val_col.len(), 0);
+                            }
+                            code_err[c] = 1;
+                        }
+                        Some(_) => val_err = true,
+                    }
+                }
+            }
+        }
+        if has_err {
+            emit_errors(self, None, null_err, val_err, &code_err);
+        }
     }
     #[allow(clippy::too_many_arguments)]
     fn validate_col_constant(
@@ -4889,8 +4918,7 @@ impl BatchCtx<'_> {
             || col.validity().is_some_and(|v| {
                 v.count_nulls() > col.absent().map_or(0, ValidityBitmap::count_valid)
             });
-        let mut first_val: Option<(usize, usize)> = None;
-        let mut first_null: Option<(usize, usize)> = None;
+        let (mut first_val, mut first_null) = (None, None);
         for i in 0..n {
             if self.check_cancel() {
                 return;
@@ -4903,98 +4931,34 @@ impl BatchCtx<'_> {
                 continue;
             }
             if col.is_valid(r) {
-                if first_val.is_none() {
-                    first_val = Some((i, r));
-                }
-            } else if first_null.is_none() {
-                first_null = Some((i, r));
+                first_val.get_or_insert((i, r));
+            } else {
+                first_null.get_or_insert((i, r));
             }
             if (is_const_null || first_val.is_some()) && (!check_null || first_null.is_some()) {
                 break;
             }
         }
-        let (items, len) = match (first_val, first_null) {
-            (None, None) => return,
-            (Some((pv, rv)), None) => ([(false, rv, pv), (false, 0, 0)], 1),
-            (None, Some((pn, rn))) => ([(true, rn, pn), (false, 0, 0)], 1),
-            (Some((pv, rv)), Some((pn, rn))) if pv <= pn => ([(false, rv, pv), (true, rn, pn)], 2),
-            (Some((pv, rv)), Some((pn, rn))) => ([(true, rn, pn), (false, rv, pv)], 2),
-        };
-        let mut ff = self.opts.clone();
-        ff.fail_fast = true;
-        ff.max_errors = 1;
-        let mut b = Vec::new();
-        let mut null_err: Option<&'static str> = None;
-        let mut val_err = false;
-        let stop_on_first = self.opts.fail_fast
-            || self
-                .diag
-                .max_errors
-                .saturating_sub(self.diag.result.error_count)
-                <= 1;
-        for &(is_null, r0, pos0) in &items[..len] {
-            let has_err = null_err.is_some() || val_err;
-            if stop_on_first && has_err {
-                break;
-            }
-            if self.check_cancel() {
-                return;
-            }
-            if self.stats.steps >= self.opts.max_steps {
-                if has_err {
-                    self.emit_const_errors(col, cn, sid, Some(pos0), null_err, val_err);
-                }
-                if !self.diag.at_limit() {
-                    self.stats.steps = self.stats.steps.saturating_add(1);
-                    self.emit_max_steps(r0, Some(cn));
-                }
-                self.diag.truncated = true;
-                return;
-            }
-            if is_null && is_simple_leaf {
-                self.stats.steps = self.stats.steps.saturating_add(1);
-                if !leaf_null_ok {
-                    null_err = Some(leaf_null_rule);
-                }
-                continue;
-            }
-            ff.max_steps = self.opts.max_steps.saturating_sub(self.stats.steps);
-            let rep = if is_null {
-                Self::eval_null_cell(self.doc, psid, &ff, sc, self.cancel)
-            } else {
-                Self::eval_cell(self.doc, psid, col, r0, &ff, sc, &mut b, self.cancel)
-            };
-            self.tier = self.tier.max(rep.max_tier_used);
-            self.stats.steps = self.stats.steps.saturating_add(rep.stats.steps.max(1));
-            match classify_cell_rep(rep) {
-                CellEval::Cancelled => {
-                    self.diag.cancelled = true;
-                    self.diag.truncated = true;
-                    return;
-                }
-                CellEval::Limit(rep) => {
-                    if has_err {
-                        self.emit_const_errors(col, cn, sid, Some(pos0), null_err, val_err);
-                    }
-                    if !self.diag.at_limit() {
-                        self.diag.merge(rep, Some((r0, Some(cn))));
-                    }
-                    self.diag.truncated = true;
-                    return;
-                }
-                CellEval::Ok => {}
-                CellEval::Fail(rule) => {
-                    if is_null {
-                        null_err = Some(rule);
-                    } else {
-                        val_err = true;
-                    }
-                }
-            }
+        let mut items = Vec::with_capacity(2);
+        if let Some((pv, rv)) = first_val {
+            items.push((Some(rv), rv, pv));
         }
-        if null_err.is_some() || val_err {
-            self.emit_const_errors(col, cn, sid, None, null_err, val_err);
+        if let Some((pn, rn)) = first_null {
+            items.push((None, rn, pn));
         }
+        items.sort_unstable_by_key(|&(_, _, pos)| pos);
+        self.validate_col_distinct(
+            psid,
+            sid,
+            cn,
+            col,
+            None,
+            &items,
+            is_simple_leaf,
+            leaf_null_ok,
+            leaf_null_rule,
+            sc,
+        );
     }
     #[allow(clippy::too_many_arguments)]
     fn validate_col_dict_push(
@@ -5010,14 +4974,9 @@ impl BatchCtx<'_> {
         leaf_null_rule: &'static str,
         sc: &mut Sc,
     ) {
-        #[derive(Copy, Clone)]
-        enum DictItem {
-            Null,
-            Code(usize),
-        }
         let mut seen = vec![0u64; values.len().div_ceil(64)];
         let mut seen_null = false;
-        let mut used: Vec<(DictItem, usize, usize)> = Vec::new();
+        let mut used: Vec<(Option<usize>, usize, usize)> = Vec::new();
         self.for_rows_indexed(None, |_, pos, r| {
             if col.is_absent(r) {
                 return;
@@ -5025,19 +4984,16 @@ impl BatchCtx<'_> {
             if !col.is_valid(r) {
                 if !seen_null {
                     seen_null = true;
-                    used.push((DictItem::Null, r, pos));
+                    used.push((None, r, pos));
                 }
                 return;
             }
             let c = keys.get(r);
-            if c < values.len() {
-                if values.is_absent(c) {
-                    return;
-                }
+            if c < values.len() && !values.is_absent(c) {
                 if values.is_null(c) {
                     if !seen_null {
                         seen_null = true;
-                        used.push((DictItem::Null, r, pos));
+                        used.push((None, r, pos));
                     }
                     return;
                 }
@@ -5045,144 +5001,22 @@ impl BatchCtx<'_> {
                 let bit = 1u64 << (c & 63);
                 if (*word & bit) == 0 {
                     *word |= bit;
-                    used.push((DictItem::Code(c), r, pos));
+                    used.push((Some(c), r, pos));
                 }
             }
         });
-        if self.diag.cancelled || used.is_empty() {
-            return;
-        }
-        let mut ff = self.opts.clone();
-        ff.fail_fast = true;
-        ff.max_errors = 1;
-        let mut b = Vec::new();
-        let mut null_err: Option<&'static str> = None;
-        let mut code_err: Vec<u8> = Vec::new();
-        let mut has_err = false;
-        let stop_on_first = self.opts.fail_fast
-            || self
-                .diag
-                .max_errors
-                .saturating_sub(self.diag.result.error_count)
-                <= 1;
-        for &(item, r0, pos0) in &used {
-            if stop_on_first && has_err {
-                break;
-            }
-            if self.check_cancel() {
-                return;
-            }
-            if self.stats.steps >= self.opts.max_steps {
-                if has_err {
-                    self.emit_dict_errors(
-                        col,
-                        keys,
-                        values,
-                        cn,
-                        sid,
-                        Some(pos0),
-                        null_err,
-                        &code_err,
-                    );
-                }
-                if !self.diag.at_limit() {
-                    self.stats.steps = self.stats.steps.saturating_add(1);
-                    self.emit_max_steps(r0, Some(cn));
-                }
-                self.diag.truncated = true;
-                return;
-            }
-            match item {
-                DictItem::Null if is_simple_leaf => {
-                    self.stats.steps = self.stats.steps.saturating_add(1);
-                    if !leaf_null_ok {
-                        null_err = Some(leaf_null_rule);
-                        has_err = true;
-                    }
-                }
-                DictItem::Null => {
-                    ff.max_steps = self.opts.max_steps.saturating_sub(self.stats.steps);
-                    let rep = Self::eval_null_cell(self.doc, psid, &ff, sc, self.cancel);
-                    self.tier = self.tier.max(rep.max_tier_used);
-                    self.stats.steps = self.stats.steps.saturating_add(rep.stats.steps.max(1));
-                    match classify_cell_rep(rep) {
-                        CellEval::Cancelled => {
-                            self.diag.cancelled = true;
-                            self.diag.truncated = true;
-                            return;
-                        }
-                        CellEval::Limit(rep) => {
-                            if has_err {
-                                self.emit_dict_errors(
-                                    col,
-                                    keys,
-                                    values,
-                                    cn,
-                                    sid,
-                                    Some(pos0),
-                                    null_err,
-                                    &code_err,
-                                );
-                            }
-                            if !self.diag.at_limit() {
-                                self.diag.merge(rep, Some((r0, Some(cn))));
-                            }
-                            self.diag.truncated = true;
-                            return;
-                        }
-                        CellEval::Ok => {}
-                        CellEval::Fail(rule) => {
-                            null_err = Some(rule);
-                            has_err = true;
-                        }
-                    }
-                }
-                DictItem::Code(c) => {
-                    ff.max_steps = self.opts.max_steps.saturating_sub(self.stats.steps);
-                    let rep =
-                        Self::eval_cell(self.doc, psid, values, c, &ff, sc, &mut b, self.cancel);
-                    self.tier = self.tier.max(rep.max_tier_used);
-                    self.stats.steps = self.stats.steps.saturating_add(rep.stats.steps.max(1));
-                    match classify_cell_rep(rep) {
-                        CellEval::Cancelled => {
-                            self.diag.cancelled = true;
-                            self.diag.truncated = true;
-                            return;
-                        }
-                        CellEval::Limit(rep) => {
-                            if has_err {
-                                self.emit_dict_errors(
-                                    col,
-                                    keys,
-                                    values,
-                                    cn,
-                                    sid,
-                                    Some(pos0),
-                                    null_err,
-                                    &code_err,
-                                );
-                            }
-                            if !self.diag.at_limit() {
-                                self.diag.merge(rep, Some((r0, Some(cn))));
-                            }
-                            self.diag.truncated = true;
-                            return;
-                        }
-                        CellEval::Ok => {}
-                        CellEval::Fail(_) => {
-                            if code_err.is_empty() {
-                                code_err.resize(values.len(), 0);
-                            }
-                            code_err[c] = 1;
-                            has_err = true;
-                        }
-                    }
-                }
-            }
-        }
-        if has_err {
-            self.emit_dict_errors(col, keys, values, cn, sid, None, null_err, &code_err);
-        }
+        self.validate_col_distinct(
+            psid,
+            sid,
+            cn,
+            col,
+            Some((keys, values)),
+            &used,
+            is_simple_leaf,
+            leaf_null_ok,
+            leaf_null_rule,
+            sc,
+        );
     }
     fn validate_col(&mut self, psid: Id, cn: &str, col: &Col<'_>, sc: &mut Sc) {
         let sid = self.doc.deref_static(psid);
@@ -5429,11 +5263,7 @@ impl BatchCtx<'_> {
                         if !s.has_step_budget(r, Some(cn)) {
                             return;
                         }
-                        ff.max_steps = s.opts.max_steps.saturating_sub(s.stats.steps);
-                        let rep = Self::eval_null_cell(s.doc, psid, &ff, sc, s.cancel);
-                        s.tier = s.tier.max(rep.max_tier_used);
-                        s.stats.steps = s.stats.steps.saturating_add(rep.stats.steps.max(1));
-                        match classify_cell_rep(rep) {
+                        match s.eval_cell_classified(psid, None, &mut ff, sc, &mut b) {
                             CellEval::Cancelled => {
                                 s.diag.cancelled = true;
                                 s.diag.truncated = true;

@@ -1,14 +1,12 @@
 //! Linear-time `no_std + alloc` regex engine (`regex-automata`, zero `meta::Regex` spin-locks):
-//! 128 KiB dense DFA -> lazy hybrid DFA -> `onepass`/PikeVM, SIMD prefilter, LRU cache, RFC 9485, Grok.
+//! 128 KiB dense DFA -> lazy hybrid DFA -> `onepass`/PikeVM, SIMD prefilter, LRU cache, RFC 9485.
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use regex_automata::dfa::{Automaton, dense, onepass};
 use regex_automata::hybrid;
@@ -19,11 +17,8 @@ use regex_automata::nfa::thompson::{
 use regex_automata::util::{captures::Captures, prefilter::Prefilter, syntax};
 use regex_automata::{Anchored, Input, MatchKind, PatternID, Span};
 
-use crate::host::{Executor, IoError, ReadAt, SyncLock};
-use crate::ir::auto::{
-    DEFAULT_GROK_MAX_DEPTH, DEFAULT_GROK_MAX_OUTPUT_BYTES, ExpandedGrok, GrokCapture, GrokError,
-    RegexSpec, expand_grok_pattern,
-};
+use crate::host::{IoError, ReadAt};
+use crate::ir::auto::RegexSpec;
 
 /// Default dense DFA memory ceiling (`128 KiB`) before falling back to lazy `hybrid::dfa::DFA`.
 pub(crate) const DEFAULT_DENSE_DFA_LIMIT: usize = 128 * 1024;
@@ -119,8 +114,6 @@ pub enum RegexError {
     InvalidIRegexp(usize, &'static str),
     /// Pattern exceeded NFA or compilation resource limits.
     CompileLimit(String),
-    /// Grok fragment expansion error.
-    Grok(GrokError),
 }
 
 impl fmt::Display for RegexError {
@@ -129,23 +122,10 @@ impl fmt::Display for RegexError {
             Self::Syntax(m) => write!(f, "regex syntax error: {m}"),
             Self::InvalidIRegexp(o, m) => write!(f, "invalid RFC 9485 I-Regexp at byte {o}: {m}"),
             Self::CompileLimit(m) => write!(f, "regex compile limit exceeded: {m}"),
-            Self::Grok(e) => fmt::Display::fmt(e, f),
         }
     }
 }
-impl core::error::Error for RegexError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Grok(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-impl From<GrokError> for RegexError {
-    fn from(e: GrokError) -> Self {
-        Self::Grok(e)
-    }
-}
+impl core::error::Error for RegexError {}
 
 enum DfaTier {
     Dense(dense::DFA<Vec<u32>>),
@@ -949,18 +929,6 @@ impl CompiledRegex {
         Ok(())
     }
 
-    /// Counts `\n`-delimited lines in `buf` matching this regex with exact parity against
-    /// line-by-line [`Self::is_match`], using SIMD literal prefilters to jump directly to
-    /// candidate lines (`memrchr`/`memchr` for line bounds only on prefilter hits).
-    pub fn count_matching_lines(&self, buf: &[u8], scratch: &mut RegexScratch) -> usize {
-        let mut count = 0usize;
-        let _ = self.for_each_matching_line::<core::convert::Infallible>(buf, scratch, |_| {
-            count += 1;
-            Ok(())
-        });
-        count
-    }
-
     /// Reads and line-snaps the chunk owning every line starting in `[start, end)` from `reader`
     /// using a `4 KiB` initial overhang and doubling growth capped at [`Self::READ_AT_MAX_LINE_BYTES`].
     ///
@@ -994,164 +962,6 @@ impl CompiledRegex {
             core::convert::identity,
         )?
         .map(|sp| &buf[sp.start..sp.end]))
-    }
-
-    /// Streams `\n`-delimited lines from `reader` in bounded `64 KiB` chunks (growing only for
-    /// lines exceeding `64 KiB`) and invokes `f` on every matching line with exact parity against
-    /// [`Self::for_each_matching_line`].
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err(IoError)` on `ReadAt` failure/OOM, or `Ok(Err(e))` if `f` returns `Err(e)`.
-    pub fn for_each_matching_line_read_at<E>(
-        &self,
-        reader: &dyn ReadAt,
-        scratch: &mut RegexScratch,
-        mut f: impl FnMut(&[u8]) -> Result<(), E>,
-    ) -> Result<Result<(), E>, IoError> {
-        if let Some(full) = reader.as_slice() {
-            return Ok(self.for_each_matching_line(full, scratch, f));
-        }
-        let file_len = reader.len();
-        if file_len == 0 {
-            return Ok(Ok(()));
-        }
-        let init_cap = usize::try_from(file_len)
-            .unwrap_or(Self::READ_AT_CHUNK_BYTES)
-            .clamp(1, Self::READ_AT_CHUNK_BYTES);
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(init_cap)
-            .map_err(|_| IoError::OutOfMemory)?;
-        buf.resize(init_cap, 0);
-        let (mut offset, mut filled) = (0u64, 0usize);
-        while offset < file_len {
-            if filled == buf.len() {
-                if buf.len() >= Self::READ_AT_MAX_LINE_BYTES {
-                    return Err(IoError::OutOfMemory);
-                }
-                let extra = buf.len().max(Self::READ_AT_OVERLAP_BYTES);
-                let new_len = buf
-                    .len()
-                    .checked_add(extra)
-                    .ok_or(IoError::OutOfMemory)?
-                    .min(Self::READ_AT_MAX_LINE_BYTES);
-                buf.try_reserve(new_len - buf.len())
-                    .map_err(|_| IoError::OutOfMemory)?;
-                buf.resize(new_len, 0);
-            }
-            let want =
-                (buf.len() - filled).min(usize::try_from(file_len - offset).unwrap_or(usize::MAX));
-            let n = reader.read_at(offset, &mut buf[filled..filled + want])?;
-            if n == 0 {
-                break;
-            }
-            offset += n as u64;
-            filled += n;
-            if let Some(last_nl) = memchr::memrchr(b'\n', &buf[..filled]) {
-                let cut = last_nl + 1;
-                if let Err(e) = self.for_each_matching_line(&buf[..cut], scratch, &mut f) {
-                    return Ok(Err(e));
-                }
-                buf.copy_within(cut..filled, 0);
-                filled -= cut;
-                if buf.len() > Self::READ_AT_CHUNK_BYTES * 4 && filled <= Self::READ_AT_CHUNK_BYTES
-                {
-                    buf.truncate(Self::READ_AT_CHUNK_BYTES);
-                    buf.shrink_to_fit();
-                }
-            }
-        }
-        if filled > 0
-            && let Err(e) = self.for_each_matching_line(&buf[..filled], scratch, &mut f)
-        {
-            return Ok(Err(e));
-        }
-        Ok(Ok(()))
-    }
-
-    /// Counts matching `\n`-delimited lines in `reader` using bounded `64 KiB` streaming reads.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IoError`] on `ReadAt` failure or allocation OOM.
-    pub fn count_matching_lines_read_at(
-        &self,
-        reader: &dyn ReadAt,
-        scratch: &mut RegexScratch,
-    ) -> Result<usize, IoError> {
-        let mut count = 0usize;
-        let _ = self.for_each_matching_line_read_at::<core::convert::Infallible>(
-            reader,
-            scratch,
-            |_| {
-                count += 1;
-                Ok(())
-            },
-        )?;
-        Ok(count)
-    }
-
-    /// Counts matching `\n`-delimited lines in `reader` in parallel across `exec` using `64 KiB`
-    /// line-snapped chunks with `4 KiB` tail overlap (`<= 68 KiB` working buffer per worker).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`IoError`] on `ReadAt` failure or allocation OOM.
-    pub fn count_matching_lines_read_at_parallel(
-        &self,
-        reader: &dyn ReadAt,
-        exec: &dyn Executor,
-    ) -> Result<usize, IoError> {
-        let file_len = reader.len();
-        if file_len == 0 {
-            return Ok(0);
-        }
-        let chunk_bytes = Self::READ_AT_CHUNK_BYTES as u64;
-        if exec.parallelism() <= 1 || file_len <= chunk_bytes {
-            let mut sc = self.new_scratch();
-            return self.count_matching_lines_read_at(reader, &mut sc);
-        }
-        let num_chunks =
-            usize::try_from(file_len.div_ceil(chunk_bytes)).map_err(|_| IoError::OutOfMemory)?;
-        let workers = exec.parallelism().min(num_chunks.max(1));
-        let next_chunk = AtomicUsize::new(0);
-        let total = AtomicUsize::new(0);
-        let first_err: SyncLock<Option<IoError>> = SyncLock::new(None);
-        let max_keep_cap = (Self::READ_AT_CHUNK_BYTES + Self::READ_AT_OVERLAP_BYTES + 1) * 4;
-        exec.run_parallel(workers, &|_, _| {
-            let mut sc = self.new_scratch();
-            let mut buf = Vec::new();
-            let mut local = 0usize;
-            loop {
-                let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
-                if idx >= num_chunks {
-                    break;
-                }
-                let start = (idx as u64).saturating_mul(chunk_bytes);
-                let end = start.saturating_add(chunk_bytes).min(file_len);
-                match Self::read_at_line_chunk(reader, start, end, &mut buf) {
-                    Ok(Some(slice)) => local += self.count_matching_lines(slice, &mut sc),
-                    Ok(None) => {}
-                    Err(e) => {
-                        first_err.with(|slot| {
-                            if slot.is_none() {
-                                *slot = Some(e);
-                            }
-                        });
-                        next_chunk.store(num_chunks, Ordering::Relaxed);
-                        break;
-                    }
-                }
-                if buf.capacity() > max_keep_cap {
-                    buf = Vec::new();
-                }
-            }
-            total.fetch_add(local, Ordering::Relaxed);
-        });
-        if let Some(err) = first_err.into_inner() {
-            return Err(err);
-        }
-        Ok(total.load(Ordering::Relaxed))
     }
 
     /// Returns `true` if the pattern matches the entire `hay` (`0..hay.len()`).
@@ -1412,96 +1222,100 @@ pub fn compile_iregexp(pattern: &str) -> Result<CompiledRegex, RegexError> {
     )
 }
 
-/// Registry of built-in and caller-supplied Grok pattern fragments (`%{FRAG:name:type}`).
-#[derive(Debug, Clone)]
-pub struct GrokRegistry {
-    custom: BTreeMap<String, String>,
-    max_depth: usize,
-    max_output_bytes: usize,
-}
-
-impl Default for GrokRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl GrokRegistry {
-    /// Creates a registry using the standard built-in Grok fragments with default caps.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            custom: BTreeMap::new(),
-            max_depth: DEFAULT_GROK_MAX_DEPTH,
-            max_output_bytes: DEFAULT_GROK_MAX_OUTPUT_BYTES,
+/// Shared regex replacement template expansion (`$1`, `$12`, `$$`, optional `${name}` and `\1`/`\\`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn expand_replacement_template<'a, E>(
+    repl: &str,
+    allow_backslash: bool,
+    allow_named: bool,
+    group_len: usize,
+    mut resolve_index: impl FnMut(usize) -> Option<&'a str>,
+    mut resolve_name: impl FnMut(&str) -> Option<&'a str>,
+    mut emit: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    let rb = repl.as_bytes();
+    let mut i = 0usize;
+    while i < rb.len() {
+        let b = rb[i];
+        let is_esc = b == b'$' || (allow_backslash && b == b'\\');
+        if is_esc && i + 1 < rb.len() {
+            let next = rb[i + 1];
+            if next == b {
+                emit(&repl[i..i + 1])?;
+                i += 2;
+                continue;
+            }
+            if allow_named
+                && b == b'$'
+                && next == b'{'
+                && let Some(rel) = repl[i + 2..].find('}')
+            {
+                if let Some(piece) = resolve_name(&repl[i + 2..i + 2 + rel]) {
+                    emit(piece)?;
+                }
+                i += 3 + rel;
+                continue;
+            }
+            if next.is_ascii_digit() {
+                let mut g = (next - b'0') as usize;
+                let mut next_i = i + 2;
+                if next_i < rb.len() && rb[next_i].is_ascii_digit() {
+                    let cand = g * 10 + (rb[next_i] - b'0') as usize;
+                    if cand < group_len {
+                        g = cand;
+                        next_i += 1;
+                    }
+                }
+                if let Some(piece) = resolve_index(g) {
+                    emit(piece)?;
+                }
+                i = next_i;
+                continue;
+            }
         }
+        let step = repl[i..].chars().next().map_or(1, char::len_utf8);
+        emit(&repl[i..i + step])?;
+        i += step;
     }
-    /// Registers or overrides a custom Grok fragment definition.
-    pub fn add_fragment(&mut self, name: impl Into<String>, pattern: impl Into<String>) {
-        self.custom.insert(name.into(), pattern.into());
-    }
-    /// Configures maximum expansion recursion depth.
-    pub fn set_max_depth(&mut self, max_depth: usize) {
-        self.max_depth = max_depth;
-    }
-    /// Configures maximum expanded regex pattern length in bytes.
-    pub fn set_max_output_bytes(&mut self, max_output_bytes: usize) {
-        self.max_output_bytes = max_output_bytes;
-    }
-    /// Expands `pattern` into a standard regex pattern + typed capture metadata.
-    pub fn expand(&self, pattern: &str) -> Result<ExpandedGrok, GrokError> {
-        let lk = |n: &str| self.custom.get(n).map(String::as_str);
-        expand_grok_pattern(pattern, &lk, self.max_depth, self.max_output_bytes)
-    }
-    /// Expands and compiles a Grok pattern onto a linear-time [`CompiledRegex`].
-    pub fn compile(&self, pattern: &str, opts: &RegexOptions) -> Result<CompiledGrok, RegexError> {
-        let exp = self.expand(pattern)?;
-        let regex = CompiledRegex::compile(&exp.pattern, opts)?;
-        Ok(CompiledGrok {
-            regex,
-            captures: exp.captures,
-            expanded_pattern: exp.pattern,
-        })
-    }
+    Ok(())
 }
 
-/// Compiled Grok matcher pairing a linear-time [`CompiledRegex`] with typed capture descriptors.
-#[derive(Debug)]
-pub struct CompiledGrok {
-    /// Underlying linear-time compiled regex.
-    pub regex: CompiledRegex,
-    /// Named and typed captures discovered during Grok expansion.
-    pub captures: Vec<GrokCapture>,
-    /// Final expanded regular expression pattern.
-    pub expanded_pattern: String,
-}
-
-impl CompiledGrok {
-    /// Matches `hay` and returns `(field_name, byte_slice)` pairs for matched Grok captures.
-    pub fn match_fields<'a>(
-        &self,
-        hay: &'a [u8],
-        sc: &mut RegexScratch,
-    ) -> Option<Vec<(&str, &'a [u8])>> {
-        let mut raw = Vec::new();
-        if !self.regex.captures_at(hay, 0, false, sc, &mut raw) {
-            return None;
+/// Advances cursor after a regex replacement match `(start, end)`, emitting the skipped UTF-8
+/// scalar when a global zero-length match occurs and returning `None` when scanning should stop.
+pub(crate) fn step_after_replace_match<E>(
+    hay: &str,
+    start: usize,
+    end: usize,
+    global: bool,
+    mut emit: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(usize, Option<usize>), E> {
+    if !global {
+        return Ok((end, None));
+    }
+    if start == end {
+        if end >= hay.len() {
+            return Ok((hay.len(), None));
         }
-        Some(
-            self.captures
-                .iter()
-                .filter_map(|cap| {
-                    let (lo, hi) = (*raw.get(self.regex.group_name_index(&cap.name)?)?)?;
-                    Some((cap.name.as_str(), &hay[lo..hi]))
-                })
-                .collect(),
-        )
+        let next = end + hay[end..].chars().next().map_or(1, char::len_utf8);
+        emit(&hay[end..next])?;
+        Ok((next, Some(next)))
+    } else {
+        Ok((end, Some(end)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn count_lines_via_for_each(re: &CompiledRegex, buf: &[u8], sc: &mut RegexScratch) -> usize {
+        let mut count = 0usize;
+        let _ = re.for_each_matching_line::<core::convert::Infallible>(buf, sc, |_| {
+            count += 1;
+            Ok(())
+        });
+        count
+    }
 
     fn line_by_line_count(re: &CompiledRegex, buf: &[u8]) -> usize {
         let mut sc = re.new_scratch();
@@ -1517,7 +1331,7 @@ mod tests {
     }
 
     #[test]
-    fn count_matching_lines_matches_line_by_line_is_match_all_edge_cases() {
+    fn for_each_matching_line_matches_line_by_line_is_match_all_edge_cases() {
         let corpora: &[&[u8]] = &[
             b"",
             b"\n",
@@ -1579,7 +1393,7 @@ mod tests {
             let re = CompiledRegex::compile(pat, opts).unwrap();
             let mut sc = re.new_scratch();
             for &buf in active_corpora {
-                let got = re.count_matching_lines(buf, &mut sc);
+                let got = count_lines_via_for_each(&re, buf, &mut sc);
                 let want = line_by_line_count(&re, buf);
                 assert_eq!(got, want, "parity mismatch for pat={pat:?}, buf={buf:?}");
             }
@@ -1587,7 +1401,7 @@ mod tests {
     }
 
     #[test]
-    fn count_matching_lines_escapes_and_case_insensitivity() {
+    fn for_each_matching_line_escapes_and_case_insensitivity() {
         let cases: &[(&str, RegexOptions, &[u8], usize)] = &[
             (
                 r"foo\x20bar",
@@ -1650,64 +1464,9 @@ mod tests {
             }
             let re = CompiledRegex::compile(pat, opts).unwrap();
             let mut sc = re.new_scratch();
-            let got = re.count_matching_lines(buf, &mut sc);
+            let got = count_lines_via_for_each(&re, buf, &mut sc);
             assert_eq!(got, *want, "count mismatch for pat={pat:?}");
             assert_eq!(got, line_by_line_count(&re, buf));
-        }
-    }
-
-    #[test]
-    fn regex_error_source_delegates_grok() {
-        let grok_err = RegexError::Grok(GrokError::UnknownFragment(0, String::from("NO_SUCH_PAT")));
-        assert!(core::error::Error::source(&grok_err).is_some());
-
-        let syntax_err = RegexError::Syntax(String::from("unclosed group"));
-        assert!(core::error::Error::source(&syntax_err).is_none());
-    }
-
-    struct NonSliceReadAt {
-        data: Vec<u8>,
-        max_step: usize,
-    }
-
-    impl ReadAt for NonSliceReadAt {
-        fn len(&self) -> u64 {
-            self.data.len() as u64
-        }
-
-        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
-            let off = usize::try_from(offset).unwrap_or(self.data.len());
-            if off >= self.data.len() || buf.is_empty() {
-                return Ok(0);
-            }
-            let n = (self.data.len() - off).min(buf.len()).min(self.max_step);
-            buf[..n].copy_from_slice(&self.data[off..off + n]);
-            Ok(n)
-        }
-        fn read_exact_at(&self, offset: u64, mut buf: &mut [u8]) -> Result<(), IoError> {
-            let mut off = offset;
-            while !buf.is_empty() {
-                let n = self.read_at(off, buf)?;
-                if n == 0 {
-                    return Err(IoError::UnexpectedEof);
-                }
-                off += n as u64;
-                buf = &mut buf[n..];
-            }
-            Ok(())
-        }
-    }
-
-    struct SimParallelExec(usize);
-    impl Executor for SimParallelExec {
-        fn parallelism(&self) -> usize {
-            self.0
-        }
-        fn run_parallel(&self, workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
-            let active = workers.clamp(1, self.0);
-            for wid in 0..active {
-                task(wid, active);
-            }
         }
     }
 
@@ -1723,85 +1482,12 @@ mod tests {
         assert!(sc.rev_hybrid.0.is_none());
         assert!(sc.onepass.0.is_none());
         assert!(sc.pikevm.0.is_none());
-        assert_eq!(re.count_matching_lines(b"abc-123-foo\nzzz\n", &mut sc), 1);
+        assert_eq!(
+            count_lines_via_for_each(&re, b"abc-123-foo\nzzz\n", &mut sc),
+            1
+        );
         assert!(sc.rev_hybrid.0.is_none());
         assert!(sc.onepass.0.is_none());
-    }
-
-    #[test]
-    fn read_at_line_scan_and_parallel_boundary_long_line_crlf_parity() {
-        let mut corpus = Vec::new();
-        // Leading empty lines + CRLF lines + boundary lines around 64 KiB + 150 KiB mega-line.
-        corpus.extend_from_slice(b"\n\r\nmatch-0\r\nplain\n");
-        let filler_target = if cfg!(miri) {
-            256
-        } else {
-            CompiledRegex::READ_AT_CHUNK_BYTES - 10
-        };
-        while corpus.len() < filler_target {
-            corpus.extend_from_slice(b"filler-line-without-hit\n");
-        }
-        corpus.extend_from_slice(b"boundary-match-1\n");
-        corpus.extend_from_slice(b"boundary-match-2\r\n");
-        // Mega line > 2 * 64 KiB with hit near the end (spans multiple 64 KiB chunks).
-        let mega_pad = if cfg!(miri) {
-            128
-        } else {
-            CompiledRegex::READ_AT_CHUNK_BYTES * 2 + 5000
-        };
-        corpus.resize(corpus.len() + mega_pad, b'x');
-        corpus.extend_from_slice(b"mega-match-3\n");
-        // Another hit immediately after the mega line, plus trailing line without '\n'.
-        corpus.extend_from_slice(b"after-mega-match-4\ntail-match-5");
-
-        let reader = NonSliceReadAt {
-            data: corpus.clone(),
-            max_step: if cfg!(miri) { 61 } else { 4093 },
-        };
-        let exec = SimParallelExec(4);
-        let pats: &[&str] = if cfg!(miri) {
-            &[r"match-[0-9]", r"^$"]
-        } else {
-            &[r"match-[0-9]", r"^$", r"a*", r"match-[0-9]\r?$"]
-        };
-        for &pat in pats {
-            let re = CompiledRegex::compile(pat, &RegexOptions::default()).unwrap();
-            let mut sc_mem = re.new_scratch();
-            let mut sc_ra = re.new_scratch();
-            let mut want = Vec::new();
-            re.for_each_matching_line::<core::convert::Infallible>(&corpus, &mut sc_mem, |l| {
-                want.push(l.to_vec());
-                Ok(())
-            })
-            .unwrap();
-            let mut got = Vec::new();
-            re.for_each_matching_line_read_at::<core::convert::Infallible>(
-                &reader,
-                &mut sc_ra,
-                |l| {
-                    got.push(l.to_vec());
-                    Ok(())
-                },
-            )
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                got, want,
-                "for_each_matching_line_read_at mismatch for {pat}"
-            );
-            assert_eq!(
-                re.count_matching_lines_read_at(&reader, &mut sc_ra)
-                    .unwrap(),
-                want.len(),
-                "count_matching_lines_read_at mismatch for {pat}"
-            );
-            assert_eq!(
-                re.count_matching_lines_read_at_parallel(&reader, &exec)
-                    .unwrap(),
-                want.len(),
-                "count_matching_lines_read_at_parallel mismatch for {pat}"
-            );
-        }
     }
 
     #[test]

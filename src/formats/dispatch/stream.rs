@@ -63,6 +63,8 @@ use crate::model::{SourceError, SourceErrorKind as K};
 
 #[cfg(feature = "fmt-csv")]
 use super::read::csv_options_for;
+#[cfg(feature = "fmt-logfmt")]
+use super::read::logfmt_options;
 #[cfg(all(feature = "fmt-json", feature = "__columnar"))]
 use super::read::{
     compile_ndjson_plan, infer_json_stream_schema, infer_json_stream_schema_raw,
@@ -569,6 +571,29 @@ impl TableStreamSink {
     }
 }
 
+#[cfg(all(
+    feature = "__columnar",
+    any(feature = "fmt-arrow", feature = "fmt-avro")
+))]
+fn drain_table_stream(
+    mut sink: TableStreamSink,
+    to: F,
+    names: &[String],
+    ltypes: &[LogicalType],
+    writer: &mut dyn ByteWrite,
+    mut next_batch: impl FnMut() -> Result<Option<VectorBatch<'static>>, StreamConvertError>,
+) -> Result<(), StreamConvertError> {
+    let mut first = true;
+    while let Some(b) = next_batch()? {
+        sink.push(to, names, ltypes, &[b], first, writer)?;
+        first = false;
+    }
+    if first {
+        sink.push(to, names, ltypes, &[], true, writer)?;
+    }
+    sink.finish(to, writer)
+}
+
 /// Validates a sequential [`ByteRead`] stream as `fmt` while bounding memory to `max_bytes`.
 pub(crate) fn validate_stream_dyn(
     reader: &mut dyn ByteRead,
@@ -614,20 +639,12 @@ pub(crate) fn validate_stream_dyn(
                         if cancel.is_cancelled() {
                             return Err(se(fmt, K::Cancelled, "cancelled"));
                         }
-                        let lo = crate::formats::logfmt::LogfmtOptions {
-                            mode: opts.logfmt_mode.unwrap_or_default(),
-                            duplicates: match opts.duplicates {
-                                Some(1) => crate::model::format::Duplicates::First,
-                                Some(2) => crate::model::format::Duplicates::Refuse,
-                                Some(3) => crate::model::format::Duplicates::All,
-                                _ => crate::model::format::Duplicates::Last,
-                            },
-                            max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
-                            max_nodes: opts.max_nodes.unwrap_or(0),
-                            ..Default::default()
-                        };
-                        crate::formats::logfmt::validate_logfmt_with_bom(chunk, lo, base == 0)
-                            .map_err(|e| shift_off(e, base))
+                        crate::formats::logfmt::validate_logfmt_with_bom(
+                            chunk,
+                            logfmt_options(opts),
+                            base == 0,
+                        )
+                        .map_err(|e| shift_off(e, base))
                     },
                 );
             }
@@ -721,21 +738,9 @@ pub(crate) fn try_convert_stream(
                             "cancelled",
                         )));
                     }
-                    let lo = crate::formats::logfmt::LogfmtOptions {
-                        mode: ro.logfmt_mode.unwrap_or_default(),
-                        duplicates: match ro.duplicates {
-                            Some(1) => crate::model::format::Duplicates::First,
-                            Some(2) => crate::model::format::Duplicates::Refuse,
-                            Some(3) => crate::model::format::Duplicates::All,
-                            _ => crate::model::format::Duplicates::Last,
-                        },
-                        max_depth: ro.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
-                        max_nodes: ro.max_nodes.unwrap_or(0),
-                        ..Default::default()
-                    };
                     crate::formats::logfmt::for_each_logfmt_tape_with_bom::<StreamConvertError>(
                         chunk,
-                        lo,
+                        logfmt_options(ro),
                         base == 0,
                         |t| w.write_tree(t, None, writer).map(|_| ()).map_err(werr),
                     )
@@ -770,7 +775,7 @@ pub(crate) fn try_convert_stream(
         }
         #[cfg(feature = "fmt-arrow")]
         if from == F::ArrowIpc
-            && let Some(mut sink) = TableStreamSink::open(to, opts)?
+            && let Some(sink) = TableStreamSink::open(to, opts)?
         {
             let mut pre = PrefixReader::peek(r, 6)?;
             if !pre.prefix().starts_with(fmts::arrow::ARROW_MAGIC) {
@@ -779,8 +784,7 @@ pub(crate) fn try_convert_stream(
                 let names: Vec<String> =
                     ar.schema().fields.iter().map(|f| f.name.clone()).collect();
                 let ltypes = ar.schema().logical_types();
-                let mut first = true;
-                while let Some(b) = {
+                drain_table_stream(sink, to, &names, &ltypes, writer, || {
                     if cancel.is_cancelled() {
                         return Err(StreamConvertError::Source(se(
                             from,
@@ -789,15 +793,8 @@ pub(crate) fn try_convert_stream(
                         )));
                     }
                     ar.next_batch()
-                        .map_err(|e| StreamConvertError::Source(e.into()))?
-                } {
-                    sink.push(to, &names, &ltypes, &[b], first, writer)?;
-                    first = false;
-                }
-                if first {
-                    sink.push(to, &names, &ltypes, &[], true, writer)?;
-                }
-                sink.finish(to, writer)?;
+                        .map_err(|e| StreamConvertError::Source(e.into()))
+                })?;
                 return Ok(StreamConvertOutcome::Done);
             }
             return Ok(StreamConvertOutcome::Buffered(read_bounded(
@@ -806,24 +803,16 @@ pub(crate) fn try_convert_stream(
         }
         #[cfg(feature = "fmt-avro")]
         if from == F::Avro
-            && let Some(mut sink) = TableStreamSink::open(to, opts)?
+            && let Some(sink) = TableStreamSink::open(to, opts)?
         {
             let mut ar = fmts::avro::AvroStreamReader::try_new(r, Default::default())
                 .map_err(|e| StreamConvertError::Source(e.into()))?;
             let names = ar.meta().schema.column_names();
             let ltypes = ar.logical_schema().to_vec();
-            let mut first = true;
-            while let Some(b) = ar
-                .next_batch_with_cancel(cancel)
-                .map_err(|e| StreamConvertError::Source(e.into()))?
-            {
-                sink.push(to, &names, &ltypes, &[b], first, writer)?;
-                first = false;
-            }
-            if first {
-                sink.push(to, &names, &ltypes, &[], true, writer)?;
-            }
-            sink.finish(to, writer)?;
+            drain_table_stream(sink, to, &names, &ltypes, writer, || {
+                ar.next_batch_with_cancel(cancel)
+                    .map_err(|e| StreamConvertError::Source(e.into()))
+            })?;
             return Ok(StreamConvertOutcome::Done);
         }
         Ok(StreamConvertOutcome::Buffered(read_bounded(

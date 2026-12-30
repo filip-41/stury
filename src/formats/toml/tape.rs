@@ -79,14 +79,8 @@ pub fn parse_toml_tape_with_options<'a>(
     src: &'a [u8],
     opts: &TomlParseOptions,
 ) -> Result<TreeTape<'a>, EE> {
-    parse_toml_tape_with_options_offset(src, opts).map_err(|(e, _)| e)
-}
-
-pub(crate) fn parse_toml_tape_with_options_offset<'a>(
-    src: &'a [u8],
-    opts: &TomlParseOptions,
-) -> Result<TreeTape<'a>, (EE, usize)> {
     parse_toml_tape_with_options_and_seed_offset(src, opts, default_seed(src.len()))
+        .map_err(|(e, _)| e)
 }
 
 /// Parses a TOML document directly into a zero-copy [`TreeTape`] under explicit
@@ -114,7 +108,7 @@ pub(crate) fn parse_toml_tape_with_options_and_seed_offset<'a>(
 
 /// Strictly validates raw UTF-8 TOML bytes under explicit [`TomlParseOptions`] without building a CST.
 pub fn validate_with_options(src: &[u8], opts: &TomlParseOptions) -> Result<(), EE> {
-    validate_with_options_offset(src, opts).map_err(|(e, _)| e)
+    validate_with_options_and_seed_offset(src, opts, default_seed(src.len())).map_err(|(e, _)| e)
 }
 
 /// Strictly validates raw UTF-8 TOML bytes under explicit [`TomlParseOptions`] and a
@@ -125,13 +119,6 @@ pub fn validate_with_options_and_seed(
     seed: u64,
 ) -> Result<(), EE> {
     validate_with_options_and_seed_offset(src, opts, seed).map_err(|(e, _)| e)
-}
-
-pub(crate) fn validate_with_options_offset(
-    src: &[u8],
-    opts: &TomlParseOptions,
-) -> Result<(), (EE, usize)> {
-    validate_with_options_and_seed_offset(src, opts, default_seed(src.len()))
 }
 
 pub(crate) fn validate_with_options_and_seed_offset(

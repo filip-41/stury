@@ -12,10 +12,8 @@ use alloc::vec::Vec;
 use crate::host::ByteRead;
 use crate::kern::{IsaTier, detect_tier};
 use crate::model::columnar::ScalarValue;
-#[cfg(test)]
-use crate::model::stream::FusedFromStream;
 use crate::model::stream::{
-    FusedStreamSink, JsonStreamConfig, StreamEvent, StreamPathStep, StreamSink,
+    FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep, StreamSink,
     decode_scalar_number,
 };
 use crate::model::{MAX_SCALAR_LEN, NodeKind, ParseErrorKind, unescape_json_string};
@@ -39,63 +37,73 @@ where
     stream_json_zero_dom_dyn(src, cfg, &mut on_event)
 }
 
-#[inline(never)]
-fn stream_json_zero_dom_dyn(
+fn for_each_concat_doc(
     src: &[u8],
     cfg: JsonStreamConfig,
-    on_event: &mut dyn FnMut(StreamEvent) -> bool,
+    mut step_doc: impl FnMut(&[u8], usize, ParseOptions) -> Result<Option<u64>, String>,
 ) -> Result<(), String> {
     let mut pos = if src.starts_with(&[0xEF, 0xBB, 0xBF]) {
         3
     } else {
         0
     };
-    while pos < src.len() && common::is_ws(src[pos]) {
-        pos += 1;
-    }
-
     let parse_opts = ParseOptions {
         max_depth: cfg.max_depth,
         allow_bom: false,
         allow_trailing: true,
     };
+    loop {
+        while pos < src.len() && common::is_ws(src[pos]) {
+            pos += 1;
+        }
+        if pos >= src.len() {
+            return Ok(());
+        }
+        let Some(consumed) = step_doc(&src[pos..], pos, parse_opts)? else {
+            return Ok(());
+        };
+        pos = pos
+            .saturating_add((consumed as usize).max(1))
+            .min(src.len());
+    }
+}
+
+#[inline(never)]
+fn stream_json_zero_dom_dyn(
+    src: &[u8],
+    cfg: JsonStreamConfig,
+    on_event: &mut dyn FnMut(StreamEvent) -> bool,
+) -> Result<(), String> {
     let mut emitted = 0usize;
-
-    while pos < src.len() {
-        let slice = &src[pos..];
+    for_each_concat_doc(src, cfg, |slice, pos, parse_opts| {
         let mut sink = StreamSink::new(slice, emitted, cfg.max_nodes, &mut *on_event);
-
         match parse_with_options_cold(slice, &mut sink, parse_opts) {
             Ok(consumed) => {
                 emitted = sink.emitted();
-                if sink.stopped_by_cb() {
-                    return Ok(());
-                }
-                let step = (consumed as usize).max(1);
-                pos = pos.saturating_add(step).min(src.len());
-                while pos < src.len() && common::is_ws(src[pos]) {
-                    pos += 1;
-                }
+                Ok((!sink.stopped_by_cb()).then_some(consumed))
             }
-            Err(_) if sink.stopped_by_cb() => return Ok(()),
-            Err(_) if sink.overflowed() => return Err(String::from("stream event limit exceeded")),
+            Err(_) if sink.stopped_by_cb() => Ok(None),
+            Err(_) if sink.overflowed() => Err(String::from("stream event limit exceeded")),
             Err(e) => {
                 let err_off = e.offset as usize;
-                let abs_off = pos.saturating_add(err_off);
-                let msg = alloc::format!("parse error at byte {abs_off}: {:?}", e.kind);
+                let msg = alloc::format!(
+                    "parse error at byte {}: {:?}",
+                    pos.saturating_add(err_off),
+                    e.kind
+                );
                 if cfg.stream_errors {
                     sink.emit_parse_error(err_off, msg);
-                    return Ok(());
+                    Ok(None)
+                } else {
+                    Err(msg)
                 }
-                return Err(msg);
             }
         }
-    }
-    Ok(())
+    })
 }
 
 /// Streams JSON zero-DOM and invokes `on_value` for each reconstructed value under fused
-/// `fromstream(truncate_depth | truncate_stream)` without allocating [`StreamEvent`]s.
+/// `fromstream(truncate_depth | truncate_stream)` via [`StreamSink`] and [`FusedFromStream`].
 #[inline]
 pub fn stream_json_fused_truncated<F>(
     src: &[u8],
@@ -116,58 +124,25 @@ fn stream_json_fused_truncated_dyn(
     cfg: JsonStreamConfig,
     on_value: &mut dyn FnMut(ScalarValue) -> bool,
 ) -> Result<(), String> {
-    let mut pos = if src.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        3
-    } else {
-        0
+    let mut recon = FusedFromStream::new(truncate_depth, cfg.max_depth, cfg.max_nodes);
+    let mut err_slot = None;
+    let stream_cfg = JsonStreamConfig {
+        stream_errors: false,
+        max_nodes: 0,
+        ..cfg
     };
-    while pos < src.len() && common::is_ws(src[pos]) {
-        pos += 1;
-    }
-
-    let parse_opts = ParseOptions {
-        max_depth: cfg.max_depth,
-        allow_bom: false,
-        allow_trailing: true,
-    };
-
-    while pos < src.len() {
-        let slice = &src[pos..];
-        let mut sink = FusedStreamSink::new(
-            slice,
-            truncate_depth,
-            cfg.max_depth,
-            cfg.max_nodes,
-            &mut *on_value,
-        );
-        match parse_with_options_cold(slice, &mut sink, parse_opts) {
-            Ok(consumed) => {
-                if let Some(e) = sink.take_error() {
-                    return Err(e);
-                }
-                if sink.stopped_by_cb() {
-                    return Ok(());
-                }
-                let step = (consumed as usize).max(1);
-                pos = pos.saturating_add(step).min(src.len());
-                while pos < src.len() && common::is_ws(src[pos]) {
-                    pos += 1;
-                }
-            }
-            Err(_) if sink.stopped_by_cb() => return Ok(()),
-            Err(e) => {
-                if let Some(err_msg) = sink.take_error() {
-                    return Err(err_msg);
-                }
-                let abs_off = pos.saturating_add(e.offset as usize);
-                return Err(alloc::format!(
-                    "parse error at byte {abs_off}: {:?}",
-                    e.kind
-                ));
-            }
+    stream_json_zero_dom_dyn(src, stream_cfg, &mut |ev| match recon.push_event(&ev) {
+        Ok(Some(v)) => on_value(v),
+        Ok(None) => true,
+        Err(e) => {
+            err_slot = Some(e);
+            false
         }
+    })?;
+    match err_slot {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// Convenience helper: streams JSON zero-DOM and reconstructs values via fused

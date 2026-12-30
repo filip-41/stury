@@ -1,4 +1,4 @@
-//! Radix-sharded 3-wise Binary Fuse filter (`BinaryFuse8` / `BinaryFuse16`).
+//! Radix-sharded 3-wise Binary Fuse filter (`BinaryFuse16`).
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -8,43 +8,21 @@ use crate::host::{Executor, SyncLock};
 use super::super::hash::{hash_numeric_i64, mix64};
 use super::{I64BatchScan, ceil_usize, ln_f64};
 
-pub(super) trait FuseWord: Copy + Default + Send + Sync + Eq {
-    fn from_hash(h: u64) -> Self;
-    fn bit_xor(self, rhs: Self) -> Self;
+#[inline(always)]
+const fn fp_from_hash(h: u64) -> u16 {
+    (h ^ (h >> 32)) as u16
 }
 
-impl FuseWord for u8 {
-    #[inline(always)]
-    fn from_hash(h: u64) -> Self {
-        (h ^ (h >> 32)) as u8
-    }
-    #[inline(always)]
-    fn bit_xor(self, rhs: Self) -> Self {
-        self ^ rhs
-    }
-}
-
-impl FuseWord for u16 {
-    #[inline(always)]
-    fn from_hash(h: u64) -> Self {
-        (h ^ (h >> 32)) as u16
-    }
-    #[inline(always)]
-    fn bit_xor(self, rhs: Self) -> Self {
-        self ^ rhs
-    }
-}
-
-/// Contiguous `P x L_shard` radix-sharded 3-wise Binary Fuse filter parameterized by `W`.
+/// Contiguous `P x L_shard` radix-sharded 3-wise 16-bit Binary Fuse filter.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ShardedBinaryFuse<W> {
+pub(super) struct ShardedBinaryFuse {
     shard_shift: u32,
     shard_array_len: usize,
     seg_len: usize,
     seg_len_mask: usize,
     seg_count_len: usize,
     shard_seeds: Vec<u64>,
-    fingerprints: Vec<W>,
+    fingerprints: Vec<u16>,
 }
 
 #[inline(always)]
@@ -87,7 +65,7 @@ fn map_shards<T: Send>(
     }
 }
 
-impl<W: FuseWord> ShardedBinaryFuse<W> {
+impl ShardedBinaryFuse {
     fn choose_num_shards(n: usize, exec: Option<&dyn Executor>) -> usize {
         let target_shards = n.div_ceil(32_768).next_power_of_two().clamp(1, 256);
         let par_hint = exec.map_or(1, Executor::parallelism);
@@ -216,7 +194,7 @@ impl<W: FuseWord> ShardedBinaryFuse<W> {
             seg_len_mask: 3,
             seg_count_len: 4,
             shard_seeds: vec![0],
-            fingerprints: vec![W::default(); 12],
+            fingerprints: vec![0u16; 12],
         }
     }
 
@@ -235,10 +213,10 @@ impl<W: FuseWord> ShardedBinaryFuse<W> {
         let seg_count = ceil_usize((max_n as f64) * factor).div_ceil(seg_len).max(3);
         let (shard_array_len, seg_count_len) = (seg_count * seg_len, (seg_count - 2) * seg_len);
 
-        let peel_one = |s_idx: usize, keys: &[u64]| -> Option<(u64, Vec<W>)> {
+        let peel_one = |s_idx: usize, keys: &[u64]| -> Option<(u64, Vec<u16>)> {
             let m = keys.len();
             if m == 0 {
-                return Some((0, vec![W::default(); shard_array_len]));
+                return Some((0, vec![0u16; shard_array_len]));
             }
             let (mut t2c, mut t2h) = (vec![0u8; shard_array_len], vec![0u64; shard_array_len]);
             let (mut alone, mut rev_h, mut rev_i) = (
@@ -297,16 +275,16 @@ impl<W: FuseWord> ShardedBinaryFuse<W> {
                         }
                     }
                     if rev_h.len() == m {
-                        let mut fps = vec![W::default(); shard_array_len];
+                        let mut fps = vec![0u16; shard_array_len];
                         for i in (0..m).rev() {
                             let mh = rev_h[i];
                             let (h0, h1, h2) =
                                 fuse_triple(mh, seg_count_len, seg_len, seg_len_mask);
-                            let fp = W::from_hash(mh);
+                            let fp = fp_from_hash(mh);
                             match rev_i[i] {
-                                0 => fps[h0] = fp.bit_xor(fps[h1]).bit_xor(fps[h2]),
-                                1 => fps[h1] = fp.bit_xor(fps[h0]).bit_xor(fps[h2]),
-                                _ => fps[h2] = fp.bit_xor(fps[h0]).bit_xor(fps[h1]),
+                                0 => fps[h0] = fp ^ fps[h1] ^ fps[h2],
+                                1 => fps[h1] = fp ^ fps[h0] ^ fps[h2],
+                                _ => fps[h2] = fp ^ fps[h0] ^ fps[h1],
                             }
                         }
                         return Some((seed, fps));
@@ -319,7 +297,7 @@ impl<W: FuseWord> ShardedBinaryFuse<W> {
 
         let results = map_shards(num_shards, exec, |s| peel_one(s, &shards[s]));
         let mut shard_seeds = vec![0u64; num_shards];
-        let mut fingerprints = vec![W::default(); num_shards * shard_array_len];
+        let mut fingerprints = vec![0u16; num_shards * shard_array_len];
         for (s, res) in results.into_iter().enumerate() {
             let (seed, fps) = res?;
             shard_seeds[s] = seed;
@@ -347,9 +325,9 @@ impl<W: FuseWord> ShardedBinaryFuse<W> {
         let (h0, h1, h2) = fuse_triple(mh, self.seg_count_len, self.seg_len, self.seg_len_mask);
         let base = shard * self.shard_array_len;
         let f = self.fingerprints[base + h0]
-            .bit_xor(self.fingerprints[base + h1])
-            .bit_xor(self.fingerprints[base + h2]);
-        f == W::from_hash(mh)
+            ^ self.fingerprints[base + h1]
+            ^ self.fingerprints[base + h2];
+        f == fp_from_hash(mh)
     }
 
     /// Branchless-compacted batch scan over flat integer keys with hoisted fuse layout invariants
@@ -410,15 +388,15 @@ impl<W: FuseWord> ShardedBinaryFuse<W> {
             // SAFETY: `h0, h1, h2 < shard_array_len` and `num_shards * shard_array_len == fps.len()`.
             let f = unsafe {
                 (*fps.get_unchecked(base + h0))
-                    .bit_xor(*fps.get_unchecked(base + h1))
-                    .bit_xor(*fps.get_unchecked(base + h2))
+                    ^ (*fps.get_unchecked(base + h1))
+                    ^ (*fps.get_unchecked(base + h2))
             };
-            f == W::from_hash(mh)
+            f == fp_from_hash(mh)
         });
     }
 
     #[inline]
     pub(super) fn byte_len(&self) -> usize {
-        self.fingerprints.len() * core::mem::size_of::<W>() + self.shard_seeds.len() * 8
+        self.fingerprints.len() * core::mem::size_of::<u16>() + self.shard_seeds.len() * 8
     }
 }

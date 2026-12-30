@@ -435,23 +435,11 @@ impl<'a> Parser<'a> {
             }
             // Balanced-fold flat `&&`/`||` chains so tree depth stays O(log N) while preserving
             // exact left-to-right short-circuit evaluation order.
-            while terms.len() > 1 {
-                let mut next = Vec::with_capacity(terms.len().div_ceil(2));
-                let mut it = terms.into_iter();
-                while let Some(a) = it.next() {
-                    if let Some(b) = it.next() {
-                        next.push(if is_and {
-                            NavPred::And(Box::new(a), Box::new(b))
-                        } else {
-                            NavPred::Or(Box::new(a), Box::new(b))
-                        });
-                    } else {
-                        next.push(a);
-                    }
-                }
-                terms = next;
-            }
-            Ok((terms.pop().unwrap(), ty))
+            let combine = if is_and { NavPred::And } else { NavPred::Or };
+            Ok((
+                super::fold_balanced(terms, combine, NavPred::Bool(true)),
+                ty,
+            ))
         })
     }
 

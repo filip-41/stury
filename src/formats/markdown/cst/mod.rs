@@ -13,7 +13,6 @@ mod parse;
 mod path;
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::host::NeverCancel;
@@ -30,15 +29,11 @@ use crate::model::cst::trivia::CommentPolicy;
 use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::TreeFacts;
 
-use super::{DEFAULT_MARKDOWN_MAX_DEPTH, MarkdownError, MarkdownOptions};
+use super::{MarkdownError, MarkdownOptions};
 
 pub(crate) use edit::{
     apply_md_delete, apply_md_delete_fact, apply_md_insert, apply_md_set, apply_md_set_fact,
     set_frontmatter_lang,
-};
-#[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-pub(crate) use edit::{
-    surgical_fm_delete, surgical_fm_has_key, surgical_fm_insert, surgical_fm_set,
 };
 pub(crate) use parse::{
     build_markdown_tape_provenance, parse_markdown_cst, project_markdown_tape,
@@ -203,22 +198,9 @@ pub(super) fn doc_node(tree: &CstTree) -> Option<NodeId> {
     first_direct_child_of_kind(tree, tree.root(), SK_MD_DOC)
 }
 
-pub(super) fn collect_node_bytes(tree: &CstTree, nid: NodeId, out: &mut Vec<u8>) {
-    let mut stack = vec![ChildId::node(nid).unwrap_or_else(|_| unreachable!())];
-    while let Some(c) = stack.pop() {
-        if let Some(tid) = c.as_token() {
-            out.extend_from_slice(tree.token_bytes(tid));
-        } else if let Some(cn) = c.as_node() {
-            for &ch in tree.children_of(cn).iter().rev() {
-                stack.push(ch);
-            }
-        }
-    }
-}
-
 pub(super) fn node_text_string(tree: &CstTree, nid: NodeId) -> String {
     let mut buf = Vec::new();
-    collect_node_bytes(tree, nid, &mut buf);
+    tree.render_subtree_into(nid, &mut buf);
     String::from_utf8_lossy(&buf).into_owned()
 }
 
@@ -254,6 +236,21 @@ pub(crate) fn frontmatter_info(tree: &CstTree) -> Option<FrontmatterInfo> {
 /// Returns the live frontmatter body bytes from `tree`.
 pub(crate) fn frontmatter_body_bytes(tree: &CstTree, info: FrontmatterInfo) -> Vec<u8> {
     tree.token_bytes(info.body_tok).to_vec()
+}
+
+/// Maps a Markdown frontmatter language tag to its enabled inner [`crate::model::format::FormatId`].
+#[inline]
+#[allow(clippy::match_single_binding)]
+pub(crate) fn frontmatter_format(lang: &str) -> Option<crate::model::format::FormatId> {
+    match lang {
+        #[cfg(feature = "fmt-yaml")]
+        "yaml" => Some(crate::model::format::FormatId::Yaml),
+        #[cfg(feature = "fmt-config")]
+        "toml" => Some(crate::model::format::FormatId::Toml),
+        #[cfg(feature = "fmt-json")]
+        "json" => Some(crate::model::format::FormatId::Json),
+        _ => None,
+    }
 }
 
 /// Checks that `body` does not contain a line that would prematurely terminate the frontmatter block.
@@ -601,9 +598,6 @@ impl CstEditDriver for MarkdownCstAdapter {
     }
 }
 
-/// Ensures `DEFAULT_MARKDOWN_MAX_DEPTH` is referenced cleanly.
-const _: usize = DEFAULT_MARKDOWN_MAX_DEPTH;
-
 #[cfg(test)]
 mod tests {
     use alloc::format;
@@ -844,49 +838,6 @@ mod tests {
                 "## Changelog\n\n",
                 "Added lossless Markdown CST.\n",
             )
-        );
-    }
-
-    #[cfg(not(all(feature = "fmt-yaml", feature = "fmt-config")))]
-    #[test]
-    fn surgical_yaml_and_toml_frontmatter_fallback() {
-        let yaml_md = "---\ntitle: Old\ndraft: true\n---\n\n# Keep\n\nProse untouched.\n";
-        let mut ytree = parse_tree(yaml_md);
-        let yinfo = frontmatter_info(&ytree).unwrap();
-        surgical_fm_set(
-            &mut ytree,
-            yinfo,
-            "title",
-            &ValueSpec::String(String::from("New")),
-        )
-        .unwrap();
-        surgical_fm_insert(
-            &mut ytree,
-            yinfo,
-            "author",
-            &ValueSpec::String(String::from("Ada")),
-        )
-        .unwrap();
-        surgical_fm_delete(&mut ytree, yinfo, "draft").unwrap();
-        assert_eq!(
-            String::from_utf8(ytree.render()).unwrap(),
-            "---\ntitle: New\nauthor: Ada\n---\n\n# Keep\n\nProse untouched.\n"
-        );
-
-        let toml_md = "+++\ntitle = \"Old\"\ndraft = true\n+++\n\n# Keep\n\nProse untouched.\n";
-        let mut ttree = parse_tree(toml_md);
-        let tinfo = frontmatter_info(&ttree).unwrap();
-        surgical_fm_set(
-            &mut ttree,
-            tinfo,
-            "title",
-            &ValueSpec::String(String::from("New")),
-        )
-        .unwrap();
-        surgical_fm_delete(&mut ttree, tinfo, "draft").unwrap();
-        assert_eq!(
-            String::from_utf8(ttree.render()).unwrap(),
-            "+++\ntitle = \"New\"\n+++\n\n# Keep\n\nProse untouched.\n"
         );
     }
 

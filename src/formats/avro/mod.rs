@@ -6,7 +6,7 @@
 mod codec;
 mod container;
 mod read;
-mod schema;
+pub(crate) mod schema;
 #[cfg(test)]
 mod tests;
 mod write;

@@ -36,6 +36,118 @@ pub trait ModuleLoader: Send + Sync {
     fn load(&self, path: &str) -> Option<String>;
 }
 
+/// Strips any leading `./` segments from a relative path.
+#[cfg(feature = "query-core")]
+#[inline]
+pub(crate) fn strip_dot_slash(mut s: &str) -> &str {
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s
+}
+
+/// Returns `true` when `path` starts with a Windows drive prefix (`C:` / `c:`).
+#[cfg(feature = "query-core")]
+#[inline]
+pub(crate) fn has_drive_prefix(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Normalizes `/` path segments, collapsing `.`, empty segments, and interior `..`.
+#[cfg(feature = "query-core")]
+pub(crate) fn normalize_module_path(path: &str) -> String {
+    use alloc::vec::Vec;
+    let (prefix, rest) = if let Some(r) = path.strip_prefix('/') {
+        ("/", r)
+    } else if has_drive_prefix(path) {
+        (
+            &path[..2],
+            path[2..].strip_prefix('/').unwrap_or(&path[2..]),
+        )
+    } else {
+        ("", path)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|&p| p != "..") => {
+                parts.pop();
+            }
+            ".." if prefix.is_empty() => parts.push(".."),
+            ".." => {}
+            s => parts.push(s),
+        }
+    }
+    let joined = parts.join("/");
+    if prefix == "/" {
+        alloc::format!("/{joined}")
+    } else if !prefix.is_empty() {
+        alloc::format!("{prefix}/{joined}")
+    } else {
+        joined
+    }
+}
+
+/// Joins a base directory and relative path using `/`.
+#[cfg(feature = "query-core")]
+pub(crate) fn join_module_path(base: &str, rel: &str) -> String {
+    let rel_clean = strip_dot_slash(rel);
+    if base.is_empty() {
+        String::from(rel_clean)
+    } else if rel_clean.is_empty() {
+        String::from(base)
+    } else {
+        alloc::format!(
+            "{}/{}",
+            base.trim_end_matches('/'),
+            rel_clean.trim_start_matches('/')
+        )
+    }
+}
+
+/// Checks whether normalized `cand` stays contained within normalized `root`.
+#[cfg(feature = "query-core")]
+pub(crate) fn is_within_module_root(cand: &str, root: &str) -> bool {
+    if root.is_empty() {
+        !cand.starts_with(['/', '~'])
+            && !has_drive_prefix(cand)
+            && cand != ".."
+            && !cand.starts_with("../")
+    } else if root == "/" {
+        cand.starts_with('/')
+    } else {
+        let r = root.trim_end_matches('/');
+        cand == r
+            || cand
+                .strip_prefix(r)
+                .is_some_and(|tail| tail.starts_with('/'))
+    }
+}
+
+/// Searches `dirs` in order for the first candidate relative path in `rels` that stays within its
+/// search directory and loads via `loader`.
+#[cfg(feature = "query-core")]
+pub(crate) fn load_module_from_dirs(
+    dirs: &[&str],
+    rels: &[String],
+    loader: Option<&dyn ModuleLoader>,
+) -> Option<(String, String)> {
+    let loader = loader?;
+    for &dir in dirs {
+        for rel in rels {
+            let cand = normalize_module_path(&join_module_path(dir, rel));
+            if is_within_module_root(&cand, dir)
+                && let Some(c) = loader.load(&cand)
+            {
+                return Some((cand, c));
+            }
+        }
+    }
+    None
+}
+
 /// Validates a relative module import path, rejecting empty paths, empty components (`//` or
 /// trailing `/`), backslashes, absolute paths, Windows drive prefixes, home-directory (`~`)
 /// prefixes (including after any leading `./` segments), NUL bytes, and `..` traversals.
@@ -55,11 +167,8 @@ pub(crate) fn validate_module_rel_path(path: &str) -> Result<(), String> {
             "Modules must be named by relative paths using '/', not '\\' ({path})"
         ));
     }
-    let mut s = path;
-    while let Some(r) = s.strip_prefix("./") {
-        s = r;
-    }
-    if s.is_empty() || s == "." || s.starts_with(['/', '~']) || s.as_bytes().get(1) == Some(&b':') {
+    let s = strip_dot_slash(path);
+    if s.is_empty() || s == "." || s.starts_with(['/', '~']) || has_drive_prefix(s) {
         return Err(rel());
     }
     for part in s.split('/') {
@@ -73,6 +182,35 @@ pub(crate) fn validate_module_rel_path(path: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Balanced-folds a sequence of items into an O(log N)-depth binary tree while preserving exact
+/// left-to-right evaluation order.
+#[cfg(feature = "query-nav")]
+pub(crate) fn fold_balanced<T>(
+    mut items: alloc::vec::Vec<T>,
+    combine: impl Fn(alloc::boxed::Box<T>, alloc::boxed::Box<T>) -> T,
+    empty: T,
+) -> T {
+    if items.is_empty() {
+        return empty;
+    }
+    while items.len() > 1 {
+        let mut next = alloc::vec::Vec::with_capacity(items.len().div_ceil(2));
+        let mut it = items.into_iter();
+        while let Some(a) = it.next() {
+            if let Some(b) = it.next() {
+                next.push(combine(
+                    alloc::boxed::Box::new(a),
+                    alloc::boxed::Box::new(b),
+                ));
+            } else {
+                next.push(a);
+            }
+        }
+        items = next;
+    }
+    items.pop().unwrap()
 }
 
 /// Default maximum expression/nesting depth enforced by query compilers.
@@ -197,14 +335,12 @@ fn osa_distance(a: &str, b: &str, ascii_ci: bool) -> usize {
 
 impl core::error::Error for CompileError {}
 
-const FORMAT_TAGS: &str = "json jsonc json5 ndjson jsonl yaml yml toml xml html csv tsv cbor msgpack arrow parquet ini hcl dotenv properties lua xlsx xlsm ods";
-
 /// Returns `true` when `tag` names a data serialization format rather than an embedded query
 /// language (`~json`, `~yaml`, `~csv`, etc.).
 #[doc(hidden)]
 #[must_use]
 pub fn is_format_tag(tag: &str) -> bool {
-    FORMAT_TAGS.split(' ').any(|t| tag.eq_ignore_ascii_case(t))
+    crate::model::format::FormatId::from_name(tag).is_some()
 }
 
 #[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]

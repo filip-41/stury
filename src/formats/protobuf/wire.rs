@@ -15,7 +15,7 @@ use crate::model::facts::TreeFacts;
 use crate::model::format::FormatId;
 use crate::model::typed_model::TapeBuilder;
 use crate::model::wire::{
-    read_uleb128, write_uleb128, zigzag_decode_32, zigzag_decode_64, zigzag_encode_32,
+    PbWireCursor, write_uleb128, zigzag_decode_32, zigzag_decode_64, zigzag_encode_32,
     zigzag_encode_64,
 };
 use crate::model::write::{FormatWriter, WriteError, WriteOptions, WriteReport};
@@ -36,33 +36,34 @@ const WIRE_I32: u8 = 5;
 
 #[inline]
 fn read_varint(buf: &[u8], pos: &mut usize, base_off: usize) -> Result<u64, ProtobufError> {
-    let start = base_off + *pos;
-    if let Some(v) = read_uleb128(buf, pos) {
+    let mut cur = PbWireCursor::new(&buf[*pos..]);
+    if let Some(v) = cur.read_varint() {
+        *pos += cur.pos();
         return Ok(v);
     }
-    // Distinguish truncation from >10-byte / overflowing varint for accurate error variants.
     let tail = &buf[*pos..];
     if tail.len() < 10 && tail.iter().all(|&b| (b & 0x80) != 0) {
         Err(ProtobufError::UnexpectedEof((base_off + buf.len()) as u64))
     } else {
-        Err(ProtobufError::InvalidVarint(start as u64))
+        Err(ProtobufError::InvalidVarint((base_off + *pos) as u64))
     }
 }
 
 #[inline]
 fn read_tag(buf: &[u8], pos: &mut usize, base_off: usize) -> Result<(u32, u8), ProtobufError> {
+    let mut cur = PbWireCursor::new(&buf[*pos..]);
+    if let Some(tag) = cur.read_tag() {
+        *pos += cur.pos();
+        return Ok(tag);
+    }
     let start = (base_off + *pos) as u64;
     let raw = read_varint(buf, pos, base_off)?;
     let wt = (raw & 0x07) as u8;
-    let field_num_u64 = raw >> 3;
     if wt > WIRE_I32 {
-        return Err(ProtobufError::InvalidWireType(start, wt));
+        Err(ProtobufError::InvalidWireType(start, wt))
+    } else {
+        Err(ProtobufError::InvalidFieldNumber(start, raw >> 3))
     }
-    let field_num = u32::try_from(field_num_u64)
-        .ok()
-        .filter(|&n| (1..=MAX_FIELD_NUMBER).contains(&n))
-        .ok_or(ProtobufError::InvalidFieldNumber(start, field_num_u64))?;
-    Ok((field_num, wt))
 }
 
 #[inline]
@@ -71,16 +72,12 @@ fn read_fixed<const N: usize>(
     pos: &mut usize,
     base_off: usize,
 ) -> Result<[u8; N], ProtobufError> {
-    let end = pos
-        .checked_add(N)
-        .ok_or(ProtobufError::UnexpectedEof((base_off + *pos) as u64))?;
     let slice = buf
-        .get(*pos..end)
+        .get(*pos..pos.saturating_add(N))
+        .filter(|s| s.len() == N)
         .ok_or(ProtobufError::UnexpectedEof((base_off + *pos) as u64))?;
-    *pos = end;
-    let mut arr = [0u8; N];
-    arr.copy_from_slice(slice);
-    Ok(arr)
+    *pos += N;
+    Ok(slice.as_chunks::<N>().0[0])
 }
 
 #[inline]
@@ -91,11 +88,9 @@ fn read_len_delimited<'a>(
     base_off: usize,
 ) -> Result<&'a [u8], ProtobufError> {
     let start = (base_off + *pos) as u64;
-    let len_u64 = read_varint(buf, pos, base_off)?;
-    let max_allowed = opts.max_bytes.min(MAX_SCALAR_LEN);
-    let len = usize::try_from(len_u64)
+    let len = usize::try_from(read_varint(buf, pos, base_off)?)
         .ok()
-        .filter(|&l| l <= max_allowed)
+        .filter(|&l| l <= opts.max_bytes.min(MAX_SCALAR_LEN))
         .ok_or(ProtobufError::InvalidLength(start))?;
     let end = pos
         .checked_add(len)
@@ -181,11 +176,9 @@ fn validate_fields(
         let abs_tag = base_off + pos;
         let (field_num, wt) = read_tag(buf, &mut pos, base_off)?;
         if wt == WIRE_END_GROUP {
-            return if expected_end_group == Some(field_num) {
-                Ok(pos)
-            } else {
-                Err(ProtobufError::InvalidGroup(abs_tag as u64))
-            };
+            return (expected_end_group == Some(field_num))
+                .then_some(pos)
+                .ok_or(ProtobufError::InvalidGroup(abs_tag as u64));
         }
         check_nodes(nodes, opts, abs_tag)?;
         match wt {
@@ -202,7 +195,7 @@ fn validate_fields(
                 let _ = read_fixed::<4>(buf, &mut pos, base_off)?;
             }
             WIRE_START_GROUP => {
-                let consumed = validate_fields(
+                pos += validate_fields(
                     &buf[pos..],
                     opts,
                     depth + 1,
@@ -210,7 +203,6 @@ fn validate_fields(
                     nodes,
                     base_off + pos,
                 )?;
-                pos += consumed;
             }
             _ => return Err(ProtobufError::InvalidWireType(abs_tag as u64, wt)),
         }

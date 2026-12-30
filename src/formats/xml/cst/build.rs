@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{format, vec, vec::Vec};
+use alloc::{format, string::String, vec, vec::Vec};
 
 use super::layout::{XmlAttrList, XmlElement};
 use super::ns::EffectiveNsScope;
@@ -86,6 +86,15 @@ impl XmlBuildCtx {
             step: self.step.clone(),
             ..*self
         }
+    }
+}
+
+/// Converts a scalar [`ValueSpec`] into an unescaped UTF-8 string for XML attributes or `#text`.
+pub(crate) fn xml_spec_scalar_str(val: &VS) -> Result<String, EE> {
+    match val {
+        VS::String(s) => Ok(s.clone()),
+        VS::Float(f) if *f == 0.0 => Ok(String::from("0")),
+        _ => String::from_utf8(format_xml_scalar_bytes(val)?).map_err(|_| EE::UnspellableValue),
     }
 }
 
@@ -249,7 +258,7 @@ pub(crate) fn build_xml_element(
         },
     );
     match value {
-        VS::Null => build_empty_elem(ed, name, flags, lead, trail),
+        VS::Null => build_empty_elem(ed, name, flags, &[], lead, trail),
         VS::Bool(_) | VS::Int(_) | VS::Float(_) | VS::String(_) => {
             let text = format_xml_scalar_for_text(value, ctx.preserve_space)?;
             let mut body = Vec::new();
@@ -257,13 +266,13 @@ pub(crate) fn build_xml_element(
                 let tok = ed.synth_tok(TK::TEXT, 0, &text, &[], &[])?;
                 body.push(ed.synth_node(SK::XML_TEXT, 0, 0, &[tok])?);
             }
-            build_element_with_body(ed, name, flags, body, lead, &[], &[], trail)
+            build_element_with_body(ed, name, flags, &[], body, lead, &[], &[], trail)
         }
         VS::Array(_) => Err(EE::UnspellableValue),
         VS::Raw(raw) if canonical_decimal(raw.as_bytes()).is_some() => {
             let tok = ed.synth_tok(TK::TEXT, 0, raw.as_bytes(), &[], &[])?;
             let body = vec![ed.synth_node(SK::XML_TEXT, 0, 0, &[tok])?];
-            build_element_with_body(ed, name, flags, body, lead, &[], &[], trail)
+            build_element_with_body(ed, name, flags, &[], body, lead, &[], &[], trail)
         }
         VS::Raw(raw) => {
             let parsed = parse_raw_xml_body(raw, scope, depth, ctx.preserve_space)?;
@@ -307,46 +316,106 @@ pub(crate) fn build_xml_element(
                     &lt,
                 )?)?);
             }
-            build_element_with_body(ed, name, flags, body, lead, &open_trail, &close_lead, trail)
+            build_element_with_body(
+                ed,
+                name,
+                flags,
+                &[],
+                body,
+                lead,
+                &open_trail,
+                &close_lead,
+                trail,
+            )
         }
-        VS::Object(members) if members.is_empty() => build_empty_elem(ed, name, flags, lead, trail),
+        VS::Object(members) if members.is_empty() => {
+            build_empty_elem(ed, name, flags, &[], lead, trail)
+        }
         VS::Object(members) => {
-            let child_ctx = ctx.child_level();
-            let mut body = Vec::new();
+            let (mut attrs, mut text, mut child_specs) = (Vec::new(), None, Vec::new());
             for (k, v) in members {
-                if !is_valid_qname(k) {
-                    return Err(EE::BadName);
+                if let Some(a) = k.strip_prefix('@') {
+                    if !is_valid_qname(a) {
+                        return Err(EE::BadName);
+                    }
+                    let sp = ed.sp()?;
+                    let val = xml_spec_scalar_str(v)?;
+                    let aid = build_xml_attr(ed, a.as_bytes(), &val, QuoteStyle::Double, &[sp])?;
+                    attrs.push(ChildId::node(aid)?);
+                } else if k == "#text" {
+                    let mut esc = Vec::new();
+                    escape_xml_text(&xml_spec_scalar_str(v)?, &mut esc)?;
+                    text = Some(esc);
+                } else {
+                    if !is_valid_qname(k) {
+                        return Err(EE::BadName);
+                    }
+                    child_specs.push((k.as_str(), v));
                 }
-                build_xml_member_elements(ed, k, v, &child_ctx, scope, depth + 1, &mut body)?;
             }
-            let open_trail = if ctx.multiline {
+            if text.as_ref().is_none_or(Vec::is_empty) && child_specs.is_empty() {
+                return build_empty_elem(ed, name, flags, &attrs, lead, trail);
+            }
+            let has_text = text.is_some();
+            let child_ctx = if has_text {
+                XmlBuildCtx {
+                    multiline: false,
+                    indent: Vec::new(),
+                    ..ctx.child_level()
+                }
+            } else {
+                ctx.child_level()
+            };
+            let mut body = Vec::new();
+            if let Some(esc) = text
+                && !esc.is_empty()
+            {
+                let tok = ed.synth_tok(TK::TEXT, 0, &esc, &[], &[])?;
+                body.push(ed.synth_node(SK::XML_TEXT, 0, 0, &[tok])?);
+            }
+            for (ck, cv) in child_specs {
+                build_xml_member_elements(ed, ck, cv, &child_ctx, scope, depth + 1, &mut body)?;
+            }
+            let open_trail = if ctx.multiline && !has_text {
                 vec![ed.nl(ctx.nl)?]
             } else {
                 Vec::new()
             };
             let mut close_lead = Vec::new();
-            if ctx.multiline && !ctx.indent.is_empty() {
+            if ctx.multiline && !has_text && !ctx.indent.is_empty() {
                 push_indent_trivia(ed, &ctx.indent, &mut close_lead)?;
             }
-            build_element_with_body(ed, name, flags, body, lead, &open_trail, &close_lead, trail)
+            build_element_with_body(
+                ed,
+                name,
+                flags,
+                &attrs,
+                body,
+                lead,
+                &open_trail,
+                &close_lead,
+                trail,
+            )
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tag(
     ed: &mut BatchEditor<'_>,
     kind: SK,
     open: &[u8],
     name: &[u8],
+    attrs: &[ChildId],
     close: &[u8],
     lead: &[TriviaPiece],
     trail: &[TriviaPiece],
 ) -> Result<ChildId, EE> {
-    let kids = [
-        ed.synth_punct(open, lead, &[])?,
-        ed.synth_tok(TK::IDENT, 0, name, &[], &[])?,
-        ed.synth_punct(close, &[], trail)?,
-    ];
+    let mut kids = Vec::with_capacity(attrs.len() + 3);
+    kids.push(ed.synth_punct(open, lead, &[])?);
+    kids.push(ed.synth_tok(TK::IDENT, 0, name, &[], &[])?);
+    kids.extend_from_slice(attrs);
+    kids.push(ed.synth_punct(close, &[], trail)?);
     Ok(ed.synth_node(kind, 0, 0, &kids)?)
 }
 
@@ -354,10 +423,11 @@ fn build_empty_elem(
     ed: &mut BatchEditor<'_>,
     name: &[u8],
     flags: u16,
+    attrs: &[ChildId],
     lead: &[TriviaPiece],
     trail: &[TriviaPiece],
 ) -> Result<NodeId, EE> {
-    let tag = build_tag(ed, SK::XML_EMPTY_TAG, b"<", name, b"/>", lead, trail)?;
+    let tag = build_tag(ed, SK::XML_EMPTY_TAG, b"<", name, attrs, b"/>", lead, trail)?;
     Ok(ed.alloc_synth_node(SK::XML_ELEMENT, flags, 0, &[tag])?)
 }
 
@@ -366,6 +436,7 @@ fn build_element_with_body(
     ed: &mut BatchEditor<'_>,
     name: &[u8],
     flags: u16,
+    attrs: &[ChildId],
     body: Vec<ChildId>,
     open_lead: &[TriviaPiece],
     open_trail: &[TriviaPiece],
@@ -377,6 +448,7 @@ fn build_element_with_body(
         SK::XML_OPEN_TAG,
         b"<",
         name,
+        attrs,
         b">",
         open_lead,
         open_trail,
@@ -386,6 +458,7 @@ fn build_element_with_body(
         SK::XML_CLOSE_TAG,
         b"</",
         name,
+        &[],
         b">",
         close_lead,
         close_trail,

@@ -9,6 +9,9 @@ use crate::ir::auto::{
     CharClass, CoerceKind, ConstVal, FirstSet, GrokError, RegexSpec, expand_grok_pattern,
     is_valid_capture_name, split_grok_body,
 };
+use crate::lang::lex_common::{
+    is_ident_cont as is_idc, is_ident_start as is_id0, scan_slash_regex,
+};
 use crate::lang::{
     CompileError, CompileErrorKind, looks_like_embed_start, read_hex_n, scan_embed,
     scan_embed_compile_err,
@@ -81,17 +84,8 @@ fn nd(kind: AstKind, offset: usize) -> AstNode {
         first: FirstSet::EMPTY,
     }
 }
-const fn is_id0(c: u8) -> bool {
-    c.is_ascii_alphabetic() || c == b'_'
-}
-const fn is_idc(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
 pub(super) fn step_ch(s: &str, i: usize) -> usize {
     i + s[i..].chars().next().map_or(1, char::len_utf8)
-}
-fn step_esc(s: &str, i: usize) -> Option<usize> {
-    Some(i + 1 + s.get(i + 1..)?.chars().next()?.len_utf8())
 }
 
 struct Cursor<'a> {
@@ -710,69 +704,38 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_slash_regex(&mut self) -> Result<RegexSpec, CompileError> {
-        let (off, mut i, mut cls, mut cs, mut pdepth) =
-            (self.pos, self.pos + 1, false, false, 0usize);
-        let mut pat = String::new();
-        while i < self.b.len() {
-            let c = self.b[i];
-            if c == b'\\' {
-                let next_i = step_esc(self.src, i).ok_or_else(|| syn(off, "unterminated regex"))?;
-                if !cls && self.b.get(i + 1) == Some(&b'/') {
-                    pat.push('/');
-                } else {
-                    pat.push_str(&self.src[i..next_i]);
-                }
-                (cs, i) = (false, next_i);
-            } else if cls {
-                let next_i = step_ch(self.src, i);
-                pat.push_str(&self.src[i..next_i]);
-                (cls, cs, i) = (c != b']' || cs, false, next_i);
-            } else if c == b'[' {
-                (cls, cs) = (true, true);
-                pat.push('[');
-                i += 1;
-                if self.b.get(i) == Some(&b'^') {
-                    pat.push('^');
-                    i += 1;
-                }
-            } else if c == b'(' || c == b')' {
-                if c == b'(' {
-                    pdepth += 1;
-                    if self.depth + pdepth > MAX_NESTING {
-                        return Err(dep(i));
-                    }
-                } else {
-                    pdepth = pdepth.saturating_sub(1);
-                }
-                pat.push(c as char);
-                i += 1;
-            } else if c == b'/' {
-                let (fl, mut fh) = (i + 1, i + 1);
-                while self.b.get(fh).is_some_and(u8::is_ascii_alphabetic) {
-                    fh += 1;
-                }
-                self.pos = fh;
-                let mut sp = RegexSpec {
-                    pattern: pat,
-                    ..Default::default()
-                };
-                for (k, f) in self.b[fl..fh].iter().enumerate() {
-                    match f {
-                        b'i' => sp.case_insensitive = true,
-                        b'm' => sp.multiline = true,
-                        b's' => sp.dot_all = true,
-                        b'u' => sp.unicode = true,
-                        _ => return Err(syn(fl + k, "unknown regex flag")),
-                    }
-                }
-                return Ok(sp);
-            } else {
-                let next_i = step_ch(self.src, i);
-                pat.push_str(&self.src[i..next_i]);
-                i = next_i;
+        let off = self.pos;
+        let (pat, fl) = scan_slash_regex(
+            self.src,
+            off + 1,
+            true,
+            true,
+            false,
+            Some(MAX_NESTING.saturating_sub(self.depth)),
+        )
+        .map_err(|depth_off| match depth_off {
+            Some(i) => dep(i),
+            None => syn(off, "unterminated regex"),
+        })?;
+        let mut fh = fl;
+        while self.b.get(fh).is_some_and(u8::is_ascii_alphabetic) {
+            fh += 1;
+        }
+        self.pos = fh;
+        let mut sp = RegexSpec {
+            pattern: pat,
+            ..Default::default()
+        };
+        for (k, f) in self.b[fl..fh].iter().enumerate() {
+            match f {
+                b'i' => sp.case_insensitive = true,
+                b'm' => sp.multiline = true,
+                b's' => sp.dot_all = true,
+                b'u' => sp.unicode = true,
+                _ => return Err(syn(fl + k, "unknown regex flag")),
             }
         }
-        Err(syn(off, "unterminated regex"))
+        Ok(sp)
     }
 
     fn read_string(&mut self) -> Result<String, CompileError> {

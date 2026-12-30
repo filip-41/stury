@@ -23,18 +23,16 @@ use crate::model::columnar::{
 use super::super::EngineError;
 use super::super::budget::{BudgetPool, MemoryReservation, logical_type_row_width};
 use super::super::pipeline::{BatchSink, LockedSeqSink, SharedSeqSink};
-use super::super::sort::{
-    col_row_is_null, copy_non_null_row_budgeted, flush_col_arena, push_default_slot,
-};
+use super::super::sort::{copy_non_null_row_budgeted, flush_col_arena, push_default_slot};
 use super::super::unwrap_dict_type;
 use super::asof_keys::{
     ArenaGatherCache, AsOfEntry24, EqKeyTier, HasHashKey, OrderKeyCategory, PackedRowRef,
     PhysicalKeyDomain, PinnedBatchArena, build_qualified_mask, classify_eq_key_tier,
-    cmp_eq_rows_exact, cmp_order_scalars_strict, col_row_null_absent, encode_eq32, encode_eq64,
-    encode_order_key_u64, eq_rows_exact, exact_subgroups, gallop_advance_ge, gather_packed_column,
-    gather_packed_pairs, gather_packed_single, hash_eq_keys, mask_is_all_zero,
-    resolve_hash_collisions, resolve_range_key_domain, validate_generic_order_scalar,
-    validate_order_key_types,
+    cmp_eq_rows_across, cmp_eq_rows_exact, cmp_order_scalars_strict, col_row_null_absent,
+    encode_eq32, encode_eq64, encode_order_key_u64, eq_rows_exact, for_each_matched_hash_group,
+    gallop_advance_ge, gather_packed_column, gather_packed_pairs, gather_packed_single,
+    hash_eq_keys, mask_is_all_zero, resolve_hash_collisions, resolve_range_key_domain,
+    validate_generic_order_scalar, validate_order_key_types,
 };
 use super::asof_sort::{
     ScatterBufs, choose_partition_count, lsd_radix_sort_24, part_hash_u64, worst_case_scratch_bytes,
@@ -287,8 +285,106 @@ impl<'a> RangeOutputEmitter<'a> {
         Ok(())
     }
 
-    /// Emits a contiguous `MatchRun` with fixed `r_ref` across `left_refs`, using vectorized RLE
+    /// Emits a contiguous `MatchRun` with one side fixed (`FIXED_LEFT == true` fixes left and
+    /// varies right; `FIXED_LEFT == false` fixes right and varies left), using vectorized RLE
     /// constant fill on full `2,048`-row chunks when no residual filter is present.
+    #[inline]
+    fn push_run_fixed<const FIXED_LEFT: bool>(
+        &mut self,
+        fixed: PackedRowRef,
+        refs: &[PackedRowRef],
+        cancel: &dyn CancelToken,
+        sink: &mut dyn BatchSink,
+    ) -> Result<(), EngineError> {
+        if refs.is_empty() {
+            return Ok(());
+        }
+        if self.semi_anti_fast() {
+            if FIXED_LEFT {
+                self.mark_l(fixed);
+            } else {
+                for &lr in refs {
+                    self.mark_l(lr);
+                }
+            }
+            return Ok(());
+        }
+        let mut i = 0usize;
+        while i < refs.len() {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            let space = BATCH_SIZE - self.l_refs.len();
+            if space == BATCH_SIZE && refs.len() - i >= BATCH_SIZE && !self.spec.has_residual() {
+                let slice = &refs[i..i + BATCH_SIZE];
+                if FIXED_LEFT {
+                    self.mark_l(fixed);
+                    if let Some(bm) = &mut self.r_hit {
+                        for &rr in slice {
+                            bm.mark(rr);
+                        }
+                    }
+                } else {
+                    self.mark_r(fixed);
+                    if let Some(bm) = &mut self.l_hit {
+                        for &lr in slice {
+                            bm.mark(lr);
+                        }
+                    }
+                }
+                let mut columns = Vec::with_capacity(self.l_schema.len() + self.r_schema.len());
+                for (c, ty) in self.l_schema.iter().enumerate() {
+                    columns.push(if FIXED_LEFT {
+                        splat_packed_row(
+                            self.l_arena,
+                            c,
+                            ty,
+                            fixed,
+                            BATCH_SIZE,
+                            self.acct.as_ref(),
+                        )?
+                    } else {
+                        gather_packed_column(self.l_cache, c, ty, slice, self.acct.as_ref())?
+                    });
+                }
+                for (c, ty) in self.r_schema.iter().enumerate() {
+                    columns.push(if FIXED_LEFT {
+                        gather_packed_column(self.r_cache, c, ty, slice, self.acct.as_ref())?
+                    } else {
+                        splat_packed_row(
+                            self.r_arena,
+                            c,
+                            ty,
+                            fixed,
+                            BATCH_SIZE,
+                            self.acct.as_ref(),
+                        )?
+                    });
+                }
+                let batch = VectorBatch::dense(columns, BATCH_SIZE, self.seq);
+                self.seq += 1;
+                sink.push_batch(batch)?;
+                i += BATCH_SIZE;
+                continue;
+            }
+            let take = space.min(refs.len() - i);
+            if FIXED_LEFT {
+                let start = self.l_refs.len();
+                self.l_refs.resize(start + take, fixed);
+                self.r_refs.extend_from_slice(&refs[i..i + take]);
+            } else {
+                self.l_refs.extend_from_slice(&refs[i..i + take]);
+                let start = self.r_refs.len();
+                self.r_refs.resize(start + take, fixed);
+            }
+            i += take;
+            if self.l_refs.len() >= BATCH_SIZE {
+                self.flush(cancel, sink)?;
+            }
+        }
+        Ok(())
+    }
+
     #[inline]
     fn push_run_fixed_right(
         &mut self,
@@ -297,66 +393,7 @@ impl<'a> RangeOutputEmitter<'a> {
         cancel: &dyn CancelToken,
         sink: &mut dyn BatchSink,
     ) -> Result<(), EngineError> {
-        if left_refs.is_empty() {
-            return Ok(());
-        }
-        if self.semi_anti_fast() {
-            for &lr in left_refs {
-                self.mark_l(lr);
-            }
-            return Ok(());
-        }
-        let mut i = 0usize;
-        while i < left_refs.len() {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            let space = BATCH_SIZE - self.l_refs.len();
-            if space == BATCH_SIZE && left_refs.len() - i >= BATCH_SIZE && !self.spec.has_residual()
-            {
-                let slice = &left_refs[i..i + BATCH_SIZE];
-                self.mark_r(r_ref);
-                if let Some(bm) = &mut self.l_hit {
-                    for &lr in slice {
-                        bm.mark(lr);
-                    }
-                }
-                let mut columns = Vec::with_capacity(self.l_schema.len() + self.r_schema.len());
-                for (c, ty) in self.l_schema.iter().enumerate() {
-                    columns.push(gather_packed_column(
-                        self.l_cache,
-                        c,
-                        ty,
-                        slice,
-                        self.acct.as_ref(),
-                    )?);
-                }
-                for (c, ty) in self.r_schema.iter().enumerate() {
-                    columns.push(splat_packed_row(
-                        self.r_arena,
-                        c,
-                        ty,
-                        r_ref,
-                        BATCH_SIZE,
-                        self.acct.as_ref(),
-                    )?);
-                }
-                let batch = VectorBatch::dense(columns, BATCH_SIZE, self.seq);
-                self.seq += 1;
-                sink.push_batch(batch)?;
-                i += BATCH_SIZE;
-                continue;
-            }
-            let take = space.min(left_refs.len() - i);
-            self.l_refs.extend_from_slice(&left_refs[i..i + take]);
-            let start = self.r_refs.len();
-            self.r_refs.resize(start + take, r_ref);
-            i += take;
-            if self.l_refs.len() >= BATCH_SIZE {
-                self.flush(cancel, sink)?;
-            }
-        }
-        Ok(())
+        self.push_run_fixed::<false>(r_ref, left_refs, cancel, sink)
     }
 
     #[inline]
@@ -367,66 +404,7 @@ impl<'a> RangeOutputEmitter<'a> {
         cancel: &dyn CancelToken,
         sink: &mut dyn BatchSink,
     ) -> Result<(), EngineError> {
-        if right_refs.is_empty() {
-            return Ok(());
-        }
-        if self.semi_anti_fast() {
-            self.mark_l(l_ref);
-            return Ok(());
-        }
-        let mut i = 0usize;
-        while i < right_refs.len() {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            let space = BATCH_SIZE - self.l_refs.len();
-            if space == BATCH_SIZE
-                && right_refs.len() - i >= BATCH_SIZE
-                && !self.spec.has_residual()
-            {
-                let slice = &right_refs[i..i + BATCH_SIZE];
-                self.mark_l(l_ref);
-                if let Some(bm) = &mut self.r_hit {
-                    for &rr in slice {
-                        bm.mark(rr);
-                    }
-                }
-                let mut columns = Vec::with_capacity(self.l_schema.len() + self.r_schema.len());
-                for (c, ty) in self.l_schema.iter().enumerate() {
-                    columns.push(splat_packed_row(
-                        self.l_arena,
-                        c,
-                        ty,
-                        l_ref,
-                        BATCH_SIZE,
-                        self.acct.as_ref(),
-                    )?);
-                }
-                for (c, ty) in self.r_schema.iter().enumerate() {
-                    columns.push(gather_packed_column(
-                        self.r_cache,
-                        c,
-                        ty,
-                        slice,
-                        self.acct.as_ref(),
-                    )?);
-                }
-                let batch = VectorBatch::dense(columns, BATCH_SIZE, self.seq);
-                self.seq += 1;
-                sink.push_batch(batch)?;
-                i += BATCH_SIZE;
-                continue;
-            }
-            let take = space.min(right_refs.len() - i);
-            let start = self.l_refs.len();
-            self.l_refs.resize(start + take, l_ref);
-            self.r_refs.extend_from_slice(&right_refs[i..i + take]);
-            i += take;
-            if self.l_refs.len() >= BATCH_SIZE {
-                self.flush(cancel, sink)?;
-            }
-        }
-        Ok(())
+        self.push_run_fixed::<true>(l_ref, right_refs, cancel, sink)
     }
 
     fn flush(
@@ -743,6 +721,180 @@ const _: () = {
 };
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
+fn sweep_range_group<L, R>(
+    l_grp: &[L],
+    r_grp: &[R],
+    lo_inc: bool,
+    hi_inc: bool,
+    ineq_cmp: Option<AsofCmp>,
+    l_refs_buf: &mut Vec<PackedRowRef>,
+    r_refs_buf: &mut Vec<PackedRowRef>,
+    cancel: &dyn CancelToken,
+    emit: &mut RangeOutputEmitter<'_>,
+    sink: &mut dyn BatchSink,
+    l_ref: impl Fn(&L) -> PackedRowRef,
+    r_ref: impl Fn(&R) -> PackedRowRef,
+    cmp_l_rlo: impl Fn(&L, &R) -> Ordering,
+    cmp_l_rhi: impl Fn(&L, &R) -> Ordering,
+) -> Result<(), EngineError> {
+    if l_grp.is_empty() || r_grp.is_empty() {
+        return Ok(());
+    }
+    if emit.semi_anti_fast() {
+        if let Some(cmp) = ineq_cmp {
+            match cmp {
+                AsofCmp::Ge | AsofCmp::Gt => {
+                    let r_min = &r_grp[0];
+                    let start = gallop_advance_ge(l_grp, 0, |l| {
+                        let ord = cmp_l_rlo(l, r_min);
+                        if cmp == AsofCmp::Ge {
+                            ord == Ordering::Less
+                        } else {
+                            ord != Ordering::Greater
+                        }
+                    });
+                    for (idx, l) in l_grp[start..].iter().enumerate() {
+                        if (idx & 1023) == 0 && cancel.is_cancelled() {
+                            return Err(EngineError::Cancelled);
+                        }
+                        emit.mark_l(l_ref(l));
+                    }
+                }
+                AsofCmp::Le | AsofCmp::Lt => {
+                    let r_max = &r_grp[r_grp.len() - 1];
+                    let end = gallop_advance_ge(l_grp, 0, |l| {
+                        let ord = cmp_l_rlo(l, r_max);
+                        if cmp == AsofCmp::Le {
+                            ord != Ordering::Greater
+                        } else {
+                            ord == Ordering::Less
+                        }
+                    });
+                    for (idx, l) in l_grp[..end].iter().enumerate() {
+                        if (idx & 1023) == 0 && cancel.is_cancelled() {
+                            return Err(EngineError::Cancelled);
+                        }
+                        emit.mark_l(l_ref(l));
+                    }
+                }
+            }
+        } else {
+            let mut l_lo = 0usize;
+            let mut l_mark_hwm = 0usize;
+            for (idx, r) in r_grp.iter().enumerate() {
+                if (idx & 1023) == 0 && cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                l_lo = gallop_advance_ge(l_grp, l_lo, |l| {
+                    let ord = cmp_l_rlo(l, r);
+                    if lo_inc {
+                        ord == Ordering::Less
+                    } else {
+                        ord != Ordering::Greater
+                    }
+                });
+                let mark_start = l_lo.max(l_mark_hwm);
+                if mark_start >= l_grp.len() {
+                    break;
+                }
+                let l_hi = gallop_advance_ge(l_grp, mark_start, |l| {
+                    let ord = cmp_l_rhi(l, r);
+                    if hi_inc {
+                        ord != Ordering::Greater
+                    } else {
+                        ord == Ordering::Less
+                    }
+                });
+                if l_hi > mark_start {
+                    for l in &l_grp[mark_start..l_hi] {
+                        emit.mark_l(l_ref(l));
+                    }
+                    l_mark_hwm = l_hi;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if let Some(cmp) = ineq_cmp {
+        r_refs_buf.clear();
+        r_refs_buf.extend(r_grp.iter().map(&r_ref));
+        let mut r_pos = 0usize;
+        match cmp {
+            AsofCmp::Ge | AsofCmp::Gt => {
+                for (idx, l) in l_grp.iter().enumerate() {
+                    if (idx & 1023) == 0 && cancel.is_cancelled() {
+                        return Err(EngineError::Cancelled);
+                    }
+                    r_pos = gallop_advance_ge(r_grp, r_pos, |r| {
+                        let ord = cmp_l_rlo(l, r);
+                        if cmp == AsofCmp::Ge {
+                            ord != Ordering::Less
+                        } else {
+                            ord == Ordering::Greater
+                        }
+                    });
+                    if r_pos > 0 {
+                        emit.push_run_fixed_left(l_ref(l), &r_refs_buf[..r_pos], cancel, sink)?;
+                    }
+                }
+            }
+            AsofCmp::Le | AsofCmp::Lt => {
+                for (idx, l) in l_grp.iter().enumerate() {
+                    if (idx & 1023) == 0 && cancel.is_cancelled() {
+                        return Err(EngineError::Cancelled);
+                    }
+                    r_pos = gallop_advance_ge(r_grp, r_pos, |r| {
+                        let ord = cmp_l_rlo(l, r);
+                        if cmp == AsofCmp::Le {
+                            ord == Ordering::Greater
+                        } else {
+                            ord != Ordering::Less
+                        }
+                    });
+                    if r_pos < r_refs_buf.len() {
+                        emit.push_run_fixed_left(l_ref(l), &r_refs_buf[r_pos..], cancel, sink)?;
+                    }
+                }
+            }
+        }
+    } else {
+        l_refs_buf.clear();
+        l_refs_buf.extend(l_grp.iter().map(&l_ref));
+        let mut l_lo = 0usize;
+        for (idx, r) in r_grp.iter().enumerate() {
+            if (idx & 1023) == 0 && cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            l_lo = gallop_advance_ge(l_grp, l_lo, |l| {
+                let ord = cmp_l_rlo(l, r);
+                if lo_inc {
+                    ord == Ordering::Less
+                } else {
+                    ord != Ordering::Greater
+                }
+            });
+            if l_lo >= l_grp.len() {
+                break;
+            }
+            let l_hi = gallop_advance_ge(l_grp, l_lo, |l| {
+                let ord = cmp_l_rhi(l, r);
+                if hi_inc {
+                    ord != Ordering::Greater
+                } else {
+                    ord == Ordering::Less
+                }
+            });
+            if l_hi > l_lo {
+                emit.push_run_fixed_right(&l_refs_buf[l_lo..l_hi], r_ref(r), cancel, sink)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sweep_range_u64_group(
     l_grp: &[AsOfEntry24],
     r_grp: &[RightInterval32],
@@ -755,154 +907,22 @@ fn sweep_range_u64_group(
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
-    if l_grp.is_empty() || r_grp.is_empty() {
-        return Ok(());
-    }
-    if emit.semi_anti_fast() {
-        if let Some(cmp) = ineq_cmp {
-            match cmp {
-                AsofCmp::Ge | AsofCmp::Gt => {
-                    let r_min = r_grp[0].lo_key;
-                    let start = gallop_advance_ge(l_grp, 0, |l| {
-                        if cmp == AsofCmp::Ge {
-                            l.order_key < r_min
-                        } else {
-                            l.order_key <= r_min
-                        }
-                    });
-                    for (idx, l) in l_grp[start..].iter().enumerate() {
-                        if (idx & 1023) == 0 && cancel.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        emit.mark_l(l.row_ref);
-                    }
-                }
-                AsofCmp::Le | AsofCmp::Lt => {
-                    let r_max = r_grp[r_grp.len() - 1].lo_key;
-                    let end = gallop_advance_ge(l_grp, 0, |l| {
-                        if cmp == AsofCmp::Le {
-                            l.order_key <= r_max
-                        } else {
-                            l.order_key < r_max
-                        }
-                    });
-                    for (idx, l) in l_grp[..end].iter().enumerate() {
-                        if (idx & 1023) == 0 && cancel.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        emit.mark_l(l.row_ref);
-                    }
-                }
-            }
-        } else {
-            let mut l_lo = 0usize;
-            let mut l_mark_hwm = 0usize;
-            for (idx, r) in r_grp.iter().enumerate() {
-                if (idx & 1023) == 0 && cancel.is_cancelled() {
-                    return Err(EngineError::Cancelled);
-                }
-                l_lo = gallop_advance_ge(l_grp, l_lo, |l| {
-                    if lo_inc {
-                        l.order_key < r.lo_key
-                    } else {
-                        l.order_key <= r.lo_key
-                    }
-                });
-                let mark_start = l_lo.max(l_mark_hwm);
-                if mark_start >= l_grp.len() {
-                    break;
-                }
-                let l_hi = gallop_advance_ge(l_grp, mark_start, |l| {
-                    if hi_inc {
-                        l.order_key <= r.hi_key
-                    } else {
-                        l.order_key < r.hi_key
-                    }
-                });
-                if l_hi > mark_start {
-                    for l in &l_grp[mark_start..l_hi] {
-                        emit.mark_l(l.row_ref);
-                    }
-                    l_mark_hwm = l_hi;
-                }
-            }
-        }
-        return Ok(());
-    }
-
-    if let Some(cmp) = ineq_cmp {
-        r_refs_buf.clear();
-        r_refs_buf.extend(r_grp.iter().map(|e| e.row_ref));
-        let mut r_pos = 0usize;
-        match cmp {
-            AsofCmp::Ge | AsofCmp::Gt => {
-                for (idx, l) in l_grp.iter().enumerate() {
-                    if (idx & 1023) == 0 && cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    let lk = l.order_key;
-                    r_pos = gallop_advance_ge(r_grp, r_pos, |r| {
-                        if cmp == AsofCmp::Ge {
-                            r.lo_key <= lk
-                        } else {
-                            r.lo_key < lk
-                        }
-                    });
-                    if r_pos > 0 {
-                        emit.push_run_fixed_left(l.row_ref, &r_refs_buf[..r_pos], cancel, sink)?;
-                    }
-                }
-            }
-            AsofCmp::Le | AsofCmp::Lt => {
-                for (idx, l) in l_grp.iter().enumerate() {
-                    if (idx & 1023) == 0 && cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    let lk = l.order_key;
-                    r_pos = gallop_advance_ge(r_grp, r_pos, |r| {
-                        if cmp == AsofCmp::Le {
-                            r.lo_key < lk
-                        } else {
-                            r.lo_key <= lk
-                        }
-                    });
-                    if r_pos < r_refs_buf.len() {
-                        emit.push_run_fixed_left(l.row_ref, &r_refs_buf[r_pos..], cancel, sink)?;
-                    }
-                }
-            }
-        }
-    } else {
-        l_refs_buf.clear();
-        l_refs_buf.extend(l_grp.iter().map(|e| e.row_ref));
-        let mut l_lo = 0usize;
-        for (idx, r) in r_grp.iter().enumerate() {
-            if (idx & 1023) == 0 && cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            l_lo = gallop_advance_ge(l_grp, l_lo, |l| {
-                if lo_inc {
-                    l.order_key < r.lo_key
-                } else {
-                    l.order_key <= r.lo_key
-                }
-            });
-            if l_lo >= l_grp.len() {
-                break;
-            }
-            let l_hi = gallop_advance_ge(l_grp, l_lo, |l| {
-                if hi_inc {
-                    l.order_key <= r.hi_key
-                } else {
-                    l.order_key < r.hi_key
-                }
-            });
-            if l_hi > l_lo {
-                emit.push_run_fixed_right(&l_refs_buf[l_lo..l_hi], r.row_ref, cancel, sink)?;
-            }
-        }
-    }
-    Ok(())
+    sweep_range_group(
+        l_grp,
+        r_grp,
+        lo_inc,
+        hi_inc,
+        ineq_cmp,
+        l_refs_buf,
+        r_refs_buf,
+        cancel,
+        emit,
+        sink,
+        |l| l.row_ref,
+        |r| r.row_ref,
+        |l, r| l.order_key.cmp(&r.lo_key),
+        |l, r| l.order_key.cmp(&r.hi_key),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -950,88 +970,28 @@ fn sweep_range_partition_u64(
         (false, false)
     };
 
-    let (mut li, mut ri) = (0usize, 0usize);
-    while li < lp.len() {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let ek = lp[li].eq_key_or_hash;
-        let mut l_end = li + 1;
-        while l_end < lp.len() && lp[l_end].eq_key_or_hash == ek {
-            l_end += 1;
-        }
-        ri = gallop_advance_ge(rp, ri, |e| e.eq_key < ek);
-        if ri == rp.len() || rp[ri].eq_key > ek {
-            li = l_end;
-            continue;
-        }
-        let mut r_end = ri + 1;
-        while r_end < rp.len() && rp[r_end].eq_key == ek {
-            r_end += 1;
-        }
-
-        let l_grp = &lp[li..l_end];
-        let r_grp = &rp[ri..r_end];
-        if !is_hashed {
-            sweep_range_u64_group(
-                l_grp, r_grp, lo_inc, hi_inc, ineq_cmp, l_refs_buf, r_refs_buf, cancel, emit, sink,
-            )?;
-        } else if !lc && !rc {
-            if l_grp[0].aux_tag == r_grp[0].aux_tag
-                && eq_rows_exact(
-                    l_arena,
-                    l_grp[0].row_ref,
-                    &spec.left_keys,
-                    r_arena,
-                    r_grp[0].row_ref,
-                    &spec.right_keys,
-                    &spec.null_eq,
-                    cmp_mode,
-                )
-            {
+    for_each_matched_hash_group(
+        lp,
+        rp,
+        l_arena,
+        r_arena,
+        spec,
+        is_hashed,
+        lc,
+        rc,
+        |l_grp, r_grp| {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            if let Some(r_grp) = r_grp {
                 sweep_range_u64_group(
                     l_grp, r_grp, lo_inc, hi_inc, ineq_cmp, l_refs_buf, r_refs_buf, cancel, emit,
                     sink,
                 )?;
             }
-        } else {
-            let l_subs = exact_subgroups(l_grp, l_arena, &spec.left_keys, &spec.null_eq, cmp_mode);
-            let r_subs = exact_subgroups(r_grp, r_arena, &spec.right_keys, &spec.null_eq, cmp_mode);
-            for (ls, le) in l_subs {
-                let l_rep = l_grp[ls];
-                if let Some(&(rs, re)) = r_subs.iter().find(|&&(rs, _)| {
-                    let r_rep = r_grp[rs];
-                    l_rep.aux_tag == r_rep.aux_tag
-                        && eq_rows_exact(
-                            l_arena,
-                            l_rep.row_ref,
-                            &spec.left_keys,
-                            r_arena,
-                            r_rep.row_ref,
-                            &spec.right_keys,
-                            &spec.null_eq,
-                            cmp_mode,
-                        )
-                }) {
-                    sweep_range_u64_group(
-                        &l_grp[ls..le],
-                        &r_grp[rs..re],
-                        lo_inc,
-                        hi_inc,
-                        ineq_cmp,
-                        l_refs_buf,
-                        r_refs_buf,
-                        cancel,
-                        emit,
-                        sink,
-                    )?;
-                }
-            }
-        }
-        ri = r_end;
-        li = l_end;
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1674,14 +1634,6 @@ fn validate_generic_range_keys(
     Ok(())
 }
 
-#[inline]
-fn scalar_heap_bytes(sv: &ScalarValue) -> usize {
-    match sv {
-        ScalarValue::Utf8(s) => s.capacity(),
-        _ => 0,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn execute_range_generic_bnl(
     l_arena: &PinnedBatchArena<'_>,
@@ -1899,7 +1851,7 @@ fn execute_range_generic(
                 let p = (w_idx << 6) | (w.trailing_zeros() as usize);
                 let sv = b.columns[l_col].slice_row_typed_scalar(p);
                 if validate_generic_order_scalar(&sv, &mut runtime_cat, &mut runtime_tz, None)? {
-                    let extra = scalar_heap_bytes(&sv);
+                    let extra = sv.heap_bytes();
                     if extra > 0 {
                         if sweep_res.track_add(extra).is_err() {
                             drop(l_items);
@@ -1975,8 +1927,9 @@ fn execute_range_generic(
                             continue;
                         }
                     }
-                    let extra = scalar_heap_bytes(&lo)
-                        .saturating_add(hi_opt.as_ref().map_or(0, scalar_heap_bytes));
+                    let extra = lo
+                        .heap_bytes()
+                        .saturating_add(hi_opt.as_ref().map_or(0, ScalarValue::heap_bytes));
                     if extra > 0 {
                         if sweep_res.track_add(extra).is_err() {
                             drop(l_items);
@@ -2062,30 +2015,16 @@ fn execute_range_generic(
             l_end = l_items.len();
         }
         let r_end = if has_eq {
-            let (lb, lp) = l_items[li].0.unpack();
-            let l_batch = l_arena.batch(lb);
             ri = gallop_advance_ge(&r_items, ri, |r_item| {
-                let (rb, rp) = r_item.0.unpack();
-                let r_batch = r_arena.batch(rb);
-                for (&lc, &rc) in spec.left_keys.iter().zip(&spec.right_keys) {
-                    let ln = col_row_is_null(&l_batch.columns[lc], lp);
-                    let rn = col_row_is_null(&r_batch.columns[rc], rp);
-                    let ord = match (ln, rn) {
-                        (true, true) => Ordering::Equal,
-                        (true, false) => Ordering::Greater,
-                        (false, true) => Ordering::Less,
-                        _ => super::super::eval_ops::cmp_scalars(
-                            &l_batch.columns[lc].slice_row_typed_scalar(lp),
-                            &r_batch.columns[rc].slice_row_typed_scalar(rp),
-                            &crate::ir::SortKey::asc(0),
-                            cmp_mode,
-                        ),
-                    };
-                    if ord != Ordering::Equal {
-                        return ord == Ordering::Greater;
-                    }
-                }
-                false
+                cmp_eq_rows_across(
+                    l_arena,
+                    l_items[li].0,
+                    &spec.left_keys,
+                    r_arena,
+                    r_item.0,
+                    &spec.right_keys,
+                    cmp_mode,
+                ) == Ordering::Greater
             });
             let mut re = ri;
             if ri < r_items.len()
@@ -2122,162 +2061,27 @@ fn execute_range_generic(
         };
 
         if ri < r_end {
-            let l_grp = &l_items[li..l_end];
-            let r_grp = &r_items[ri..r_end];
-            if emit.semi_anti_fast() {
-                if let Some(cmp) = ineq_cmp {
-                    match cmp {
-                        AsofCmp::Ge | AsofCmp::Gt => {
-                            let r_min = &r_grp[0].1;
-                            let start = gallop_advance_ge(l_grp, 0, |l| {
-                                let ord = cmp_order_scalars_strict(&l.1, r_min, date_as_nanos);
-                                if cmp == AsofCmp::Ge {
-                                    ord == Ordering::Less
-                                } else {
-                                    ord != Ordering::Greater
-                                }
-                            });
-                            for (idx, (lr, _)) in l_grp[start..].iter().enumerate() {
-                                if (idx & 1023) == 0 && cancel.is_cancelled() {
-                                    return Err(EngineError::Cancelled);
-                                }
-                                emit.mark_l(*lr);
-                            }
-                        }
-                        AsofCmp::Le | AsofCmp::Lt => {
-                            let r_max = &r_grp[r_grp.len() - 1].1;
-                            let end = gallop_advance_ge(l_grp, 0, |l| {
-                                let ord = cmp_order_scalars_strict(&l.1, r_max, date_as_nanos);
-                                if cmp == AsofCmp::Le {
-                                    ord != Ordering::Greater
-                                } else {
-                                    ord == Ordering::Less
-                                }
-                            });
-                            for (idx, (lr, _)) in l_grp[..end].iter().enumerate() {
-                                if (idx & 1023) == 0 && cancel.is_cancelled() {
-                                    return Err(EngineError::Cancelled);
-                                }
-                                emit.mark_l(*lr);
-                            }
-                        }
-                    }
-                } else {
-                    let mut l_lo = 0usize;
-                    let mut l_mark_hwm = 0usize;
-                    for (idx, (_, rlo, rhi)) in r_grp.iter().enumerate() {
-                        if (idx & 1023) == 0 && cancel.is_cancelled() {
-                            return Err(EngineError::Cancelled);
-                        }
-                        let hi = rhi.as_ref().unwrap();
-                        l_lo = gallop_advance_ge(l_grp, l_lo, |l| {
-                            let ord = cmp_order_scalars_strict(&l.1, rlo, date_as_nanos);
-                            if lo_inc {
-                                ord == Ordering::Less
-                            } else {
-                                ord != Ordering::Greater
-                            }
-                        });
-                        let mark_start = l_lo.max(l_mark_hwm);
-                        if mark_start >= l_grp.len() {
-                            break;
-                        }
-                        let l_hi = gallop_advance_ge(l_grp, mark_start, |l| {
-                            let ord = cmp_order_scalars_strict(&l.1, hi, date_as_nanos);
-                            if hi_inc {
-                                ord != Ordering::Greater
-                            } else {
-                                ord == Ordering::Less
-                            }
-                        });
-                        if l_hi > mark_start {
-                            for (lr, _) in &l_grp[mark_start..l_hi] {
-                                emit.mark_l(*lr);
-                            }
-                            l_mark_hwm = l_hi;
-                        }
-                    }
-                }
-            } else if let Some(cmp) = ineq_cmp {
-                r_refs_buf.clear();
-                r_refs_buf.extend(r_grp.iter().map(|e| e.0));
-                let mut r_pos = 0usize;
-                match cmp {
-                    AsofCmp::Ge | AsofCmp::Gt => {
-                        for (idx, (lr, lv)) in l_grp.iter().enumerate() {
-                            if (idx & 1023) == 0 && cancel.is_cancelled() {
-                                return Err(EngineError::Cancelled);
-                            }
-                            r_pos = gallop_advance_ge(r_grp, r_pos, |r| {
-                                let ord = cmp_order_scalars_strict(&r.1, lv, date_as_nanos);
-                                if cmp == AsofCmp::Ge {
-                                    ord != Ordering::Greater
-                                } else {
-                                    ord == Ordering::Less
-                                }
-                            });
-                            if r_pos > 0 {
-                                emit.push_run_fixed_left(*lr, &r_refs_buf[..r_pos], cancel, sink)?;
-                            }
-                        }
-                    }
-                    AsofCmp::Le | AsofCmp::Lt => {
-                        for (idx, (lr, lv)) in l_grp.iter().enumerate() {
-                            if (idx & 1023) == 0 && cancel.is_cancelled() {
-                                return Err(EngineError::Cancelled);
-                            }
-                            r_pos = gallop_advance_ge(r_grp, r_pos, |r| {
-                                let ord = cmp_order_scalars_strict(&r.1, lv, date_as_nanos);
-                                if cmp == AsofCmp::Le {
-                                    ord == Ordering::Less
-                                } else {
-                                    ord != Ordering::Greater
-                                }
-                            });
-                            if r_pos < r_refs_buf.len() {
-                                emit.push_run_fixed_left(*lr, &r_refs_buf[r_pos..], cancel, sink)?;
-                            }
-                        }
-                    }
-                }
-                if r_refs_buf.capacity() > BATCH_SIZE {
-                    r_refs_buf = Vec::new();
-                }
-            } else {
-                l_refs_buf.clear();
-                l_refs_buf.extend(l_grp.iter().map(|e| e.0));
-                let mut l_lo = 0usize;
-                for (idx, (rr, rlo, rhi)) in r_grp.iter().enumerate() {
-                    if (idx & 1023) == 0 && cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    let hi = rhi.as_ref().unwrap();
-                    l_lo = gallop_advance_ge(l_grp, l_lo, |l| {
-                        let ord = cmp_order_scalars_strict(&l.1, rlo, date_as_nanos);
-                        if lo_inc {
-                            ord == Ordering::Less
-                        } else {
-                            ord != Ordering::Greater
-                        }
-                    });
-                    if l_lo >= l_grp.len() {
-                        break;
-                    }
-                    let l_hi = gallop_advance_ge(l_grp, l_lo, |l| {
-                        let ord = cmp_order_scalars_strict(&l.1, hi, date_as_nanos);
-                        if hi_inc {
-                            ord != Ordering::Greater
-                        } else {
-                            ord == Ordering::Less
-                        }
-                    });
-                    if l_hi > l_lo {
-                        emit.push_run_fixed_right(&l_refs_buf[l_lo..l_hi], *rr, cancel, sink)?;
-                    }
-                }
-                if l_refs_buf.capacity() > BATCH_SIZE {
-                    l_refs_buf = Vec::new();
-                }
+            sweep_range_group(
+                &l_items[li..l_end],
+                &r_items[ri..r_end],
+                lo_inc,
+                hi_inc,
+                ineq_cmp,
+                &mut l_refs_buf,
+                &mut r_refs_buf,
+                cancel,
+                emit,
+                sink,
+                |l| l.0,
+                |r| r.0,
+                |l, r| cmp_order_scalars_strict(&l.1, &r.1, date_as_nanos),
+                |l, r| cmp_order_scalars_strict(&l.1, r.2.as_ref().unwrap(), date_as_nanos),
+            )?;
+            if r_refs_buf.capacity() > BATCH_SIZE {
+                r_refs_buf = Vec::new();
+            }
+            if l_refs_buf.capacity() > BATCH_SIZE {
+                l_refs_buf = Vec::new();
             }
         }
         ri = r_end;

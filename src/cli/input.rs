@@ -20,8 +20,8 @@ use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::model::write::WriteError;
 use stury::model::{SourceError, TreeTape};
 use stury::ops::query::{
-    BatchTableSource, CsvTableSource, NdjsonTableSource, QueryEngine, QueryOptions, TableSource,
-    UnionTableSource,
+    BatchTableSource, CsvTableSource, QueryEngine, QueryOptions, TableSource, UnionTableSource,
+    table_source_from_read_at,
 };
 
 use super::RunExit;
@@ -1595,43 +1595,10 @@ pub(crate) fn table_source_from_input_ex(
     let ra = |s| into_ra(s, o.max_memory);
     let owned_ra = |v| Arc::new(OwnedReadAt::from_vec(v)) as Arc<dyn ReadAt>;
     match fmt {
-        F::Parquet => Ok(Arc::new(
-            stury::ops::query::ParquetTableSource::from_read_at(ra(src)?).map_err(rt)?,
-        )),
-        F::Orc => Ok(Arc::new(
-            stury::ops::query::OrcTableSource::from_read_at(ra(src)?).map_err(rt)?,
-        )),
-        F::ArrowIpc => Ok(Arc::new(
-            stury::ops::query::ArrowTableSource::from_read_at(ra(src)?).map_err(rt)?,
-        )),
-        F::Avro => Ok(Arc::new(
-            stury::ops::query::AvroTableSource::from_read_at(ra(src)?).map_err(rt)?,
-        )),
-        F::Sty => Ok(Arc::new(
-            stury::ops::query::StyTableSource::from_read_at(ra(src)?).map_err(rt)?,
-        )),
-        F::Logfmt => {
-            let duplicates =
-                stury::formats::dispatch::duplicates_from_u8(super::transform::yaml_dup_u8(o.dups));
-            let lopts = stury::formats::logfmt::LogfmtOptions {
-                mode: o.logfmt_mode.unwrap_or_default(),
-                duplicates,
-                max_depth: o.max_depth.unwrap_or(stury::model::DEFAULT_MAX_DEPTH),
-                max_nodes: o.max_nodes.unwrap_or(0),
-                ..Default::default()
-            };
-            Ok(Arc::new(
-                stury::ops::query::LogfmtTableSource::from_read_at_with_options(ra(src)?, lopts)
-                    .map_err(rt)?,
-            ))
+        F::Parquet | F::Orc | F::ArrowIpc | F::Avro | F::Sty | F::Logfmt | F::Sqlite => {
+            let ro = read_opts_from_cli(o)?;
+            table_source_from_read_at(ra(src)?, fmt, &ro).map_err(rt)
         }
-        F::Sqlite => Ok(Arc::new(
-            stury::ops::query::SqliteTableSource::from_read_at_with_table(
-                ra(src)?,
-                o.sheet.as_deref(),
-            )
-            .map_err(rt)?,
-        )),
         F::Markdown => {
             let ro = read_opts_from_cli(o)?;
             let res = stury::formats::dispatch::read_markdown_table_read_at(
@@ -1695,9 +1662,8 @@ pub(crate) fn table_source_from_input_ex(
                 Ok(clean) => owned_ra(clean),
                 Err(src) => ra(src)?,
             };
-            Ok(Arc::new(
-                NdjsonTableSource::from_read_at(reader).map_err(rt)?,
-            ))
+            let ro = read_opts_from_cli(o)?;
+            table_source_from_read_at(reader, fmt, &ro).map_err(rt)
         }
         other => {
             let raw = maybe_expand_xinclude(

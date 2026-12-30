@@ -2,7 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::LogfmtMode;
@@ -119,33 +118,6 @@ pub(super) fn sniff_log_format(
     allow_comments: bool,
 ) -> DetectedLogFormat {
     sniff_log_format_with_bom(input, mode, allow_comments, true)
-}
-
-/// Parsed fields of an Apache/Nginx Common (7-field) or Combined (9-field) access log line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClfRecord {
-    /// Client host/IP (`-` maps to `None`).
-    pub host: Option<String>,
-    /// RFC 1413 client identity (`-` maps to `None`).
-    pub ident: Option<String>,
-    /// Authenticated user (`-` maps to `None`).
-    pub user: Option<String>,
-    /// Timestamp inside `[...]` verbatim (e.g. `10/Oct/2000:13:55:36 -0700`).
-    pub time: String,
-    /// HTTP request method (`None` when request is `-`).
-    pub method: Option<String>,
-    /// HTTP request target/path.
-    pub path: Option<String>,
-    /// HTTP protocol version (e.g. `HTTP/1.1`).
-    pub protocol: Option<String>,
-    /// HTTP status code (`None` when `-`).
-    pub status: Option<i64>,
-    /// Response byte count (`None` when `-`).
-    pub bytes: Option<i64>,
-    /// Optional `Referer` header (Combined Log Format only; `-` maps to `None`).
-    pub referer: Option<Option<String>>,
-    /// Optional `User-Agent` header (Combined Log Format only; `-` maps to `None`).
-    pub user_agent: Option<Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -837,123 +809,4 @@ pub(crate) fn parse_clf_line_into_sink<S: DemandSink>(
         SinkAction::Stop => Ok(Some(base_off)),
         SinkAction::Abort => Err(ParseError::new(base_off, ParseErrorKind::SinkAborted)),
     }
-}
-
-enum ClfField {
-    Raw { lo: usize, len: usize },
-    Owned(Vec<u8>),
-}
-
-/// Parses a single Apache/Nginx CLF or Combined access log line into a [`ClfRecord`].
-/// Zero full-line clone and zero per-field double-clone!
-pub fn parse_clf_line(line: &[u8]) -> Result<ClfRecord, ParseError> {
-    let line = line.strip_suffix(b"\r").unwrap_or(line);
-    struct ClfBuilder {
-        vals: [Option<ClfField>; 11],
-        count: usize,
-    }
-    impl DemandSink for ClfBuilder {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            lo: u64,
-            len: u32,
-            kind: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            if role == NodeRole::Value && self.count < 11 {
-                self.vals[self.count] = (kind != NodeKind::Null).then_some(ClfField::Raw {
-                    lo: lo as usize,
-                    len: len as usize,
-                });
-                self.count += 1;
-            }
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar_bytes(
-            &mut self,
-            (): (),
-            bytes: &[u8],
-            kind: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            if role == NodeRole::Value && self.count < 11 {
-                self.vals[self.count] =
-                    (kind != NodeKind::Null).then(|| ClfField::Owned(bytes.to_vec()));
-                self.count += 1;
-            }
-            ((), SinkAction::Continue)
-        }
-    }
-
-    let mut scratch = Vec::new();
-    let mut builder = ClfBuilder {
-        vals: core::array::from_fn(|_| None),
-        count: 0,
-    };
-    builder.init_regs();
-    let res = parse_clf_line_into_sink(line, 0, 0, &mut scratch, &mut builder, &mut ());
-    builder.finish_regs(());
-    res?;
-
-    let take_str = |slot: &mut Option<ClfField>| -> Option<String> {
-        match slot.take()? {
-            ClfField::Raw { lo, len } => core::str::from_utf8(line.get(lo..lo + len)?)
-                .ok()
-                .map(String::from),
-            ClfField::Owned(bytes) => String::from_utf8(bytes).ok(),
-        }
-    };
-    let take_i64 = |slot: &mut Option<ClfField>, off: usize| -> Result<Option<i64>, ParseError> {
-        let Some(field) = slot.take() else {
-            return Ok(None);
-        };
-        let bytes = match &field {
-            ClfField::Raw { lo, len } => line.get(*lo..*lo + *len).unwrap_or(&[]),
-            ClfField::Owned(b) => b.as_slice(),
-        };
-        let s = core::str::from_utf8(bytes)
-            .map_err(|_| ParseError::new(off, ParseErrorKind::InvalidUtf8))?;
-        let v = s
-            .parse::<i64>()
-            .map_err(|_| ParseError::new(off, ParseErrorKind::InvalidNumber))?;
-        Ok(Some(v))
-    };
-
-    let has_combined = builder.count >= 11;
-    let host = take_str(&mut builder.vals[0]);
-    let ident = take_str(&mut builder.vals[1]);
-    let user = take_str(&mut builder.vals[2]);
-    let time = take_str(&mut builder.vals[3]).unwrap_or_default();
-    let method = take_str(&mut builder.vals[4]);
-    let path = take_str(&mut builder.vals[5]);
-    let protocol = take_str(&mut builder.vals[6]);
-    let status = take_i64(&mut builder.vals[7], 0)?;
-    let bytes = take_i64(&mut builder.vals[8], 0)?;
-    let referer = has_combined.then(|| take_str(&mut builder.vals[9]));
-    let user_agent = has_combined.then(|| take_str(&mut builder.vals[10]));
-    Ok(ClfRecord {
-        host,
-        ident,
-        user,
-        time,
-        method,
-        path,
-        protocol,
-        status,
-        bytes,
-        referer,
-        user_agent,
-    })
 }

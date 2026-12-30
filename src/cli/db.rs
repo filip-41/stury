@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -14,8 +13,8 @@ use stury::lang::sql::TableSchema;
 use stury::model::columnar::{LogicalType, ScalarValue, VectorBatch};
 use stury::ops::query::TableSource;
 use stury::ops::store::{
-    ColumnSpec, DbEngine, DbError, DbOptions, DbStatus, DbTableSource, EngineState, IndexDef,
-    IndexKind, SearchOptions, TableDef, decode_key_scalar, quantize_index_weights, rescale_decimal,
+    ColumnSpec, DbEngine, DbError, DbOptions, DbStatus, DbTableSource, IndexKind, SearchOptions,
+    TableDef, coerce_scalar_to_col, decode_key_scalar, format_uuid_hex, quantize_index_weights,
 };
 
 use super::args::{CliOptions, DbIndexKindArg, DbIndexSubcmd, DbSubcmd, OutputFormat};
@@ -24,7 +23,7 @@ use super::diag::CliError as E;
 use super::input::{
     Obj, Res, batch_phys, emit_scalar_report, load_table, map_engine_err, map_source_err,
 };
-use super::inspect::{col_meta_scalar, logical_type_str};
+use super::inspect::logical_type_str;
 use super::io::LazyExecutor;
 use super::out::{OutWriter, check_binary_stdout_tty};
 use super::render::CliBatchSink;
@@ -132,24 +131,6 @@ pub(crate) fn load_dbsty_table(
         .with_hint(format!("pass '{path}' as a positional argument to attach all tables, or match --with <TABLE>={path}")))
 }
 
-fn format_uuid_hex(uuid: &[u8; 16]) -> String {
-    let mut out = String::with_capacity(32);
-    for b in uuid {
-        let _ = write!(out, "{b:02x}");
-    }
-    out
-}
-
-const fn state_name(state: EngineState) -> &'static str {
-    match state {
-        EngineState::Ready => "ready",
-        EngineState::ReadOnly => "read_only",
-        EngineState::IoPoisoned => "io_poisoned",
-        EngineState::Closed => "closed",
-        _ => "unknown",
-    }
-}
-
 fn with_weights(obj: Obj, ws: &[u16]) -> Obj {
     obj.when(!ws.is_empty(), |o| {
         o.list(
@@ -167,19 +148,14 @@ fn col_names_by_idx(cols: &[ColumnSpec], idxs: &[usize]) -> Vec<String> {
         .collect()
 }
 
-fn index_def_to_scalar(idx: &IndexDef, table: Option<&TableDef>) -> ScalarValue {
-    let cols = table.map_or_else(Vec::new, |t| col_names_by_idx(&t.columns, &idx.cols));
-    with_weights(
-        Obj::new()
-            .u("index_id", u64::from(idx.index_id))
-            .u("table_id", u64::from(idx.table_id))
-            .s("table", table.map_or("", |t| t.name.as_str()))
-            .s("name", &idx.name)
-            .s("kind", idx.kind.as_str())
-            .strs("columns", cols),
-        &idx.col_weights,
-    )
-    .build()
+fn prepend_struct_fields(head: Obj, body: ScalarValue) -> ScalarValue {
+    let ScalarValue::Struct(mut fields) = head.build() else {
+        unreachable!()
+    };
+    if let ScalarValue::Struct(rest) = body {
+        fields.extend(rest);
+    }
+    ScalarValue::Struct(fields)
 }
 
 fn status_indexes_to_scalars(st: &DbStatus, filter_tid: Option<u32>) -> Vec<ScalarValue> {
@@ -192,58 +168,18 @@ fn status_indexes_to_scalars(st: &DbStatus, filter_tid: Option<u32>) -> Vec<Scal
                 .iter()
                 .find(|t| t.def.table_id == idx.table_id)
                 .map(|t| &t.def);
-            index_def_to_scalar(idx, tbl)
+            idx.to_scalar_with_table(tbl)
         })
         .collect()
 }
 
 pub(crate) fn status_to_scalar(path: &str, st: &DbStatus, inspect: bool) -> ScalarValue {
-    let tables = st
-        .tables
-        .iter()
-        .map(|ts| {
-            let cols = ts
-                .def
-                .columns
-                .iter()
-                .map(|c| col_meta_scalar(&c.name, &c.logical_type, Some(c.nullable)))
-                .collect();
-            Obj::new()
-                .u("table_id", u64::from(ts.def.table_id))
-                .s("name", &ts.def.name)
-                .strs(
-                    "primary_key",
-                    col_names_by_idx(&ts.def.columns, &ts.def.pk_cols),
-                )
-                .u("segment_count", ts.segment_count as u64)
-                .u("row_count_estimate", ts.row_count_estimate)
-                .list("columns", cols)
-                .build()
-        })
-        .collect();
     let head = if inspect {
         Obj::new().s("file", path).s("format", "dbsty")
     } else {
         Obj::new().s("path", path)
     };
-    head.s("db_uuid", format_uuid_hex(&st.db_uuid))
-        .s("state", state_name(st.state))
-        .u("generation", st.generation)
-        .u("checkpoint_commit_seq", st.checkpoint_commit_seq)
-        .u("published_commit_seq", st.published_commit_seq)
-        .u("active_snapshots", st.active_snapshots as u64)
-        .opt_u("min_active_snapshot_seq", st.min_active_snapshot_seq)
-        .u("live_rows_estimate", st.live_rows_estimate)
-        .u("live_sty_segments", st.live_sty_segments as u64)
-        .u("live_sidx_segments", st.live_sidx_segments as u64)
-        .u("live_wal_segments", st.live_wal_segments as u64)
-        .u("live_vlog_segments", st.live_vlog_segments as u64)
-        .u("index_allocated_pages", st.index_allocated_pages)
-        .u("vlog_total_bytes", st.vlog_total_bytes)
-        .u("vlog_dead_bytes", st.vlog_dead_bytes)
-        .list("tables", tables)
-        .list("indexes", status_indexes_to_scalars(st, None))
-        .build()
+    prepend_struct_fields(head, st.to_scalar())
 }
 
 /// Zero-scan O(1) metadata report for `stury inspect <DB_DIR>`.
@@ -302,54 +238,6 @@ fn run_db_init(o: &CliOptions) -> Res {
             .s("db_uuid", format_uuid_hex(&st.db_uuid))
             .u("generation", st.generation),
     )
-}
-
-pub(crate) fn coerce_import_scalar(
-    val: ScalarValue,
-    target: &LogicalType,
-    col: &str,
-) -> Result<ScalarValue, E> {
-    if val.is_null_or_absent() {
-        return Ok(ScalarValue::Null);
-    }
-    use LogicalType as LT;
-    use ScalarValue as SV;
-    let int_val = match val {
-        SV::Int32(n) => Some(i128::from(n)),
-        SV::Int64(n) => Some(i128::from(n)),
-        SV::UInt64(n) => Some(i128::from(n)),
-        SV::Int128(n) => Some(n),
-        _ => None,
-    };
-    if let Some(n) = int_val {
-        return Ok(match *target.unwrap_dict() {
-            LT::Int32 => i32::try_from(n).map_or(val, SV::Int32),
-            LT::Int64 => i64::try_from(n).map_or(val, SV::Int64),
-            LT::UInt64 => u64::try_from(n).map_or(val, SV::UInt64),
-            LT::Float64 => SV::Float64(n as f64),
-            LT::Decimal { precision, scale } => rescale_decimal(n, 0, precision, scale)
-                .ok_or_else(|| {
-                    E::runtime(format!(
-                        "stury: column '{col}': value overflows decimal({precision},{scale})"
-                    ))
-                })?,
-            _ => val,
-        });
-    }
-    if let (
-        LT::Decimal { precision, scale },
-        SV::Decimal128 {
-            value,
-            scale: src_scale,
-            ..
-        },
-    ) = (target.unwrap_dict(), &val)
-    {
-        return rescale_decimal(*value, *src_scale, *precision, *scale).ok_or_else(|| {
-            E::runtime(format!("stury: column '{col}': value cannot be losslessly coerced to decimal({precision},{scale})"))
-        });
-    }
-    Ok(val)
 }
 
 fn find_name_pos(names: &[&str], target: &str) -> Option<usize> {
@@ -549,11 +437,27 @@ fn run_db_import(o: &CliOptions) -> Res {
                 let phys = batch_phys(&batch, r);
                 let mut row = Vec::with_capacity(col_order.len());
                 for (di, &si) in col_order.iter().enumerate() {
-                    row.push(coerce_import_scalar(
-                        batch.columns[si].slice_row_typed_scalar(phys),
-                        &target_def.columns[di].logical_type,
-                        &target_def.columns[di].name,
-                    )?);
+                    let mut val = batch.columns[si].slice_row_typed_scalar(phys);
+                    if matches!(
+                        target_def.columns[di].logical_type.unwrap_dict(),
+                        LogicalType::Decimal { .. }
+                    ) && let Some(n) = match val {
+                        ScalarValue::Int32(x) => Some(i128::from(x)),
+                        ScalarValue::Int64(x) => Some(i128::from(x)),
+                        ScalarValue::UInt64(x) => Some(i128::from(x)),
+                        ScalarValue::Int128(x) => Some(x),
+                        _ => None,
+                    } {
+                        val = ScalarValue::Decimal128 {
+                            value: n,
+                            precision: 38,
+                            scale: 0,
+                        };
+                    }
+                    row.push(
+                        coerce_scalar_to_col(val, &target_def.columns[di], true)
+                            .map_err(db_err(db_dir))?,
+                    );
                 }
                 let est = estimate_row_bytes(&row);
                 if chunk_rows > 0
@@ -622,15 +526,12 @@ fn run_db_compact(o: &CliOptions) -> Res {
         }
         .map_err(db_err(db_dir))
     })?;
-    emit_obj(
+    emit_scalar_report(
         o,
-        Obj::new()
-            .s("path", db_dir)
-            .u("flushed_rows", s.flushed_rows)
-            .u("merged_segments", s.merged_segments as u64)
-            .u("reclaimed_pages", s.reclaimed_pages)
-            .u("vlog_relocated_bytes", s.vlog_relocated_bytes)
-            .u("unlinked_files", s.unlinked_files as u64),
+        &[prepend_struct_fields(
+            Obj::new().s("path", db_dir),
+            s.to_scalar(),
+        )],
     )
 }
 
@@ -641,18 +542,12 @@ fn run_db_verify(o: &CliOptions) -> Res {
     let r = open_db(db_dir, false, false)?
         .verify()
         .map_err(db_err(db_dir))?;
-    emit_obj(
+    emit_scalar_report(
         o,
-        Obj::new()
-            .s("path", db_dir)
-            .s("status", "ok")
-            .u("generation", r.generation)
-            .u("verified_sty_segments", r.verified_sty_segments as u64)
-            .u("verified_sidx_segments", r.verified_sidx_segments as u64)
-            .u("verified_vlog_segments", r.verified_vlog_segments as u64)
-            .u("verified_index_pages", r.verified_index_pages)
-            .u("free_index_pages", r.free_index_pages)
-            .u("live_tables", r.live_tables as u64),
+        &[prepend_struct_fields(
+            Obj::new().s("path", db_dir),
+            r.to_scalar(),
+        )],
     )
 }
 
@@ -776,7 +671,11 @@ fn decode_cli_pk(def: &TableDef, pk_json: &str) -> Result<Vec<ScalarValue>, E> {
         .map_err(|e| E::usage(format!("stury: {e}")))
 }
 
-fn row_to_scalar_obj(def: &TableDef, row: Vec<ScalarValue>, score: Option<f64>) -> ScalarValue {
+pub(crate) fn row_to_scalar_obj(
+    def: &TableDef,
+    row: Vec<ScalarValue>,
+    score: Option<f64>,
+) -> ScalarValue {
     let mut fields = Vec::with_capacity(def.columns.len() + usize::from(score.is_some()));
     if let Some(s) = score {
         fields.push((Box::from("_score"), ScalarValue::Float64(s)));

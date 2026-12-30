@@ -828,15 +828,6 @@ impl SidxReader {
         Ok(found)
     }
 
-    #[cfg(test)]
-    fn lookup_term(&self, key: &[u8]) -> SidxRes<Option<TermEntry>> {
-        if !self.may_contain_term_key(key) {
-            return Ok(None);
-        }
-        let dict = self.load(0, self.trailer.term_dict, "term_dict")?;
-        self.lookup_term_in_dict(&dict, key)
-    }
-
     #[cfg(any(feature = "query-core", test))]
     pub(crate) fn eval_trigram(&self, query: &TrigramQuery) -> SidxRes<CandidateDocs> {
         if (self.header.mode_flags & MODE_HAS_TRIGRAMS) == 0 {
@@ -2398,7 +2389,13 @@ mod tests {
             .collect();
         assert_eq!(cands_vec(reader.eval_trigram(&both_q).unwrap()), exp_both);
 
-        let entry = reader.lookup_term(b"denseblk").unwrap().unwrap();
+        let dict = reader
+            .load(0, reader.trailer.term_dict, "term_dict")
+            .unwrap();
+        let entry = reader
+            .lookup_term_in_dict(&dict, b"denseblk")
+            .unwrap()
+            .unwrap();
         assert_eq!(
             entry.doc_freq as usize,
             (0..n).filter(|&i| is_dense(i)).count()

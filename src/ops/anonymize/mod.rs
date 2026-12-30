@@ -23,8 +23,8 @@ use crate::host::{Rng, SplitMix64};
 use crate::model::cst::FormatId;
 use crate::model::cst::driver::ValueSpec;
 use crate::model::cst::editor::TapeProvenance;
-use crate::model::node_flags as tape_flags;
-use crate::model::{NodeKind, TreeTape, unescape_json_string};
+use crate::model::write::{WriteOptions, write_json_escaped_str, write_json_escaped_str_sink};
+use crate::model::{NodeKind, TreeTape};
 use crate::ops::edit::{EditOptions, EditSession, EditTarget};
 
 #[cfg(feature = "schema-validate")]
@@ -505,10 +505,57 @@ pub fn derive_seed_key(seed: u64) -> [u8; 32] {
     key
 }
 
-/// Parses a lightweight TOML rules document containing `[[rule]]` entries.
+/// Parses a TOML rules document containing `[[rule]]` (or `[[rules]]`) entries.
 pub fn parse_rules_toml(src: &str) -> Result<Vec<AnonRule>, AnonymizeError> {
-    let mut rules = Vec::new();
-    let mut in_rule = false;
+    #[cfg(not(feature = "fmt-config"))]
+    {
+        let _ = src;
+        Err(AnonymizeError::InvalidRule(String::from(
+            "TOML rule parsing requires feature `fmt-config`",
+        )))
+    }
+    #[cfg(feature = "fmt-config")]
+    {
+        let tape = crate::formats::toml::parse_toml_tape(src.as_bytes())
+            .map_err(|e| AnonymizeError::InvalidRule(format!("invalid TOML rules: {e}")))?;
+        let mut rules = Vec::new();
+        if tape.nodes().is_empty() {
+            return Ok(rules);
+        }
+        let root_end = tape.next_sibling(0);
+        let mut cur = 1usize;
+        while cur < root_end {
+            let key = tape_str(&tape, cur).unwrap_or_default();
+            let val_idx = cur + 1;
+            if key != "rule" && key != "rules" {
+                return Err(AnonymizeError::InvalidRule(format!(
+                    "unsupported TOML section header '{key}'"
+                )));
+            }
+            if tape.nodes()[val_idx].kind() != Some(NodeKind::Array) {
+                return Err(AnonymizeError::InvalidRule(format!(
+                    "expected [[{key}]] array-of-tables section"
+                )));
+            }
+            let arr_end = tape.next_sibling(val_idx);
+            let mut item = val_idx + 1;
+            while item < arr_end {
+                if tape.nodes()[item].kind() != Some(NodeKind::Object) {
+                    return Err(AnonymizeError::InvalidRule(String::from(
+                        "each [[rule]] entry must be a TOML table",
+                    )));
+                }
+                rules.push(parse_rule_table(&tape, item)?);
+                item = tape.next_sibling(item);
+            }
+            cur = tape.next_sibling(val_idx);
+        }
+        Ok(rules)
+    }
+}
+
+#[cfg(feature = "fmt-config")]
+fn parse_rule_table(tape: &TreeTape<'_>, obj_idx: usize) -> Result<AnonRule, AnonymizeError> {
     let mut pattern: Option<String> = None;
     let mut class: Option<AnonClass> = None;
     let mut per_field = false;
@@ -519,184 +566,67 @@ pub fn parse_rules_toml(src: &str) -> Result<Vec<AnonRule>, AnonymizeError> {
     let mut full_ip_space: Option<bool> = None;
     let mut phone_full_hash: Option<bool> = None;
 
-    let flush = |rules: &mut Vec<AnonRule>,
-                 in_rule: bool,
-                 pattern: &mut Option<String>,
-                 class: &mut Option<AnonClass>,
-                 per_field: &mut bool,
-                 width: &mut Option<f64>,
-                 rel: &mut Option<f64>,
-                 max_days: &mut Option<i32>,
-                 preserve_prefix: &mut Option<u8>,
-                 full_ip_space: &mut Option<bool>,
-                 phone_full_hash: &mut Option<bool>|
-     -> Result<(), AnonymizeError> {
-        if !in_rule {
-            return Ok(());
-        }
-        let pat = pattern.take().ok_or_else(|| {
-            AnonymizeError::InvalidRule(String::from("[[rule]] missing path/field"))
-        })?;
-        if pat.trim().is_empty() {
-            return Err(AnonymizeError::InvalidRule(String::from(
-                "[[rule]] path/field must not be empty",
-            )));
-        }
-        let mut cls = class.take().ok_or_else(|| {
-            AnonymizeError::InvalidRule(format!("[[rule]] '{pat}' missing class"))
-        })?;
-        match &mut cls {
-            AnonClass::NumericBucket { width: w } => {
-                if let Some(ov) = width.take() {
-                    if !ov.is_finite() || ov <= 0.0 {
-                        return Err(AnonymizeError::InvalidRule(String::from(
-                            "width must be finite and > 0",
-                        )));
-                    }
-                    *w = ov;
-                }
-            }
-            AnonClass::NumericJitter { rel: r } => {
-                if let Some(ov) = rel.take() {
-                    if !ov.is_finite() || ov < 0.0 {
-                        return Err(AnonymizeError::InvalidRule(String::from(
-                            "rel must be finite and >= 0",
-                        )));
-                    }
-                    *r = ov;
-                }
-            }
-            AnonClass::DateShift { max_days: d } => {
-                if let Some(ov) = max_days.take() {
-                    if !(0..=transform::MAX_DATE_SHIFT_DAYS).contains(&ov) {
-                        return Err(AnonymizeError::InvalidRule(format!(
-                            "date-shift max_days must be in 0..={}: {ov}",
-                            transform::MAX_DATE_SHIFT_DAYS
-                        )));
-                    }
-                    *d = ov;
-                }
-            }
-            AnonClass::Ipv4 {
-                preserve_prefix: pp,
-                full_ip_space: fis,
-            } => {
-                if let Some(ov) = preserve_prefix.take() {
-                    *pp = Some(ov);
-                }
-                if let Some(ov) = full_ip_space.take() {
-                    *fis = ov;
-                }
-            }
-            AnonClass::Phone { full_hash } => {
-                if let Some(ov) = phone_full_hash.take() {
-                    *full_hash = ov;
-                }
-            }
-            _ => {}
-        }
-        if width.is_some() {
+    let req_str = |idx: usize, key: &str| -> Result<String, AnonymizeError> {
+        if tape.nodes()[idx].kind() != Some(NodeKind::String) {
             return Err(AnonymizeError::InvalidRule(format!(
-                "[[rule]] '{pat}': 'width' is only valid for numeric-bucket"
+                "expected string for '{key}'"
             )));
         }
-        if rel.is_some() {
-            return Err(AnonymizeError::InvalidRule(format!(
-                "[[rule]] '{pat}': 'rel' is only valid for numeric-jitter"
-            )));
+        tape_str(tape, idx)
+            .ok_or_else(|| AnonymizeError::InvalidRule(format!("invalid UTF-8 string for '{key}'")))
+    };
+    let req_bool = |idx: usize, key: &str| -> Result<bool, AnonymizeError> {
+        match tape.nodes()[idx].kind() {
+            Some(NodeKind::True) => Ok(true),
+            Some(NodeKind::False) => Ok(false),
+            _ => Err(AnonymizeError::InvalidRule(format!(
+                "expected boolean for '{key}'"
+            ))),
         }
-        if max_days.is_some() {
-            return Err(AnonymizeError::InvalidRule(format!(
-                "[[rule]] '{pat}': 'max_days' is only valid for date-shift"
-            )));
+    };
+    let req_f64 = |idx: usize, key: &str| -> Result<f64, AnonymizeError> {
+        tape_number_str(tape, idx)
+            .and_then(|s| s.parse::<f64>().ok())
+            .ok_or_else(|| AnonymizeError::InvalidRule(format!("invalid float for {key}")))
+    };
+    let req_int = |idx: usize, key: &str| -> Result<i64, AnonymizeError> {
+        match tape.nodes()[idx].kind() {
+            Some(NodeKind::Int) => Ok(tape.nodes()[idx].lo as i64),
+            Some(NodeKind::Uint) => i64::try_from(tape.nodes()[idx].lo)
+                .map_err(|_| AnonymizeError::InvalidRule(format!("integer overflow for {key}"))),
+            Some(NodeKind::Number) => tape_number_str(tape, idx)
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or_else(|| AnonymizeError::InvalidRule(format!("invalid integer for {key}"))),
+            _ => Err(AnonymizeError::InvalidRule(format!(
+                "invalid integer for {key}"
+            ))),
         }
-        if preserve_prefix.is_some() || full_ip_space.is_some() {
-            return Err(AnonymizeError::InvalidRule(format!(
-                "[[rule]] '{pat}': 'preserve_prefix'/'full_ip_space' are only valid for ipv4"
-            )));
-        }
-        if phone_full_hash.is_some() {
-            return Err(AnonymizeError::InvalidRule(format!(
-                "[[rule]] '{pat}': 'phone_full_hash' is only valid for phone"
-            )));
-        }
-        rules.push(AnonRule {
-            pattern: pat,
-            class: cls,
-            per_field: *per_field,
-        });
-        *per_field = false;
-        *width = None;
-        *rel = None;
-        *max_days = None;
-        *preserve_prefix = None;
-        *full_ip_space = None;
-        *phone_full_hash = None;
-        Ok(())
     };
 
-    for raw_line in src.lines() {
-        let line = strip_toml_comment(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line == "[[rule]]" || line == "[[rules]]" {
-            flush(
-                &mut rules,
-                in_rule,
-                &mut pattern,
-                &mut class,
-                &mut per_field,
-                &mut width,
-                &mut rel,
-                &mut max_days,
-                &mut preserve_prefix,
-                &mut full_ip_space,
-                &mut phone_full_hash,
-            )?;
-            in_rule = true;
-            continue;
-        }
-        if line.starts_with('[') {
-            return Err(AnonymizeError::InvalidRule(format!(
-                "unsupported TOML section header '{line}'"
-            )));
-        }
-        if !in_rule {
-            return Err(AnonymizeError::InvalidRule(String::from(
-                "expected [[rule]] section before key-value entries",
-            )));
-        }
-        let (k, v) = line.split_once('=').ok_or_else(|| {
-            AnonymizeError::InvalidRule(format!("expected key = value in rules file: '{line}'"))
-        })?;
-        let key = k.trim();
-        let val = v.trim();
-        match key {
-            "path" | "field" | "pattern" => pattern = Some(unquote_toml_str(val)?),
-            "class" | "action" => class = Some(AnonClass::parse(&unquote_toml_str(val)?)?),
-            "per_field" => per_field = parse_toml_bool(val)?,
-            "full_ip_space" => full_ip_space = Some(parse_toml_bool(val)?),
-            "phone_full_hash" => phone_full_hash = Some(parse_toml_bool(val)?),
-            "width" => {
-                width = Some(val.parse::<f64>().map_err(|_| {
-                    AnonymizeError::InvalidRule(format!("invalid float for width: '{val}'"))
-                })?);
-            }
-            "rel" => {
-                rel = Some(val.parse::<f64>().map_err(|_| {
-                    AnonymizeError::InvalidRule(format!("invalid float for rel: '{val}'"))
-                })?);
-            }
+    let end = tape.next_sibling(obj_idx);
+    let mut cur = obj_idx + 1;
+    while cur < end {
+        let key = tape_str(tape, cur).unwrap_or_default();
+        let val_idx = cur + 1;
+        match key.as_str() {
+            "path" | "field" | "pattern" => pattern = Some(req_str(val_idx, &key)?),
+            "class" | "action" => class = Some(AnonClass::parse(&req_str(val_idx, &key)?)?),
+            "per_field" => per_field = req_bool(val_idx, "per_field")?,
+            "full_ip_space" => full_ip_space = Some(req_bool(val_idx, "full_ip_space")?),
+            "phone_full_hash" => phone_full_hash = Some(req_bool(val_idx, "phone_full_hash")?),
+            "width" => width = Some(req_f64(val_idx, "width")?),
+            "rel" => rel = Some(req_f64(val_idx, "rel")?),
             "max_days" => {
-                max_days = Some(val.parse::<i32>().map_err(|_| {
-                    AnonymizeError::InvalidRule(format!("invalid integer for max_days: '{val}'"))
+                let v = req_int(val_idx, "max_days")?;
+                max_days = Some(i32::try_from(v).map_err(|_| {
+                    AnonymizeError::InvalidRule(format!("invalid integer for max_days: '{v}'"))
                 })?);
             }
             "preserve_prefix" => {
-                let p = val.parse::<u8>().map_err(|_| {
+                let v = req_int(val_idx, "preserve_prefix")?;
+                let p = u8::try_from(v).map_err(|_| {
                     AnonymizeError::InvalidRule(format!(
-                        "invalid prefix length for preserve_prefix: '{val}'"
+                        "invalid prefix length for preserve_prefix: '{v}'"
                     ))
                 })?;
                 if p > 32 {
@@ -712,165 +642,95 @@ pub fn parse_rules_toml(src: &str) -> Result<Vec<AnonRule>, AnonymizeError> {
                 )));
             }
         }
+        cur = tape.next_sibling(val_idx);
     }
-    flush(
-        &mut rules,
-        in_rule,
-        &mut pattern,
-        &mut class,
-        &mut per_field,
-        &mut width,
-        &mut rel,
-        &mut max_days,
-        &mut preserve_prefix,
-        &mut full_ip_space,
-        &mut phone_full_hash,
-    )?;
-    Ok(rules)
-}
 
-fn strip_toml_comment(line: &str) -> &str {
-    let mut in_dq = false;
-    let mut in_sq = false;
-    let mut esc = false;
-    for (i, ch) in line.char_indices() {
-        if esc {
-            esc = false;
-            continue;
-        }
-        if in_dq {
-            match ch {
-                '\\' => esc = true,
-                '"' => in_dq = false,
-                _ => {}
-            }
-        } else if in_sq {
-            if ch == '\'' {
-                in_sq = false;
-            }
-        } else {
-            match ch {
-                '"' => in_dq = true,
-                '\'' => in_sq = true,
-                '#' => return &line[..i],
-                _ => {}
-            }
-        }
+    let pat = pattern
+        .ok_or_else(|| AnonymizeError::InvalidRule(String::from("[[rule]] missing path/field")))?;
+    if pat.trim().is_empty() {
+        return Err(AnonymizeError::InvalidRule(String::from(
+            "[[rule]] path/field must not be empty",
+        )));
     }
-    line
-}
-
-fn unquote_toml_str(s: &str) -> Result<String, AnonymizeError> {
-    if let Some(rest) = s.strip_prefix('\'') {
-        let Some(end) = rest.find('\'') else {
-            return Err(AnonymizeError::InvalidRule(format!(
-                "unterminated single-quoted string: '{s}'"
-            )));
-        };
-        if end + 1 != rest.len() {
-            return Err(AnonymizeError::InvalidRule(format!(
-                "unexpected trailing characters after quoted string: '{s}'"
-            )));
-        }
-        let body = &rest[..end];
-        if body
-            .chars()
-            .any(|c| ((c as u32) < 0x20 && c != '\t') || c == '\x7f')
-        {
-            return Err(AnonymizeError::InvalidRule(format!(
-                "unescaped control character in string: '{s}'"
-            )));
-        }
-        return Ok(String::from(body));
-    }
-    if let Some(rest) = s.strip_prefix('"') {
-        let mut out = String::with_capacity(rest.len());
-        let mut chars = rest.chars();
-        let mut closed = false;
-        while let Some(ch) = chars.next() {
-            match ch {
-                '"' => {
-                    closed = true;
-                    break;
-                }
-                '\\' => match chars.next() {
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some('b') => out.push('\x08'),
-                    Some('f') => out.push('\x0c'),
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('t') => out.push('\t'),
-                    Some('u') => {
-                        let code = parse_toml_unicode_esc(&mut chars, 4)?;
-                        out.push(code);
-                    }
-                    Some('U') => {
-                        let code = parse_toml_unicode_esc(&mut chars, 8)?;
-                        out.push(code);
-                    }
-                    _ => {
-                        return Err(AnonymizeError::InvalidRule(format!(
-                            "invalid escape sequence in string: '{s}'"
-                        )));
-                    }
-                },
-                c if ((c as u32) < 0x20 && c != '\t') || c == '\x7f' => {
-                    return Err(AnonymizeError::InvalidRule(format!(
-                        "unescaped control character in string: '{s}'"
+    let mut cls = class
+        .ok_or_else(|| AnonymizeError::InvalidRule(format!("[[rule]] '{pat}' missing class")))?;
+    match &mut cls {
+        AnonClass::NumericBucket { width: w } => {
+            if let Some(ov) = width.take() {
+                if !ov.is_finite() || ov <= 0.0 {
+                    return Err(AnonymizeError::InvalidRule(String::from(
+                        "width must be finite and > 0",
                     )));
                 }
-                c => out.push(c),
+                *w = ov;
             }
         }
-        if !closed {
+        AnonClass::NumericJitter { rel: r } => {
+            if let Some(ov) = rel.take() {
+                if !ov.is_finite() || ov < 0.0 {
+                    return Err(AnonymizeError::InvalidRule(String::from(
+                        "rel must be finite and >= 0",
+                    )));
+                }
+                *r = ov;
+            }
+        }
+        AnonClass::DateShift { max_days: d } => {
+            if let Some(ov) = max_days.take() {
+                if !(0..=transform::MAX_DATE_SHIFT_DAYS).contains(&ov) {
+                    return Err(AnonymizeError::InvalidRule(format!(
+                        "date-shift max_days must be in 0..={}: {ov}",
+                        transform::MAX_DATE_SHIFT_DAYS
+                    )));
+                }
+                *d = ov;
+            }
+        }
+        AnonClass::Ipv4 {
+            preserve_prefix: pp,
+            full_ip_space: fis,
+        } => {
+            if let Some(ov) = preserve_prefix.take() {
+                *pp = Some(ov);
+            }
+            if let Some(ov) = full_ip_space.take() {
+                *fis = ov;
+            }
+        }
+        AnonClass::Phone { full_hash } => {
+            if let Some(ov) = phone_full_hash.take() {
+                *full_hash = ov;
+            }
+        }
+        _ => {}
+    }
+    for (unused, msg) in [
+        (width.is_some(), "'width' is only valid for numeric-bucket"),
+        (rel.is_some(), "'rel' is only valid for numeric-jitter"),
+        (
+            max_days.is_some(),
+            "'max_days' is only valid for date-shift",
+        ),
+        (
+            preserve_prefix.is_some() || full_ip_space.is_some(),
+            "'preserve_prefix'/'full_ip_space' are only valid for ipv4",
+        ),
+        (
+            phone_full_hash.is_some(),
+            "'phone_full_hash' is only valid for phone",
+        ),
+    ] {
+        if unused {
             return Err(AnonymizeError::InvalidRule(format!(
-                "unterminated double-quoted string: '{s}'"
+                "[[rule]] '{pat}': {msg}"
             )));
         }
-        if chars.next().is_some() {
-            return Err(AnonymizeError::InvalidRule(format!(
-                "unexpected trailing characters after quoted string: '{s}'"
-            )));
-        }
-        return Ok(out);
     }
-    Err(AnonymizeError::InvalidRule(format!(
-        "expected quoted string, got '{s}'"
-    )))
-}
-
-fn parse_toml_unicode_esc(
-    chars: &mut core::str::Chars<'_>,
-    digits: usize,
-) -> Result<char, AnonymizeError> {
-    let mut val = 0u32;
-    for _ in 0..digits {
-        let Some(c) = chars.next() else {
-            return Err(AnonymizeError::InvalidRule(String::from(
-                "truncated unicode escape in string",
-            )));
-        };
-        let Some(d) = c.to_digit(16) else {
-            return Err(AnonymizeError::InvalidRule(String::from(
-                "invalid hex digit in unicode escape",
-            )));
-        };
-        val = (val << 4) | d;
-    }
-    char::from_u32(val).ok_or_else(|| {
-        AnonymizeError::InvalidRule(String::from("invalid unicode scalar in escape"))
+    Ok(AnonRule {
+        pattern: pat,
+        class: cls,
+        per_field,
     })
-}
-
-fn parse_toml_bool(s: &str) -> Result<bool, AnonymizeError> {
-    match s {
-        "true" => Ok(true),
-        "false" => Ok(false),
-        _ => Err(AnonymizeError::InvalidRule(format!(
-            "expected boolean, got '{s}'"
-        ))),
-    }
 }
 
 /// Derives anonymization rules from a compiled [`SchemaDoc`] string-format annotations.
@@ -1270,12 +1130,16 @@ impl Anonymizer {
         let mut path_buf: Vec<String> = Vec::new();
         let mut edit_steps: Vec<OwnedEditStep> = Vec::new();
         let mut ops: Vec<(AnonCstTarget, Option<ValueSpec>)> = Vec::new();
+        #[allow(unused_mut)]
+        let mut handled_md = false;
         #[cfg(feature = "fmt-markdown")]
         if fmt == FormatId::Markdown {
-            let (tape, _facts, _prov) = session
-                .project_tape_all_keys()
-                .map_err(|e| AnonymizeError::Edit(format!("{e:?}")))?;
-            if let Some((fm_lang, fm_body)) = extract_markdown_frontmatter_from_tape(&tape) {
+            use crate::formats::markdown::cst::{
+                frontmatter_body_bytes, frontmatter_format, frontmatter_info,
+            };
+            handled_md = true;
+            if let Some(fm_info) = frontmatter_info(session.tree()) {
+                let fm_body = frontmatter_body_bytes(session.tree(), fm_info);
                 path_buf.push(String::from("frontmatter"));
                 edit_steps.push(OwnedEditStep::Key(String::from("frontmatter")));
                 if let Some(rule) = self.match_rule(&path_buf).cloned() {
@@ -1296,7 +1160,7 @@ impl Anonymizer {
                         _ => {}
                     }
                 } else if !fm_body.is_empty()
-                    && let Some(inner_fmt) = markdown_frontmatter_format(&fm_lang)
+                    && let Some(inner_fmt) = frontmatter_format(fm_info.lang)
                 {
                     let inner_session = EditSession::parse(&fm_body, inner_fmt)
                         .map_err(|e| AnonymizeError::Edit(format!("{e:?}")))?;
@@ -1314,70 +1178,28 @@ impl Anonymizer {
                                     .or(Some(ep))
                             })
                             .and_then(|ep| find_entity_in_tape(&inner_tape, ep));
-                        let empty_counts = alloc::collections::BTreeMap::new();
-                        walk_tape_collect_cst(
+                        let empty_counts = BTreeMap::new();
+                        walk_tape_anon(
                             self,
                             &inner_tape,
-                            &inner_prov,
-                            &empty_counts,
-                            FormatId::Markdown,
                             0,
                             dups_refuse,
                             entity_val.as_deref(),
                             &mut path_buf,
-                            &mut edit_steps,
-                            &mut ops,
                             &mut acc,
+                            &mut TapeWalkMode::Cst {
+                                prov: &inner_prov,
+                                cid_counts: &empty_counts,
+                                fmt: FormatId::Markdown,
+                                edit_steps: &mut edit_steps,
+                                ops: &mut ops,
+                            },
                         )?;
                     }
                 }
             }
-        } else {
-            let (tape, _facts, prov) = session
-                .project_tape_all_keys()
-                .map_err(|e| AnonymizeError::Edit(format!("{e:?}")))?;
-            if tape.nodes().is_empty() {
-                return Ok((
-                    src.to_vec(),
-                    acc.finish(self.mode, self.key_fp.clone(), &extra_warnings),
-                ));
-            }
-            let mut cid_counts: alloc::collections::BTreeMap<
-                crate::model::cst::tree::ChildId,
-                usize,
-            > = alloc::collections::BTreeMap::new();
-            for (i, p) in prov.iter().enumerate() {
-                if let TapeProvenance::Direct(cid) = *p
-                    && tape
-                        .nodes()
-                        .get(i)
-                        .is_some_and(|n| n.role() == Some(crate::model::NodeRole::Value))
-                {
-                    *cid_counts.entry(cid).or_insert(0) += 1;
-                }
-            }
-            let entity_val = self
-                .opts
-                .per_entity_shift
-                .as_deref()
-                .and_then(|ep| find_entity_in_tape(&tape, ep));
-            walk_tape_collect_cst(
-                self,
-                &tape,
-                &prov,
-                &cid_counts,
-                fmt,
-                0,
-                dups_refuse,
-                entity_val.as_deref(),
-                &mut path_buf,
-                &mut edit_steps,
-                &mut ops,
-                &mut acc,
-            )?;
         }
-        #[cfg(not(feature = "fmt-markdown"))]
-        {
+        if !handled_md {
             let (tape, _facts, prov) = session
                 .project_tape_all_keys()
                 .map_err(|e| AnonymizeError::Edit(format!("{e:?}")))?;
@@ -1387,10 +1209,7 @@ impl Anonymizer {
                     acc.finish(self.mode, self.key_fp.clone(), &extra_warnings),
                 ));
             }
-            let mut cid_counts: alloc::collections::BTreeMap<
-                crate::model::cst::tree::ChildId,
-                usize,
-            > = alloc::collections::BTreeMap::new();
+            let mut cid_counts: BTreeMap<crate::model::cst::tree::ChildId, usize> = BTreeMap::new();
             for (i, p) in prov.iter().enumerate() {
                 if let TapeProvenance::Direct(cid) = *p
                     && tape
@@ -1406,19 +1225,21 @@ impl Anonymizer {
                 .per_entity_shift
                 .as_deref()
                 .and_then(|ep| find_entity_in_tape(&tape, ep));
-            walk_tape_collect_cst(
+            walk_tape_anon(
                 self,
                 &tape,
-                &prov,
-                &cid_counts,
-                fmt,
                 0,
                 dups_refuse,
                 entity_val.as_deref(),
                 &mut path_buf,
-                &mut edit_steps,
-                &mut ops,
                 &mut acc,
+                &mut TapeWalkMode::Cst {
+                    prov: &prov,
+                    cid_counts: &cid_counts,
+                    fmt,
+                    edit_steps: &mut edit_steps,
+                    ops: &mut ops,
+                },
             )?;
         }
         // Apply deletions and replacements in reverse document order to keep node IDs stable.
@@ -1517,7 +1338,7 @@ impl Anonymizer {
         let extra_warnings = self.salt_warnings();
         let sep = if src_rfc7464 { 0x1e } else { b'\n' };
         for raw_rec in src.split(|&b| b == sep) {
-            let trimmed = trim_ascii_ws(raw_rec);
+            let trimmed = raw_rec.trim_ascii();
             if trimmed.is_empty() {
                 continue;
             }
@@ -1559,15 +1380,15 @@ impl Anonymizer {
             .and_then(|ep| find_entity_in_tape(&tape, ep));
         let mut out = Vec::with_capacity(record.len());
         let mut path = Vec::new();
-        rewrite_tape_json(
+        walk_tape_anon(
             self,
             &tape,
             0,
             dups_refuse,
             entity_val.as_deref(),
             &mut path,
-            &mut out,
             acc,
+            &mut TapeWalkMode::Json { out: &mut out },
         )?;
         Ok(out)
     }
@@ -1638,11 +1459,6 @@ impl Anonymizer {
         Ok(det.findings())
     }
 
-    /// Scans a JSON/NDJSON buffer using [`Detector`] and returns aggregate findings with zero raw values.
-    pub fn detect_ndjson(src: &[u8]) -> Result<Vec<DetectionFinding>, AnonymizeError> {
-        Self::detect_line_stream(src, false)
-    }
-
     /// Scans an NDJSON (`src_rfc7464 = false`) or RFC 7464 `0x1e`-delimited (`src_rfc7464 = true`,
     /// supporting multi-line records) buffer using [`Detector`], emitting zero raw values.
     pub fn detect_line_stream(
@@ -1657,7 +1473,7 @@ impl Anonymizer {
             } else {
                 raw_rec.strip_prefix(&[0x1e]).unwrap_or(raw_rec)
             };
-            let trimmed = trim_ascii_ws(line);
+            let trimmed = line.trim_ascii();
             if trimmed.is_empty() {
                 continue;
             }
@@ -1688,59 +1504,24 @@ fn format_float_clean(v: f64) -> String {
 }
 
 #[inline]
-fn trim_ascii_ws(mut b: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = b.split_first() {
-        if first.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = b.split_last() {
-        if last.is_ascii_whitespace() {
-            b = rest;
-        } else {
-            break;
-        }
-    }
-    b
-}
-
 fn push_json_str(out: &mut String, s: &str) {
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    write_json_escaped_str_sink(s.as_bytes(), false, out);
 }
 
+#[inline]
 fn push_json_str_bytes(out: &mut Vec<u8>, s: &str) {
-    let mut tmp = String::with_capacity(s.len() + 2);
-    push_json_str(&mut tmp, s);
-    out.extend_from_slice(tmp.as_bytes());
+    write_json_escaped_str(s.as_bytes(), false, out);
 }
 
 fn tape_str(tape: &TreeTape<'_>, idx: usize) -> Option<String> {
     let node = tape.nodes()[idx];
-    let raw = tape.raw_bytes(node)?;
-    if (node.flags & tape_flags::NEEDS_DECODE) != 0 {
-        let mut scratch = Vec::new();
-        unescape_json_string(raw, &mut scratch).ok()?;
-        core::str::from_utf8(&scratch).ok().map(String::from)
-    } else {
-        core::str::from_utf8(raw).ok().map(String::from)
+    let mut scratch = Vec::new();
+    match tape.decode_string(node, &mut scratch) {
+        Some(Ok(())) => core::str::from_utf8(&scratch).ok().map(String::from),
+        Some(Err(_)) => None,
+        None => core::str::from_utf8(tape.raw_bytes(node)?)
+            .ok()
+            .map(String::from),
     }
 }
 
@@ -1782,10 +1563,6 @@ fn tape_temporal_str(tape: &TreeTape<'_>, idx: usize) -> Option<String> {
     }
 }
 
-fn tape_subtree_end(tape: &TreeTape<'_>, idx: usize) -> usize {
-    tape.next_sibling(idx)
-}
-
 fn check_tape_dups(
     tape: &TreeTape<'_>,
     idx: usize,
@@ -1809,7 +1586,7 @@ fn check_tape_dups(
                 path.push(key);
                 check_tape_dups(tape, val_idx, path)?;
                 path.pop();
-                cur = tape_subtree_end(tape, val_idx);
+                cur = tape.next_sibling(val_idx);
             }
         }
         Some(NodeKind::Array) => {
@@ -1818,7 +1595,7 @@ fn check_tape_dups(
             path.push(String::from("*"));
             while cur < end {
                 check_tape_dups(tape, cur, path)?;
-                cur = tape_subtree_end(tape, cur);
+                cur = tape.next_sibling(cur);
             }
             path.pop();
         }
@@ -1838,14 +1615,7 @@ pub fn format_rule_path(path: &[String]) -> String {
     {
         let mut ptr = String::new();
         for seg in path {
-            ptr.push('/');
-            for ch in seg.chars() {
-                match ch {
-                    '~' => ptr.push_str("~0"),
-                    '/' => ptr.push_str("~1"),
-                    c => ptr.push(c),
-                }
-            }
+            crate::model::pointer::push_seg(&mut ptr, seg);
         }
         ptr
     } else {
@@ -1891,27 +1661,8 @@ pub(crate) fn compute_date_shift(
 }
 
 fn unescape_json_pointer_seg(seg: &str) -> String {
-    if !seg.contains('~') {
-        return String::from(seg);
-    }
-    let mut out = String::with_capacity(seg.len());
-    let mut chars = seg.chars();
-    while let Some(c) = chars.next() {
-        if c == '~' {
-            match chars.next() {
-                Some('1') => out.push('/'),
-                Some('0') => out.push('~'),
-                Some(other) => {
-                    out.push('~');
-                    out.push(other);
-                }
-                None => out.push('~'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    crate::model::pointer::decode_seg(seg)
+        .unwrap_or_else(|| seg.replace("~1", "/").replace("~0", "~"))
 }
 
 fn find_entity_in_tape(tape: &TreeTape<'_>, entity_field: &str) -> Option<String> {
@@ -1945,7 +1696,7 @@ fn find_entity_in_tape(tape: &TreeTape<'_>, entity_field: &str) -> Option<String
                 found = Some(val_idx);
                 break;
             }
-            child = tape_subtree_end(tape, val_idx);
+            child = tape.next_sibling(val_idx);
         }
         cur_idx = found?;
     }
@@ -1966,7 +1717,7 @@ fn detect_tape(tape: &TreeTape<'_>, idx: usize, path: &mut Vec<String>, det: &mu
                 path.push(k);
                 detect_tape(tape, val_idx, path, det);
                 path.pop();
-                cur = tape_subtree_end(tape, val_idx);
+                cur = tape.next_sibling(val_idx);
             }
         }
         Some(NodeKind::Array) => {
@@ -1975,7 +1726,7 @@ fn detect_tape(tape: &TreeTape<'_>, idx: usize, path: &mut Vec<String>, det: &mu
             path.push(String::from("*"));
             while cur < end {
                 detect_tape(tape, cur, path, det);
-                cur = tape_subtree_end(tape, cur);
+                cur = tape.next_sibling(cur);
             }
             path.pop();
         }
@@ -2007,65 +1758,6 @@ fn require_direct_prov(
             "missing CST provenance at '{pstr}' (fail-closed)"
         ))),
     }
-}
-
-#[cfg(feature = "fmt-markdown")]
-fn markdown_frontmatter_format(lang: &str) -> Option<FormatId> {
-    match lang {
-        #[cfg(feature = "fmt-yaml")]
-        "yaml" => Some(FormatId::Yaml),
-        #[cfg(feature = "fmt-config")]
-        "toml" => Some(FormatId::Toml),
-        #[cfg(feature = "fmt-json")]
-        "json" => Some(FormatId::Json),
-        _ => None,
-    }
-}
-
-#[cfg(feature = "fmt-markdown")]
-fn extract_markdown_frontmatter_from_tape(tape: &TreeTape<'_>) -> Option<(String, Vec<u8>)> {
-    let nodes = tape.nodes();
-    if nodes.first().and_then(|n| n.kind()) != Some(NodeKind::Document) {
-        return None;
-    }
-    let doc_end = tape.next_sibling(0);
-    let mut cur = 1usize;
-    while cur < doc_end {
-        if nodes[cur].kind() == Some(NodeKind::Element)
-            && nodes.get(cur + 1).and_then(|&tn| tape.raw_bytes(tn)) == Some(b"frontmatter")
-        {
-            let fm_end = tape.next_sibling(cur);
-            let mut lang = String::from("yaml");
-            let mut body = Vec::new();
-            let mut c = cur + 2;
-            while c < fm_end {
-                let cn = nodes[c];
-                if cn.kind() == Some(NodeKind::String)
-                    && cn.role() == Some(crate::model::NodeRole::Key)
-                    && nodes
-                        .get(c + 1)
-                        .is_some_and(|x| x.kind() == Some(NodeKind::Attr))
-                {
-                    if tape.raw_bytes(cn) == Some(b"lang")
-                        && let Some(l) = tape_str(tape, c + 1)
-                    {
-                        lang = l;
-                    }
-                    c += 2;
-                    continue;
-                }
-                if cn.kind() == Some(NodeKind::Text)
-                    && let Some(s) = tape_str(tape, c)
-                {
-                    body.extend_from_slice(s.as_bytes());
-                }
-                c = tape.next_sibling(c);
-            }
-            return Some((lang, body));
-        }
-        cur = tape.next_sibling(cur);
-    }
-    None
 }
 
 #[derive(Clone)]
@@ -2101,42 +1793,75 @@ fn resolve_cst_target(
     Ok(AnonCstTarget::Node(cid))
 }
 
+enum TapeWalkMode<'a> {
+    Cst {
+        prov: &'a [TapeProvenance],
+        cid_counts: &'a BTreeMap<crate::model::cst::tree::ChildId, usize>,
+        fmt: FormatId,
+        edit_steps: &'a mut Vec<OwnedEditStep>,
+        ops: &'a mut Vec<(AnonCstTarget, Option<ValueSpec>)>,
+    },
+    Json {
+        out: &'a mut Vec<u8>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
-fn walk_tape_collect_cst(
+fn walk_tape_anon(
     anon: &mut Anonymizer,
     tape: &TreeTape<'_>,
-    prov: &[TapeProvenance],
-    cid_counts: &alloc::collections::BTreeMap<crate::model::cst::tree::ChildId, usize>,
-    fmt: FormatId,
     idx: usize,
     dups_refuse: bool,
     entity_val: Option<&str>,
     path: &mut Vec<String>,
-    edit_steps: &mut Vec<OwnedEditStep>,
-    ops: &mut Vec<(AnonCstTarget, Option<ValueSpec>)>,
     acc: &mut ReportAcc,
+    mode: &mut TapeWalkMode<'_>,
 ) -> Result<(), AnonymizeError> {
     let node = tape.nodes()[idx];
-    // Fail-closed rule check for Drop / Redact / Token on container and null/bool targets.
+    // Fail-closed rule check for Drop / Redact / Token / Keep across containers and scalars.
     if let Some(rule) = anon.match_rule(path).cloned() {
         let pstr = format_rule_path(path);
         match rule.class {
             AnonClass::Drop => {
-                if dups_refuse {
-                    check_tape_dups(tape, idx, path)?;
+                if let TapeWalkMode::Cst {
+                    prov,
+                    cid_counts,
+                    fmt,
+                    edit_steps,
+                    ops,
+                } = mode
+                {
+                    if dups_refuse {
+                        check_tape_dups(tape, idx, path)?;
+                    }
+                    let tgt = resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
+                    acc.record_drop(&pstr);
+                    ops.push((tgt, None));
+                    return Ok(());
                 }
-                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                acc.record_drop(&pstr);
-                ops.push((tgt, None));
-                return Ok(());
             }
             AnonClass::Redact if !matches!(node.kind(), Some(NodeKind::String)) => {
                 if dups_refuse {
                     check_tape_dups(tape, idx, path)?;
                 }
-                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                acc.record_transform(&pstr, rule.class.name(), false);
-                ops.push((tgt, Some(ValueSpec::String(String::from("[REDACTED]")))));
+                match mode {
+                    TapeWalkMode::Cst {
+                        prov,
+                        cid_counts,
+                        fmt,
+                        edit_steps,
+                        ops,
+                    } => {
+                        let tgt =
+                            resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
+                        acc.record_transform(&pstr, rule.class.name(), false);
+                        ops.push((tgt, Some(ValueSpec::String(String::from("[REDACTED]")))));
+                    }
+                    TapeWalkMode::Json { out } => {
+                        acc.record_transform(&pstr, rule.class.name(), false);
+                        out.extend_from_slice(b"\"[REDACTED]\"");
+                    }
+                }
                 return Ok(());
             }
             AnonClass::Token if matches!(node.kind(), Some(NodeKind::Object | NodeKind::Array)) => {
@@ -2148,6 +1873,9 @@ fn walk_tape_collect_cst(
                 if dups_refuse {
                     check_tape_dups(tape, idx, path)?;
                 }
+                if let TapeWalkMode::Json { out } = mode {
+                    emit_raw_tape_json(tape, idx, out);
+                }
                 return Ok(());
             }
             _ => {}
@@ -2155,13 +1883,13 @@ fn walk_tape_collect_cst(
     }
     match node.kind() {
         Some(NodeKind::Object) => {
+            if let TapeWalkMode::Json { out } = mode {
+                out.push(b'{');
+            }
             let end = tape.next_sibling(idx);
             let mut cur = idx + 1;
-            let mut seen_keys = if dups_refuse {
-                Some(alloc::collections::BTreeSet::new())
-            } else {
-                None
-            };
+            let mut first = true;
+            let mut seen_keys = dups_refuse.then(alloc::collections::BTreeSet::new);
             while cur < end {
                 let key = tape_str(tape, cur).unwrap_or_default();
                 let val_idx = cur + 1;
@@ -2173,156 +1901,297 @@ fn walk_tape_collect_cst(
                     path.pop();
                     return Err(AnonymizeError::DuplicateKey(dup));
                 }
-                edit_steps.push(OwnedEditStep::Key(key.clone()));
-                path.push(key);
-                walk_tape_collect_cst(
-                    anon,
-                    tape,
-                    prov,
-                    cid_counts,
-                    fmt,
-                    val_idx,
-                    dups_refuse,
-                    entity_val,
-                    path,
-                    edit_steps,
-                    ops,
-                    acc,
-                )?;
+                path.push(key.clone());
+                match mode {
+                    TapeWalkMode::Cst { edit_steps, .. } => {
+                        edit_steps.push(OwnedEditStep::Key(key));
+                        walk_tape_anon(
+                            anon,
+                            tape,
+                            val_idx,
+                            dups_refuse,
+                            entity_val,
+                            path,
+                            acc,
+                            mode,
+                        )?;
+                        if let TapeWalkMode::Cst { edit_steps, .. } = mode {
+                            edit_steps.pop();
+                        }
+                    }
+                    TapeWalkMode::Json { out } => {
+                        if anon
+                            .match_rule(path)
+                            .is_some_and(|r| r.class == AnonClass::Drop)
+                        {
+                            if dups_refuse {
+                                check_tape_dups(tape, val_idx, path)?;
+                            }
+                            acc.record_drop(&format_rule_path(path));
+                            path.pop();
+                            cur = tape.next_sibling(val_idx);
+                            continue;
+                        }
+                        if !first {
+                            out.push(b',');
+                        }
+                        first = false;
+                        push_json_str_bytes(out, &key);
+                        out.push(b':');
+                        walk_tape_anon(
+                            anon,
+                            tape,
+                            val_idx,
+                            dups_refuse,
+                            entity_val,
+                            path,
+                            acc,
+                            mode,
+                        )?;
+                    }
+                }
                 path.pop();
-                edit_steps.pop();
-                cur = tape_subtree_end(tape, val_idx);
+                cur = tape.next_sibling(val_idx);
+            }
+            if let TapeWalkMode::Json { out } = mode {
+                out.push(b'}');
             }
         }
         Some(NodeKind::Array) => {
+            if let TapeWalkMode::Json { out } = mode {
+                out.push(b'[');
+            }
             let end = tape.next_sibling(idx);
             let mut cur = idx + 1;
             let mut arr_idx = 0usize;
+            let mut first = true;
             path.push(String::from("*"));
             while cur < end {
-                edit_steps.push(OwnedEditStep::Index(arr_idx));
-                walk_tape_collect_cst(
-                    anon,
-                    tape,
+                match mode {
+                    TapeWalkMode::Cst { edit_steps, .. } => {
+                        edit_steps.push(OwnedEditStep::Index(arr_idx));
+                        walk_tape_anon(anon, tape, cur, dups_refuse, entity_val, path, acc, mode)?;
+                        if let TapeWalkMode::Cst { edit_steps, .. } = mode {
+                            edit_steps.pop();
+                        }
+                    }
+                    TapeWalkMode::Json { out } => {
+                        if anon
+                            .match_rule(path)
+                            .is_some_and(|r| r.class == AnonClass::Drop)
+                        {
+                            if dups_refuse {
+                                check_tape_dups(tape, cur, path)?;
+                            }
+                            acc.record_drop(&format_rule_path(path));
+                            cur = tape.next_sibling(cur);
+                            continue;
+                        }
+                        if !first {
+                            out.push(b',');
+                        }
+                        first = false;
+                        walk_tape_anon(anon, tape, cur, dups_refuse, entity_val, path, acc, mode)?;
+                    }
+                }
+                arr_idx += 1;
+                cur = tape.next_sibling(cur);
+            }
+            path.pop();
+            if let TapeWalkMode::Json { out } = mode {
+                out.push(b']');
+            }
+        }
+        Some(NodeKind::String) => {
+            let rule = anon.match_rule(path).cloned();
+            match mode {
+                TapeWalkMode::Cst {
                     prov,
                     cid_counts,
                     fmt,
-                    cur,
-                    dups_refuse,
-                    entity_val,
-                    path,
                     edit_steps,
                     ops,
-                    acc,
-                )?;
-                edit_steps.pop();
-                arr_idx += 1;
-                cur = tape_subtree_end(tape, cur);
-            }
-            path.pop();
-        }
-        Some(NodeKind::String) => {
-            if let Some(rule) = anon.match_rule(path).cloned() {
-                let pstr = format_rule_path(path);
-                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                if let Some(s) = tape_str(tape, idx) {
-                    let (rep, na, cl, changed) =
-                        anon.transform_str_with_status(&rule, path, &s, entity_val);
-                    if na {
-                        acc.warned_na_phone = true;
+                } => {
+                    if let Some(rule) = rule {
+                        let pstr = format_rule_path(path);
+                        let tgt =
+                            resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
+                        if let Some(s) = tape_str(tape, idx) {
+                            let (rep, na, cl, changed) =
+                                anon.transform_str_with_status(&rule, path, &s, entity_val);
+                            if na {
+                                acc.warned_na_phone = true;
+                            }
+                            if let Some(v) = rep
+                                && changed
+                            {
+                                acc.record_transform(&pstr, rule.class.name(), cl);
+                                ops.push((tgt, Some(ValueSpec::String(v))));
+                            }
+                        }
                     }
-                    if let Some(v) = rep
-                        && changed
-                    {
-                        acc.record_transform(&pstr, rule.class.name(), cl);
-                        ops.push((tgt, Some(ValueSpec::String(v))));
+                }
+                TapeWalkMode::Json { out } => {
+                    let s = tape_str(tape, idx).unwrap_or_default();
+                    if let Some(rule) = rule {
+                        let (rep, na, cl, changed) =
+                            anon.transform_str_with_status(&rule, path, &s, entity_val);
+                        if na {
+                            acc.warned_na_phone = true;
+                        }
+                        if let Some(v) = rep {
+                            if changed {
+                                acc.record_transform(
+                                    &format_rule_path(path),
+                                    rule.class.name(),
+                                    cl,
+                                );
+                            }
+                            push_json_str_bytes(out, &v);
+                        } else {
+                            out.extend_from_slice(b"null");
+                        }
+                    } else {
+                        push_json_str_bytes(out, &s);
                     }
                 }
             }
         }
         Some(NodeKind::Null | NodeKind::False | NodeKind::True) => {
+            let lit = match node.kind() {
+                Some(NodeKind::True) => "true",
+                Some(NodeKind::False) => "false",
+                _ => "null",
+            };
             if let Some(rule) = anon.match_rule(path).cloned()
                 && rule.class == AnonClass::Token
             {
                 let pstr = format_rule_path(path);
-                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                let lit = match node.kind() {
-                    Some(NodeKind::True) => "true",
-                    Some(NodeKind::False) => "false",
-                    _ => "null",
-                };
-                acc.record_transform(&pstr, rule.class.name(), false);
-                ops.push((
-                    tgt,
-                    Some(ValueSpec::String(anon_token(
-                        &anon.key,
-                        &anon.scope_for(&rule, path),
-                        lit,
-                    ))),
-                ));
-            }
-        }
-        Some(NodeKind::Date32 | NodeKind::Timestamp64) => {
-            if let Some(rule) = anon.match_rule(path).cloned()
-                && let Some(raw_dt) = tape_temporal_str(tape, idx)
-            {
-                let pstr = format_rule_path(path);
-                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                match rule.class {
-                    AnonClass::DateShift { max_days } => {
-                        let shift = anon.date_shift_for(&rule, path, max_days, entity_val);
-                        if let Some((shifted, clamped)) = anon_date_shift(&raw_dt, shift) {
-                            acc.record_transform(&pstr, rule.class.name(), clamped);
-                            let spec = if fmt == FormatId::Toml {
-                                ValueSpec::Raw(shifted)
-                            } else {
-                                ValueSpec::String(shifted)
-                            };
-                            ops.push((tgt, Some(spec)));
-                        }
-                    }
-                    AnonClass::Token => {
-                        let tok = anon_token(&anon.key, &anon.scope_for(&rule, path), &raw_dt);
+                let tok = anon_token(&anon.key, &anon.scope_for(&rule, path), lit);
+                match mode {
+                    TapeWalkMode::Cst {
+                        prov,
+                        cid_counts,
+                        fmt,
+                        edit_steps,
+                        ops,
+                    } => {
+                        let tgt =
+                            resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
                         acc.record_transform(&pstr, rule.class.name(), false);
                         ops.push((tgt, Some(ValueSpec::String(tok))));
                     }
-                    _ => {}
+                    TapeWalkMode::Json { out } => {
+                        acc.record_transform(&pstr, rule.class.name(), false);
+                        push_json_str_bytes(out, &tok);
+                    }
                 }
+            } else if let TapeWalkMode::Json { out } = mode {
+                out.extend_from_slice(lit.as_bytes());
+            }
+        }
+        Some(NodeKind::Date32 | NodeKind::Timestamp64) => {
+            if let TapeWalkMode::Cst {
+                prov,
+                cid_counts,
+                fmt,
+                edit_steps,
+                ops,
+            } = mode
+            {
+                if let Some(rule) = anon.match_rule(path).cloned()
+                    && let Some(raw_dt) = tape_temporal_str(tape, idx)
+                {
+                    let pstr = format_rule_path(path);
+                    let tgt = resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
+                    match rule.class {
+                        AnonClass::DateShift { max_days } => {
+                            let shift = anon.date_shift_for(&rule, path, max_days, entity_val);
+                            if let Some((shifted, clamped)) = anon_date_shift(&raw_dt, shift) {
+                                acc.record_transform(&pstr, rule.class.name(), clamped);
+                                let spec = if *fmt == FormatId::Toml {
+                                    ValueSpec::Raw(shifted)
+                                } else {
+                                    ValueSpec::String(shifted)
+                                };
+                                ops.push((tgt, Some(spec)));
+                            }
+                        }
+                        AnonClass::Token => {
+                            let tok = anon_token(&anon.key, &anon.scope_for(&rule, path), &raw_dt);
+                            acc.record_transform(&pstr, rule.class.name(), false);
+                            ops.push((tgt, Some(ValueSpec::String(tok))));
+                        }
+                        _ => {}
+                    }
+                }
+            } else if let TapeWalkMode::Json { out } = mode {
+                out.extend_from_slice(b"null");
             }
         }
         Some(NodeKind::Number | NodeKind::Int | NodeKind::Uint | NodeKind::Float) => {
-            if let Some(rule) = anon.match_rule(path).cloned() {
-                let pstr = format_rule_path(path);
-                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
-                if let Some(raw_num) = tape_number_str(tape, idx) {
-                    let spec = match rule.class {
-                        AnonClass::NumericBucket { width } => canonicalize_number(&raw_num)
+            let rule = anon.match_rule(path).cloned();
+            let raw_num = tape_number_str(tape, idx);
+            let transformed =
+                rule.as_ref()
+                    .zip(raw_num.as_deref())
+                    .and_then(|(r, raw)| match r.class {
+                        AnonClass::NumericBucket { width } => canonicalize_number(raw)
                             .parse::<f64>()
                             .ok()
-                            .and_then(|v| anon_numeric_bucket(v, width))
-                            .map(float_to_value_spec),
-                        AnonClass::NumericJitter { rel } => anon_numeric_jitter(
+                            .and_then(|x| anon_numeric_bucket(x, width))
+                            .map(Ok),
+                        AnonClass::NumericJitter { rel } => {
+                            anon_numeric_jitter(&anon.key, &anon.scope_for(r, path), raw, rel)
+                                .map(Ok)
+                        }
+                        AnonClass::Token => Some(Err(anon_token(
                             &anon.key,
-                            &anon.scope_for(&rule, path),
-                            &raw_num,
-                            rel,
-                        )
-                        .map(float_to_value_spec),
-                        AnonClass::Token => Some(ValueSpec::String(anon_token(
-                            &anon.key,
-                            &anon.scope_for(&rule, path),
-                            &canonicalize_number(&raw_num),
+                            &anon.scope_for(r, path),
+                            &canonicalize_number(raw),
                         ))),
                         _ => None,
-                    };
-                    if let Some(s) = spec {
-                        acc.record_transform(&pstr, rule.class.name(), false);
-                        ops.push((tgt, Some(s)));
+                    });
+            match mode {
+                TapeWalkMode::Cst {
+                    prov,
+                    cid_counts,
+                    fmt,
+                    edit_steps,
+                    ops,
+                } => {
+                    if let Some(rule) = rule {
+                        let pstr = format_rule_path(path);
+                        let tgt =
+                            resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
+                        if let Some(res) = transformed {
+                            let spec = match res {
+                                Ok(v) => float_to_value_spec(v),
+                                Err(tok) => ValueSpec::String(tok),
+                            };
+                            acc.record_transform(&pstr, rule.class.name(), false);
+                            ops.push((tgt, Some(spec)));
+                        }
+                    }
+                }
+                TapeWalkMode::Json { out } => {
+                    if let (Some(rule), Some(res)) = (rule, transformed) {
+                        acc.record_transform(&format_rule_path(path), rule.class.name(), false);
+                        match res {
+                            Ok(v) => out.extend_from_slice(format_float_clean(v).as_bytes()),
+                            Err(tok) => push_json_str_bytes(out, &tok),
+                        }
+                    } else {
+                        out.extend_from_slice(raw_num.as_deref().unwrap_or("0").as_bytes());
                     }
                 }
             }
         }
-        _ => {}
+        _ => {
+            if let TapeWalkMode::Json { out } = mode {
+                out.extend_from_slice(b"null");
+            }
+        }
     }
     Ok(())
 }
@@ -2341,256 +2210,14 @@ fn float_to_value_spec(v: f64) -> ValueSpec {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rewrite_tape_json(
-    anon: &mut Anonymizer,
-    tape: &TreeTape<'_>,
-    idx: usize,
-    dups_refuse: bool,
-    entity_val: Option<&str>,
-    path: &mut Vec<String>,
-    out: &mut Vec<u8>,
-    acc: &mut ReportAcc,
-) -> Result<(), AnonymizeError> {
-    let node = tape.nodes()[idx];
-    // Handle Redact / Token / Keep uniformly across Null, Bool, Object, and Array.
-    if let Some(rule) = anon.match_rule(path).cloned() {
-        match rule.class {
-            AnonClass::Redact if !matches!(node.kind(), Some(NodeKind::String)) => {
-                if dups_refuse {
-                    check_tape_dups(tape, idx, path)?;
-                }
-                acc.record_transform(&format_rule_path(path), rule.class.name(), false);
-                out.extend_from_slice(b"\"[REDACTED]\"");
-                return Ok(());
-            }
-            AnonClass::Token if matches!(node.kind(), Some(NodeKind::Object | NodeKind::Array)) => {
-                return Err(AnonymizeError::Edit(format!(
-                    "cannot apply token class to container node at '{}' (fail-closed)",
-                    format_rule_path(path)
-                )));
-            }
-            AnonClass::Token
-                if matches!(
-                    node.kind(),
-                    Some(NodeKind::Null | NodeKind::False | NodeKind::True)
-                ) =>
-            {
-                let lit = match node.kind() {
-                    Some(NodeKind::True) => "true",
-                    Some(NodeKind::False) => "false",
-                    _ => "null",
-                };
-                acc.record_transform(&format_rule_path(path), rule.class.name(), false);
-                let tok = anon_token(&anon.key, &anon.scope_for(&rule, path), lit);
-                push_json_str_bytes(out, &tok);
-                return Ok(());
-            }
-            AnonClass::Keep => {
-                if dups_refuse {
-                    check_tape_dups(tape, idx, path)?;
-                }
-                emit_raw_tape_json(tape, idx, out);
-                return Ok(());
-            }
-            _ => {}
-        }
-    }
-    match node.kind() {
-        Some(NodeKind::Null) => out.extend_from_slice(b"null"),
-        Some(NodeKind::False) => out.extend_from_slice(b"false"),
-        Some(NodeKind::True) => out.extend_from_slice(b"true"),
-        Some(NodeKind::String) => {
-            let s = tape_str(tape, idx).unwrap_or_default();
-            if let Some(rule) = anon.match_rule(path).cloned() {
-                let (rep, na, cl, changed) =
-                    anon.transform_str_with_status(&rule, path, &s, entity_val);
-                if na {
-                    acc.warned_na_phone = true;
-                }
-                let pstr = format_rule_path(path);
-                if let Some(v) = rep {
-                    if changed {
-                        acc.record_transform(&pstr, rule.class.name(), cl);
-                    }
-                    push_json_str_bytes(out, &v);
-                } else {
-                    out.extend_from_slice(b"null");
-                }
-            } else {
-                push_json_str_bytes(out, &s);
-            }
-        }
-        Some(NodeKind::Number | NodeKind::Int | NodeKind::Uint | NodeKind::Float) => {
-            let raw_num = tape_number_str(tape, idx).unwrap_or_else(|| String::from("0"));
-            if let Some(rule) = anon.match_rule(path).cloned() {
-                let pstr = format_rule_path(path);
-                match rule.class {
-                    AnonClass::NumericBucket { width } => {
-                        if let Some(v) = canonicalize_number(&raw_num)
-                            .parse::<f64>()
-                            .ok()
-                            .and_then(|x| anon_numeric_bucket(x, width))
-                        {
-                            acc.record_transform(&pstr, rule.class.name(), false);
-                            out.extend_from_slice(format_float_clean(v).as_bytes());
-                            return Ok(());
-                        }
-                    }
-                    AnonClass::NumericJitter { rel } => {
-                        if let Some(v) = anon_numeric_jitter(
-                            &anon.key,
-                            &anon.scope_for(&rule, path),
-                            &raw_num,
-                            rel,
-                        ) {
-                            acc.record_transform(&pstr, rule.class.name(), false);
-                            out.extend_from_slice(format_float_clean(v).as_bytes());
-                            return Ok(());
-                        }
-                    }
-                    AnonClass::Token => {
-                        acc.record_transform(&pstr, rule.class.name(), false);
-                        let tok = anon_token(
-                            &anon.key,
-                            &anon.scope_for(&rule, path),
-                            &canonicalize_number(&raw_num),
-                        );
-                        push_json_str_bytes(out, &tok);
-                        return Ok(());
-                    }
-                    _ => {}
-                }
-            }
-            out.extend_from_slice(raw_num.as_bytes());
-        }
-        Some(NodeKind::Array) => {
-            out.push(b'[');
-            let end = tape.next_sibling(idx);
-            let mut cur = idx + 1;
-            let mut first = true;
-            path.push(String::from("*"));
-            while cur < end {
-                if anon
-                    .match_rule(path)
-                    .is_some_and(|r| r.class == AnonClass::Drop)
-                {
-                    if dups_refuse {
-                        check_tape_dups(tape, cur, path)?;
-                    }
-                    acc.record_drop(&format_rule_path(path));
-                    cur = tape_subtree_end(tape, cur);
-                    continue;
-                }
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                rewrite_tape_json(anon, tape, cur, dups_refuse, entity_val, path, out, acc)?;
-                cur = tape_subtree_end(tape, cur);
-            }
-            path.pop();
-            out.push(b']');
-        }
-        Some(NodeKind::Object) => {
-            out.push(b'{');
-            let end = tape.next_sibling(idx);
-            let mut cur = idx + 1;
-            let mut first = true;
-            let mut seen_keys = if dups_refuse {
-                Some(alloc::collections::BTreeSet::new())
-            } else {
-                None
-            };
-            while cur < end {
-                let key = tape_str(tape, cur).unwrap_or_default();
-                let val_idx = cur + 1;
-                if let Some(ref mut sk) = seen_keys
-                    && !sk.insert(key.clone())
-                {
-                    path.push(key);
-                    let dup = format_rule_path(path);
-                    path.pop();
-                    return Err(AnonymizeError::DuplicateKey(dup));
-                }
-                path.push(key.clone());
-                if anon
-                    .match_rule(path)
-                    .is_some_and(|r| r.class == AnonClass::Drop)
-                {
-                    if dups_refuse {
-                        check_tape_dups(tape, val_idx, path)?;
-                    }
-                    acc.record_drop(&format_rule_path(path));
-                    path.pop();
-                    cur = tape_subtree_end(tape, val_idx);
-                    continue;
-                }
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                push_json_str_bytes(out, &key);
-                out.push(b':');
-                rewrite_tape_json(anon, tape, val_idx, dups_refuse, entity_val, path, out, acc)?;
-                path.pop();
-                cur = tape_subtree_end(tape, val_idx);
-            }
-            out.push(b'}');
-        }
-        _ => out.extend_from_slice(b"null"),
-    }
-    Ok(())
-}
-
 fn emit_raw_tape_json(tape: &TreeTape<'_>, idx: usize, out: &mut Vec<u8>) {
-    let node = tape.nodes()[idx];
-    match node.kind() {
-        Some(NodeKind::Null) => out.extend_from_slice(b"null"),
-        Some(NodeKind::False) => out.extend_from_slice(b"false"),
-        Some(NodeKind::True) => out.extend_from_slice(b"true"),
-        Some(NodeKind::String) => {
-            let s = tape_str(tape, idx).unwrap_or_default();
-            push_json_str_bytes(out, &s);
-        }
-        Some(NodeKind::Number | NodeKind::Int | NodeKind::Uint | NodeKind::Float) => {
-            let s = tape_number_str(tape, idx).unwrap_or_else(|| String::from("0"));
-            out.extend_from_slice(s.as_bytes());
-        }
-        Some(NodeKind::Array) => {
-            out.push(b'[');
-            let end = tape.next_sibling(idx);
-            let mut cur = idx + 1;
-            let mut first = true;
-            while cur < end {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                emit_raw_tape_json(tape, cur, out);
-                cur = tape_subtree_end(tape, cur);
-            }
-            out.push(b']');
-        }
-        Some(NodeKind::Object) => {
-            out.push(b'{');
-            let end = tape.next_sibling(idx);
-            let mut cur = idx + 1;
-            let mut first = true;
-            while cur < end {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                let k = tape_str(tape, cur).unwrap_or_default();
-                push_json_str_bytes(out, &k);
-                out.push(b':');
-                emit_raw_tape_json(tape, cur + 1, out);
-                cur = tape_subtree_end(tape, cur + 1);
-            }
-            out.push(b'}');
-        }
-        _ => out.extend_from_slice(b"null"),
+    let wo = WriteOptions {
+        compact: true,
+        ..WriteOptions::default()
+    };
+    let _ = crate::model::write::write_tape_json_at(tape, idx, &wo, out);
+    if out.last() == Some(&b'\n') {
+        out.pop();
     }
 }
 

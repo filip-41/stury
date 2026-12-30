@@ -5,26 +5,14 @@ use alloc::string::String;
 use alloc::{format, vec, vec::Vec};
 
 use crate::ir::{
-    BinaryOp, BuiltinId, ColId, ExprId, ExprNode, PlanArena, PlanId, PlanOp, SubqueryExpr,
-    SubqueryKind, UnaryOp, unify_logical_types as unify_types,
+    BinaryOp, BuiltinId, ColId, ExprId, ExprNode, FrameInterval, PlanArena, PlanId, PlanOp,
+    SubqueryExpr, SubqueryKind, UnaryOp, unify_logical_types as unify_types,
 };
 use crate::model::columnar::{LogicalType, ScalarValue, TimeUnit};
 
 use super::super::SqlError;
 use super::super::ast::*;
 use super::{AliasedExpr, Binder, BoundCol, Scope, fmt_qual, sem};
-
-const SQL_FUNC_NAMES: &str = "\
-abs acos any_value approx_count_distinct approx_quantile approx_quantile_rel arg_max arg_min array_agg asin atan atan2 avg \
-base64 base64_decode base64_encode base64url_decode base64url_encode bit_and bit_or bit_xor bool_and bool_or btrim byte_length \
-cbrt ceil ceiling char_length character_length coalesce concat concat_ws contains cos cosh count cume_dist \
-date date_add date_diff date_part date_trunc datediff dense_rank ends_with erf erfc exp exp2 extract \
-first_value floor fnv1a64 from_base64 from_hex greatest grouping hex html_escape hypot \
-ifnull ilike instr isinf isinfinite isnan j0 j1 jn lag last_value lcase lead least left length lgamma like list ln log log10 log2 lower lpad ltrim \
-make_date make_timestamp max md5 median min mod nth_value nullif nvl octet_length \
-parse_date parse_timestamp percent_rank pi pow power prefix quantile_cont quantile_disc rank regexp_extract regexp_matches regexp_replace regexp_split_to_array repeat replace reverse right round row_number rpad rtrim \
-sha256 sign similar_to sin sinh split_part sqrt starts_with stddev stddev_pop stddev_samp str_split strftime string_agg string_split strlen strpos strptime substr substring suffix sum \
-tan tanh time_bucket timestamp to_base64 to_hex to_timestamp trim trunc truncate typeof ucase under unhex upper url_decode url_encode var_pop var_samp variance y0 y1 yn";
 
 fn scalar_type(v: &ScalarValue) -> LogicalType {
     match v {
@@ -103,10 +91,10 @@ impl<'a> Binder<'a> {
         expr: &SqlExpr,
         scope: &Scope,
     ) -> Result<(), SqlError> {
-        self.with_suppress_null_missing(|this| {
-            this.bind_expr_into(expr, scope, &mut PlanArena::new())
-                .map(|_| ())
-        })
+        let saved = core::mem::take(&mut self.plan);
+        let res = self.with_suppress_null_missing(|this| this.bind_expr(expr, scope).map(|_| ()));
+        self.plan = saved;
+        res
     }
 
     pub(super) fn bind_expr(
@@ -114,36 +102,25 @@ impl<'a> Binder<'a> {
         expr: &SqlExpr,
         scope: &Scope,
     ) -> Result<(ExprId, LogicalType), SqlError> {
-        let mut plan_tmp = core::mem::take(&mut self.plan);
-        let res = self.bind_expr_into(expr, scope, &mut plan_tmp);
-        self.plan = plan_tmp;
-        res
-    }
-
-    pub(super) fn bind_expr_into(
-        &mut self,
-        expr: &SqlExpr,
-        scope: &Scope,
-        plan: &mut PlanArena,
-    ) -> Result<(ExprId, LogicalType), SqlError> {
-        self.with_depth(expr.offset, |this| this.bind_expr_inner(expr, scope, plan))
+        self.with_depth(expr.offset, |this| this.bind_expr_inner(expr, scope))
     }
 
     fn bind_expr_inner(
         &mut self,
         expr: &SqlExpr,
         scope: &Scope,
-        plan: &mut PlanArena,
     ) -> Result<(ExprId, LogicalType), SqlError> {
         match &expr.kind {
-            ExprKind::Lit(v) => Ok((plan.exprs_mut().lit_expr(v.clone()), scalar_type(v))),
-            ExprKind::Interval(iv) => Ok((plan.exprs_mut().interval_expr(*iv), LogicalType::Null)),
+            ExprKind::Lit(v) => Ok((self.plan.exprs_mut().lit_expr(v.clone()), scalar_type(v))),
+            ExprKind::Interval(iv) => {
+                Ok((self.plan.exprs_mut().interval_expr(*iv), LogicalType::Null))
+            }
             ExprKind::Param(name) => {
                 self.register_param(name);
-                Ok((plan.exprs_mut().param_expr(name), LogicalType::Variant))
+                Ok((self.plan.exprs_mut().param_expr(name), LogicalType::Variant))
             }
             ExprKind::Ident(name, quoted) => {
-                self.resolve_col_ref(None, name, *quoted, expr.offset, scope, plan)
+                self.resolve_col_ref(None, name, *quoted, expr.offset, scope)
             }
             ExprKind::CompoundIdent(parts) => {
                 if parts.len() >= 2 {
@@ -154,7 +131,6 @@ impl<'a> Binder<'a> {
                             parts[1].1,
                             expr.offset,
                             scope,
-                            plan,
                         )
                     }) {
                         Ok(found) => {
@@ -163,10 +139,10 @@ impl<'a> Binder<'a> {
                             }
                             let syms: Vec<_> = parts[2..]
                                 .iter()
-                                .map(|(s, _)| plan.exprs_mut().intern_sym(s))
+                                .map(|(s, _)| self.plan.exprs_mut().intern_sym(s))
                                 .collect();
                             return Ok((
-                                plan.exprs_mut().path_get(found.0, &syms),
+                                self.plan.exprs_mut().path_get(found.0, &syms),
                                 LogicalType::Variant,
                             ));
                         }
@@ -175,24 +151,24 @@ impl<'a> Binder<'a> {
                     }
                 }
                 let (base_id, _) =
-                    self.resolve_col_ref(None, &parts[0].0, parts[0].1, expr.offset, scope, plan)?;
+                    self.resolve_col_ref(None, &parts[0].0, parts[0].1, expr.offset, scope)?;
                 let syms: Vec<_> = parts[1..]
                     .iter()
-                    .map(|(s, _)| plan.exprs_mut().intern_sym(s))
+                    .map(|(s, _)| self.plan.exprs_mut().intern_sym(s))
                     .collect();
                 Ok((
-                    plan.exprs_mut().path_get(base_id, &syms),
+                    self.plan.exprs_mut().path_get(base_id, &syms),
                     LogicalType::Variant,
                 ))
             }
             ExprKind::Unary(op, arg) => {
-                let (a, aty) = self.bind_expr_into(arg, scope, plan)?;
+                let (a, aty) = self.bind_expr(arg, scope)?;
                 let out_ty = if *op == UnaryOp::Neg {
                     aty
                 } else {
                     LogicalType::Bool
                 };
-                Ok((plan.exprs_mut().unary(*op, a), out_ty))
+                Ok((self.plan.exprs_mut().unary(*op, a), out_ty))
             }
             ExprKind::Concat(lhs, rhs) => {
                 let mut flat = Vec::new();
@@ -200,10 +176,10 @@ impl<'a> Binder<'a> {
                 collect_concat_parts(rhs, &mut flat);
                 let bound = flat
                     .into_iter()
-                    .map(|p| Ok(self.bind_expr_into(p, scope, plan)?.0))
+                    .map(|p| Ok(self.bind_expr(p, scope)?.0))
                     .collect::<Result<Vec<_>, SqlError>>()?;
                 Ok((
-                    plan.exprs_mut().call(BuiltinId::ConcatStrict, &bound),
+                    self.plan.exprs_mut().call(BuiltinId::ConcatStrict, &bound),
                     LogicalType::Utf8,
                 ))
             }
@@ -211,8 +187,8 @@ impl<'a> Binder<'a> {
                 if matches!(op, BinaryOp::Add | BinaryOp::Sub)
                     && let ExprKind::Interval(iv) = rhs.kind
                 {
-                    let (l, lty) = self.bind_expr_into(lhs, scope, plan)?;
-                    let (r, _) = self.bind_expr_into(rhs, scope, plan)?;
+                    let (l, lty) = self.bind_expr(lhs, scope)?;
+                    let (r, _) = self.bind_expr(rhs, scope)?;
                     let bi = if *op == BinaryOp::Add {
                         BuiltinId::IntervalAdd
                     } else {
@@ -226,10 +202,10 @@ impl<'a> Binder<'a> {
                             tz_id: 0,
                         }
                     };
-                    return Ok((plan.exprs_mut().call(bi, &[l, r]), ty));
+                    return Ok((self.plan.exprs_mut().call(bi, &[l, r]), ty));
                 }
-                let (l, lty) = self.bind_expr_into(lhs, scope, plan)?;
-                let (r, rty) = self.bind_expr_into(rhs, scope, plan)?;
+                let (l, lty) = self.bind_expr(lhs, scope)?;
+                let (r, rty) = self.bind_expr(rhs, scope)?;
                 if op.to_cmp_op().is_some()
                     || matches!(
                         op,
@@ -252,36 +228,36 @@ impl<'a> Binder<'a> {
                 } else {
                     unify_types(&lty, &rty)
                 };
-                Ok((plan.exprs_mut().binary(*op, l, r), ty))
+                Ok((self.plan.exprs_mut().binary(*op, l, r), ty))
             }
             ExprKind::IsDistinctFrom(lhs, rhs, negated) => {
-                let (l, lty) = self.bind_expr_into(lhs, scope, plan)?;
-                let (r, rty) = self.bind_expr_into(rhs, scope, plan)?;
+                let (l, lty) = self.bind_expr(lhs, scope)?;
+                let (r, rty) = self.bind_expr(rhs, scope)?;
                 self.check_strict_str_num(expr.offset, &lty, &rty, "IS DISTINCT FROM")?;
                 Ok((
-                    plan.exprs_mut().is_distinct_from(l, r, *negated),
+                    self.plan.exprs_mut().is_distinct_from(l, r, *negated),
                     LogicalType::Bool,
                 ))
             }
             ExprKind::Between(arg, lo, hi, negated) => {
-                let (a, aty) = self.bind_expr_into(arg, scope, plan)?;
-                let (l, lty) = self.bind_expr_into(lo, scope, plan)?;
-                let (h, hty) = self.bind_expr_into(hi, scope, plan)?;
+                let (a, aty) = self.bind_expr(arg, scope)?;
+                let (l, lty) = self.bind_expr(lo, scope)?;
+                let (h, hty) = self.bind_expr(hi, scope)?;
                 self.check_strict_str_num(expr.offset, &aty, &lty, "BETWEEN")?;
                 self.check_strict_str_num(expr.offset, &aty, &hty, "BETWEEN")?;
-                let id = plan.exprs_mut().between(a, l, h, true, true);
-                Ok((maybe_not(plan, id, *negated), LogicalType::Bool))
+                let id = self.plan.exprs_mut().between(a, l, h, true, true);
+                Ok((maybe_not(&mut self.plan, id, *negated), LogicalType::Bool))
             }
             ExprKind::InList(arg, list, negated) => {
-                let (a, aty) = self.bind_expr_into(arg, scope, plan)?;
+                let (a, aty) = self.bind_expr(arg, scope)?;
                 let mut items = Vec::with_capacity(list.len());
                 for item in list {
-                    let (iid, ity) = self.bind_expr_into(item, scope, plan)?;
+                    let (iid, ity) = self.bind_expr(item, scope)?;
                     self.check_strict_str_num(expr.offset, &aty, &ity, "IN list")?;
                     items.push(iid);
                 }
-                let id = plan.exprs_mut().in_list(a, &items);
-                Ok((maybe_not(plan, id, *negated), LogicalType::Bool))
+                let id = self.plan.exprs_mut().in_list(a, &items);
+                Ok((maybe_not(&mut self.plan, id, *negated), LogicalType::Bool))
             }
             ExprKind::PatternPred(kind, arg, pattern, escape, negated) => {
                 let bi = match kind {
@@ -290,65 +266,69 @@ impl<'a> Binder<'a> {
                     PatternKind::SimilarTo => BuiltinId::SimilarTo,
                 };
                 let mut args = vec![
-                    self.bind_expr_into(arg, scope, plan)?.0,
-                    self.bind_expr_into(pattern, scope, plan)?.0,
+                    self.bind_expr(arg, scope)?.0,
+                    self.bind_expr(pattern, scope)?.0,
                 ];
                 if let Some(esc) = escape {
-                    args.push(self.bind_expr_into(esc, scope, plan)?.0);
+                    args.push(self.bind_expr(esc, scope)?.0);
                 }
-                let id = plan.exprs_mut().call(bi, &args);
-                Ok((maybe_not(plan, id, *negated), LogicalType::Bool))
+                let id = self.plan.exprs_mut().call(bi, &args);
+                Ok((maybe_not(&mut self.plan, id, *negated), LogicalType::Bool))
             }
             ExprKind::Cast(arg, to, try_cast) => {
-                let (a, _) = self.bind_expr_into(arg, scope, plan)?;
+                let (a, _) = self.bind_expr(arg, scope)?;
                 let id = if *try_cast {
-                    plan.exprs_mut().try_cast(a, to.clone())
+                    self.plan.exprs_mut().try_cast(a, to.clone())
                 } else {
-                    plan.exprs_mut().cast(a, to.clone())
+                    self.plan.exprs_mut().cast(a, to.clone())
                 };
                 Ok((id, to.clone()))
             }
             ExprKind::Case(operand, when_then, else_expr) => {
                 let op_b = operand
                     .as_deref()
-                    .map(|e| self.bind_expr_into(e, scope, plan))
+                    .map(|e| self.bind_expr(e, scope))
                     .transpose()?;
                 let (mut pairs, mut res_ty) =
                     (Vec::with_capacity(when_then.len()), LogicalType::Null);
                 for (w, t) in when_then {
-                    let (wid, wty) = self.bind_expr_into(w, scope, plan)?;
+                    let (wid, wty) = self.bind_expr(w, scope)?;
                     let cond = match &op_b {
                         Some((o, oty)) => {
                             self.check_strict_str_num(w.offset, oty, &wty, "CASE")?;
-                            plan.exprs_mut().binary(BinaryOp::Eq, *o, wid)
+                            self.plan.exprs_mut().binary(BinaryOp::Eq, *o, wid)
                         }
                         None => wid,
                     };
-                    let (tid, tty) = self.bind_expr_into(t, scope, plan)?;
+                    let (tid, tty) = self.bind_expr(t, scope)?;
                     res_ty = unify_types(&res_ty, &tty);
                     pairs.push((cond, tid));
                 }
                 let else_id = else_expr
                     .as_deref()
                     .map(|e| -> Result<ExprId, SqlError> {
-                        let (eid, ety) = self.bind_expr_into(e, scope, plan)?;
+                        let (eid, ety) = self.bind_expr(e, scope)?;
                         res_ty = unify_types(&res_ty, &ety);
                         Ok(eid)
                     })
                     .transpose()?;
-                Ok((plan.exprs_mut().case_expr(&pairs, else_id), res_ty))
+                Ok((self.plan.exprs_mut().case_expr(&pairs, else_id), res_ty))
             }
             ExprKind::Extract(field, arg) => {
-                let flit = plan
+                let flit = self
+                    .plan
                     .exprs_mut()
                     .lit_expr(ScalarValue::Utf8(field.to_ascii_lowercase()));
-                let (a, _) = self.bind_expr_into(arg, scope, plan)?;
+                let (a, _) = self.bind_expr(arg, scope)?;
                 let ty = if field.eq_ignore_ascii_case("epoch") {
                     LogicalType::Float64
                 } else {
                     LogicalType::Int64
                 };
-                Ok((plan.exprs_mut().call(BuiltinId::Extract, &[flit, a]), ty))
+                Ok((
+                    self.plan.exprs_mut().call(BuiltinId::Extract, &[flit, a]),
+                    ty,
+                ))
             }
             ExprKind::Call { name, args, .. } => {
                 let bi = BuiltinId::from_name(name).ok_or_else(|| {
@@ -357,7 +337,13 @@ impl<'a> Binder<'a> {
                             "unknown SQL function '{name}' in SELECT expression (hint: UNNEST is a FROM/JOIN table function in stury SQL — write 'SELECT u.x FROM _ CROSS JOIN UNNEST(_.items) AS u(x)', or use '--sq' / '--jq -c \".items[]\"')"
                         )
                     } else {
-                        match crate::lang::did_you_mean(name, SQL_FUNC_NAMES.split(' ')) {
+                        let candidates = BuiltinId::ALL_NAMES
+                            .iter()
+                            .copied()
+                            .chain(super::agg_win::AGG_NAMES.split(' '))
+                            .chain(super::agg_win::ARG_WIN_FNS.split(' '))
+                            .chain(super::agg_win::RANK_WIN_FNS.split(' '));
+                        match crate::lang::did_you_mean(name, candidates) {
                             Some(s) => format!("unknown SQL function '{name}'; did you mean '{s}'?"),
                             None => format!("unknown SQL function '{name}'"),
                         }
@@ -369,66 +355,69 @@ impl<'a> Binder<'a> {
                     Vec::with_capacity(args.len()),
                 );
                 for a in args {
-                    let (id, ty) = self.bind_expr_into(a, scope, plan)?;
+                    let (id, ty) = self.bind_expr(a, scope)?;
                     bound.push(id);
                     tys.push(ty);
                 }
-                let out_ty = bi.infer_return_type(&tys, plan.exprs(), &bound);
+                let out_ty = bi.infer_return_type(&tys, self.plan.exprs(), &bound);
                 if matches!(bi, BuiltinId::Coalesce | BuiltinId::IfNull)
                     && !matches!(out_ty, LogicalType::Variant | LogicalType::Null)
                 {
                     for (id, ty) in bound.iter_mut().zip(&tys) {
                         let u = ty.unwrap_dict();
                         if u != &out_ty && !matches!(u, LogicalType::Null | LogicalType::Variant) {
-                            *id = plan.exprs_mut().cast(*id, out_ty.clone());
+                            *id = self.plan.exprs_mut().cast(*id, out_ty.clone());
                         }
                     }
                 }
-                Ok((plan.exprs_mut().call(bi, &bound), out_ty))
+                Ok((self.plan.exprs_mut().call(bi, &bound), out_ty))
             }
             ExprKind::ListLit(items) => {
                 let (vals, elem_ty) = eval_const_list_items(items)?;
                 Ok((
-                    plan.exprs_mut().lit_expr(ScalarValue::List(vals)),
+                    self.plan.exprs_mut().lit_expr(ScalarValue::List(vals)),
                     LogicalType::List(Box::new(elem_ty)),
                 ))
             }
             ExprKind::Subquery(q) => {
-                let (pid, ty, oc) = self.bind_single_col_subquery(q, expr.offset, scope, plan)?;
-                Ok((subq_expr(plan, SubqueryKind::Scalar, pid, oc), ty))
+                let (pid, ty, oc) = self.bind_single_col_subquery(q, expr.offset, scope)?;
+                Ok((subq_expr(&mut self.plan, SubqueryKind::Scalar, pid, oc), ty))
             }
             ExprKind::Exists(negated, query) => {
-                let (pid, _, oc) = self.bind_subquery_in_plan(query, scope, plan)?;
+                let ((pid, _), oc) = self.with_outer_scope(scope, |this| this.bind_stmt(query))?;
                 Ok((
-                    subq_expr(plan, SubqueryKind::Exists { negated: *negated }, pid, oc),
+                    subq_expr(
+                        &mut self.plan,
+                        SubqueryKind::Exists { negated: *negated },
+                        pid,
+                        oc,
+                    ),
                     LogicalType::Bool,
                 ))
             }
             ExprKind::InSubquery(arg, query, negated) => {
-                let (eid, aty) = self.bind_expr_into(arg, scope, plan)?;
-                let (pid, sty, oc) =
-                    self.bind_single_col_subquery(query, expr.offset, scope, plan)?;
+                let (eid, aty) = self.bind_expr(arg, scope)?;
+                let (pid, sty, oc) = self.bind_single_col_subquery(query, expr.offset, scope)?;
                 self.check_strict_str_num(expr.offset, &aty, &sty, "IN subquery")?;
                 let k = SubqueryKind::In {
                     expr: eid,
                     negated: *negated,
                 };
-                Ok((subq_expr(plan, k, pid, oc), LogicalType::Bool))
+                Ok((subq_expr(&mut self.plan, k, pid, oc), LogicalType::Bool))
             }
             ExprKind::Quantified(lhs, op, all, query) => {
-                let (eid, lty) = self.bind_expr_into(lhs, scope, plan)?;
-                let (pid, sty, oc) =
-                    self.bind_single_col_subquery(query, expr.offset, scope, plan)?;
+                let (eid, lty) = self.bind_expr(lhs, scope)?;
+                let (pid, sty, oc) = self.bind_single_col_subquery(query, expr.offset, scope)?;
                 self.check_strict_str_num(expr.offset, &lty, &sty, "quantified subquery")?;
                 let k = SubqueryKind::Quantified {
                     op: *op,
                     expr: eid,
                     all: *all,
                 };
-                Ok((subq_expr(plan, k, pid, oc), LogicalType::Bool))
+                Ok((subq_expr(&mut self.plan, k, pid, oc), LogicalType::Bool))
             }
             ExprKind::Embed(lang, body, None) => {
-                let pid = plan.add_named_node(
+                let pid = self.plan.add_named_node(
                     self.dialect(),
                     PlanOp::Embed {
                         input: None,
@@ -439,13 +428,13 @@ impl<'a> Binder<'a> {
                     vec![String::from("embed")],
                 );
                 Ok((
-                    subq_expr(plan, SubqueryKind::Scalar, pid, Vec::new()),
+                    subq_expr(&mut self.plan, SubqueryKind::Scalar, pid, Vec::new()),
                     LogicalType::Variant,
                 ))
             }
             ExprKind::Embed(lang, body, Some(target)) => {
-                let (target_eid, _) = self.bind_expr_into(target, scope, plan)?;
-                let pid = plan.add_named_node(
+                let (target_eid, _) = self.bind_expr(target, scope)?;
+                let pid = self.plan.add_named_node(
                     self.dialect(),
                     PlanOp::Embed {
                         input: None,
@@ -457,7 +446,7 @@ impl<'a> Binder<'a> {
                 );
                 Ok((
                     subq_expr(
-                        plan,
+                        &mut self.plan,
                         SubqueryKind::RowEmbed { target: target_eid },
                         pid,
                         Vec::new(),
@@ -468,28 +457,14 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn bind_subquery_in_plan(
-        &mut self,
-        query: &Stmt,
-        outer_scope: &Scope,
-        plan: &mut PlanArena,
-    ) -> Result<(PlanId, Scope, Vec<ColId>), SqlError> {
-        self.plan = core::mem::take(plan);
-        let res = self.with_outer_scope(outer_scope, |this| this.bind_stmt(query));
-        *plan = core::mem::take(&mut self.plan);
-        let ((sub_id, sub_scope), corr) = res?;
-        Ok((sub_id, sub_scope, corr))
-    }
-
     fn bind_single_col_subquery(
         &mut self,
         query: &Stmt,
         offset: usize,
         outer_scope: &Scope,
-        plan: &mut PlanArena,
     ) -> Result<(PlanId, LogicalType, Vec<ColId>), SqlError> {
-        let (plan_id, sub_scope, outer_cols) =
-            self.bind_subquery_in_plan(query, outer_scope, plan)?;
+        let ((plan_id, sub_scope), outer_cols) =
+            self.with_outer_scope(outer_scope, |this| this.bind_stmt(query))?;
         if sub_scope.cols.len() != 1 {
             return Err(sem(offset, "subquery must return exactly one column"));
         }
@@ -503,11 +478,10 @@ impl<'a> Binder<'a> {
         quoted: bool,
         offset: usize,
         scope: &Scope,
-        plan: &mut PlanArena,
     ) -> Result<(ExprId, LogicalType), SqlError> {
         if let Some(idx) = scope.find_col(table, name, quoted, offset)? {
             return Ok((
-                plan.exprs_mut().col(ColId(idx as u32)),
+                self.plan.exprs_mut().col(ColId(idx as u32)),
                 scope.cols[idx].ty.clone(),
             ));
         }
@@ -518,14 +492,14 @@ impl<'a> Binder<'a> {
                     corr_list.push(cid);
                 }
                 return Ok((
-                    plan.exprs_mut().outer_col(rev_i as u32, cid),
+                    self.plan.exprs_mut().outer_col(rev_i as u32, cid),
                     outer.cols[idx].ty.clone(),
                 ));
             }
         }
         if self.options.null_missing_columns && !self.suppress_null_missing {
             return Ok((
-                plan.exprs_mut().lit_expr(ScalarValue::Null),
+                self.plan.exprs_mut().lit_expr(ScalarValue::Null),
                 LogicalType::Null,
             ));
         }
@@ -690,134 +664,153 @@ fn collect_concat_parts<'a>(expr: &'a SqlExpr, out: &mut Vec<&'a SqlExpr>) {
     }
 }
 
+pub(super) enum ConstVal {
+    Scalar(ScalarValue),
+    Interval(FrameInterval),
+}
+
+pub(super) fn eval_const_expr(e: &SqlExpr, ctx: &str) -> Result<ConstVal, SqlError> {
+    use crate::model::columnar::parse_num::{parse_date32_ymd, parse_timestamp64_iso8601};
+    match &e.kind {
+        ExprKind::Lit(v) => Ok(ConstVal::Scalar(v.clone())),
+        ExprKind::Interval(iv) => Ok(ConstVal::Interval(*iv)),
+        ExprKind::Unary(UnaryOp::Neg, inner) => match eval_const_expr(inner, ctx)? {
+            ConstVal::Scalar(ScalarValue::Int64(x)) => Ok(ConstVal::Scalar(ScalarValue::Int64(
+                x.checked_neg()
+                    .ok_or_else(|| sem(e.offset, format!("{ctx}: integer overflow")))?,
+            ))),
+            ConstVal::Scalar(ScalarValue::Int32(x)) => Ok(ConstVal::Scalar(
+                x.checked_neg()
+                    .map(ScalarValue::Int32)
+                    .unwrap_or_else(|| ScalarValue::Int64(-i64::from(x))),
+            )),
+            ConstVal::Scalar(ScalarValue::Int128(x)) => Ok(ConstVal::Scalar(ScalarValue::Int128(
+                x.checked_neg()
+                    .ok_or_else(|| sem(e.offset, format!("{ctx}: integer overflow")))?,
+            ))),
+            ConstVal::Scalar(ScalarValue::Float64(x)) => {
+                Ok(ConstVal::Scalar(ScalarValue::Float64(-x)))
+            }
+            ConstVal::Scalar(ScalarValue::Decimal128 {
+                value,
+                precision,
+                scale,
+            }) => Ok(ConstVal::Scalar(ScalarValue::Decimal128 {
+                value: value
+                    .checked_neg()
+                    .ok_or_else(|| sem(e.offset, format!("{ctx}: decimal overflow")))?,
+                precision,
+                scale,
+            })),
+            ConstVal::Interval(iv) => {
+                let neg = |v: i64| {
+                    v.checked_neg()
+                        .ok_or_else(|| sem(e.offset, format!("{ctx}: interval overflow")))
+                };
+                Ok(ConstVal::Interval(FrameInterval::new(
+                    iv.months
+                        .checked_neg()
+                        .ok_or_else(|| sem(e.offset, format!("{ctx}: interval overflow")))?,
+                    iv.days
+                        .checked_neg()
+                        .ok_or_else(|| sem(e.offset, format!("{ctx}: interval overflow")))?,
+                    neg(iv.nanos)?,
+                )))
+            }
+            _ => Err(sem(
+                e.offset,
+                format!("invalid negated expression in {ctx}"),
+            )),
+        },
+        ExprKind::Cast(inner, ty, _) => {
+            let ConstVal::Scalar(v) = eval_const_expr(inner, ctx)? else {
+                return Err(sem(e.offset, format!("invalid CAST in {ctx}")));
+            };
+            let out = match (v, ty) {
+                (ScalarValue::Null, _) => ScalarValue::Null,
+                (ScalarValue::Utf8(s), LogicalType::Date32) => ScalarValue::Date32(
+                    parse_date32_ymd(s.trim().as_bytes())
+                        .ok_or_else(|| sem(e.offset, format!("invalid DATE literal in {ctx}")))?,
+                ),
+                (ScalarValue::Utf8(s), LogicalType::Timestamp64 { unit, tz_id }) => {
+                    let ticks = parse_timestamp64_iso8601(s.trim().as_bytes(), *unit, false)
+                        .ok_or_else(|| {
+                            sem(e.offset, format!("invalid TIMESTAMP literal in {ctx}"))
+                        })?;
+                    ScalarValue::Timestamp64 {
+                        ticks,
+                        tz_id: *tz_id,
+                        unit: *unit,
+                    }
+                }
+                (ScalarValue::Int64(i), LogicalType::Float64) => ScalarValue::Float64(i as f64),
+                (ScalarValue::Int32(i), LogicalType::Float64) => ScalarValue::Float64(f64::from(i)),
+                (ScalarValue::Float64(f), LogicalType::Float64) => ScalarValue::Float64(f),
+                (ScalarValue::Int64(i), LogicalType::Int64) => ScalarValue::Int64(i),
+                (ScalarValue::Int32(i), LogicalType::Int64) => ScalarValue::Int64(i64::from(i)),
+                _ => return Err(sem(e.offset, format!("unsupported CAST in {ctx}"))),
+            };
+            Ok(ConstVal::Scalar(out))
+        }
+        ExprKind::Call { name, args, .. } if args.len() == 1 => {
+            if let ExprKind::Lit(ScalarValue::Utf8(s)) = &args[0].kind {
+                if name.eq_ignore_ascii_case("date") {
+                    let d = parse_date32_ymd(s.trim().as_bytes())
+                        .ok_or_else(|| sem(e.offset, format!("invalid DATE in {ctx}")))?;
+                    return Ok(ConstVal::Scalar(ScalarValue::Date32(d)));
+                }
+                if name.eq_ignore_ascii_case("timestamp") {
+                    let ticks = parse_timestamp64_iso8601(
+                        s.trim().as_bytes(),
+                        TimeUnit::Microsecond,
+                        false,
+                    )
+                    .ok_or_else(|| sem(e.offset, format!("invalid TIMESTAMP in {ctx}")))?;
+                    return Ok(ConstVal::Scalar(ScalarValue::Timestamp64 {
+                        ticks,
+                        tz_id: 0,
+                        unit: TimeUnit::Microsecond,
+                    }));
+                }
+            }
+            Err(sem(e.offset, format!("{ctx} must be constant literals")))
+        }
+        ExprKind::ListLit(sub) => Ok(ConstVal::Scalar(ScalarValue::List(
+            eval_const_list_items(sub)?.0,
+        ))),
+        _ => Err(sem(e.offset, format!("{ctx} must be constant literals"))),
+    }
+}
+
+pub(super) fn eval_const_scalar(e: &SqlExpr) -> Option<ScalarValue> {
+    match eval_const_expr(e, "constant expression").ok()? {
+        ConstVal::Scalar(v) => Some(v),
+        ConstVal::Interval(_) => None,
+    }
+}
+
+pub(super) fn eval_const_f64(e: &SqlExpr) -> Option<f64> {
+    match eval_const_scalar(e)? {
+        ScalarValue::Float64(f) => Some(f),
+        ScalarValue::Int64(i) => Some(i as f64),
+        ScalarValue::Int32(i) => Some(f64::from(i)),
+        _ => None,
+    }
+}
+
 fn eval_const_list_items(items: &[SqlExpr]) -> Result<(Vec<ScalarValue>, LogicalType), SqlError> {
     let (mut vals, mut elem_ty) = (Vec::with_capacity(items.len()), LogicalType::Null);
     for it in items {
-        let v = match &it.kind {
-            ExprKind::Lit(v) => v.clone(),
-            ExprKind::Unary(UnaryOp::Neg, arg) => match arg.kind {
-                ExprKind::Lit(ScalarValue::Int64(n)) => ScalarValue::Int64(
-                    n.checked_neg()
-                        .ok_or_else(|| sem(it.offset, "integer literal overflow"))?,
-                ),
-                ExprKind::Lit(ScalarValue::Float64(f)) => ScalarValue::Float64(-f),
-                _ => {
-                    return Err(sem(
-                        it.offset,
-                        "list literal elements must be constant literals",
-                    ));
-                }
-            },
-            ExprKind::ListLit(sub) => ScalarValue::List(eval_const_list_items(sub)?.0),
-            _ => {
-                return Err(sem(
-                    it.offset,
-                    "list literal elements must be constant literals",
-                ));
-            }
+        let ConstVal::Scalar(v) = eval_const_expr(it, "list literal elements")? else {
+            return Err(sem(
+                it.offset,
+                "list literal elements must be constant literals",
+            ));
         };
         elem_ty = unify_types(&elem_ty, &scalar_type(&v));
         vals.push(v);
     }
     Ok((vals, elem_ty))
-}
-
-macro_rules! walk_expr_children {
-    ($kind:expr, $iter:ident, $opt:ident, $b:ident, $oe:ident, $f:expr) => {
-        match $kind {
-            ExprKind::Unary(_, arg) | ExprKind::Cast(arg, ..) | ExprKind::Extract(_, arg) => {
-                $f(arg.$b())
-            }
-            ExprKind::Binary(_, lhs, rhs)
-            | ExprKind::Concat(lhs, rhs)
-            | ExprKind::IsDistinctFrom(lhs, rhs, _) => {
-                $f(lhs.$b());
-                $f(rhs.$b());
-            }
-            ExprKind::Between(arg, lo, hi, _) => {
-                for c in [arg.$b(), lo.$b(), hi.$b()] {
-                    $f(c);
-                }
-            }
-            ExprKind::InList(arg, list, _) => {
-                $f(arg.$b());
-                for c in list.$iter() {
-                    $f(c);
-                }
-            }
-            ExprKind::PatternPred(_, arg, pattern, escape, _) => {
-                $f(arg.$b());
-                $f(pattern.$b());
-                if let Some(e) = escape.$opt() {
-                    $f(e.$b());
-                }
-            }
-            ExprKind::Case(operand, when_then, else_expr) => {
-                if let Some(o) = operand.$opt() {
-                    $f(o.$b());
-                }
-                for (w, t) in when_then.$iter() {
-                    $f(w);
-                    $f(t);
-                }
-                if let Some(e) = else_expr.$opt() {
-                    $f(e.$b());
-                }
-            }
-            ExprKind::Call {
-                args, filter, over, ..
-            } => {
-                for c in args.$iter() {
-                    $f(c);
-                }
-                if let Some(flt) = filter.$opt() {
-                    $f(flt.$b());
-                }
-                if let Some(ov) = over.$opt() {
-                    for c in ov.partition_by.$iter() {
-                        $f(c);
-                    }
-                    for o in ov.order_by.$iter() {
-                        $f(o.$oe());
-                    }
-                }
-            }
-            ExprKind::ListLit(items) => {
-                for c in items.$iter() {
-                    $f(c);
-                }
-            }
-            ExprKind::Embed(_, _, Some(target)) => $f(target.$b()),
-            _ => {}
-        }
-    };
-}
-
-impl OrderByItem {
-    #[inline]
-    fn expr_ref(&self) -> &SqlExpr {
-        &self.expr
-    }
-    #[inline]
-    fn expr_mut(&mut self) -> &mut SqlExpr {
-        &mut self.expr
-    }
-}
-
-pub(super) fn visit_sql_expr(expr: &SqlExpr, f: &mut impl FnMut(&SqlExpr) -> bool) {
-    if f(expr) {
-        walk_expr_children!(&expr.kind, iter, as_ref, as_ref, expr_ref, |c| {
-            visit_sql_expr(c, f)
-        });
-    }
-}
-
-fn visit_sql_expr_mut(expr: &mut SqlExpr, f: &mut impl FnMut(&mut SqlExpr) -> bool) {
-    if f(expr) {
-        walk_expr_children!(&mut expr.kind, iter_mut, as_mut, as_mut, expr_mut, |c| {
-            visit_sql_expr_mut(c, f);
-        });
-    }
 }
 
 pub(super) fn map_sql_expr(

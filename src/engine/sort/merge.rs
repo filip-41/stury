@@ -1548,7 +1548,7 @@ pub(crate) fn reduce_spill_runs_multipass(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn kway_merge_group(
+pub(crate) fn kway_merge_group(
     runs: &[SpillSegment],
     schema: &[LogicalType],
     keys: &Arc<[SortKey]>,

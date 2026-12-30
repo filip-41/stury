@@ -900,15 +900,10 @@ impl PlanLowerer<'_> {
 }
 
 fn expr_to_scalar_lit(e: &Expr) -> Option<ScalarValue> {
-    Some(match &e.kind {
-        ExprKind::Lit(Literal::Null) => ScalarValue::Null,
-        ExprKind::Lit(Literal::Absent) => ScalarValue::Absent,
-        ExprKind::Lit(Literal::Bool(b)) => ScalarValue::Bool(*b),
-        ExprKind::Lit(Literal::Int(v)) => ScalarValue::Int64(*v),
-        ExprKind::Lit(Literal::Float(f)) => ScalarValue::Float64(*f),
-        ExprKind::Lit(Literal::Str(s)) => ScalarValue::Utf8(s.clone()),
-        _ => return None,
-    })
+    match &e.kind {
+        ExprKind::Lit(l) => l.to_scalar(),
+        _ => None,
+    }
 }
 
 fn is_utf8_expr(expr: &Expr, scope: &RelScope, const_lets: &BTreeMap<String, Expr>) -> bool {

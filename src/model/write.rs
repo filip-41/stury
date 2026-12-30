@@ -4,7 +4,6 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -12,14 +11,8 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::host::{ByteWrite, IoError};
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 use crate::model::DocElemRoots;
-#[cfg(any(
-    feature = "fmt-json",
-    feature = "fmt-yaml",
-    feature = "fmt-xml",
-    feature = "fmt-binary"
-))]
+#[cfg(feature = "fmt-binary")]
 use crate::model::NodeRole;
 use crate::model::datetime::civil_from_days_i64;
 #[cfg(feature = "fmt-config")]
@@ -460,28 +453,63 @@ pub(crate) fn format_date32(days: i32, out: &mut String) {
     write_date32_bytes(days, out);
 }
 
+#[inline(never)]
+fn format_timestamp_parts(
+    secs: i128,
+    frac: u32,
+    frac_width: usize,
+    trim_zeros: bool,
+    sep: u8,
+    utc: bool,
+    out: &mut StackFmtBuf<48>,
+) {
+    let days_wide = secs.div_euclid(86_400);
+    let days = i64::try_from(days_wide).unwrap_or(if days_wide < 0 { i64::MIN } else { i64::MAX });
+    let sod = secs.rem_euclid(86_400) as u32;
+    let (y, mo, d) = civil_from_days_i64(days);
+    put_ymd_buf(y, mo, d, out);
+    let mut hms = [sep, 0, 0, b':', 0, 0, b':', 0, 0];
+    put_pair((sod / 3600) as usize, &mut hms, 1);
+    put_pair(((sod % 3600) / 60) as usize, &mut hms, 4);
+    put_pair((sod % 60) as usize, &mut hms, 7);
+    out.ext(&hms);
+    if frac > 0 && frac_width > 0 {
+        out.push(b'.');
+        let hi = frac / 100_000_000;
+        let mut d8 = [0u8; 8];
+        put_8digits_jeaiii(frac - hi * 100_000_000, &mut d8, 0);
+        if frac_width == 9 {
+            out.push(b'0' + hi as u8);
+            out.ext(&d8);
+        } else {
+            let start = 8 - frac_width;
+            let mut end = 8usize;
+            if trim_zeros {
+                while end > start + 1 && d8[end - 1] == b'0' {
+                    end -= 1;
+                }
+            }
+            out.ext(&d8[start..end]);
+        }
+    }
+    if utc {
+        out.push(b'Z');
+    }
+}
+
 /// Appends ISO-8601 `YYYY-MM-DD<sep>HH:MM:SS[.frac]` for UTC microseconds, stripping trailing zeros.
 pub(crate) fn format_timestamp_us_sep(us: i64, sep: u8, out: &mut String) {
-    let (days, rem_us) = (us.div_euclid(86_400_000_000), us.rem_euclid(86_400_000_000));
-    let (secs, sub_us) = (rem_us / 1_000_000, rem_us % 1_000_000);
+    let t = i128::from(us);
     let mut sb = StackFmtBuf::<48>::new();
-    let (y, mo, d) = civil_from_days_i64(days);
-    put_ymd_buf(y, mo, d, &mut sb);
-    let mut hms = [sep, 0, 0, b':', 0, 0, b':', 0, 0];
-    put_pair((secs / 3600) as usize, &mut hms, 1);
-    put_pair(((secs % 3600) / 60) as usize, &mut hms, 4);
-    put_pair((secs % 60) as usize, &mut hms, 7);
-    sb.ext(&hms);
-    if sub_us > 0 {
-        sb.push(b'.');
-        let mut d8 = [0u8; 8];
-        put_8digits_jeaiii(sub_us as u32, &mut d8, 0);
-        let mut end = 8usize;
-        while end > 3 && d8[end - 1] == b'0' {
-            end -= 1;
-        }
-        sb.ext(&d8[2..end]);
-    }
+    format_timestamp_parts(
+        t.div_euclid(1_000_000),
+        t.rem_euclid(1_000_000) as u32,
+        6,
+        true,
+        sep,
+        false,
+        &mut sb,
+    );
     out.extend_ascii(sb.as_slice());
 }
 
@@ -489,66 +517,17 @@ pub(crate) fn format_timestamp_us_sep(us: i64, sep: u8, out: &mut String) {
 #[cfg(feature = "__columnar")]
 #[allow(dead_code)]
 pub(crate) fn format_timestamp_ns_fixed(ns: i128, out: &mut String) {
-    let secs = ns.div_euclid(1_000_000_000);
-    let sub_ns = ns.rem_euclid(1_000_000_000) as u32;
-    let days_wide = secs.div_euclid(86_400);
-    let days = i64::try_from(days_wide).unwrap_or(if days_wide < 0 { i64::MIN } else { i64::MAX });
-    let sod = secs.rem_euclid(86_400) as u32;
     let mut sb = StackFmtBuf::<48>::new();
-    let (y, mo, d) = civil_from_days_i64(days);
-    put_ymd_buf(y, mo, d, &mut sb);
-    let mut hms = [b'T', 0, 0, b':', 0, 0, b':', 0, 0];
-    put_pair((sod / 3600) as usize, &mut hms, 1);
-    put_pair(((sod % 3600) / 60) as usize, &mut hms, 4);
-    put_pair((sod % 60) as usize, &mut hms, 7);
-    sb.ext(&hms);
-    if sub_ns > 0 {
-        sb.push(b'.');
-        let hi = sub_ns / 100_000_000;
-        let mut d8 = [0u8; 8];
-        put_8digits_jeaiii(sub_ns - hi * 100_000_000, &mut d8, 0);
-        sb.push(b'0' + hi as u8);
-        sb.ext(&d8);
-    }
-    out.extend_ascii(sb.as_slice());
-}
-
-#[inline(never)]
-fn format_timestamp64_buf(ticks: i64, unit_code: u8, tz_id: u16, out: &mut StackFmtBuf<48>) {
-    let (tps, width): (i128, usize) = match unit_code {
-        0 => (1, 0),
-        1 => (1_000, 3),
-        2 => (1_000_000, 6),
-        _ => (1_000_000_000, 9),
-    };
-    let t = i128::from(ticks);
-    let (secs, frac) = (t.div_euclid(tps), t.rem_euclid(tps) as u32);
-    let (days, sod) = (
-        secs.div_euclid(86_400) as i64,
-        secs.rem_euclid(86_400) as u32,
+    format_timestamp_parts(
+        ns.div_euclid(1_000_000_000),
+        ns.rem_euclid(1_000_000_000) as u32,
+        9,
+        false,
+        b'T',
+        false,
+        &mut sb,
     );
-    let (y, mo, d) = civil_from_days_i64(days);
-    put_ymd_buf(y, mo, d, out);
-    let mut hms = [b'T', 0, 0, b':', 0, 0, b':', 0, 0];
-    put_pair((sod / 3600) as usize, &mut hms, 1);
-    put_pair(((sod % 3600) / 60) as usize, &mut hms, 4);
-    put_pair((sod % 60) as usize, &mut hms, 7);
-    out.ext(&hms);
-    if frac > 0 && width > 0 {
-        out.push(b'.');
-        let hi = frac / 100_000_000;
-        let mut d8 = [0u8; 8];
-        put_8digits_jeaiii(frac - hi * 100_000_000, &mut d8, 0);
-        if width == 9 {
-            out.push(b'0' + hi as u8);
-            out.ext(&d8);
-        } else {
-            out.ext(&d8[8 - width..8]);
-        }
-    }
-    if tz_id != 0 {
-        out.push(b'Z');
-    }
+    out.extend_ascii(sb.as_slice());
 }
 
 /// Appends ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]` for `Timestamp64` using unit code
@@ -561,8 +540,23 @@ pub(crate) fn write_timestamp64_raw_bytes<S: AsciiSink>(
     tz_id: u16,
     out: &mut S,
 ) {
+    let (tps, width): (i128, usize) = match unit_code {
+        0 => (1, 0),
+        1 => (1_000, 3),
+        2 => (1_000_000, 6),
+        _ => (1_000_000_000, 9),
+    };
+    let t = i128::from(ticks);
     let mut sb = StackFmtBuf::<48>::new();
-    format_timestamp64_buf(ticks, unit_code, tz_id, &mut sb);
+    format_timestamp_parts(
+        t.div_euclid(tps),
+        t.rem_euclid(tps) as u32,
+        width,
+        false,
+        b'T',
+        tz_id != 0,
+        &mut sb,
+    );
     out.extend_ascii(sb.as_slice());
 }
 
@@ -1297,6 +1291,23 @@ pub(crate) fn write_tape_temporal(node: Node, preserve_tz: bool, buf: &mut Vec<u
     true
 }
 
+/// Formats a `Date32`, `Timestamp64`, or `Decimal64` tape node into its canonical string.
+#[inline]
+pub(crate) fn format_tape_date_ts_dec(node: Node) -> String {
+    let mut s = String::new();
+    match node.kind() {
+        Some(NodeKind::Date32) => write_date32_bytes(node.lo() as i32, &mut s),
+        Some(NodeKind::Timestamp64) => write_timestamp64_raw_bytes(
+            node.lo() as i64,
+            ((node.n() >> 16) & 3) as u8,
+            node.n() as u16,
+            &mut s,
+        ),
+        _ => write_decimal128_bytes(i128::from(node.lo() as i64), (node.n() >> 8) as i8, &mut s),
+    }
+    s
+}
+
 /// Iteratively encodes any [`ScalarValue`] (including nested `Variant`) into an owned
 /// [`TreeTape<'static>`] via [`ValueView`], unifying `FormatWriter::write_scalar` and batch cells.
 #[cfg(feature = "__columnar")]
@@ -1879,54 +1890,32 @@ pub(crate) fn collect_markup_children<'a>(
     bool,
 ) {
     let nodes = tape.nodes();
-    let end = idx
-        .saturating_add(nodes.get(idx).map_or(0, |n| n.n() as usize))
-        .min(nodes.len());
-    let (mut attrs, mut children, mut text, mut has_comment) = (
-        Vec::<(String, &'a [u8])>::new(),
-        crate::model::TagGroups::<&'a [u8]>::new(),
-        Vec::<u8>::new(),
-        false,
-    );
-    let mut cur = idx + if is_doc { 1 } else { 2 };
-    let collect_attrs = collect_attrs && !is_doc;
-    while cur < end {
-        let n = nodes[cur];
-        match n.kind() {
-            Some(NodeKind::String) if n.role() == Some(NodeRole::Key) => {
-                if collect_attrs && cur + 1 < end && nodes[cur + 1].kind() == Some(NodeKind::Attr) {
-                    let k = alloc::format!("@{}", tape.decode_string_lossy(n, scratch));
-                    attrs.push((k, tape.raw_bytes(nodes[cur + 1]).unwrap_or(&[])));
-                }
-                cur += 2;
-            }
-            Some(NodeKind::Element) => {
-                if let Some(tag) = nodes
-                    .get(cur + 1)
-                    .and_then(|tn| tape.raw_bytes(*tn))
-                    .or(fallback_tag)
-                {
-                    children.push(tag, cur);
-                }
-                cur = tape.next_sibling(cur);
-            }
-            Some(NodeKind::Text) if !n.is_ws_only() => {
-                if let Some(raw) = tape.raw_bytes(n) {
-                    text.extend_from_slice(raw);
-                }
-                cur += 1;
-            }
-            Some(NodeKind::Comment) => {
-                has_comment = true;
-                cur += 1;
-            }
-            _ => cur = tape.next_sibling(cur),
+    let m = tape.collect_markup_entries(idx, is_doc, fallback_tag);
+    let attrs = if collect_attrs && !is_doc {
+        m.attrs
+            .into_iter()
+            .map(|(ki, vi)| {
+                (
+                    alloc::format!("@{}", tape.decode_string_lossy(nodes[ki], scratch)),
+                    tape.raw_bytes(nodes[vi]).unwrap_or(&[]),
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut text = Vec::new();
+    for ti in m.text_nodes {
+        let n = nodes[ti];
+        if !n.is_ws_only()
+            && let Some(raw) = tape.raw_bytes(n)
+        {
+            text.extend_from_slice(raw);
         }
     }
-    (attrs, children.into_vec(), text, has_comment)
+    (attrs, m.children, text, m.has_comment)
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 fn emit_checked_str(
     b: &[u8],
     slot: usize,
@@ -1955,7 +1944,6 @@ pub(crate) fn decode_tape_str_bytes<'a>(
     }
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 fn emit_tape_str(
     tape: &TreeTape<'_>,
     node: crate::model::Node,
@@ -1977,13 +1965,11 @@ fn emit_tape_str(
 
 /// Comment emission callback used by extended JSON writers (JSONC/JSON5) inside
 /// [`write_tape_json_with_facts`].
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 pub(crate) type CommentEmitFn =
     fn(&TreeTape<'_>, &TreeFacts, usize, usize, &mut JsonSink<'_>, bool) -> Result<(), WriteError>;
 
 /// Canonical [`TreeTape`] (JSON, YAML, XML) to JSON serializer shared by
 /// `JsonWriter` (`strict = false`) and CST JSON export (`strict = true`).
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 enum TapeAct<'a> {
     Val(usize, usize),
     RawVal(usize, usize),
@@ -1999,7 +1985,6 @@ enum TapeAct<'a> {
     Close(usize, &'static [u8], usize),
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 #[inline]
 fn tape_key_bytes<'a>(tape: &'a TreeTape<'_>, kn: Node, buf: &'a mut Vec<u8>) -> &'a [u8] {
     match kn.kind() {
@@ -2036,7 +2021,6 @@ fn tape_key_bytes<'a>(tape: &'a TreeTape<'_>, kn: Node, buf: &'a mut Vec<u8>) ->
     }
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 #[inline]
 fn tape_keys_eq(
     tape: &TreeTape<'_>,
@@ -2055,7 +2039,6 @@ fn tape_keys_eq(
     }
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 fn emit_strict_key(
     tape: &TreeTape<'_>,
     kn: crate::model::Node,
@@ -2082,14 +2065,12 @@ fn emit_strict_key(
 }
 
 /// Reusable generation-stamped open-addressed table for O(K) object duplicate-key detection.
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 struct KeyDedupTable {
     slots: Vec<(u32, u32)>,
     epoch: u32,
     seed: u64,
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 impl KeyDedupTable {
     #[inline]
     fn new() -> Self {
@@ -2265,7 +2246,6 @@ impl KeyDedupTable {
     }
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 #[inline]
 fn emit_tape_scalar(
     tape: &TreeTape<'_>,
@@ -2327,7 +2307,6 @@ fn emit_tape_scalar(
     Ok(true)
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 fn push_act_list<'a>(stack: &mut Vec<TapeAct<'a>>, items: Vec<TapeAct<'a>>, depth: usize) {
     if items.len() == 1 {
         return stack.extend(items);
@@ -2346,7 +2325,6 @@ fn push_act_list<'a>(stack: &mut Vec<TapeAct<'a>>, items: Vec<TapeAct<'a>>, dept
 /// Streams the JSON representation of the [`TreeTape`] subtree rooted at `root_idx` directly
 /// to `out` honoring `opts` (indentation, key sorting, color, ASCII, raw/join/NUL framing)
 /// without cloning into an intermediate `ScalarValue`.
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 #[doc(hidden)]
 pub fn write_tape_json_at(
     tape: &TreeTape<'_>,
@@ -2377,9 +2355,17 @@ pub fn write_tape_json_at(
     })
 }
 
+/// Writes compact RFC 8259 JSON for `tape` starting at `root_idx` directly into `out` without
+/// trailing newline framing or raw-string unquoting.
+pub(crate) fn write_tape_json_compact_at(tape: &TreeTape<'_>, root_idx: usize, out: &mut Vec<u8>) {
+    let mut sink = JsonSink::compact_direct(out);
+    let mut scratch = Vec::new();
+    let _ = write_tape_json_at_inner(tape, root_idx, &mut sink, &mut scratch, false, None, None);
+    let _ = sink.flush_buf();
+}
+
 /// Canonical iterative [`TreeTape`] (JSON, YAML, XML) to JSON serializer shared by
 /// `JsonWriter` (`strict = false`) and CST JSON export (`strict = true`).
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 #[allow(dead_code)]
 pub(crate) fn write_tape_json(
     tape: &TreeTape<'_>,
@@ -2393,7 +2379,6 @@ pub(crate) fn write_tape_json(
 /// [`TreeTape`] to JSON serializer with optional [`TreeFacts`] for JSONC/JSON5 comments and
 /// `show_tags` tag wrapping, falling straight through to the zero-allocation recursive fast path
 /// when no comments, tags, or key sorting are active.
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 #[allow(dead_code)]
 pub(crate) fn write_tape_json_with_facts(
     tape: &TreeTape<'_>,
@@ -2405,7 +2390,6 @@ pub(crate) fn write_tape_json_with_facts(
     write_tape_json_at_inner(tape, 0, sink, scratch, false, facts, comment_fn)
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 fn write_tape_json_fast_rec(
     tape: &TreeTape<'_>,
     idx: usize,
@@ -2483,7 +2467,6 @@ fn write_tape_json_fast_rec(
     }
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 fn write_tape_json_at_inner(
     tape: &TreeTape<'_>,
     root_idx: usize,
@@ -2529,7 +2512,6 @@ fn write_tape_json_at_inner(
     )
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 #[allow(clippy::too_many_arguments)]
 fn write_tape_json_iter(
     tape: &TreeTape<'_>,
@@ -2839,81 +2821,86 @@ fn write_tape_json_iter(
                         "JSON nesting depth limit exceeded",
                     ));
                 }
-                let end = idx
-                    .saturating_add(
-                        nodes.get(idx).ok_or(WriteError::BadOption("target"))?.n() as usize
-                    )
-                    .min(nodes.len());
-                let (mut attrs, mut children, mut text_runs) = (
-                    Vec::<(String, &[u8])>::new(),
-                    crate::model::TagGroups::<&[u8]>::new(),
-                    Vec::<Vec<u8>>::new(),
-                );
-                let (mut text_at, mut in_text, mut cur) =
-                    (None, false, idx + if is_doc { 1 } else { 2 });
-                while cur < end {
-                    let n = nodes[cur];
-                    match n.kind() {
-                        Some(NodeKind::String) if n.role() == Some(NodeRole::Key) => {
-                            if !is_doc
-                                && !strict
-                                && cur + 1 < end
-                                && nodes[cur + 1].kind() == Some(NodeKind::Attr)
-                            {
-                                let k = alloc::format!("@{}", tape.decode_string_lossy(n, scratch));
-                                attrs.push((k, tape.raw_bytes(nodes[cur + 1]).unwrap_or(&[])));
-                            }
-                            cur += 2;
-                        }
-                        Some(NodeKind::Element) => {
-                            in_text = false;
-                            let tag = nodes
-                                .get(cur + 1)
-                                .and_then(|tn| tape.raw_bytes(*tn))
-                                .ok_or(WriteError::BadOption("target"))?;
-                            children.push(tag, cur);
-                            cur = tape.next_sibling(cur);
-                        }
-                        Some(NodeKind::Text) if (!is_doc && strict) || !n.is_ws_only() => {
-                            if !in_text {
-                                if text_runs.is_empty() {
-                                    text_at = Some(children.len());
-                                }
-                                text_runs.push(Vec::new());
-                                in_text = true;
-                            }
-                            text_runs.last_mut().unwrap().extend_from_slice(
-                                tape.raw_bytes(n).ok_or(WriteError::BadOption("target"))?,
-                            );
-                            cur += 1;
-                        }
-                        _ => cur = tape.next_sibling(cur),
-                    }
+                if nodes.get(idx).is_none() {
+                    return Err(WriteError::BadOption("target"));
                 }
-                let mut children = children.into_vec();
-                if attrs.is_empty() && children.is_empty() {
-                    if strict {
-                        match text_runs.first() {
+                let m = tape.collect_markup_entries(idx, is_doc, None);
+                let attrs: Vec<(String, &[u8])> = if strict || is_doc {
+                    Vec::new()
+                } else {
+                    m.attrs
+                        .into_iter()
+                        .map(|(ki, vi)| {
+                            (
+                                alloc::format!("@{}", tape.decode_string_lossy(nodes[ki], scratch)),
+                                tape.raw_bytes(nodes[vi]).unwrap_or(&[]),
+                            )
+                        })
+                        .collect()
+                };
+                let mut children = m.children;
+                let (mut text_runs, text_at) = if strict {
+                    let mut runs: Vec<Vec<u8>> = Vec::new();
+                    let mut first_at = None;
+                    let mut prev_ti: Option<usize> = None;
+                    for ti in m.text_nodes {
+                        let n = nodes[ti];
+                        if is_doc && n.is_ws_only() {
+                            continue;
+                        }
+                        let raw = tape.raw_bytes(n).ok_or(WriteError::BadOption("target"))?;
+                        let separated = prev_ti.is_none_or(|p| {
+                            children
+                                .iter()
+                                .any(|(_, ls)| ls.iter().any(|&e| e > p && e < ti))
+                        });
+                        if separated {
+                            if runs.is_empty() {
+                                first_at = Some(
+                                    children
+                                        .iter()
+                                        .filter(|(_, ls)| ls.first().is_some_and(|&e| e < ti))
+                                        .count(),
+                                );
+                            }
+                            runs.push(Vec::new());
+                        }
+                        runs.last_mut().unwrap().extend_from_slice(raw);
+                        prev_ti = Some(ti);
+                    }
+                    if attrs.is_empty() && children.is_empty() {
+                        match runs.first() {
                             Some(first) => emit_checked_str(first, C_STR, true, sink)?,
                             None => sink.push_colored(C_NULL, b"null")?,
                         }
-                    } else {
-                        let text: Vec<u8> = text_runs.into_iter().flatten().collect();
-                        sink.push_json_str(&text, C_STR)?;
+                        continue;
                     }
-                    continue;
-                }
-                if !strict {
+                    (runs, first_at)
+                } else {
+                    let (mut all_text, mut non_ws_text) = (Vec::new(), Vec::new());
+                    for ti in m.text_nodes {
+                        let n = nodes[ti];
+                        let raw = tape.raw_bytes(n).ok_or(WriteError::BadOption("target"))?;
+                        if !is_doc {
+                            all_text.extend_from_slice(raw);
+                        }
+                        if !n.is_ws_only() {
+                            non_ws_text.extend_from_slice(raw);
+                        }
+                    }
+                    if attrs.is_empty() && children.is_empty() {
+                        sink.push_json_str(if is_doc { &non_ws_text } else { &all_text }, C_STR)?;
+                        continue;
+                    }
                     if sink.sort_keys {
                         children.sort_by(|a, b| a.0.cmp(b.0));
                     }
-                    let joined: Vec<u8> = text_runs.into_iter().flatten().collect();
-                    (text_runs, text_at) = if joined.is_empty() {
+                    if non_ws_text.is_empty() {
                         (Vec::new(), None)
                     } else {
-                        (alloc::vec![joined], Some(0))
-                    };
-                }
+                        (alloc::vec![non_ws_text], Some(0))
+                    }
+                };
                 sink.push_colored(C_OBJ, b"{")?;
                 stack.push(TapeAct::Close(C_OBJ, b"}", depth));
                 let mut rem = attrs.len() + usize::from(text_at.is_some()) + children.len();

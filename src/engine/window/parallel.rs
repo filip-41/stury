@@ -2,7 +2,6 @@
 //! `WindowMonoid` two-pass block prefix reductions reusing [`super::segtree`].
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
 use crate::ir::{CmpMode, FrameBound, FrameExclude, FrameKind, WindowOp, WindowSpec};
@@ -181,21 +180,18 @@ pub(super) fn run_blocks_parallel<T: Send>(
     f: impl Fn(usize) -> T + Sync,
 ) -> Result<Vec<T>, EngineError> {
     let slots: SyncLock<Vec<Option<T>>> = SyncLock::new((0..num_blocks).map(|_| None).collect());
-    let next = AtomicUsize::new(0);
-    exec.run_parallel(workers, &|_, _| loop {
-        if cancel.is_cancelled() {
-            break;
-        }
-        let b = next.fetch_add(1, AtomicOrdering::Relaxed);
-        if b >= num_blocks {
-            break;
-        }
-        let val = f(b);
-        slots.with(|s| s[b] = Some(val));
-    });
-    if cancel.is_cancelled() {
-        return Err(EngineError::Cancelled);
-    }
+    super::super::run_work_stealing(
+        num_blocks,
+        workers,
+        exec,
+        cancel,
+        || (),
+        |_, b| {
+            let val = f(b);
+            slots.with(|s| s[b] = Some(val));
+            Ok(())
+        },
+    )?;
     Ok(slots.into_inner().into_iter().flatten().collect())
 }
 

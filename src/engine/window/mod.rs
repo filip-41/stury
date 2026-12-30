@@ -484,7 +484,7 @@ pub fn eval_window(
 
 /// Evaluates a [`WindowSpec`] over `batches` under `cmp_mode` while enforcing an optional
 /// [`BudgetPool`] ceiling and spilling via its attached [`crate::host::SpillIo`] when configured.
-pub fn eval_window_with_budget(
+pub(crate) fn eval_window_with_budget(
     batches: &[VectorBatch<'_>],
     spec: &WindowSpec,
     cmp_mode: CmpMode,

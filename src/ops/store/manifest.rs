@@ -624,14 +624,6 @@ pub(crate) fn bootstrap_current_file_opt_sync(
     Ok(file)
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn bootstrap_current_file(
-    vfs: &dyn StoreVfs,
-    initial_slot: &SuperblockSlot,
-) -> Result<Box<dyn StoreFile>, DbError> {
-    bootstrap_current_file_opt_sync(vfs, initial_slot, true)
-}
-
 fn hash_file_range(file: &dyn ReadAt, end: u64, crc: &mut Crc32c) -> Result<(), DbError> {
     let mut buf = vec_zeroed(WAL_BLOCK_SIZE)?;
     let mut pos = 0u64;
@@ -696,19 +688,6 @@ impl ManifestLog {
         };
         let (valid_len, crc_masked) =
             log.append_edits(&[VersionEdit::Snapshot(initial_state.clone())])?;
-        Ok((log, valid_len, crc_masked))
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn bootstrap(
-        vfs: &dyn StoreVfs,
-        manifest_id: SegmentId,
-        initial_state: &CatalogState,
-    ) -> Result<(Self, u64, u32), DbError> {
-        let (log, valid_len, crc_masked) =
-            Self::create_snapshot_unsynced(vfs, manifest_id, initial_state)?;
-        log.sync_data()?;
-        vfs.sync_dir()?;
         Ok((log, valid_len, crc_masked))
     }
 
@@ -891,7 +870,7 @@ mod tests {
     fn current_ping_pong_torn_slot_and_split_generation_quorum() {
         let vfs = MemStoreVfs::new();
         let s1 = sample_slot(1, 0, 1, 128, 0xAAAA_BBBB);
-        let cur = bootstrap_current_file(&vfs, &s1).unwrap();
+        let cur = bootstrap_current_file_opt_sync(&vfs, &s1, true).unwrap();
         assert_eq!(read_superblock_quorum(cur.as_ref()).unwrap(), s1);
 
         let mut s2 = s1;
@@ -932,7 +911,10 @@ mod tests {
             min_live_wal_id: 3,
             ..CatalogState::default()
         };
-        let (mut mlog, init_len, init_crc) = ManifestLog::bootstrap(&vfs, 1, &init).unwrap();
+        let (mut mlog, init_len, init_crc) =
+            ManifestLog::create_snapshot_unsynced(&vfs, 1, &init).unwrap();
+        mlog.sync_data().unwrap();
+        vfs.sync_dir().unwrap();
 
         let tdef = TableDef {
             table_id: 1,

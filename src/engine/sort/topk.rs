@@ -37,27 +37,6 @@ fn prefix4_be(b: &[u8]) -> u32 {
     u32::from_be_bytes(a)
 }
 
-#[inline]
-fn scalar_extra_bytes(val: &ScalarValue) -> usize {
-    match val {
-        ScalarValue::Utf8(s) => s.len(),
-        ScalarValue::Binary(b) | ScalarValue::Variant(b) => b.len(),
-        ScalarValue::List(xs) => xs
-            .iter()
-            .map(|v| core::mem::size_of::<ScalarValue>().saturating_add(scalar_extra_bytes(v)))
-            .fold(0usize, usize::saturating_add),
-        ScalarValue::Struct(fs) => fs
-            .iter()
-            .map(|(k, v)| {
-                k.len()
-                    .saturating_add(core::mem::size_of::<ScalarValue>())
-                    .saturating_add(scalar_extra_bytes(v))
-            })
-            .fold(0usize, usize::saturating_add),
-        _ => 0,
-    }
-}
-
 #[derive(Debug)]
 enum SlotKind {
     I64(Vec<i64>),
@@ -75,6 +54,58 @@ enum SlotKind {
         vals: Vec<ScalarValue>,
         extra_bytes: usize,
     },
+}
+
+#[derive(Clone, Copy)]
+enum ColSource<'a, 'b> {
+    Col(&'a ColumnVector<'b>, usize),
+    Slot(&'a SlotCol, usize),
+}
+
+#[derive(Clone, Copy)]
+enum RowSource<'a, 'b> {
+    Batch(&'a VectorBatch<'b>, usize),
+    Store(&'a CompactRowStore, usize),
+}
+
+impl<'a, 'b> RowSource<'a, 'b> {
+    #[inline(always)]
+    fn col(self, c: usize) -> ColSource<'a, 'b> {
+        match self {
+            Self::Batch(batch, phys) => ColSource::Col(&batch.columns[c], phys),
+            Self::Store(store, slot) => ColSource::Slot(&store.cols[c], slot),
+        }
+    }
+
+    #[inline(always)]
+    fn col_bytes_len(self, c: usize) -> usize {
+        match self {
+            Self::Batch(batch, phys) => col_bytes_len(&batch.columns[c], phys),
+            Self::Store(store, slot) => {
+                let src = &store.cols[c];
+                if src.state_at(slot) == STATE_VALID {
+                    src.bytes_at(slot).len()
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn with_col_bytes<R>(self, c: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+        match self {
+            Self::Batch(batch, phys) => with_col_bytes(&batch.columns[c], phys, f),
+            Self::Store(store, slot) => {
+                let src = &store.cols[c];
+                if src.state_at(slot) == STATE_VALID {
+                    f(src.bytes_at(slot))
+                } else {
+                    f(&[])
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -414,148 +445,114 @@ impl SlotCol {
         self.set_state(slot, STATE_VALID, new_len);
     }
 
-    fn write_from_col(
+    fn write_from_source(
         &mut self,
-        slot: Option<usize>,
-        col: &ColumnVector<'_>,
-        phys: usize,
+        dst_slot: Option<usize>,
+        src: ColSource<'_, '_>,
         max_arena_bytes: usize,
         peak_ctx: Option<(&mut usize, usize)>,
     ) -> Result<(), EngineError> {
-        let state = if col_row_is_null(col, phys) {
-            if col.is_absent(phys) {
-                STATE_ABSENT
-            } else {
-                STATE_NULL
-            }
-        } else {
-            STATE_VALID
-        };
-
-        let write_idx = slot.unwrap_or_else(|| self.len());
-        macro_rules! write_prim {
-            ($dst:expr, $read:ident, $zero:expr) => {{
-                let val = if state == STATE_VALID {
-                    $read(col, phys)
+        let state = match src {
+            ColSource::Col(col, phys) => {
+                if col_row_is_null(col, phys) {
+                    if col.is_absent(phys) {
+                        STATE_ABSENT
+                    } else {
+                        STATE_NULL
+                    }
                 } else {
-                    $zero
-                };
-                if let Some(i) = slot {
-                    $dst[i] = val;
-                } else {
-                    $dst.push(val);
+                    STATE_VALID
                 }
+            }
+            ColSource::Slot(scol, src_slot) => scol.state_at(src_slot),
+        };
+        let write_idx = dst_slot.unwrap_or_else(|| self.len());
+        macro_rules! write_val {
+            ($dst:expr, $val:expr) => {
+                if let Some(i) = dst_slot {
+                    $dst[i] = $val;
+                } else {
+                    $dst.push($val);
+                }
+            };
+        }
+        macro_rules! write_prim {
+            ($dst:expr, $var:ident, $read:ident, $zero:expr) => {{
+                let val = match src {
+                    ColSource::Col(col, phys) => {
+                        if state == STATE_VALID {
+                            $read(col, phys)
+                        } else {
+                            $zero
+                        }
+                    }
+                    ColSource::Slot(scol, src_slot) => match &scol.kind {
+                        SlotKind::$var(s) => s[src_slot],
+                        _ => unreachable!("mismatched CompactRowStore column types"),
+                    },
+                };
+                write_val!($dst, val);
             }};
         }
         match &mut self.kind {
-            SlotKind::I64(dst) => write_prim!(dst, read_col_i64, 0),
-            SlotKind::U64(dst) => write_prim!(dst, read_col_u64, 0),
-            SlotKind::I32(dst) => write_prim!(dst, read_col_i32, 0),
-            SlotKind::I128(dst) => write_prim!(dst, read_col_i128, 0),
-            SlotKind::F64(dst) => write_prim!(dst, read_col_f64, 0.0),
-            SlotKind::Bool(dst) => write_prim!(dst, read_col_bool, 0),
+            SlotKind::I64(dst) => write_prim!(dst, I64, read_col_i64, 0),
+            SlotKind::U64(dst) => write_prim!(dst, U64, read_col_u64, 0),
+            SlotKind::I32(dst) => write_prim!(dst, I32, read_col_i32, 0),
+            SlotKind::I128(dst) => write_prim!(dst, I128, read_col_i128, 0),
+            SlotKind::F64(dst) => write_prim!(dst, F64, read_col_f64, 0.0),
+            SlotKind::Bool(dst) => write_prim!(dst, Bool, read_col_bool, 0),
             SlotKind::Bytes {
                 views,
                 arena,
                 live_bytes,
-            } => {
-                if state != STATE_VALID {
-                    Self::store_bytes_into(
-                        views,
-                        arena,
-                        live_bytes,
-                        slot,
-                        &[],
-                        max_arena_bytes,
-                        peak_ctx,
-                    )?;
-                } else {
+            } => match src {
+                ColSource::Col(col, phys) if state == STATE_VALID => {
                     write_col_bytes(
                         col,
                         phys,
                         views,
                         arena,
                         live_bytes,
-                        slot,
+                        dst_slot,
                         max_arena_bytes,
                         peak_ctx,
                     )?;
                 }
-            }
+                ColSource::Slot(scol, src_slot) if state == STATE_VALID => {
+                    Self::store_bytes_into(
+                        views,
+                        arena,
+                        live_bytes,
+                        dst_slot,
+                        scol.bytes_at(src_slot),
+                        max_arena_bytes,
+                        peak_ctx,
+                    )?;
+                }
+                _ => {
+                    Self::store_bytes_into(
+                        views,
+                        arena,
+                        live_bytes,
+                        dst_slot,
+                        &[],
+                        max_arena_bytes,
+                        peak_ctx,
+                    )?;
+                }
+            },
             SlotKind::Other { vals, extra_bytes } => {
-                let sv = col.slice_row_typed_scalar(phys);
-                let add = scalar_extra_bytes(&sv);
-                if let Some(i) = slot {
-                    *extra_bytes = extra_bytes
-                        .saturating_sub(scalar_extra_bytes(&vals[i]))
-                        .saturating_add(add);
-                    vals[i] = sv;
-                } else {
-                    *extra_bytes = extra_bytes.saturating_add(add);
-                    vals.push(sv);
-                }
-            }
-        }
-        let new_len = self.len();
-        self.set_state(write_idx, state, new_len);
-        Ok(())
-    }
-
-    fn write_from_slot(
-        &mut self,
-        dst_slot: Option<usize>,
-        src: &Self,
-        src_slot: usize,
-        max_arena_bytes: usize,
-        peak_ctx: Option<(&mut usize, usize)>,
-    ) -> Result<(), EngineError> {
-        let state = src.state_at(src_slot);
-        let write_idx = dst_slot.unwrap_or_else(|| self.len());
-        macro_rules! copy_prim {
-            ($d:expr, $s:expr) => {
-                if let Some(i) = dst_slot {
-                    $d[i] = $s[src_slot];
-                } else {
-                    $d.push($s[src_slot]);
-                }
-            };
-        }
-        match (&mut self.kind, &src.kind) {
-            (SlotKind::I64(d), SlotKind::I64(s)) => copy_prim!(d, s),
-            (SlotKind::U64(d), SlotKind::U64(s)) => copy_prim!(d, s),
-            (SlotKind::I32(d), SlotKind::I32(s)) => copy_prim!(d, s),
-            (SlotKind::I128(d), SlotKind::I128(s)) => copy_prim!(d, s),
-            (SlotKind::F64(d), SlotKind::F64(s)) => copy_prim!(d, s),
-            (SlotKind::Bool(d), SlotKind::Bool(s)) => copy_prim!(d, s),
-            (
-                SlotKind::Bytes {
-                    views,
-                    arena,
-                    live_bytes,
-                },
-                SlotKind::Bytes { .. },
-            ) => {
-                let bytes = if state == STATE_VALID {
-                    src.bytes_at(src_slot)
-                } else {
-                    &[]
+                let sv = match src {
+                    ColSource::Col(col, phys) => col.slice_row_typed_scalar(phys),
+                    ColSource::Slot(scol, src_slot) => match &scol.kind {
+                        SlotKind::Other { vals: src_vals, .. } => src_vals[src_slot].clone(),
+                        _ => unreachable!("mismatched CompactRowStore column types"),
+                    },
                 };
-                Self::store_bytes_into(
-                    views,
-                    arena,
-                    live_bytes,
-                    dst_slot,
-                    bytes,
-                    max_arena_bytes,
-                    peak_ctx,
-                )?;
-            }
-            (SlotKind::Other { vals, extra_bytes }, SlotKind::Other { vals: src_vals, .. }) => {
-                let sv = src_vals[src_slot].clone();
-                let add = scalar_extra_bytes(&sv);
+                let add = sv.heap_bytes();
                 if let Some(i) = dst_slot {
                     *extra_bytes = extra_bytes
-                        .saturating_sub(scalar_extra_bytes(&vals[i]))
+                        .saturating_sub(vals[i].heap_bytes())
                         .saturating_add(add);
                     vals[i] = sv;
                 } else {
@@ -563,7 +560,6 @@ impl SlotCol {
                     vals.push(sv);
                 }
             }
-            _ => unreachable!("mismatched CompactRowStore column types"),
         }
         let new_len = self.len();
         self.set_state(write_idx, state, new_len);
@@ -893,35 +889,13 @@ impl CompactRowStore {
     }
 
     #[inline]
-    fn check_batch_bounds(&self, batch: &VectorBatch<'_>, phys: usize) -> Result<(), EngineError> {
+    fn check_source_bounds(&self, src: RowSource<'_, '_>) -> Result<(), EngineError> {
         if !self.has_bytes {
             return Ok(());
         }
-        for (scol, bcol) in self.cols.iter().zip(&batch.columns) {
+        for (c, scol) in self.cols.iter().enumerate() {
             if let SlotKind::Bytes { live_bytes, .. } = &scol.kind {
-                let blen = col_bytes_len(bcol, phys);
-                if blen > INLINE_BYTES_LIMIT
-                    && live_bytes
-                        .checked_add(blen)
-                        .is_none_or(|end| end > self.max_arena_bytes)
-                {
-                    return Err(EngineError::OutOfMemory);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[inline]
-    fn check_store_bounds(&self, other: &Self, other_slot: usize) -> Result<(), EngineError> {
-        if !self.has_bytes {
-            return Ok(());
-        }
-        for (dst, src) in self.cols.iter().zip(&other.cols) {
-            if let SlotKind::Bytes { live_bytes, .. } = &dst.kind
-                && src.state_at(other_slot) == STATE_VALID
-            {
-                let blen = src.bytes_at(other_slot).len();
+                let blen = src.col_bytes_len(c);
                 if blen > INLINE_BYTES_LIMIT
                     && live_bytes
                         .checked_add(blen)
@@ -975,7 +949,7 @@ impl CompactRowStore {
                 }
                 SlotKind::Other { vals, extra_bytes } => {
                     if let Some(sv) = vals.pop() {
-                        *extra_bytes = extra_bytes.saturating_sub(scalar_extra_bytes(&sv));
+                        *extra_bytes = extra_bytes.saturating_sub(sv.heap_bytes());
                     }
                 }
             }
@@ -1011,17 +985,13 @@ impl CompactRowStore {
     }
 
     #[inline]
-    fn push_from_batch(
-        &mut self,
-        batch: &VectorBatch<'_>,
-        phys: usize,
-    ) -> Result<u32, EngineError> {
+    fn push_from_source(&mut self, src: RowSource<'_, '_>) -> Result<u32, EngineError> {
         let old_len = self.len;
         let slot = u32::try_from(old_len).map_err(|_| EngineError::Overflow)?;
-        self.check_batch_bounds(batch, phys)?;
+        self.check_source_bounds(src)?;
         let max_arena = self.max_arena_bytes;
-        for (c, (scol, bcol)) in self.cols.iter_mut().zip(&batch.columns).enumerate() {
-            if let Err(e) = scol.write_from_col(None, bcol, phys, max_arena, None) {
+        for (c, scol) in self.cols.iter_mut().enumerate() {
+            if let Err(e) = scol.write_from_source(None, src.col(c), max_arena, None) {
                 self.rollback_push(c, old_len);
                 return Err(e);
             }
@@ -1070,11 +1040,10 @@ impl CompactRowStore {
     }
 
     #[inline]
-    fn prepare_bytes_overwrite_from_batch(
+    fn prepare_bytes_overwrite(
         &mut self,
         idx: usize,
-        batch: &VectorBatch<'_>,
-        phys: usize,
+        src: RowSource<'_, '_>,
         mut peak: Option<&mut usize>,
         base_total: usize,
     ) -> Result<Vec<StagedBytesOverwrite>, EngineError> {
@@ -1084,9 +1053,9 @@ impl CompactRowStore {
         }
         let max_arena = self.max_arena_bytes;
         let mut staged_bytes = 0usize;
-        for (c, (scol, bcol)) in self.cols.iter_mut().zip(&batch.columns).enumerate() {
+        for (c, scol) in self.cols.iter_mut().enumerate() {
             if matches!(scol.kind, SlotKind::Bytes { .. }) {
-                with_col_bytes(bcol, phys, |bytes| {
+                src.with_col_bytes(c, |bytes| {
                     scol.prepare_bytes_overwrite(
                         c,
                         idx,
@@ -1103,47 +1072,10 @@ impl CompactRowStore {
     }
 
     #[inline]
-    fn prepare_bytes_overwrite_from_store(
-        &mut self,
-        idx: usize,
-        other: &Self,
-        other_slot: usize,
-        mut peak: Option<&mut usize>,
-        base_total: usize,
-    ) -> Result<Vec<StagedBytesOverwrite>, EngineError> {
-        let mut staged = Vec::new();
-        if !self.has_bytes {
-            return Ok(staged);
-        }
-        let max_arena = self.max_arena_bytes;
-        let mut staged_bytes = 0usize;
-        for (c, (dst, src)) in self.cols.iter_mut().zip(&other.cols).enumerate() {
-            if matches!(dst.kind, SlotKind::Bytes { .. }) {
-                let bytes = if src.state_at(other_slot) == STATE_VALID {
-                    src.bytes_at(other_slot)
-                } else {
-                    &[]
-                };
-                dst.prepare_bytes_overwrite(
-                    c,
-                    idx,
-                    bytes,
-                    max_arena,
-                    &mut staged,
-                    peak.as_deref_mut()
-                        .map(|p| (p, base_total, &mut staged_bytes)),
-                )?;
-            }
-        }
-        Ok(staged)
-    }
-
-    #[inline]
-    fn overwrite_from_batch(
+    fn overwrite_from_source(
         &mut self,
         slot: u32,
-        batch: &VectorBatch<'_>,
-        phys: usize,
+        src: RowSource<'_, '_>,
         mut peak: Option<&mut usize>,
         heap_bytes: usize,
     ) -> Result<Option<usize>, EngineError> {
@@ -1154,10 +1086,9 @@ impl CompactRowStore {
         } else {
             0
         };
-        let staged = self.prepare_bytes_overwrite_from_batch(
+        let staged = self.prepare_bytes_overwrite(
             idx,
-            batch,
-            phys,
+            src,
             peak.as_deref_mut(),
             total_bytes.saturating_add(heap_bytes),
         )?;
@@ -1169,83 +1100,19 @@ impl CompactRowStore {
         let max_arena = self.max_arena_bytes;
         let applied = applied.as_slice();
         let mut applied_pos = 0usize;
-        for (c, (scol, bcol)) in self.cols.iter_mut().zip(&batch.columns).enumerate() {
+        for (c, scol) in self.cols.iter_mut().enumerate() {
             if applied.get(applied_pos).copied() == Some(c) {
                 applied_pos += 1;
                 continue;
             }
+            let col_src = src.col(c);
             Self::write_col_tracked(
                 scol,
                 track_peak,
                 &mut total_bytes,
                 peak.as_deref_mut(),
                 heap_bytes,
-                |dst, pk| dst.write_from_col(Some(idx), bcol, phys, max_arena, pk),
-            )?;
-        }
-        Ok(track_peak.then(|| total_bytes.saturating_add(heap_bytes)))
-    }
-
-    #[inline]
-    fn push_from_store(&mut self, other: &Self, other_slot: u32) -> Result<u32, EngineError> {
-        let old_len = self.len;
-        let slot = u32::try_from(old_len).map_err(|_| EngineError::Overflow)?;
-        self.check_store_bounds(other, other_slot as usize)?;
-        let max_arena = self.max_arena_bytes;
-        for (c, (dst, src)) in self.cols.iter_mut().zip(&other.cols).enumerate() {
-            if let Err(e) = dst.write_from_slot(None, src, other_slot as usize, max_arena, None) {
-                self.rollback_push(c, old_len);
-                return Err(e);
-            }
-        }
-        self.len += 1;
-        Ok(slot)
-    }
-
-    #[inline]
-    fn overwrite_from_store(
-        &mut self,
-        slot: u32,
-        other: &Self,
-        other_slot: u32,
-        mut peak: Option<&mut usize>,
-        heap_bytes: usize,
-    ) -> Result<Option<usize>, EngineError> {
-        let idx = slot as usize;
-        let other_idx = other_slot as usize;
-        let track_peak = peak.is_some() && self.has_bytes;
-        let mut total_bytes = if track_peak {
-            self.estimated_bytes()
-        } else {
-            0
-        };
-        let staged = self.prepare_bytes_overwrite_from_store(
-            idx,
-            other,
-            other_idx,
-            peak.as_deref_mut(),
-            total_bytes.saturating_add(heap_bytes),
-        )?;
-        let applied = if staged.is_empty() {
-            AppliedCols::Empty
-        } else {
-            self.apply_staged_overwrites(idx, staged, track_peak, &mut total_bytes)
-        };
-        let max_arena = self.max_arena_bytes;
-        let applied = applied.as_slice();
-        let mut applied_pos = 0usize;
-        for (c, (dst, src)) in self.cols.iter_mut().zip(&other.cols).enumerate() {
-            if applied.get(applied_pos).copied() == Some(c) {
-                applied_pos += 1;
-                continue;
-            }
-            Self::write_col_tracked(
-                dst,
-                track_peak,
-                &mut total_bytes,
-                peak.as_deref_mut(),
-                heap_bytes,
-                |d, pk| d.write_from_slot(Some(idx), src, other_idx, max_arena, pk),
+                |dst, pk| dst.write_from_source(Some(idx), col_src, max_arena, pk),
             )?;
         }
         Ok(track_peak.then(|| total_bytes.saturating_add(heap_bytes)))
@@ -1664,14 +1531,10 @@ impl TopKCollector {
     }
 
     #[inline]
-    fn accept_batch_row(
-        &mut self,
-        batch: &VectorBatch<'_>,
-        phys: usize,
-    ) -> Result<(), EngineError> {
+    fn accept_source(&mut self, src: RowSource<'_, '_>) -> Result<(), EngineError> {
         let mut pre_compact_peak = 0usize;
         let store_res = if self.heap.len() < self.limit {
-            match self.store.push_from_batch(batch, phys) {
+            match self.store.push_from_source(src) {
                 Ok(slot) => {
                     let pos = self.heap.len();
                     self.heap.push(slot);
@@ -1684,10 +1547,9 @@ impl TopKCollector {
             let worst_slot = self.heap[0];
             let heap_bytes = self.heap.len().saturating_mul(4);
             let track_peak = self.has_bounded_reservation();
-            match self.store.overwrite_from_batch(
+            match self.store.overwrite_from_source(
                 worst_slot,
-                batch,
-                phys,
+                src,
                 track_peak.then_some(&mut pre_compact_peak),
                 heap_bytes,
             ) {
@@ -1709,59 +1571,32 @@ impl TopKCollector {
     }
 
     #[inline]
+    fn accept_batch_row(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        phys: usize,
+    ) -> Result<(), EngineError> {
+        self.accept_source(RowSource::Batch(batch, phys))
+    }
+
+    #[inline]
     fn accept_store_slot(
         &mut self,
         other: &CompactRowStore,
         other_slot: u32,
     ) -> Result<(), EngineError> {
-        let mut pre_compact_peak = 0usize;
-        let store_res = if self.heap.len() < self.limit {
-            match self.store.push_from_store(other, other_slot) {
-                Ok(slot) => {
-                    let pos = self.heap.len();
-                    self.heap.push(slot);
-                    self.sift_up(pos);
-                    Ok(None)
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            let worst_slot = self.heap[0];
-            if other.cmp_slot_vs_other(
+        if self.heap.len() >= self.limit
+            && other.cmp_slot_vs_other(
                 other_slot,
                 &self.store,
-                worst_slot,
+                self.heap[0],
                 &self.keys,
                 self.cmp_mode,
-            ) == Ordering::Less
-            {
-                let heap_bytes = self.heap.len().saturating_mul(4);
-                let track_peak = self.has_bounded_reservation();
-                match self.store.overwrite_from_store(
-                    worst_slot,
-                    other,
-                    other_slot,
-                    track_peak.then_some(&mut pre_compact_peak),
-                    heap_bytes,
-                ) {
-                    Ok(known_bytes) => {
-                        self.sift_down(0);
-                        Ok(known_bytes)
-                    }
-                    Err(e) => Err(e),
-                }
-            } else {
-                return Ok(());
-            }
-        };
-        let known_bytes = match store_res {
-            Ok(kb) => kb,
-            Err(e) => {
-                let _ = self.sync_reservation();
-                return Err(e);
-            }
-        };
-        self.record_accept_reservation(pre_compact_peak, known_bytes)
+            ) != Ordering::Less
+        {
+            return Ok(());
+        }
+        self.accept_source(RowSource::Store(other, other_slot as usize))
     }
 
     /// Consumes a single row `phys` from `batch` into this bounded TopK heap.
@@ -3075,7 +2910,7 @@ mod tests {
             let worst = c.heap[0] as usize;
             assert_eq!(
                 c.store
-                    .prepare_bytes_overwrite_from_batch(worst, &failing, 0, None, 0)
+                    .prepare_bytes_overwrite(worst, RowSource::Batch(&failing, 0), None, 0)
                     .err(),
                 Some(EngineError::OutOfMemory)
             );

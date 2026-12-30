@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
-import math
 import re
+
+from .common import same_value
 
 JQ_ERROR = re.compile(r"^jq: error \(at [^)]*\)( \(not a string\))?: ", re.M)
 
@@ -24,18 +25,6 @@ def parse_json(text: str):
     return json.loads(text, parse_constant=lambda _s: float("nan"))
 
 
-def _same_value(a, b) -> bool:
-    if isinstance(a, bool) or isinstance(b, bool):
-        return a is b
-    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
-        return a == b or (isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b))
-    if isinstance(a, list) and isinstance(b, list):
-        return len(a) == len(b) and all(_same_value(x, y) for x, y in zip(a, b))
-    if isinstance(a, dict) and isinstance(b, dict):
-        return a.keys() == b.keys() and all(_same_value(a[k], b[k]) for k in a)
-    return type(a) is type(b) and a == b
-
-
 def nearly_equal(a, b) -> bool:
     """Return True when two output lists match up to a few ULPs on floating-point values."""
     if len(a) != len(b):
@@ -44,7 +33,7 @@ def nearly_equal(a, b) -> bool:
     for x, y in zip(a, b):
         if isinstance(x, float) and isinstance(y, float) and x != y and abs(x - y) <= 1e-12 * max(abs(x), abs(y)):
             close = True
-        elif not _same_value(x, y):
+        elif not same_value(x, y):
             return False
     return close
 

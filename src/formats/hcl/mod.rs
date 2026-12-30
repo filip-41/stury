@@ -14,8 +14,6 @@ use crate::model::cst::SyntaxKind;
 use crate::model::cst::driver::CstEditDriver;
 
 pub use edit::{HclAlignmentPolicy, HclCstAdapter};
-#[doc(hidden)]
-pub use parse::{HclFastEdit, fast_edit};
 pub use parse::{parse_hcl_cst, parse_hcl_cst_with_limits, validate};
 pub(crate) use parse::{parse_hcl_cst_with_limits_offset, validate_with_limits_offset};
 pub use project::project_hcl_tape;

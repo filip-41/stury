@@ -505,8 +505,139 @@ pub fn load_schema(
         }),
         _ => Err(SchemaError::UnsupportedDialectFeature {
             dialect,
-            feature: "from_sty_meta",
-            detail: String::from("use `from_sty_meta(&StyFileMeta)` for `.sty` schemas"),
+            feature: "unsupported-dialect",
+            detail: alloc::format!("schema dialect `{dialect}` is not directly loadable"),
         }),
     }
+}
+
+/// Sniffs the [`SchemaDialect`] of raw schema bytes, optionally using a file path or filename
+/// extension hint (`path_hint`).
+///
+/// Strips UTF-8 BOM, ASCII whitespace, and leading XML (`<!-- ... -->`, `<? ... ?>`),
+/// C-style (`/* ... */`, including nested), SQL (`-- ...`), and line (`// ...`) comments before
+/// inspecting content signatures for XML DTD, XSD 1.0, Protobuf, Avro JSON, SQL DDL, or JSON Schema.
+#[must_use]
+pub fn sniff_schema_dialect(bytes: &[u8], path_hint: Option<&str>) -> SchemaDialect {
+    if let Some(ext) = path_hint
+        .and_then(|p| p.rsplit(['/', '\\']).next())
+        .and_then(|name| name.rsplit_once('.').map(|(_, ext)| ext))
+    {
+        match ext.to_ascii_lowercase().as_str() {
+            "dtd" => return SchemaDialect::XmlDtd,
+            "xsd" => return SchemaDialect::Xsd10,
+            "sql" | "ddl" => return SchemaDialect::SqlDdl,
+            "proto" => return SchemaDialect::Proto,
+            "avsc" => return SchemaDialect::Avro,
+            "json" | "schema" => return SchemaDialect::JsonDraft202012,
+            _ => {}
+        }
+    }
+    let mut s = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let mut saw_sql_comment = false;
+    let mut saw_block_comment = false;
+    loop {
+        s = s.trim_ascii_start();
+        if let Some(rest) = s.strip_prefix(b"<!--") {
+            let Some(pos) = rest.windows(3).position(|w| w == b"-->") else {
+                break;
+            };
+            s = &rest[pos + 3..];
+        } else if let Some(rest) = s.strip_prefix(b"<?") {
+            let Some(pos) = rest.windows(2).position(|w| w == b"?>") else {
+                break;
+            };
+            s = &rest[pos + 2..];
+        } else if let Some(mut rest) = s.strip_prefix(b"/*") {
+            let mut depth = 1usize;
+            while depth > 0 && rest.len() >= 2 {
+                if rest.starts_with(b"/*") {
+                    depth += 1;
+                    rest = &rest[2..];
+                } else if rest.starts_with(b"*/") {
+                    depth -= 1;
+                    rest = &rest[2..];
+                } else {
+                    rest = &rest[1..];
+                }
+            }
+            if depth > 0 {
+                break;
+            }
+            saw_block_comment = true;
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix(b"--") {
+            saw_sql_comment = true;
+            s = rest
+                .iter()
+                .position(|&b| matches!(b, b'\n' | b'\r'))
+                .map_or(b"", |i| &rest[i + 1..]);
+        } else if let Some(rest) = s.strip_prefix(b"//") {
+            s = rest
+                .iter()
+                .position(|&b| matches!(b, b'\n' | b'\r'))
+                .map_or(b"", |i| &rest[i + 1..]);
+        } else {
+            break;
+        }
+    }
+    if s.starts_with(b"<!") {
+        let up: Vec<u8> = s.iter().take(10).map(u8::to_ascii_uppercase).collect();
+        if [
+            b"<!DOCTYPE".as_slice(),
+            b"<!ELEMENT",
+            b"<!ATTLIST",
+            b"<!ENTITY",
+            b"<!NOTATION",
+        ]
+        .into_iter()
+        .any(|kw| up.starts_with(kw))
+        {
+            return SchemaDialect::XmlDtd;
+        }
+    }
+    if s.starts_with(b"<") {
+        return SchemaDialect::Xsd10;
+    }
+    if [
+        b"syntax".as_slice(),
+        b"edition",
+        b"package",
+        b"message",
+        b"enum",
+        b"service",
+        b"import",
+    ]
+    .into_iter()
+    .any(|kw| {
+        s.len() > kw.len()
+            && &s[..kw.len()] == kw
+            && (s[kw.len()].is_ascii_whitespace() || s[kw.len()] == b'=')
+    }) {
+        return SchemaDialect::Proto;
+    }
+    if s.starts_with(b"{")
+        && let Ok(text) = core::str::from_utf8(s)
+        && !text.contains("\"$schema\"")
+        && text.contains("\"type\"")
+        && ((text.contains("\"fields\"")
+            && (text.contains("\"record\"") || text.contains("\"error\"")))
+            || (text.contains("\"enum\"") && text.contains("\"symbols\""))
+            || (text.contains("\"fixed\"") && text.contains("\"size\"")))
+    {
+        return SchemaDialect::Avro;
+    }
+    if [b"CREATE".as_slice(), b"ALTER", b"DROP", b"WITH"]
+        .into_iter()
+        .any(|kw| {
+            s.len() > kw.len()
+                && s[..kw.len()].eq_ignore_ascii_case(kw)
+                && s[kw.len()].is_ascii_whitespace()
+        })
+        || s.starts_with(b"/*")
+        || (s.is_empty() && (saw_sql_comment || saw_block_comment))
+    {
+        return SchemaDialect::SqlDdl;
+    }
+    SchemaDialect::JsonDraft202012
 }

@@ -50,8 +50,8 @@ use crate::model::cst::helpers::{
     ensure_trailing_nl, has_comment, has_nl, is_noop_move, move_slot_in_parent, node_outer_trivia,
     node_parent_and_slot, pop_trailing_hws, render_subtree_doc, replace_single_token,
     resolve_container_entry_slot, resolve_entry_in_container, resolve_flow_index_val,
-    resolve_value_node, splice_reordered_slots, tree_subtree_height, validate_comment_ctrl,
-    validate_cst_bytes, validate_move_pair, validate_permutation, value_spec_depth,
+    resolve_value_node, splice_reordered_slots, tree_subtree_height, validate_cst_bytes,
+    validate_move_pair, validate_permutation, value_spec_depth,
 };
 use crate::model::cst::layout::{DelimitedFlow as DF, EditError as EE, IndentedBlock as IB};
 use crate::model::cst::source::SourceBuf;
@@ -777,8 +777,9 @@ impl CstEditDriver for YamlCstAdapter {
 
     fn set_fact(&self, tree: &mut CstTree, target: ChildId, fact: FE) -> Result<(), EE> {
         if let Some((sel, s)) = fact.as_comment_edit() {
-            validate_comment_ctrl(s)?;
-            if sel == FS::InlineComment && s.contains(['\n', '\r']) {
+            if !super::is_valid_yaml_comment_str(s)
+                || (sel == FS::InlineComment && s.contains(['\n', '\r']))
+            {
                 return Err(EE::UnspellableValue);
             }
             return mutate_yaml_comment(tree, target, sel, Some(s));

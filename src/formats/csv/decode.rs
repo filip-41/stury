@@ -35,15 +35,6 @@ fn is_valid_utf8_cell(cell: &[u8], tier: IsaTier) -> bool {
     validate_utf8_with_tier(cell, tier)
 }
 
-/// Raw-field pre-filter evaluated on scanned CSV byte slices before full column decoding.
-pub trait CsvRawPrefilter: Send + Sync {
-    /// Zero-based projected column index whose raw field bytes should be inspected.
-    fn projected_col(&self) -> usize;
-
-    /// Returns `true` if a row with the given raw field slice (`None` for empty/missing) may match.
-    fn matches_raw(&self, field: Option<&[u8]>) -> bool;
-}
-
 /// Chunk buffer backing inside [`super::CsvReadAtWorkerState`].
 pub(super) enum WorkerChunkSlab {
     Owned {
@@ -334,7 +325,6 @@ pub(super) struct CsvScanPlan {
     pub(super) batch_rows: usize,
     pred_stages: Vec<(usize, Vec<PredicateOp>, Option<FusedStageFilter>)>,
     pub(super) non_pred_proj_cols: Vec<usize>,
-    pub(super) raw_prefilters: Vec<Arc<dyn CsvRawPrefilter>>,
     pub(super) str_slots: Vec<usize>,
     pub(super) has_str_cols: bool,
     pub(super) has_utf8_cols: bool,
@@ -463,7 +453,6 @@ impl CsvScanPlan {
             batch_rows,
             pred_stages,
             non_pred_proj_cols,
-            raw_prefilters: Vec::new(),
             str_slots,
             has_str_cols,
             has_utf8_cols,
@@ -471,27 +460,12 @@ impl CsvScanPlan {
         })
     }
 
-    pub(super) fn push_raw_prefilter(
-        &mut self,
-        prefilter: Arc<dyn CsvRawPrefilter>,
-    ) -> Result<(), CsvError> {
-        let col = prefilter.projected_col();
-        if col >= self.proj_cols.len() {
-            return Err(CsvError::InvalidColumnIndex {
-                index: col,
-                num_columns: self.proj_cols.len(),
-            });
-        }
-        self.raw_prefilters.push(prefilter);
-        Ok(())
-    }
-
     #[inline]
     pub(super) fn validate_chunk_utf8(&self, chunk: &[u8]) -> bool {
         if !self.has_utf8_cols {
             return true;
         }
-        if self.skip_chunk_utf8 || !self.raw_prefilters.is_empty() {
+        if self.skip_chunk_utf8 {
             return false;
         }
         self.schema.delimiter < 0x80
@@ -596,13 +570,6 @@ impl CsvScanPlan {
             }
 
             let mut use_initial_sel = false;
-            if !self.raw_prefilters.is_empty() {
-                self.eval_raw_prefilters(input.as_slice(), row_count, state);
-                if state.sel_a.is_empty() {
-                    continue;
-                }
-                use_initial_sel = state.sel_a.len() < row_count;
-            }
             let mut deferred_dyn_indices: Vec<usize> = Vec::new();
             if let Some(dfs) = &state.dyn_filters_cache {
                 if self.opts.reject_errors {
@@ -979,45 +946,6 @@ impl CsvScanPlan {
             state.sel_a.extend(0..row_count as u32);
         }
         true
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn eval_raw_prefilters(&self, src: &[u8], row_count: usize, state: &mut CsvWorkerState) {
-        let (quote, num_needed) = (self.schema.quote, self.num_needed);
-        for (i, pf) in self.raw_prefilters.iter().enumerate() {
-            if i > 0 && state.sel_a.is_empty() {
-                return;
-            }
-            let slot = self.proj_to_slot[pf.projected_col()];
-            let dst = if i == 0 {
-                &mut state.sel_a
-            } else {
-                &mut state.sel_b
-            };
-            dst.clear();
-            macro_rules! filter_rows {
-                ($iter:expr, $out:expr) => {
-                    for r_u32 in $iter {
-                        let field = raw_prefilter_field(
-                            src,
-                            state.spans[r_u32 as usize * num_needed + slot],
-                            quote,
-                            &mut state.unescape_tmp,
-                        );
-                        if pf.matches_raw(field) {
-                            $out.push(r_u32);
-                        }
-                    }
-                };
-            }
-            if i == 0 {
-                filter_rows!(0..row_count as u32, state.sel_a);
-            } else {
-                filter_rows!(state.sel_a.iter().copied(), state.sel_b);
-                core::mem::swap(&mut state.sel_a, &mut state.sel_b);
-            }
-        }
     }
 
     #[inline]

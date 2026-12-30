@@ -14,6 +14,7 @@ use crate::model::columnar::{
 use crate::model::{NodeKind as NK, node_flags};
 
 use super::jq::{NodeKey, NodeRef, UnpackedNode as UN, unpack_node};
+use super::jq_math::handle_as_f64;
 use super::store::{VmStore, subslice_offset, tape_next_sibling};
 use super::value::{
     ARENA_FLAG_SHARED, ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT,
@@ -524,19 +525,51 @@ fn try_add_or_sub_numbers(
                     .map_err(|_| EngineError::Overflow)?
             }
         }
-        (VmNum::BigInt(a), VmNum::BigInt(b)) if allow_bi => {
-            a.try_add_exact(b).map_err(|_| EngineError::Overflow)?
+        (VmNum::BigInt(a), VmNum::BigInt(b)) if allow_bi => if sub {
+            a.try_add_exact(&b.negate())
+        } else {
+            a.try_add_exact(b)
         }
-        (VmNum::BigInt(a), VmNum::Decimal(vb, _, sb))
-        | (VmNum::Decimal(vb, _, sb), VmNum::BigInt(a)) => {
+        .map_err(|_| EngineError::Overflow)?,
+        (VmNum::BigInt(a), VmNum::Decimal(vb, _, sb)) => {
             if sb > 0 {
-                return Ok(Some(VH::from_f64(a.to_f64() + decimal_to_f64(vb, sb))));
+                let f = if sub {
+                    a.to_f64() - decimal_to_f64(vb, sb)
+                } else {
+                    a.to_f64() + decimal_to_f64(vb, sb)
+                };
+                return Ok(Some(VH::from_f64(f)));
             }
             if !allow_bi {
                 return Err(EngineError::Overflow);
             }
-            a.try_add_exact(&dec_to_bigint(vb, sb))
-                .map_err(|_| EngineError::Overflow)?
+            let rhs_bi = dec_to_bigint(vb, sb);
+            if sub {
+                a.try_add_exact(&rhs_bi.negate())
+            } else {
+                a.try_add_exact(&rhs_bi)
+            }
+            .map_err(|_| EngineError::Overflow)?
+        }
+        (VmNum::Decimal(va, _, sa), VmNum::BigInt(b)) => {
+            if sa > 0 {
+                let f = if sub {
+                    decimal_to_f64(va, sa) - b.to_f64()
+                } else {
+                    decimal_to_f64(va, sa) + b.to_f64()
+                };
+                return Ok(Some(VH::from_f64(f)));
+            }
+            if !allow_bi {
+                return Err(EngineError::Overflow);
+            }
+            let lhs_bi = dec_to_bigint(va, sa);
+            if sub {
+                lhs_bi.try_add_exact(&b.negate())
+            } else {
+                lhs_bi.try_add_exact(b)
+            }
+            .map_err(|_| EngineError::Overflow)?
         }
         _ => return Err(EngineError::Overflow),
     };
@@ -544,6 +577,188 @@ fn try_add_or_sub_numbers(
         big.to_i64()
             .map_or_else(|| store.alloc_bigint(big), VH::from_i64),
     ))
+}
+
+/// Mixes a seeded shallow hash of `h` into `acc`, normalizing numeric values (`-0.0 == +0.0`,
+/// `Int`/`UInt`/`Decimal`/`BigInt` -> canonical f64 or exact BigInt limbs), `TreeNode`, and
+/// `VariantRef` containers consistently across `jq` and `sq`.
+pub(super) fn mix_shallow_hash(acc: &mut u64, seed: u64, h: VH, st: &VmStore<'_>) {
+    use crate::model::columnar::TimeUnit;
+    use crate::model::columnar::hash::hash_bytes;
+
+    let mut mix = |v: u64| *acc = (*acc ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+    let mix_f64 = |mix: &mut dyn FnMut(u64), f: f64| {
+        mix(4);
+        if f.is_nan() {
+            mix(f64::NAN.to_bits());
+        } else if f == 0.0 {
+            mix(0);
+        } else {
+            mix(f.to_bits());
+        }
+    };
+    let u = if h.tag() == VT::Annotated {
+        st.unwrap_annotated(h)
+    } else {
+        h
+    };
+    match u.tag() {
+        VT::Absent => mix(0),
+        VT::Null => mix(1),
+        VT::Bool => mix(2 + u64::from(u.as_bool().unwrap_or(false))),
+        VT::Int | VT::UInt | VT::Float | VT::Decimal64 | VT::ArenaDecimal128 | VT::ArenaBigInt => {
+            let f = handle_as_f64(u, st).unwrap_or(0.0);
+            if u.tag() == VT::ArenaBigInt && !f.is_finite() {
+                mix(4);
+                mix(0x5a5a_5a5a_5a5a_5a5a);
+                if let Some(slot) = u.arena_slot()
+                    && let Some(ASK::BigInt(bi)) = st.arena.slot(slot).map(|s| &s.kind)
+                {
+                    mix(u64::from(bi.neg));
+                    for &limb in &bi.limbs {
+                        mix(limb);
+                    }
+                }
+            } else {
+                mix_f64(&mut mix, f);
+            }
+        }
+        VT::StrInline | VT::StrSpan => {
+            mix(5);
+            mix(hash_bytes(st.str_bytes(&u), seed));
+        }
+        VT::BytesInline | VT::BytesSpan => {
+            mix(6);
+            mix(hash_bytes(st.str_bytes(&u), seed));
+        }
+        VT::Date32 => {
+            mix(7);
+            mix(u.as_date32().unwrap_or(0) as u64);
+        }
+        VT::Timestamp64 => {
+            let (t, _, unit) = u.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
+            let ns = timestamp_to_nanos(t, unit);
+            mix(8);
+            mix(ns as u64);
+            mix((ns >> 64) as u64);
+        }
+        VT::ArenaArr => {
+            let len = u
+                .arena_slot()
+                .and_then(|s| st.arena.slot(s))
+                .map_or(0, |s| match &s.kind {
+                    ASK::Array(v) => v.len(),
+                    _ => 0,
+                });
+            mix(9);
+            mix(len as u64);
+        }
+        VT::ArenaObj => {
+            let len = u
+                .arena_slot()
+                .and_then(|s| st.arena.slot(s))
+                .map_or(0, |s| match &s.kind {
+                    ASK::Object(o) => o.entries.len(),
+                    _ => 0,
+                });
+            mix(10);
+            mix(len as u64);
+        }
+        VT::TreeNode => {
+            if let Some((tid, nidx)) = u.as_tree_node()
+                && let Some(tv) = st.tape_view(tid)
+                && let Some(&node) = tv.nodes.get(nidx as usize)
+            {
+                match node.kind() {
+                    Some(NK::Null) | None => mix(1),
+                    Some(NK::False) => mix(2),
+                    Some(NK::True) => mix(3),
+                    Some(NK::Int | NK::Uint | NK::Float | NK::Number | NK::Decimal64) => {
+                        let f = if let Some(sh) = tv.decode_scalar_inline(node) {
+                            handle_as_f64(sh, st).unwrap_or(0.0)
+                        } else {
+                            core::str::from_utf8(tv.raw_bytes(node).unwrap_or(b"0"))
+                                .ok()
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .unwrap_or(0.0)
+                        };
+                        mix_f64(&mut mix, f);
+                    }
+                    Some(NK::Bytes) => {
+                        mix(6);
+                        mix(hash_bytes(tv.raw_bytes(node).unwrap_or(&[]), seed));
+                    }
+                    Some(NK::Date32 | NK::Timestamp64) => {
+                        if let Some(sh) = tv.decode_scalar_inline(node) {
+                            mix_shallow_hash(acc, seed, sh, st);
+                        } else {
+                            mix(11);
+                        }
+                    }
+                    Some(NK::Array) => {
+                        mix(9);
+                        mix(u64::from(tv.container_len(nidx).unwrap_or(0)));
+                    }
+                    Some(NK::Object) => {
+                        mix(10);
+                        mix(tv.container_len_jq(nidx as usize).unwrap_or(0) as u64);
+                    }
+                    _ => {
+                        let mut tmp = Vec::new();
+                        mix(5);
+                        mix(hash_bytes(tv.key_bytes(node, &mut tmp), seed));
+                    }
+                }
+                return;
+            }
+            mix(11);
+        }
+        VT::VariantRef => {
+            if let Some(vref) =
+                decode_variant_framed(st.str_bytes(&u)).and_then(|(m, v)| VariantRef::decode(m, v))
+            {
+                if let Some(sh) = VmStore::decode_inline_variant_prim(vref) {
+                    mix_shallow_hash(acc, seed, sh, st);
+                    return;
+                }
+                match vref {
+                    VariantRef::Decimal16 { value, scale } => {
+                        mix_f64(&mut mix, decimal_to_f64(value, scale));
+                    }
+                    VariantRef::Str(s) => {
+                        mix(5);
+                        mix(hash_bytes(s, seed));
+                    }
+                    VariantRef::Binary(b) => {
+                        mix(6);
+                        mix(hash_bytes(b, seed));
+                    }
+                    VariantRef::Array(a) => {
+                        mix(9);
+                        mix(a.len() as u64);
+                    }
+                    VariantRef::Object(o) => {
+                        mix(10);
+                        mix(o.len() as u64);
+                    }
+                    _ => mix(11),
+                }
+                return;
+            }
+            mix(11);
+        }
+        _ => mix(11),
+    }
+}
+
+/// Computes a per-store seeded shallow hash of `h`.
+#[inline]
+pub(super) fn shallow_value_hash(h: VH, st: &VmStore<'_>) -> u64 {
+    use crate::model::columnar::hash::mix64;
+    let seed = st.arena.hash_seed();
+    let mut acc = mix64(seed ^ 0xcbf2_9ce4_8422_2325u64);
+    mix_shallow_hash(&mut acc, seed, h, st);
+    mix64(acc)
 }
 
 #[inline]
@@ -983,6 +1198,45 @@ mod tests {
             sql_st.num_mode = crate::ir::NumMode::SqlStrict;
             let bid = sql_st.attach_tape(&tb);
             assert_eq!(sql_st.tree_node_to_handle(bid, 0).tag(), ValueTag::Float);
+        }
+
+        // Regression test: `try_add_or_sub_numbers` must honor `sub == true` for BigInt/Decimal
+        // (values > i128::MAX so `as_vm_num` enters the `VmNum::BigInt` arms).
+        {
+            let mut st = VmStore::new(b"");
+            let b1 = st.alloc_bigint(BigIntVal::from_i128(1).mul_pow10(40));
+            let b2 = st.alloc_bigint(BigIntVal::from_i128(4).mul_pow10(39));
+            let diff_bb = try_add_or_sub_numbers(b1, b2, &mut st, true, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                super::super::jq::handle_to_json(diff_bb, &st),
+                "6000000000000000000000000000000000000000"
+            );
+            let d_int = VH::from_decimal64(25, 10, 0);
+            let bd = try_add_or_sub_numbers(b1, d_int, &mut st, true, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                super::super::jq::handle_to_json(bd, &st),
+                "9999999999999999999999999999999999999975"
+            );
+            let db = try_add_or_sub_numbers(d_int, b1, &mut st, true, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                super::super::jq::handle_to_json(db, &st),
+                "-9999999999999999999999999999999999999975"
+            );
+            let d_frac = VH::from_decimal64(15, 10, 1); // 1.5
+            let bdf = try_add_or_sub_numbers(b1, d_frac, &mut st, true, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bdf.as_f64(), Some(1e40));
+            let dbf = try_add_or_sub_numbers(d_frac, b1, &mut st, true, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!(dbf.as_f64(), Some(-1e40));
         }
     }
 }

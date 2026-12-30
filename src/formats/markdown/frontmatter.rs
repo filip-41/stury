@@ -245,113 +245,66 @@ fn skip_ws(bytes: &[u8], p: &mut usize) {
     }
 }
 
-fn decode_hex4(bytes: &[u8], pos: usize) -> Option<u16> {
-    let slice = bytes.get(pos..pos + 4)?;
-    let mut val = 0u16;
-    for &b in slice {
-        let digit = match b {
-            b'0'..=b'9' => u16::from(b - b'0'),
-            b'a'..=b'f' => u16::from(b - b'a' + 10),
-            b'A'..=b'F' => u16::from(b - b'A' + 10),
-            _ => return None,
-        };
-        val = (val << 4) | digit;
-    }
-    Some(val)
-}
-
-/// Decodes a JSON double-quoted string starting at `*p` (advancing past the closing `"`).
-/// Handles standard RFC 8259 escapes (`"`, `\`, `/`, `b`, `f`, `n`, `r`, `t`, `\uXXXX` including
-/// UTF-16 surrogate pairs) and preserves unknown escaped UTF-8 codepoints without slicing mid-char.
+/// Scans a JSON double-quoted string at `*p`, advancing past the closing `"`, delegating
+/// standard RFC 8259 escapes to [`crate::model::unescape_json_string`] (with permissive fallback
+/// for non-RFC escapes such as `\é`).
 fn read_json_str(s: &str, p: &mut usize) -> Option<String> {
     let bytes = s.as_bytes();
     skip_ws(bytes, p);
     if bytes.get(*p) != Some(&b'"') {
         return None;
     }
-    *p += 1;
-    let mut out = String::new();
-    while *p < bytes.len() {
-        let b = bytes[*p];
-        if b == b'"' {
-            *p += 1;
-            return Some(out);
-        }
-        if b == b'\\' && *p + 1 < bytes.len() {
-            *p += 1;
-            match bytes[*p] {
-                b'"' => {
-                    out.push('"');
-                    *p += 1;
+    let (start, mut i, mut has_esc) = (*p + 1, *p + 1, false);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                *p = i + 1;
+                let inner = &s[start..i];
+                if !has_esc {
+                    return Some(String::from(inner));
                 }
-                b'\\' => {
-                    out.push('\\');
-                    *p += 1;
+                let mut buf = Vec::with_capacity(inner.len());
+                if crate::model::unescape_json_string(inner.as_bytes(), &mut buf).is_ok()
+                    && let Ok(decoded) = String::from_utf8(buf)
+                {
+                    return Some(decoded);
                 }
-                b'/' => {
-                    out.push('/');
-                    *p += 1;
-                }
-                b'b' => {
-                    out.push('\x08');
-                    *p += 1;
-                }
-                b'f' => {
-                    out.push('\x0C');
-                    *p += 1;
-                }
-                b'n' => {
-                    out.push('\n');
-                    *p += 1;
-                }
-                b'r' => {
-                    out.push('\r');
-                    *p += 1;
-                }
-                b't' => {
-                    out.push('\t');
-                    *p += 1;
-                }
-                b'u' => {
-                    if let Some(u1) = decode_hex4(bytes, *p + 1) {
-                        *p += 5;
-                        if (0xD800..=0xDBFF).contains(&u1)
-                            && bytes.get(*p..*p + 2) == Some(b"\\u")
-                            && let Some(u2) = decode_hex4(bytes, *p + 2)
-                            && (0xDC00..=0xDFFF).contains(&u2)
-                        {
-                            *p += 6;
-                            let cp = 0x10000
-                                + ((u32::from(u1) - 0xD800) << 10)
-                                + (u32::from(u2) - 0xDC00);
-                            if let Some(ch) = char::from_u32(cp) {
-                                out.push(ch);
-                                continue;
-                            }
-                        }
-                        if let Some(ch) = char::from_u32(u32::from(u1)) {
-                            out.push(ch);
-                        } else {
-                            out.push(char::REPLACEMENT_CHARACTER);
-                        }
-                    } else {
-                        out.push('u');
-                        *p += 1;
-                    }
-                }
-                _ => {
-                    let ch = s[*p..].chars().next()?;
-                    out.push(ch);
-                    *p += ch.len_utf8();
-                }
+                return Some(unescape_json_str_permissive(inner));
             }
-        } else {
-            let ch = s[*p..].chars().next()?;
-            out.push(ch);
-            *p += ch.len_utf8();
+            b'\\' => {
+                has_esc = true;
+                i += 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8);
+            }
+            _ => i += 1,
         }
     }
     None
+}
+
+fn unescape_json_str_permissive(inner: &str) -> String {
+    let (bytes, mut out, mut i) = (inner.as_bytes(), Vec::with_capacity(inner.len()), 0usize);
+    while let Some(rel) = memchr::memchr(b'\\', &bytes[i..]) {
+        out.extend_from_slice(&bytes[i..i + rel]);
+        let esc = i + rel;
+        let next = esc + 1;
+        if next >= bytes.len() {
+            i = next;
+            break;
+        }
+        let try_lens: &[usize] = if bytes[next] == b'u' { &[12, 6] } else { &[2] };
+        if let Some(&n) = try_lens.iter().find(|&&n| {
+            esc + n <= bytes.len()
+                && crate::model::unescape_json_string_append(&bytes[esc..esc + n], &mut out).is_ok()
+        }) {
+            i = esc + n;
+        } else {
+            let cl = inner[next..].chars().next().map_or(1, char::len_utf8);
+            out.extend_from_slice(&bytes[next..next + cl]);
+            i = next + cl;
+        }
+    }
+    out.extend_from_slice(&bytes[i..]);
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn skip_json_val(bytes: &[u8], p: &mut usize) -> (usize, usize) {
@@ -441,6 +394,46 @@ fn parse_json_frontmatter(s: &str) -> Vec<FmEntry> {
         }
     }
     entries
+}
+
+/// Aggregated frontmatter metadata shared by table views and the BM25F structural chunker.
+#[derive(Default)]
+pub(super) struct FmSummary {
+    pub title: Option<String>,
+    pub tags: Vec<String>,
+    pub aliases: Vec<String>,
+    pub keys: Vec<String>,
+    pub meta_scalars: Vec<(String, String)>,
+}
+
+/// Extracts `title`, `tags`, `aliases`, top-level `keys`, and remaining scalar entries in one pass.
+pub(super) fn summarize_frontmatter(text: &str, lang: Option<&str>) -> FmSummary {
+    let mut out = FmSummary::default();
+    let push_vals = |val: FmValue, dst: &mut Vec<String>| match val {
+        FmValue::List(items) => dst.extend(items),
+        FmValue::Scalar { text: t, .. } => dst.push(t),
+        FmValue::Map(_) => {}
+    };
+    for entry in parse_frontmatter(text, lang) {
+        out.keys.push(entry.key.clone());
+        if entry.key.eq_ignore_ascii_case("title") {
+            if let FmValue::Scalar { text: t, .. } = entry.value
+                && out.title.is_none()
+                && !t.is_empty()
+            {
+                out.title = Some(t);
+            }
+        } else if entry.key.eq_ignore_ascii_case("tags") {
+            push_vals(entry.value, &mut out.tags);
+        } else if entry.key.eq_ignore_ascii_case("aliases") {
+            push_vals(entry.value, &mut out.aliases);
+        } else if let FmValue::Scalar { text: v, .. } = entry.value
+            && !v.is_empty()
+        {
+            out.meta_scalars.push((entry.key, v));
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -938,7 +938,7 @@ fn yaml_merge_duplicate_key_policies_preserve_intra_anchor_dups_under_all() {
     ) {
         assert_yaml_zero_cst_matches_cst(src, policy);
         let lim = YamlProjectionLimits::for_source_len(src.len());
-        let fast = parse_yaml_to_tape_with_limits_and_schema(src, policy, lim, YamlSchema::Core);
+        let fast = parse_yaml_to_tape_with_limits(src, policy, lim);
         match expected {
             None => {
                 assert!(
@@ -1189,13 +1189,9 @@ fn yaml_merge_duplicate_key_policies_preserve_intra_anchor_dups_under_all() {
         allow_aliases: false,
         ..YamlProjectionLimits::for_source_len(inline_merge.len())
     };
-    let no_alias_tape = parse_yaml_to_tape_with_limits_and_schema(
-        inline_merge,
-        DuplicateKeyPolicy::All,
-        no_alias,
-        YamlSchema::Core,
-    )
-    .expect("inline merge without aliases must succeed under allow_aliases: false");
+    let no_alias_tape =
+        parse_yaml_to_tape_with_limits(inline_merge, DuplicateKeyPolicy::All, no_alias)
+            .expect("inline merge without aliases must succeed under allow_aliases: false");
     assert_eq!(
         obj_entries(&no_alias_tape, 0),
         alloc::vec![
@@ -1217,13 +1213,8 @@ fn yaml_merge_duplicate_key_policies_preserve_intra_anchor_dups_under_all() {
         ..YamlProjectionLimits::for_source_len(many_dups.len())
     };
     assert!(
-        parse_yaml_to_tape_with_limits_and_schema(
-            many_dups.as_bytes(),
-            DuplicateKeyPolicy::All,
-            tight,
-            YamlSchema::Core,
-        )
-        .is_err()
+        parse_yaml_to_tape_with_limits(many_dups.as_bytes(), DuplicateKeyPolicy::All, tight)
+            .is_err()
     );
     #[cfg(feature = "cst")]
     {

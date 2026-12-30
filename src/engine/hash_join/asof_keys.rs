@@ -1292,29 +1292,31 @@ pub(crate) fn eq_rows_exact(
     true
 }
 
-/// Exact ordering check for two hashed-key rows within the same arena (called ONLY on hash ties!).
-pub(crate) fn cmp_eq_rows_exact(
-    arena: &PinnedBatchArena<'_>,
+/// Exact ordering check for two hashed-key rows across `a_arena` and `b_arena`.
+pub(crate) fn cmp_eq_rows_across(
+    a_arena: &PinnedBatchArena<'_>,
     a_ref: PackedRowRef,
+    a_cols: &[usize],
+    b_arena: &PinnedBatchArena<'_>,
     b_ref: PackedRowRef,
-    cols: &[usize],
+    b_cols: &[usize],
     cmp_mode: crate::ir::CmpMode,
 ) -> Ordering {
     let (ab, ap) = a_ref.unpack();
     let (bb, bp) = b_ref.unpack();
-    let a_batch = arena.batch(ab);
-    let b_batch = arena.batch(bb);
+    let a_batch = a_arena.batch(ab);
+    let b_batch = b_arena.batch(bb);
     let asc = crate::ir::SortKey::asc(0);
-    for &c in cols {
-        let an = col_row_is_null(&a_batch.columns[c], ap);
-        let bn = col_row_is_null(&b_batch.columns[c], bp);
+    for (&ac, &bc) in a_cols.iter().zip(b_cols) {
+        let an = col_row_is_null(&a_batch.columns[ac], ap);
+        let bn = col_row_is_null(&b_batch.columns[bc], bp);
         let ord = match (an, bn) {
             (true, true) => Ordering::Equal,
             (true, false) => Ordering::Greater,
             (false, true) => Ordering::Less,
             _ => super::super::eval_ops::cmp_scalars(
-                &a_batch.columns[c].slice_row_typed_scalar(ap),
-                &b_batch.columns[c].slice_row_typed_scalar(bp),
+                &a_batch.columns[ac].slice_row_typed_scalar(ap),
+                &b_batch.columns[bc].slice_row_typed_scalar(bp),
                 &asc,
                 cmp_mode,
             ),
@@ -1324,6 +1326,17 @@ pub(crate) fn cmp_eq_rows_exact(
         }
     }
     Ordering::Equal
+}
+
+/// Exact ordering check for two hashed-key rows within the same arena (called ONLY on hash ties!).
+pub(crate) fn cmp_eq_rows_exact(
+    arena: &PinnedBatchArena<'_>,
+    a_ref: PackedRowRef,
+    b_ref: PackedRowRef,
+    cols: &[usize],
+    cmp_mode: crate::ir::CmpMode,
+) -> Ordering {
+    cmp_eq_rows_across(arena, a_ref, cols, arena, b_ref, cols, cmp_mode)
 }
 
 // ---------------------------------------------------------------------------
@@ -1817,56 +1830,6 @@ pub(crate) fn within_tol_u128<const INV_DIR: bool>(
     }
 }
 
-fn cmp_decimal_u128_le_i128(diff: u128, scale: i8, max_diff: i128) -> bool {
-    if max_diff == 0 {
-        return diff == 0;
-    }
-    if scale == 0 {
-        return diff <= max_diff as u128;
-    }
-    if scale > 0 {
-        let Some(p) = pow10_i128(scale as u32) else {
-            return true;
-        };
-        match (max_diff as u128).checked_mul(p as u128) {
-            Some(rhs) => diff <= rhs,
-            None => true,
-        }
-    } else {
-        let Some(p) = pow10_i128(scale.unsigned_abs() as u32) else {
-            return diff == 0;
-        };
-        diff.checked_mul(p as u128)
-            .is_some_and(|lhs| lhs <= max_diff as u128)
-    }
-}
-
-fn decimal_diff_le_i128(vh: i128, sh: i8, vl: i128, sl: i8, max_diff: i128) -> bool {
-    if max_diff < 0 {
-        return false;
-    }
-    if cmp_decimal128_exact(vh, sh, vl, sl) != Ordering::Greater {
-        return true;
-    }
-    if max_diff == 0 {
-        return false;
-    }
-    let sc = sh.max(sl);
-    let scale_up = |v: i128, from: i8, to: i8| -> Option<i128> {
-        let d = (i32::from(to) - i32::from(from)) as u32;
-        pow10_i128(d).and_then(|p| v.checked_mul(p))
-    };
-    if let (Some(hs), Some(ls)) = (scale_up(vh, sh, sc), scale_up(vl, sl, sc)) {
-        let diff_u128 = (hs as u128).wrapping_sub(ls as u128);
-        return cmp_decimal_u128_le_i128(diff_u128, sc, max_diff);
-    }
-    exact_diff_le(
-        ExactNum::from_decimal(vh, sh),
-        ExactNum::from_decimal(vl, sl),
-        ExactNum::from_i128(max_diff),
-    )
-}
-
 /// Exact real-number test `h - l <= max_diff` for finite `f64` keys and non-negative `i128`
 /// tolerance using Knuth's error-free `TwoDiff` transformation (zero rounding loss above `2^53`).
 fn f64_minus_f64_le_i128(h: f64, l: f64, max_diff: i128) -> bool {
@@ -1963,114 +1926,19 @@ pub(crate) fn within_scalar_tolerance(
     tol: AsofTolerance,
     date_as_nanos: bool,
 ) -> bool {
-    let as_i128_int = |v: &ScalarValue| -> Option<i128> {
-        match *v {
-            ScalarValue::Int32(x) => Some(i128::from(x)),
-            ScalarValue::Int64(x) => Some(i128::from(x)),
-            ScalarValue::UInt64(x) => Some(i128::from(x)),
-            ScalarValue::Int128(x) => Some(x),
-            _ => None,
+    let tol_exact = match tol {
+        AsofTolerance::Int(max_diff) if max_diff >= 0 => Some(ExactNum::from_i128(max_diff)),
+        AsofTolerance::Float(max_diff) if !max_diff.is_nan() && max_diff >= 0.0 => {
+            (!max_diff.is_infinite()).then(|| ExactNum::from_finite_f64(max_diff))
         }
+        _ => return false,
     };
-    let as_temporal_i128 = |v: &ScalarValue| -> Option<i128> {
-        match *v {
-            ScalarValue::Date32(d) => {
-                if date_as_nanos {
-                    i128::from(d).checked_mul(NANOS_PER_DAY)
-                } else {
-                    Some(i128::from(d))
-                }
-            }
-            ScalarValue::Timestamp64 { ticks, unit, .. } => Some(timestamp_to_nanos(ticks, unit)),
-            _ => None,
-        }
-    };
-    let as_dec_i128 = |v: &ScalarValue| -> Option<(i128, i8)> {
-        match *v {
-            ScalarValue::Decimal128 { value, scale, .. } => Some((value, scale)),
-            ScalarValue::Int32(x) => Some((i128::from(x), 0)),
-            ScalarValue::Int64(x) => Some((i128::from(x), 0)),
-            ScalarValue::UInt64(x) => Some((i128::from(x), 0)),
-            ScalarValue::Int128(x) => Some((x, 0)),
-            _ => None,
-        }
-    };
-    match tol {
-        AsofTolerance::Int(max_diff) => {
-            if max_diff < 0 {
-                return false;
-            }
-            if let (Some(h), Some(l)) = (as_i128_int(hi), as_i128_int(lo)) {
-                return h <= l || (h as u128).wrapping_sub(l as u128) <= (max_diff as u128);
-            }
-            if let (Some(h), Some(l)) = (as_temporal_i128(hi), as_temporal_i128(lo)) {
-                return h <= l || (h as u128).wrapping_sub(l as u128) <= (max_diff as u128);
-            }
-            if let (Some((vh, sh)), Some((vl, sl))) = (as_dec_i128(hi), as_dec_i128(lo)) {
-                return decimal_diff_le_i128(vh, sh, vl, sl, max_diff);
-            }
-            if let (ScalarValue::Float64(h), ScalarValue::Float64(l)) = (hi, lo) {
-                return f64_minus_f64_le_i128(*h, *l, max_diff);
-            }
-            match (
-                scalar_to_exact(hi, date_as_nanos),
-                scalar_to_exact(lo, date_as_nanos),
-            ) {
-                (Some(h), Some(l)) => {
-                    exact_scalar_diff_le(h, l, Some(ExactNum::from_i128(max_diff)))
-                }
-                _ => false,
-            }
-        }
-        AsofTolerance::Float(max_diff) => {
-            if max_diff.is_nan() || max_diff < 0.0 {
-                return false;
-            }
-            if let (ScalarValue::Float64(h), ScalarValue::Float64(l)) = (hi, lo) {
-                return f64_minus_f64_le_f64(*h, *l, max_diff);
-            }
-            if let (Some(h), Some(l)) = (as_i128_int(hi), as_i128_int(lo)) {
-                return h <= l
-                    || diff_u128_le_f64((h as u128).wrapping_sub(l as u128), 0, max_diff);
-            }
-            if let (Some(h), Some(l)) = (as_temporal_i128(hi), as_temporal_i128(lo)) {
-                return h <= l
-                    || diff_u128_le_f64((h as u128).wrapping_sub(l as u128), 0, max_diff);
-            }
-            if let (Some((vh, sh)), Some((vl, sl))) = (as_dec_i128(hi), as_dec_i128(lo)) {
-                if cmp_decimal128_exact(vh, sh, vl, sl) != Ordering::Greater {
-                    return true;
-                }
-                if max_diff == 0.0 {
-                    return false;
-                }
-                if max_diff.is_infinite() {
-                    return true;
-                }
-                let sc = sh.max(sl);
-                let scale_up = |v: i128, from: i8, to: i8| -> Option<i128> {
-                    let d = (i32::from(to) - i32::from(from)) as u32;
-                    pow10_i128(d).and_then(|p| v.checked_mul(p))
-                };
-                if let (Some(hs), Some(ls)) = (scale_up(vh, sh, sc), scale_up(vl, sl, sc)) {
-                    return diff_u128_le_f64((hs as u128).wrapping_sub(ls as u128), sc, max_diff);
-                }
-                return exact_diff_le(
-                    ExactNum::from_decimal(vh, sh),
-                    ExactNum::from_decimal(vl, sl),
-                    ExactNum::from_finite_f64(max_diff),
-                );
-            }
-            let tol_exact = (!max_diff.is_infinite()).then(|| ExactNum::from_finite_f64(max_diff));
-            match (
-                scalar_to_exact(hi, date_as_nanos),
-                scalar_to_exact(lo, date_as_nanos),
-            ) {
-                (Some(h), Some(l)) => exact_scalar_diff_le(h, l, tol_exact),
-                _ => false,
-            }
-        }
-        AsofTolerance::Interval(_) => false,
+    match (
+        scalar_to_exact(hi, date_as_nanos),
+        scalar_to_exact(lo, date_as_nanos),
+    ) {
+        (Some(h), Some(l)) => exact_scalar_diff_le(h, l, tol_exact),
+        _ => false,
     }
 }
 
@@ -2739,6 +2607,98 @@ pub(crate) fn exact_subgroups<T: HasHashKey>(
         i = end;
     }
     out
+}
+
+/// Galloping group-by-key join over hash-or-exact sorted `left` and `right` slices, resolving
+/// optional hash collisions into exact-key subgroups before invoking `on_group(l_grp, Some(r_grp))`
+/// (or `on_group(l_grp, None)` for left groups with no matching right subgroup).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn for_each_matched_hash_group<L, R, E>(
+    left: &[L],
+    right: &[R],
+    l_arena: &PinnedBatchArena<'_>,
+    r_arena: &PinnedBatchArena<'_>,
+    spec: &crate::ir::JoinSpec,
+    is_hashed: bool,
+    l_collided: bool,
+    r_collided: bool,
+    mut on_group: impl FnMut(&[L], Option<&[R]>) -> Result<(), E>,
+) -> Result<(), E>
+where
+    L: HasHashKey,
+    R: HasHashKey,
+{
+    let cmp_mode = spec.dialect.cmp_mode();
+    let (l_len, r_len) = (left.len(), right.len());
+    let (mut li, mut ri) = (0usize, 0usize);
+    while li < l_len {
+        let eq_k = left[li].hash_key();
+        let mut l_end = li + 1;
+        while l_end < l_len && left[l_end].hash_key() == eq_k {
+            l_end += 1;
+        }
+        ri = gallop_advance_ge(right, ri, |e| e.hash_key() < eq_k);
+        if ri == r_len || right[ri].hash_key() > eq_k {
+            on_group(&left[li..l_end], None)?;
+            li = l_end;
+            continue;
+        }
+        let mut r_end = ri + 1;
+        while r_end < r_len && right[r_end].hash_key() == eq_k {
+            r_end += 1;
+        }
+
+        let l_grp = &left[li..l_end];
+        let r_grp = &right[ri..r_end];
+        if !is_hashed {
+            on_group(l_grp, Some(r_grp))?;
+        } else if !l_collided && !r_collided {
+            if l_grp[0].aux_tag() == r_grp[0].aux_tag()
+                && eq_rows_exact(
+                    l_arena,
+                    l_grp[0].row_ref(),
+                    &spec.left_keys,
+                    r_arena,
+                    r_grp[0].row_ref(),
+                    &spec.right_keys,
+                    &spec.null_eq,
+                    cmp_mode,
+                )
+            {
+                on_group(l_grp, Some(r_grp))?;
+            } else {
+                on_group(l_grp, None)?;
+            }
+        } else {
+            let l_subs = exact_subgroups(l_grp, l_arena, &spec.left_keys, &spec.null_eq, cmp_mode);
+            let r_subs = exact_subgroups(r_grp, r_arena, &spec.right_keys, &spec.null_eq, cmp_mode);
+            for (ls, le) in l_subs {
+                let l_rep = &l_grp[ls];
+                if let Some(&(rs, re)) = r_subs.iter().find(|&&(rs, _)| {
+                    let r_rep = &r_grp[rs];
+                    l_rep.aux_tag() == r_rep.aux_tag()
+                        && eq_rows_exact(
+                            l_arena,
+                            l_rep.row_ref(),
+                            &spec.left_keys,
+                            r_arena,
+                            r_rep.row_ref(),
+                            &spec.right_keys,
+                            &spec.null_eq,
+                            cmp_mode,
+                        )
+                }) {
+                    on_group(&l_grp[ls..le], Some(&r_grp[rs..re]))?;
+                } else {
+                    on_group(&l_grp[ls..le], None)?;
+                }
+            }
+        }
+        ri = r_end;
+        li = l_end;
+    }
+    Ok(())
 }
 
 /// Gathers a full `(left_schema ++ right_schema)` batch from paired [`PackedRowRef`] slices.

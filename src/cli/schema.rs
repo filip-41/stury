@@ -30,8 +30,7 @@ use stury::ops::schema::{
     CompatMode, CompatVerdict, Decimal128, ExecTier, InferOptions, SchemaDialect, SchemaDoc,
     SchemaError, SchemaInferrer, SchemaLoadOptions, SchemaResolver, SubsumptionOptions,
     SubsumptionVerdict, ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport,
-    ValidationStats, analyze_impact, analyze_json_schema_impact, load_avro_schema, load_dtd_schema,
-    load_json_schema, load_proto_schema, load_xsd_schema, parse_ddl_schema_with_options,
+    ValidationStats, analyze_impact, analyze_json_schema_impact, load_schema, sniff_schema_dialect,
     validate_batch_named, validate_batch_named_with_cancel, validate_json_bytes,
     validate_json_bytes_with_cancel, validate_tape, validate_tape_with_cancel,
     validate_xml_bytes_with_cancel, validate_xml_internal_dtd_with_options_and_cancel,
@@ -992,61 +991,6 @@ pub(crate) fn parse_schema_dialect_name(s: &str) -> Option<SchemaDialect> {
     SchemaDialect::from_name(s)
 }
 
-fn looks_like_proto(bytes: &[u8]) -> bool {
-    let mut s = bytes;
-    loop {
-        s = s.trim_ascii_start();
-        if let Some(rest) = s.strip_prefix(b"//") {
-            s = rest
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(&[], |i| &rest[i + 1..]);
-        } else if let Some(rest) = s.strip_prefix(b"/*") {
-            let Some(end) = rest.windows(2).position(|w| w == b"*/") else {
-                return false;
-            };
-            s = &rest[end + 2..];
-        } else {
-            break;
-        }
-    }
-    [
-        b"syntax".as_slice(),
-        b"edition",
-        b"package",
-        b"message",
-        b"enum",
-        b"service",
-        b"import",
-    ]
-    .into_iter()
-    .any(|kw| {
-        s.len() > kw.len()
-            && &s[..kw.len()] == kw
-            && (s[kw.len()].is_ascii_whitespace() || s[kw.len()] == b'=')
-    })
-}
-
-fn looks_like_avro_json(bytes: &[u8]) -> bool {
-    if !bytes.starts_with(b"{") {
-        return false;
-    }
-    let Ok(text) = core::str::from_utf8(bytes) else {
-        return false;
-    };
-    if text.contains("\"$schema\"") {
-        return false;
-    }
-    let has_record = text.contains("\"type\"")
-        && text.contains("\"fields\"")
-        && (text.contains("\"record\"") || text.contains("\"error\""));
-    let has_enum =
-        text.contains("\"type\"") && text.contains("\"enum\"") && text.contains("\"symbols\"");
-    let has_fixed =
-        text.contains("\"type\"") && text.contains("\"fixed\"") && text.contains("\"size\"");
-    has_record || has_enum || has_fixed
-}
-
 pub(crate) fn detect_schema_dialect(
     path: &str,
     bytes: &[u8],
@@ -1056,81 +1000,21 @@ pub(crate) fn detect_schema_dialect(
     if force_dtd {
         return SchemaDialect::XmlDtd;
     }
-    if let Some(ext) = Path::new(path).extension().and_then(|e| e.to_str()) {
-        match ext.to_ascii_lowercase().as_str() {
-            "dtd" => return SchemaDialect::XmlDtd,
-            "xsd" => return SchemaDialect::Xsd10,
-            "sql" | "ddl" => return SchemaDialect::SqlDdl,
-            "proto" => return SchemaDialect::Proto,
-            "avsc" => return SchemaDialect::Avro,
-            "json" | "schema" => {
-                return draft_hint.unwrap_or(SchemaDialect::JsonDraft202012);
-            }
-            _ => {}
-        }
-    }
-    let t = bytes
-        .strip_prefix(b"\xEF\xBB\xBF")
-        .unwrap_or(bytes)
-        .trim_ascii_start();
-    if [
-        b"<!ELEMENT".as_slice(),
-        b"<!ATTLIST",
-        b"<!ENTITY",
-        b"<!NOTATION",
-    ]
-    .into_iter()
-    .any(|kw| t.starts_with(kw))
+    let sniffed = sniff_schema_dialect(bytes, Some(path));
+    if let Some(hint) = draft_hint
+        && (sniffed.is_json()
+            || (sniffed == SchemaDialect::Avro
+                && !Path::new(path)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("avsc"))))
     {
-        return SchemaDialect::XmlDtd;
-    }
-    if t.starts_with(b"<") {
-        return SchemaDialect::Xsd10;
-    }
-    if looks_like_proto(t) {
-        return SchemaDialect::Proto;
-    }
-    if draft_hint.is_none() && looks_like_avro_json(t) {
-        return SchemaDialect::Avro;
-    }
-    let is_ddl = t.starts_with(b"--")
-        || t.starts_with(b"/*")
-        || [b"CREATE".as_slice(), b"ALTER", b"DROP", b"WITH"]
-            .into_iter()
-            .any(|kw| {
-                t.len() > kw.len()
-                    && t[..kw.len()].eq_ignore_ascii_case(kw)
-                    && t[kw.len()].is_ascii_whitespace()
-            });
-    if is_ddl {
-        SchemaDialect::SqlDdl
+        hint
     } else {
-        draft_hint.unwrap_or(SchemaDialect::JsonDraft202012)
+        sniffed
     }
 }
 
-pub(crate) fn load_schema_bytes(
-    bytes: &[u8],
-    dialect: SchemaDialect,
-    opts: &SchemaLoadOptions,
-    resolver: &dyn SchemaResolver,
-) -> Result<SchemaDoc, SchemaError> {
-    match dialect {
-        SchemaDialect::XmlDtd => load_dtd_schema(bytes, opts),
-        SchemaDialect::Xsd10 => load_xsd_schema(bytes, opts, resolver),
-        SchemaDialect::Proto => load_proto_schema(bytes, opts, resolver),
-        SchemaDialect::Avro => load_avro_schema(bytes, opts),
-        SchemaDialect::SqlDdl => {
-            let text = core::str::from_utf8(bytes).map_err(|_| SchemaError::Syntax {
-                dialect: SchemaDialect::SqlDdl,
-                offset: 0,
-                message: String::from("non-UTF-8 SQL DDL schema"),
-            })?;
-            parse_ddl_schema_with_options(text, opts)
-        }
-        _ => load_json_schema(bytes, opts, resolver),
-    }
-}
+pub(crate) use stury::ops::schema::load_schema as load_schema_bytes;
 
 fn classify_source_error(
     fmt: F,
@@ -1337,7 +1221,7 @@ fn load_schema_raw(path: &str, o: &CliOptions) -> Result<LoadedRaw, E> {
     }
     let me = |e: SchemaError| E::usage(format!("stury: {path}: {e}"));
     let dialect = detect_schema_dialect(path, &raw, o.schema_draft, o.schema_dtd);
-    let doc = load_schema_bytes(&raw, dialect, &opts, &resolver).map_err(me)?;
+    let doc = load_schema(&raw, dialect, &opts, &resolver).map_err(me)?;
     Ok(LoadedRaw {
         doc,
         raw,

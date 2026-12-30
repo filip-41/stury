@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::host::{ByteRead, ByteWrite, CancelToken, IoError, ReadAt};
@@ -14,7 +13,7 @@ use crate::io::compress::{
     decompress_deflate_raw, decompress_snappy, decompress_stream, decompress_xz,
 };
 use crate::model::MAX_SCALAR_LEN;
-use crate::model::columnar::BudgetAccount;
+pub(crate) use crate::model::columnar::BudgetLease;
 use crate::model::wire::{write_uleb128, zigzag_decode_64, zigzag_encode_64};
 
 use super::codec::{MAX_ZERO_BYTE_ELEMS, min_encoded_size};
@@ -41,32 +40,6 @@ pub struct AvroFileMeta {
     pub metadata: Vec<(String, Vec<u8>)>,
     /// Byte offset where the first data block begins.
     pub data_offset: u64,
-}
-
-/// RAII reservation helper charging temporary Avro buffers to an optional [`BudgetAccount`].
-pub(crate) struct BudgetLease(crate::model::columnar::BudgetLease);
-
-impl BudgetLease {
-    #[inline]
-    pub(crate) fn new(acct: Option<&Arc<dyn BudgetAccount>>) -> Self {
-        Self(crate::model::columnar::BudgetLease::new(acct))
-    }
-
-    #[inline]
-    pub(crate) fn grow(&mut self, add: usize) -> Result<(), AvroError> {
-        self.0
-            .try_grow(add)
-            .then_some(())
-            .ok_or(AvroError::OutOfMemory)
-    }
-
-    #[inline]
-    pub(crate) fn ensure_hwm(&mut self, hwm: &mut usize, need: usize) -> Result<(), AvroError> {
-        self.0
-            .try_ensure_hwm(hwm, need)
-            .then_some(())
-            .ok_or(AvroError::OutOfMemory)
-    }
 }
 
 /// Reads an Avro zigzag `long` from a sequential [`ByteRead`] stream (at most 10 bytes).
@@ -235,7 +208,7 @@ impl<'a> ReadAtCursor<'a> {
         if (len as u64) > self.remaining() {
             return Err(AvroError::Corrupt("unexpected EOF in Avro OCF stream"));
         }
-        lease.ensure_hwm(hwm, len)?;
+        lease.try_ensure_hwm_or(hwm, len, AvroError::OutOfMemory)?;
         dst.try_reserve(len).map_err(|_| AvroError::OutOfMemory)?;
         let buffered = &self.buf[self.buf_pos..self.buf_end];
         let take_buf = buffered.len().min(len);
@@ -347,7 +320,7 @@ fn read_meta_bytes(
         return Err(AvroError::OutOfMemory);
     }
     *meta_cap_left -= n;
-    lease.grow(n)?;
+    lease.try_grow_or(n, AvroError::OutOfMemory)?;
     let mut out = Vec::new();
     if n > 0 {
         read_stream_exact_bounded(r, &mut out, n)?;
@@ -544,7 +517,7 @@ impl AvroBlockSrc for StreamBlockSrc<'_> {
         lease: &mut BudgetLease,
         hwm: &mut usize,
     ) -> Result<(), AvroError> {
-        lease.ensure_hwm(hwm, len)?;
+        lease.try_ensure_hwm_or(hwm, len, AvroError::OutOfMemory)?;
         read_stream_exact_bounded(self.0, dst, len)
     }
 
@@ -646,7 +619,7 @@ pub(crate) fn read_next_block_src(
         ));
     }
     decompress_avro_block(meta.codec, comp_buf, block_limit, out)?;
-    lease.ensure_hwm(raw_hwm, out.len())?;
+    lease.try_ensure_hwm_or(raw_hwm, out.len(), AvroError::OutOfMemory)?;
     if count == 0 {
         ensure(out.is_empty(), "non-empty payload in zero-row Avro block")?;
         return Ok(Some(0));
@@ -808,7 +781,7 @@ pub(crate) fn read_next_block_from_slice(
         return Ok(Some((count, Some((p_start, p_end)))));
     }
     decompress_avro_block(meta.codec, &full[p_start..p_end], block_limit, out)?;
-    lease.ensure_hwm(raw_hwm, out.len())?;
+    lease.try_ensure_hwm_or(raw_hwm, out.len(), AvroError::OutOfMemory)?;
     if count == 0 {
         ensure(out.is_empty(), "non-empty payload in zero-row Avro block")?;
         return Ok(Some((0, None)));

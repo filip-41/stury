@@ -11,6 +11,9 @@ pub(crate) mod parallel;
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 mod pool;
 
+#[cfg(feature = "std")]
+#[allow(unused_imports)]
+pub(crate) use io::OsStoreFile;
 pub use io::{
     ByteRead, ByteWrite, Clock, IoError, NoopClock, OwnedReadAt, ReadAt, ReadAtByteRead, Rng,
     SliceReadAt, SplitMix64, StoreFile, StoreLock, StoreVfs, WriteAt, WriteAtByteWrite,
@@ -19,9 +22,6 @@ pub use io::{
 pub use io::{FileReadAt, MonotonicClock, OsStoreVfs, StdRead, StdWrite, SystemClock, os_seed};
 #[doc(hidden)]
 pub use io::{MemSpillIo, SpillFile, SpillIo};
-#[cfg(feature = "std")]
-#[allow(unused_imports)]
-pub(crate) use io::{OsStoreFile, OsStoreLock, TempSpillIo};
 #[allow(unused_imports)]
 pub(crate) use io::{acquire_store_lock_with_timeout, is_windows_reserved_name};
 #[cfg(all(feature = "std", not(target_family = "wasm")))]

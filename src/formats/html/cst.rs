@@ -14,16 +14,12 @@ use super::edit::{HtmlEditError, HtmlEditor, HtmlNodeId};
 use super::{HtmlError, parse_html};
 use crate::model::NodeKind as NK;
 use crate::model::TreeTape;
-use crate::model::cst::driver::{
-    CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, InsertSpec, Position,
-    ValueSpec, patch_caps,
-};
+use crate::model::cst::driver::{CstEditDriver, EditStep, patch_caps};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::push_src_tok;
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{ChildId, CstBuilder, CstTree, NodeId};
-use crate::model::cst::trivia::CommentPolicy;
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::TreeFacts;
 
@@ -313,70 +309,6 @@ impl CstEditDriver for HtmlCstAdapter {
         }
     }
 
-    fn set(
-        &self,
-        _tree: &mut CstTree,
-        _target: ChildId,
-        _value: ValueSpec,
-    ) -> Result<(), EditError> {
-        Err(EditError::InvalidTarget)
-    }
-
-    fn insert(
-        &self,
-        _tree: &mut CstTree,
-        _container: ChildId,
-        _pos: Position,
-        _spec: InsertSpec,
-    ) -> Result<NodeId, EditError> {
-        Err(EditError::InvalidTarget)
-    }
-
-    fn delete(
-        &self,
-        _tree: &mut CstTree,
-        _target: ChildId,
-        _policy: CommentPolicy,
-    ) -> Result<DeleteOutcome, EditError> {
-        Err(EditError::InvalidTarget)
-    }
-
-    fn rename(
-        &self,
-        _tree: &mut CstTree,
-        _target: ChildId,
-        _new_key: &str,
-    ) -> Result<(), EditError> {
-        Err(EditError::InvalidTarget)
-    }
-
-    fn reorder(
-        &self,
-        _tree: &mut CstTree,
-        _container: ChildId,
-        _new_order: &[usize],
-    ) -> Result<(), EditError> {
-        Err(EditError::InvalidTarget)
-    }
-
-    fn set_fact(
-        &self,
-        _tree: &mut CstTree,
-        _target: ChildId,
-        _fact: FactEdit,
-    ) -> Result<(), EditError> {
-        Err(EditError::InvalidTarget)
-    }
-
-    fn delete_fact(
-        &self,
-        _tree: &mut CstTree,
-        _target: ChildId,
-        _selector: FactSelector,
-    ) -> Result<(), EditError> {
-        Err(EditError::InvalidTarget)
-    }
-
     fn flow_to_block(
         &self,
         _tree: &mut CstTree,
@@ -384,10 +316,6 @@ impl CstEditDriver for HtmlCstAdapter {
         _indent: usize,
         _tab: bool,
     ) -> Result<(), EditError> {
-        Err(EditError::LayoutConflict)
-    }
-
-    fn block_to_flow(&self, _tree: &mut CstTree, _target: ChildId) -> Result<(), EditError> {
         Err(EditError::LayoutConflict)
     }
 

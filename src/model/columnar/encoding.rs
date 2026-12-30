@@ -52,71 +52,52 @@ pub(crate) const fn bit_width_u32(max_val: u32) -> u8 {
 }
 
 /// Encodes a signed 64-bit integer into an unsigned 64-bit integer using ZigZag coding.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) const fn zigzag_encode(v: i64) -> u64 {
-    ((v << 1) ^ (v >> 63)) as u64
+    crate::model::wire::zigzag_encode_64(v)
 }
 
 /// Decodes a ZigZag-encoded unsigned 64-bit integer back into a signed 64-bit integer.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) const fn zigzag_decode(n: u64) -> i64 {
-    ((n >> 1) as i64) ^ -((n & 1) as i64)
+    crate::model::wire::zigzag_decode_64(n)
 }
 
 /// Decodes a ZigZag-encoded unsigned 32-bit integer back into a signed 32-bit integer.
-#[inline]
+#[inline(always)]
 #[must_use]
 pub(crate) const fn zigzag_decode_i32(n: u32) -> i32 {
-    ((n >> 1) as i32) ^ -((n & 1) as i32)
+    crate::model::wire::zigzag_decode_32(n)
 }
 
 /// Writes an unsigned 64-bit integer in ULEB128 varint encoding to `out`.
-#[inline]
-pub(crate) fn write_uleb128(mut v: u64, out: &mut Vec<u8>) {
-    loop {
-        let b = (v & 0x7F) as u8;
-        v >>= 7;
-        out.push(if v != 0 { b | 0x80 } else { b });
-        if v == 0 {
-            break;
-        }
-    }
+#[inline(always)]
+pub(crate) fn write_uleb128(v: u64, out: &mut Vec<u8>) {
+    crate::model::wire::write_uleb128(out, v);
 }
 
 /// Reads an unsigned LEB128 varint (`u64`) from `src` starting at `*pos`.
-#[inline]
+#[inline(always)]
 pub(crate) fn read_uleb128(src: &[u8], pos: &mut usize) -> Result<u64, EncodingError> {
-    let mut out = 0u64;
-    let mut shift = 0u32;
-    loop {
-        let Some(&b) = src.get(*pos) else {
-            return Err(EncodingError::UnexpectedEof("truncated varint"));
-        };
-        *pos += 1;
-        if shift == 63 && (b & 0xFE) != 0 {
-            return Err(EncodingError::Corrupt("varint64 overflow"));
+    crate::model::wire::read_uleb128(src, pos).ok_or_else(|| {
+        if src.len().saturating_sub(*pos) >= 10 {
+            EncodingError::Corrupt("varint64 overflow")
+        } else {
+            EncodingError::UnexpectedEof("truncated varint")
         }
-        out |= u64::from(b & 0x7F) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(out);
-        }
-        shift += 7;
-        if shift >= 70 {
-            return Err(EncodingError::Corrupt("varint64 too long"));
-        }
-    }
+    })
 }
 
 /// Writes a ZigZag-encoded signed 64-bit varint to `out`.
-#[inline]
+#[inline(always)]
 pub(crate) fn write_zigzag_i64(v: i64, out: &mut Vec<u8>) {
     write_uleb128(zigzag_encode(v), out);
 }
 
 /// Reads a ZigZag-encoded signed 64-bit varint from `src` starting at `*pos`.
-#[inline]
+#[inline(always)]
 pub(crate) fn read_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<i64, EncodingError> {
     Ok(zigzag_decode(read_uleb128(src, pos)?))
 }
@@ -1341,10 +1322,6 @@ mod tests {
     use super::*;
     use alloc::vec;
 
-    const fn zigzag_encode_i32(v: i32) -> u32 {
-        ((v << 1) ^ (v >> 31)) as u32
-    }
-
     fn encode_delta_binary_packed(values: &[i64], out: &mut Vec<u8>) {
         const BLOCK_SIZE: usize = 128;
         const MINIBLOCKS: usize = 4;
@@ -1412,7 +1389,10 @@ mod tests {
         assert_eq!(bit_width_u32(u32::MAX), 32);
 
         for v in [0i32, -1, 1, -2, 2, i32::MIN, i32::MAX] {
-            assert_eq!(zigzag_decode_i32(zigzag_encode_i32(v)), v);
+            assert_eq!(
+                zigzag_decode_i32(crate::model::wire::zigzag_encode_32(v)),
+                v
+            );
         }
         for v in [0i64, -1, 1, -2, 2, -123_456_789, i64::MIN, i64::MAX] {
             assert_eq!(zigzag_decode(zigzag_encode(v)), v);

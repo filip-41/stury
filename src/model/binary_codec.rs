@@ -912,6 +912,47 @@ pub(crate) fn encode_tree_node<C: BinaryCodec>(
 }
 
 #[cfg(feature = "__columnar")]
+fn encode_value_view_scalar<C: BinaryCodec>(
+    view: crate::model::value_view::ValueView<'_>,
+    opts: C::WriteOpts,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> Result<bool, C::Err> {
+    use crate::model::value_view::ValueView as VV;
+    let dctx = C::FactCtx::default();
+    match view {
+        VV::Null | VV::Absent => out.push(C::NULL_BYTE),
+        VV::Bool(b) => out.push(C::FALSE_BYTE + u8::from(b)),
+        VV::Int32(v) => C::write_i64(i64::from(v), out),
+        VV::Int64(v) => C::write_i64(v, out),
+        VV::UInt64(v) => C::write_u64(v, out),
+        VV::Int128(v) => C::write_i128(v.get(), opts, out, scratch)?,
+        VV::Decimal128 { value, scale, .. } => {
+            C::write_decimal128(value.get(), scale, opts, out, scratch)?;
+        }
+        VV::Date32(d) => {
+            write_typed_shared::<C>(i64::from(d) as u64, 0, NK::Date32, dctx, opts, out, scratch)?;
+        }
+        VV::Timestamp64 { ticks, unit, tz_id } => {
+            write_typed_shared::<C>(
+                ticks as u64,
+                ((unit as u32) << 16) | u32::from(tz_id),
+                NK::Timestamp64,
+                dctx,
+                opts,
+                out,
+                scratch,
+            )?;
+        }
+        VV::Float64(v) => C::write_float(v, opts, out),
+        VV::Utf8(s) => C::write_str(s, out)?,
+        VV::Binary(b) => C::write_bin(b, out)?,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "__columnar")]
 pub(crate) fn encode_scalar<C: BinaryCodec>(
     val: &ScalarValue,
     opts: C::WriteOpts,
@@ -923,42 +964,10 @@ pub(crate) fn encode_scalar<C: BinaryCodec>(
     if depth > max_depth {
         return Err(C::err(Some(0)));
     }
-    let dctx = C::FactCtx::default();
+    if encode_value_view_scalar::<C>(val.as_view(), opts, out, scratch)? {
+        return Ok(());
+    }
     match val {
-        ScalarValue::Null | ScalarValue::Absent => out.push(C::NULL_BYTE),
-        ScalarValue::Bool(b) => out.push(C::FALSE_BYTE + u8::from(*b)),
-        ScalarValue::Int32(v) => C::write_i64(i64::from(*v), out),
-        ScalarValue::Int64(v) => C::write_i64(*v, out),
-        ScalarValue::UInt64(v) => C::write_u64(*v, out),
-        ScalarValue::Int128(v) => C::write_i128(*v, opts, out, scratch)?,
-        ScalarValue::Decimal128 { value, scale, .. } => {
-            C::write_decimal128(*value, *scale, opts, out, scratch)?;
-        }
-        ScalarValue::Date32(d) => {
-            write_typed_shared::<C>(
-                i64::from(*d) as u64,
-                0,
-                NK::Date32,
-                dctx,
-                opts,
-                out,
-                scratch,
-            )?;
-        }
-        ScalarValue::Timestamp64 { ticks, unit, tz_id } => {
-            write_typed_shared::<C>(
-                *ticks as u64,
-                ((*unit as u32) << 16) | u32::from(*tz_id),
-                NK::Timestamp64,
-                dctx,
-                opts,
-                out,
-                scratch,
-            )?;
-        }
-        ScalarValue::Float64(v) => C::write_float(*v, opts, out),
-        ScalarValue::Utf8(s) => C::write_str(s.as_bytes(), out)?,
-        ScalarValue::Binary(b) => C::write_bin(b, out)?,
         ScalarValue::Variant(b) => {
             if let Some((meta, val_bytes)) = crate::model::columnar::decode_variant_framed(b)
                 && let Some(vref) = crate::model::columnar::VariantRef::decode(meta, val_bytes)
@@ -991,6 +1000,7 @@ pub(crate) fn encode_scalar<C: BinaryCodec>(
                 }
             }
         }
+        _ => unreachable!(),
     }
     Ok(())
 }
@@ -1008,40 +1018,11 @@ fn encode_variant_ref<C: BinaryCodec>(
     if depth > max_depth {
         return Err(C::err(Some(0)));
     }
-    let dctx = C::FactCtx::default();
+    if let Some(vv) = vref.as_value_view() {
+        encode_value_view_scalar::<C>(vv, opts, out, scratch)?;
+        return Ok(());
+    }
     match vref {
-        VariantRef::Null => out.push(C::NULL_BYTE),
-        VariantRef::Bool(b) => out.push(C::FALSE_BYTE + u8::from(b)),
-        VariantRef::Int8(v) => C::write_i64(i64::from(v), out),
-        VariantRef::Int16(v) => C::write_i64(i64::from(v), out),
-        VariantRef::Int32(v) => C::write_i64(i64::from(v), out),
-        VariantRef::Int64(v) => C::write_i64(v, out),
-        VariantRef::Float64(v) => C::write_float(v, opts, out),
-        VariantRef::Decimal4 { value, scale } => {
-            C::write_decimal128(i128::from(value), scale, opts, out, scratch)?;
-        }
-        VariantRef::Decimal8 { value, scale } => {
-            C::write_decimal128(i128::from(value), scale, opts, out, scratch)?;
-        }
-        VariantRef::Decimal16 { value, scale } => {
-            C::write_decimal128(value, scale, opts, out, scratch)?;
-        }
-        VariantRef::Date32(d) => {
-            write_typed_shared::<C>(i64::from(d) as u64, 0, NK::Date32, dctx, opts, out, scratch)?;
-        }
-        VariantRef::Timestamp64 { ticks, tz_id, unit } => {
-            write_typed_shared::<C>(
-                ticks as u64,
-                ((unit as u32) << 16) | u32::from(tz_id),
-                NK::Timestamp64,
-                dctx,
-                opts,
-                out,
-                scratch,
-            )?;
-        }
-        VariantRef::Str(s) => C::write_str(s, out)?,
-        VariantRef::Binary(b) => C::write_bin(b, out)?,
         VariantRef::Array(arr) => {
             C::write_container_head(false, arr.len(), out)?;
             for i in 0..arr.len() {
@@ -1075,6 +1056,7 @@ fn encode_variant_ref<C: BinaryCodec>(
                 }
             }
         }
+        _ => unreachable!(),
     }
     Ok(())
 }

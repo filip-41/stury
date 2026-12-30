@@ -9,48 +9,127 @@ use crate::engine::sketches::{DdSketch, KllSketch, UltraLogLog};
 use crate::engine::stdlib::stats;
 use crate::host::CancelToken;
 use crate::ir::{Op, SqSpecs};
+use crate::model::columnar::ScalarValue;
 use crate::model::columnar::hash::{hash_bytes, mix64};
-use crate::model::columnar::{
-    ScalarValue, TimeUnit, VariantRef, decode_variant_framed, timestamp_to_nanos,
-};
 
-use super::super::jq::{EvalLimits, MAX_FLATTEN_ELEMS, cmp_jq_checked, jq_equal, type_name_of};
+use super::super::exec::{mix_shallow_hash, shallow_value_hash};
+use super::super::jq::{EvalLimits, cmp_jq_checked, flatten_array_into, jq_equal, type_name_of};
 use super::super::jq_exec::JqRuntimeHooks;
-use super::super::store::{MAX_JSON_DEPTH, VmStore};
-use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as VT};
+use super::super::store::VmStore;
+use super::super::value::{ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT};
 use super::{
-    Cx, SqBuiltinOut, SqEvalHost, as_f64, as_i64, check_sq_mem, eval_host, find_entry, make_obj,
-    obj, raw_f64, sq_cmp_sort, unwrap_val, upsert_entry, vh_display, vh_obj_get, vh_str, vh_to_arr,
-    vh_to_obj,
+    Cx, SqBuiltinOut, SqHostHook, as_i64, check_sq_mem, find_entry, make_obj, obj, raw_f64,
+    sq_cmp_sort, unwrap_val, upsert_entry, vh_display, vh_obj_get, vh_str, vh_to_arr, vh_to_obj,
 };
 
-struct AggBudget<'a> {
-    work: u64,
-    max_steps: u64,
-    cancel: Option<&'a dyn CancelToken>,
+#[inline]
+fn agg_limits<'a>(hooks: &'a JqRuntimeHooks<'_>, limits: EvalLimits<'a>) -> EvalLimits<'a> {
+    let max_steps = hooks
+        .sq_host
+        .as_deref()
+        .map_or(super::super::DEFAULT_MAX_STEPS, SqHostHook::max_steps);
+    EvalLimits {
+        max_mem_bytes: limits.max_mem_bytes,
+        max_work: usize::try_from(max_steps).unwrap_or(usize::MAX),
+        cancel: limits.cancel.or(hooks.cancel),
+        work_used: None,
+    }
 }
 
-impl<'a> AggBudget<'a> {
-    fn new(hooks: &'a JqRuntimeHooks<'_>, limits: EvalLimits<'a>) -> Self {
-        let max_steps =
-            eval_host(hooks).map_or(super::super::DEFAULT_MAX_STEPS, SqEvalHost::max_steps);
-        Self {
-            work: 0,
-            max_steps,
-            cancel: limits.cancel.or(hooks.cancel),
-        }
+pub(super) fn sum_step(acc: VH, raw_item: VH, st: &mut VmStore<'_>) -> Result<VH, String> {
+    let item = unwrap_val(raw_item, st);
+    if matches!(item.tag(), VT::Null | VT::Absent) {
+        return Ok(acc);
     }
+    let acc_bi = |st: &VmStore<'_>| {
+        acc.arena_slot()
+            .and_then(|s| st.arena.slot(s))
+            .and_then(|sl| match &sl.kind {
+                ASK::BigInt(bi) => Some(bi.clone()),
+                _ => None,
+            })
+    };
+    if let Some(i) = as_i64(item, st) {
+        if acc.tag() == VT::Absent {
+            return Ok(VH::from_i64(i));
+        }
+        if let Some(cur) = acc.as_i64() {
+            return Ok(match cur.checked_add(i) {
+                Some(s) => VH::from_i64(s),
+                None => st.alloc_bigint(BigIntVal::from_i128(i128::from(cur) + i128::from(i))),
+            });
+        }
+        if let Some(bi) = acc_bi(st) {
+            if let Some(cur128) = bi.to_i128()
+                && let Some(sum128) = cur128.checked_add(i128::from(i))
+            {
+                return Ok(match i64::try_from(sum128) {
+                    Ok(v) => VH::from_i64(v),
+                    Err(_) => st.alloc_bigint(BigIntVal::from_i128(sum128)),
+                });
+            }
+            return Ok(VH::from_f64(bi.to_f64() + i as f64));
+        }
+        if let Some(f) = acc.as_f64() {
+            return Ok(VH::from_f64(f + i as f64));
+        }
+        return Err(String::from("sum() internal state error"));
+    }
+    if let Some(f) = raw_f64(item, st) {
+        let base = if acc.tag() == VT::Absent {
+            0.0
+        } else if let Some(cur) = acc.as_i64() {
+            cur as f64
+        } else if let Some(bi) = acc_bi(st) {
+            bi.to_f64()
+        } else {
+            acc.as_f64().unwrap_or(0.0)
+        };
+        return Ok(VH::from_f64(base + f));
+    }
+    Err(alloc::format!(
+        "sum() expects numbers, got {}",
+        type_name_of(item, st)
+    ))
+}
 
-    #[inline]
-    fn tick(&mut self, n: u64) -> Result<(), String> {
-        self.work = self.work.saturating_add(n);
-        if self.work > self.max_steps {
-            return Err(String::from("step budget exceeded"));
-        }
-        if (self.work & 63) == 0 && self.cancel.is_some_and(CancelToken::is_cancelled) {
-            return Err(String::from("cancelled"));
-        }
-        Ok(())
+#[inline]
+pub(super) fn sum_fin(acc: VH, st: &VmStore<'_>) -> VH {
+    if acc.tag() == VT::Absent {
+        VH::NULL
+    } else if let Some(ASK::BigInt(bi)) = acc
+        .arena_slot()
+        .and_then(|s| st.arena.slot(s))
+        .map(|sl| &sl.kind)
+    {
+        bi.to_i128()
+            .and_then(|v| i64::try_from(v).ok())
+            .map_or_else(|| VH::from_f64(bi.to_f64()), VH::from_i64)
+    } else {
+        acc
+    }
+}
+
+#[inline]
+pub(super) fn minmax_step(acc: VH, raw_item: VH, want: Ordering, st: &mut VmStore<'_>) -> VH {
+    let u = unwrap_val(raw_item, st);
+    if matches!(u.tag(), VT::Null | VT::Absent) {
+        acc
+    } else if acc.tag() == VT::Null || cmp_jq_checked(u, unwrap_val(acc, st), st, None) == Ok(want)
+    {
+        raw_item
+    } else {
+        acc
+    }
+}
+
+#[inline]
+pub(super) fn bool_elem(raw_item: VH, st: &mut VmStore<'_>) -> Result<bool, String> {
+    let u = unwrap_val(raw_item, st);
+    match u.tag() {
+        VT::Bool => Ok(u.as_bool().unwrap_or(false)),
+        VT::Null | VT::Absent => Ok(false),
+        _ => Err(String::from("any()/all() require boolean elements")),
     }
 }
 
@@ -74,12 +153,13 @@ impl HashValSet {
         &self,
         val: VH,
         st: &mut VmStore<'_>,
-        budget: &mut AggBudget<'_>,
+        work: &mut usize,
+        lim: EvalLimits<'_>,
     ) -> Result<bool, String> {
-        let slot = (hash_single_key(val, st) as usize) & self.mask;
+        let slot = (shallow_value_hash(val, st) as usize) & self.mask;
         for &idx in &self.index[slot] {
-            budget.tick(1)?;
-            if sq_group_key_eq(self.vals[idx], val, st, budget.cancel)? {
+            lim.check_work(work, "step budget exceeded")?;
+            if sq_group_key_eq(self.vals[idx], val, st, lim.cancel)? {
                 return Ok(true);
             }
         }
@@ -90,12 +170,13 @@ impl HashValSet {
         &mut self,
         val: VH,
         st: &mut VmStore<'_>,
-        budget: &mut AggBudget<'_>,
+        work: &mut usize,
+        lim: EvalLimits<'_>,
     ) -> Result<bool, String> {
-        let slot = (hash_single_key(val, st) as usize) & self.mask;
+        let slot = (shallow_value_hash(val, st) as usize) & self.mask;
         for &idx in &self.index[slot] {
-            budget.tick(1)?;
-            if sq_group_key_eq(self.vals[idx], val, st, budget.cancel)? {
+            lim.check_work(work, "step budget exceeded")?;
+            if sq_group_key_eq(self.vals[idx], val, st, lim.cancel)? {
                 return Ok(false);
             }
         }
@@ -119,13 +200,13 @@ pub(super) fn eval_agg_builtin(
         Op::SQ_BI_COUNT_DISTINCT | Op::SQ_BI_DISTINCT | Op::SQ_BI_DEDUP => {
             let drop_null = id == Op::SQ_BI_COUNT_DISTINCT;
             let items = c.arr(0)?;
-            let mut budget = AggBudget::new(hooks, limits);
+            let (lim, mut work) = (agg_limits(hooks, limits), 0usize);
             let mut set = HashValSet::with_capacity(items.len());
             for it in items {
-                budget.tick(1)?;
+                lim.check_work(&mut work, "step budget exceeded")?;
                 let u = if drop_null { unwrap_val(it, c.st) } else { it };
                 if !drop_null || !is_nullish(u) {
-                    set.insert(u, c.st, &mut budget)?;
+                    set.insert(u, c.st, &mut work, lim)?;
                 }
             }
             if drop_null {
@@ -184,31 +265,11 @@ pub(super) fn eval_agg_builtin(
             one(dd.quantile(q).map_or(VH::NULL, VH::from_f64))
         }
         Op::SQ_BI_SUM => {
-            let (mut all_int, mut isum, mut fsum, mut any) = (true, 0i128, 0.0f64, false);
+            let mut acc = VH::ABSENT;
             for it in c.arr(0)? {
-                let u = unwrap_val(it, c.st);
-                if is_nullish(u) {
-                    continue;
-                }
-                any = true;
-                if let Some(i) = as_i64(u, c.st) {
-                    (isum, fsum) = (isum + i128::from(i), fsum + i as f64);
-                } else if let Some(f) = raw_f64(u, c.st) {
-                    (all_int, fsum) = (false, fsum + f);
-                } else {
-                    return Err(alloc::format!(
-                        "sum() expects numbers, got {}",
-                        type_name_of(u, c.st)
-                    ));
-                }
+                acc = sum_step(acc, it, c.st)?;
             }
-            one(if !any {
-                VH::NULL
-            } else if all_int && let Ok(i) = i64::try_from(isum) {
-                VH::from_i64(i)
-            } else {
-                VH::from_f64(fsum)
-            })
+            one(sum_fin(acc, c.st))
         }
         Op::SQ_BI_MIN | Op::SQ_BI_MAX => {
             let want = if id == Op::SQ_BI_MIN {
@@ -216,18 +277,11 @@ pub(super) fn eval_agg_builtin(
             } else {
                 Ordering::Greater
             };
-            let mut best = None;
+            let mut best = VH::NULL;
             for it in c.arr(0)? {
-                let u = unwrap_val(it, c.st);
-                if !is_nullish(u)
-                    && best.is_none_or(|cur| {
-                        cmp_jq_checked(u, unwrap_val(cur, c.st), c.st, None) == Ok(want)
-                    })
-                {
-                    best = Some(it);
-                }
+                best = minmax_step(best, it, want, c.st);
             }
-            one(best.unwrap_or(VH::NULL))
+            one(best)
         }
         Op::SQ_BI_FIRST | Op::SQ_BI_LAST => {
             let mut it = c.arr(0)?.into_iter();
@@ -245,13 +299,7 @@ pub(super) fn eval_agg_builtin(
         Op::SQ_BI_ANY | Op::SQ_BI_ALL => {
             let is_any = id == Op::SQ_BI_ANY;
             for it in c.arr(0)? {
-                let u = unwrap_val(it, c.st);
-                let b = match u.tag() {
-                    VT::Bool => u.as_bool().unwrap_or(false),
-                    VT::Null | VT::Absent => false,
-                    _ => return Err(String::from("any()/all() require boolean elements")),
-                };
-                if is_any == b {
+                if is_any == bool_elem(it, c.st)? {
                     return one(VH::from_bool(is_any));
                 }
             }
@@ -280,7 +328,7 @@ pub(super) fn eval_agg_builtin(
         Op::SQ_BI_FLATTEN => {
             let (items, d) = (c.arr(0)?, c.i(1).map_or(usize::MAX, |n| n.max(0) as usize));
             let mut out = Vec::new();
-            flatten_vh(items, d, c.st, limits, &mut out)?;
+            flatten_array_into(items, d, false, c.st, limits, &mut out)?;
             c.ao(out)
         }
         Op::SQ_BI_CHUNK | Op::SQ_BI_WINDOWS => {
@@ -344,26 +392,26 @@ pub(super) fn eval_agg_builtin(
         }
         Op::SQ_BI_UNION | Op::SQ_BI_INTERSECT | Op::SQ_BI_EXCEPT => {
             let (a, b) = (c.arr(0)?, c.arr(1)?);
-            let mut budget = AggBudget::new(hooks, limits);
+            let (lim, mut work) = (agg_limits(hooks, limits), 0usize);
             if id == Op::SQ_BI_UNION {
                 let mut out = HashValSet::with_capacity(a.len().saturating_add(b.len()));
                 for x in a.into_iter().chain(b) {
-                    budget.tick(1)?;
-                    out.insert(x, c.st, &mut budget)?;
+                    lim.check_work(&mut work, "step budget exceeded")?;
+                    out.insert(x, c.st, &mut work, lim)?;
                 }
                 return c.ao(out.vals);
             }
             let mut b_set = HashValSet::with_capacity(b.len());
             for y in b {
-                budget.tick(1)?;
-                b_set.insert(y, c.st, &mut budget)?;
+                lim.check_work(&mut work, "step budget exceeded")?;
+                b_set.insert(y, c.st, &mut work, lim)?;
             }
             let want_in_b = id == Op::SQ_BI_INTERSECT;
             let mut out = HashValSet::with_capacity(a.len());
             for x in a {
-                budget.tick(1)?;
-                if b_set.contains(x, c.st, &mut budget)? == want_in_b {
-                    out.insert(x, c.st, &mut budget)?;
+                lim.check_work(&mut work, "step budget exceeded")?;
+                if b_set.contains(x, c.st, &mut work, lim)? == want_in_b {
+                    out.insert(x, c.st, &mut work, lim)?;
                 }
             }
             c.ao(out.vals)
@@ -566,133 +614,11 @@ fn sq_group_key_eq(
     }
 }
 
-fn mix_key_val(acc: &mut u64, seed: u64, k: VH, st: &mut VmStore<'_>) {
-    let mut mix = |v: u64| *acc = (*acc ^ v).wrapping_mul(0x0000_0100_0000_01b3);
-    let u = unwrap_val(k, st);
-    match u.tag() {
-        VT::Absent => mix(0),
-        VT::Null => mix(1),
-        VT::Bool => mix(2 + u64::from(u.as_bool().unwrap_or(false))),
-        VT::Int | VT::UInt | VT::Float | VT::Decimal64 | VT::ArenaDecimal128 | VT::ArenaBigInt => {
-            let f = as_f64(u, st).unwrap_or(0.0);
-            mix(4);
-            if f.is_nan() {
-                mix(f64::NAN.to_bits());
-            } else if f == 0.0 {
-                mix(0);
-            } else if u.tag() == VT::ArenaBigInt && !f.is_finite() {
-                mix(0x5a5a_5a5a_5a5a_5a5a);
-                if let Some(slot) = u.arena_slot()
-                    && let Some(ASK::BigInt(bi)) = st.arena.slot(slot).map(|s| &s.kind)
-                {
-                    mix(u64::from(bi.neg));
-                    for &limb in &bi.limbs {
-                        mix(limb);
-                    }
-                }
-            } else {
-                mix(f.to_bits());
-            }
-        }
-        VT::StrInline | VT::StrSpan => {
-            mix(5);
-            mix(hash_bytes(st.str_bytes(&u), seed));
-        }
-        VT::BytesInline | VT::BytesSpan => {
-            mix(6);
-            mix(hash_bytes(st.str_bytes(&u), seed));
-        }
-        VT::Date32 => {
-            mix(7);
-            mix(u.as_date32().unwrap_or(0) as u64);
-        }
-        VT::Timestamp64 => {
-            let (t, _, unit) = u.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
-            let ns = timestamp_to_nanos(t, unit);
-            mix(8);
-            mix(ns as u64);
-            mix((ns >> 64) as u64);
-        }
-        VT::ArenaArr => {
-            let len = u
-                .arena_slot()
-                .and_then(|s| st.arena.slot(s))
-                .map_or(0, |s| match &s.kind {
-                    ASK::Array(v) => v.len(),
-                    _ => 0,
-                });
-            mix(9);
-            mix(len as u64);
-        }
-        VT::ArenaObj => {
-            let len = u
-                .arena_slot()
-                .and_then(|s| st.arena.slot(s))
-                .map_or(0, |s| match &s.kind {
-                    ASK::Object(o) => o.entries.len(),
-                    _ => 0,
-                });
-            mix(10);
-            mix(len as u64);
-        }
-        VT::TreeNode => {
-            if let Some((tid, nidx)) = u.as_tree_node()
-                && let Some(tv) = st.tape_view(tid)
-                && let Some(&node) = tv.nodes.get(nidx as usize)
-            {
-                match node.kind() {
-                    Some(crate::model::NodeKind::Array) => {
-                        mix(9);
-                        mix(u64::from(tv.container_len(nidx).unwrap_or(0)));
-                        return;
-                    }
-                    Some(crate::model::NodeKind::Object) => {
-                        mix(10);
-                        mix(tv.container_len_jq(nidx as usize).unwrap_or(0) as u64);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            mix(11);
-        }
-        VT::VariantRef => {
-            if let Some(vr) =
-                decode_variant_framed(st.str_bytes(&u)).and_then(|(m, v)| VariantRef::decode(m, v))
-            {
-                match vr {
-                    VariantRef::Array(a) => {
-                        mix(9);
-                        mix(a.len() as u64);
-                        return;
-                    }
-                    VariantRef::Object(o) => {
-                        mix(10);
-                        mix(o.len() as u64);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            mix(11);
-        }
-        _ => mix(11),
-    }
-}
-
-#[inline]
-fn hash_single_key(k: VH, st: &mut VmStore<'_>) -> u64 {
-    let seed = st.arena.hash_seed();
-    let mut acc = mix64(seed ^ 0xcbf2_9ce4_8422_2325u64);
-    mix_key_val(&mut acc, seed, k, st);
-    mix64(acc)
-}
-
-fn hash_group_key(kv: &[VH], st: &mut VmStore<'_>) -> u64 {
+fn hash_group_key(kv: &[VH], st: &VmStore<'_>) -> u64 {
     let seed = st.arena.hash_seed();
     let mut acc = mix64(seed ^ 0xcbf2_9ce4_8422_2325u64);
     for &k in kv {
-        mix_key_val(&mut acc, seed, k, st);
+        mix_shallow_hash(&mut acc, seed, k, st);
     }
     mix64(acc)
 }
@@ -704,26 +630,16 @@ pub(super) fn eval_group_by_keys(
     sq_specs: Option<&SqSpecs>,
     st: &mut VmStore<'_>,
     hooks: &JqRuntimeHooks<'_>,
+    limits: EvalLimits<'_>,
 ) -> Result<VH, String> {
     let (rows, keys_arr) = (vh_to_arr(args[0], st)?, vh_to_arr(args[1], st)?);
     let (knames, sets) = sq_specs
         .and_then(|s| s.groups.get(as_i64(args[2], st).unwrap_or(0) as usize))
         .ok_or_else(|| String::from("invalid group spec slot"))?;
-    let max_steps = eval_host(hooks).map_or(super::super::DEFAULT_MAX_STEPS, SqEvalHost::max_steps);
-    let mut work = 0u64;
-    let mut tick = |n: u64| -> Result<(), String> {
-        work = work.saturating_add(n);
-        if work > max_steps {
-            return Err(String::from("step budget exceeded"));
-        }
-        if (work & 63) == 0 && hooks.cancel.is_some_and(CancelToken::is_cancelled) {
-            return Err(String::from("cancelled"));
-        }
-        Ok(())
-    };
+    let (lim, mut work) = (agg_limits(hooks, limits), 0usize);
     let mut row_keys = Vec::with_capacity(keys_arr.len());
     for kh in keys_arr {
-        tick(1)?;
+        lim.check_work(&mut work, "step budget exceeded")?;
         let tup = vh_to_arr(kh, st)?;
         if tup
             .iter()
@@ -739,7 +655,7 @@ pub(super) fn eval_group_by_keys(
         let mut buckets: Vec<GroupBucket> = Vec::new();
         let mut index: Vec<Vec<usize>> = vec![Vec::new(); nbuckets];
         for (ri, &row) in rows.iter().enumerate() {
-            tick(1)?;
+            lim.check_work(&mut work, "step budget exceeded")?;
             let kv: Vec<VH> = (0..knames.len())
                 .map(|ki| {
                     if active.contains(&ki) {
@@ -756,10 +672,10 @@ pub(super) fn eval_group_by_keys(
             let slot = (hash_group_key(&kv, st) as usize) & mask;
             let mut found = None;
             for &bi in &index[slot] {
-                tick(1)?;
+                lim.check_work(&mut work, "step budget exceeded")?;
                 let mut eq = true;
                 for (&a, &b) in buckets[bi].0.iter().zip(&kv) {
-                    if !sq_group_key_eq(a, b, st, hooks.cancel)? {
+                    if !sq_group_key_eq(a, b, st, lim.cancel)? {
                         eq = false;
                         break;
                     }
@@ -803,48 +719,6 @@ fn extract_str_list(h: VH, st: &mut VmStore<'_>) -> Result<Vec<String>, String> 
         .into_iter()
         .map(|v| vh_str(v, st).ok_or_else(|| String::from("expected string element")))
         .collect()
-}
-
-fn flatten_vh(
-    items: Vec<VH>,
-    depth: usize,
-    st: &mut VmStore<'_>,
-    limits: EvalLimits<'_>,
-    out: &mut Vec<VH>,
-) -> Result<(), String> {
-    let max_elems = limits
-        .avail_elems(st.estimated_owned_bytes(), core::mem::size_of::<VH>())
-        .min(MAX_FLATTEN_ELEMS);
-    let mut stack: Vec<(Vec<VH>, usize, usize)> = vec![(items, 0, depth)];
-    let mut ticks = 0u64;
-    while let Some((cur, idx, rem)) = stack.last_mut() {
-        if *idx >= cur.len() {
-            stack.pop();
-            continue;
-        }
-        ticks = ticks.wrapping_add(1);
-        if (ticks & 63) == 0 && limits.cancel.is_some_and(CancelToken::is_cancelled) {
-            return Err(String::from("cancelled"));
-        }
-        let it = cur[*idx];
-        let rem_val = *rem;
-        *idx += 1;
-        if rem_val > 0
-            && !matches!(unwrap_val(it, st).tag(), VT::Null | VT::Absent)
-            && let Ok(sub) = vh_to_arr(it, st)
-        {
-            if stack.len() >= MAX_JSON_DEPTH {
-                return Err(String::from("flatten: maximum nesting depth exceeded"));
-            }
-            stack.push((sub, 0, rem_val - 1));
-        } else {
-            if out.len() >= max_elems {
-                return Err(String::from("flatten: output size limit exceeded"));
-            }
-            out.push(it);
-        }
-    }
-    Ok(())
 }
 
 fn eval_wrangle(id: u16, args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String> {
@@ -1053,13 +927,14 @@ mod tests {
         };
         assert!(err.contains("memory limit"), "unexpected err: {err}");
 
-        // 5. `flatten_vh` is iterative and rejects nesting past `MAX_JSON_DEPTH`.
+        // 5. `flatten_array_into` is iterative and rejects nesting past `MAX_JSON_DEPTH`.
         let mut nested = st.alloc_array(vec![VH::from_i64(1)]);
-        for _ in 0..=MAX_JSON_DEPTH {
+        for _ in 0..=crate::engine::vm::store::MAX_JSON_DEPTH {
             nested = st.alloc_array(vec![nested]);
         }
         let mut out = Vec::new();
-        let ferr = flatten_vh(vec![nested], usize::MAX, &mut st, lim, &mut out).unwrap_err();
+        let ferr = flatten_array_into(vec![nested], usize::MAX, false, &mut st, lim, &mut out)
+            .unwrap_err();
         assert!(ferr.contains("depth"), "unexpected flatten err: {ferr}");
     }
 }

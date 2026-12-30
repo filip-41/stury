@@ -254,14 +254,6 @@ pub fn write_jcs_f64(value: f64, out: &mut Vec<u8>) -> Result<(), WriteError> {
     Ok(())
 }
 
-/// Formats an IEEE-754 `f64` as a newly allocated [`String`] per RFC 8785 §3.2.2.3.
-pub fn format_jcs_f64(value: f64) -> Result<String, WriteError> {
-    let mut buf = Vec::with_capacity(28);
-    write_jcs_f64(value, &mut buf)?;
-    // `write_jcs_f64` emits strictly ASCII bytes.
-    String::from_utf8(buf).map_err(|_| WriteError::UnsupportedValue("invalid number encoding"))
-}
-
 #[inline]
 fn write_jcs_i64(v: i64, out: &mut Vec<u8>) -> Result<(), WriteError> {
     if (-MAX_SAFE_INT_I64..=MAX_SAFE_INT_I64).contains(&v) {
@@ -382,31 +374,23 @@ fn decode_tape_key<'a>(tape: &'a TreeTape<'_>, node: Node) -> Result<Cow<'a, str
         Some(NodeKind::Null) => Ok(Cow::Borrowed("null")),
         Some(NodeKind::True) => Ok(Cow::Borrowed("true")),
         Some(NodeKind::False) => Ok(Cow::Borrowed("false")),
-        Some(NodeKind::Number) => {
-            let raw = tape
-                .raw_bytes(node)
-                .ok_or(WriteError::UnsupportedValue("invalid number key span"))?;
+        Some(NodeKind::Number | NodeKind::Int | NodeKind::Uint | NodeKind::Float) => {
             let mut buf = Vec::new();
-            write_jcs_number_raw(raw, &mut buf)?;
+            match node.kind() {
+                Some(NodeKind::Number) => {
+                    let raw = tape
+                        .raw_bytes(node)
+                        .ok_or(WriteError::UnsupportedValue("invalid number key span"))?;
+                    write_jcs_number_raw(raw, &mut buf)?;
+                }
+                Some(NodeKind::Int) => write_jcs_i64(node.lo() as i64, &mut buf)?,
+                Some(NodeKind::Uint) => write_jcs_u64(node.lo(), &mut buf)?,
+                _ => write_jcs_f64(f64::from_bits(node.lo()), &mut buf)?,
+            }
             let s = String::from_utf8(buf)
                 .map_err(|_| WriteError::UnsupportedValue("invalid number key"))?;
             Ok(Cow::Owned(s))
         }
-        Some(NodeKind::Int) => {
-            let mut buf = Vec::new();
-            write_jcs_i64(node.lo() as i64, &mut buf)?;
-            let s = String::from_utf8(buf)
-                .map_err(|_| WriteError::UnsupportedValue("invalid integer key"))?;
-            Ok(Cow::Owned(s))
-        }
-        Some(NodeKind::Uint) => {
-            let mut buf = Vec::new();
-            write_jcs_u64(node.lo(), &mut buf)?;
-            let s = String::from_utf8(buf)
-                .map_err(|_| WriteError::UnsupportedValue("invalid integer key"))?;
-            Ok(Cow::Owned(s))
-        }
-        Some(NodeKind::Float) => Ok(Cow::Owned(format_jcs_f64(f64::from_bits(node.lo()))?)),
         _ => Err(WriteError::UnsupportedValue(
             "JCS object keys must be strings or JSON scalars",
         )),
@@ -870,12 +854,17 @@ impl FormatWriter for JcsWriter {
 }
 
 #[cfg(feature = "__columnar")]
-enum ScalarFrame<'a> {
-    List {
-        items: &'a [ScalarValue],
-        pos: usize,
-    },
-    Struct {
+#[derive(Clone, Copy)]
+enum JcsNode<'a> {
+    Scalar(&'a ScalarValue),
+    Variant(VariantRef<'a>),
+}
+
+#[cfg(feature = "__columnar")]
+enum JcsFrame<'a> {
+    ScalarList(&'a [ScalarValue], usize),
+    VariantArray(crate::model::columnar::VariantArrayRef<'a>, usize),
+    Object {
         pool_start: usize,
         cur: usize,
         end: usize,
@@ -883,16 +872,21 @@ enum ScalarFrame<'a> {
 }
 
 #[cfg(feature = "__columnar")]
-enum VariantJcsFrame<'a> {
-    Array {
-        arr: crate::model::columnar::VariantArrayRef<'a>,
-        idx: usize,
-    },
-    Object {
-        pool_start: usize,
-        cur: usize,
-        end: usize,
-    },
+fn write_jcs_int128(n: i128, out: &mut Vec<u8>) -> Result<(), WriteError> {
+    if (-i128::from(MAX_SAFE_INT_I64)..=i128::from(MAX_SAFE_INT_I64)).contains(&n) {
+        write_i64_bytes(n as i64, out);
+        Ok(())
+    } else {
+        write_jcs_f64(n as f64, out)
+    }
+}
+
+#[cfg(feature = "__columnar")]
+fn write_jcs_scratch_str(scratch: &[u8], out: &mut Vec<u8>) -> Result<(), WriteError> {
+    let s = core::str::from_utf8(scratch)
+        .map_err(|_| WriteError::UnsupportedValue("invalid UTF-8 string"))?;
+    write_jcs_str(s, out);
+    Ok(())
 }
 
 #[cfg(feature = "__columnar")]
@@ -903,19 +897,11 @@ fn write_jcs_value_view_scalar(
 ) -> Result<bool, WriteError> {
     match view {
         ValueView::Null | ValueView::Absent => out.extend_from_slice(b"null"),
-        ValueView::Bool(false) => out.extend_from_slice(b"false"),
-        ValueView::Bool(true) => out.extend_from_slice(b"true"),
+        ValueView::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
         ValueView::Int32(v) => write_i64_bytes(i64::from(v), out),
         ValueView::Int64(v) => write_jcs_i64(v, out)?,
         ValueView::UInt64(v) => write_jcs_u64(v, out)?,
-        ValueView::Int128(v) => {
-            let n = v.get();
-            if (-i128::from(MAX_SAFE_INT_I64)..=i128::from(MAX_SAFE_INT_I64)).contains(&n) {
-                write_i64_bytes(n as i64, out);
-            } else {
-                write_jcs_f64(n as f64, out)?;
-            }
-        }
+        ValueView::Int128(v) => write_jcs_int128(v.get(), out)?,
         ValueView::Decimal128 { value, scale, .. } => {
             scratch.clear();
             write_decimal128_bytes(value.get(), scale, scratch);
@@ -924,23 +910,15 @@ fn write_jcs_value_view_scalar(
         ValueView::Date32(d) => {
             scratch.clear();
             write_date32_bytes(d, scratch);
-            let s = core::str::from_utf8(scratch)
-                .map_err(|_| WriteError::UnsupportedValue("invalid date encoding"))?;
-            write_jcs_str(s, out);
+            write_jcs_scratch_str(scratch, out)?;
         }
         ValueView::Timestamp64 { ticks, unit, tz_id } => {
             scratch.clear();
             write_timestamp64_bytes(ticks, unit, tz_id, scratch);
-            let s = core::str::from_utf8(scratch)
-                .map_err(|_| WriteError::UnsupportedValue("invalid timestamp encoding"))?;
-            write_jcs_str(s, out);
+            write_jcs_scratch_str(scratch, out)?;
         }
         ValueView::Float64(f) => write_jcs_f64(f, out)?,
-        ValueView::Utf8(b) => {
-            let s = core::str::from_utf8(b)
-                .map_err(|_| WriteError::UnsupportedValue("invalid UTF-8 string"))?;
-            write_jcs_str(s, out);
-        }
+        ValueView::Utf8(b) => write_jcs_scratch_str(b, out)?,
         ValueView::Binary(b) => {
             let mut b64 = String::new();
             encode_base64_std(b, &mut b64);
@@ -955,66 +933,128 @@ fn write_jcs_value_view_scalar(
 }
 
 #[cfg(feature = "__columnar")]
-fn write_jcs_variant_ref(
-    root: VariantRef<'_>,
+fn push_jcs_object<'a>(
+    pool: &mut Vec<(&'a str, JcsNode<'a>)>,
+    pool_start: usize,
     opts: JcsOptions,
     out: &mut Vec<u8>,
-    scratch: &mut Vec<u8>,
+    stack: &mut Vec<JcsFrame<'a>>,
 ) -> Result<(), WriteError> {
-    let mut stack: Vec<VariantJcsFrame<'_>> = Vec::new();
-    let mut pool: Vec<(&str, VariantRef<'_>)> = Vec::new();
-    let mut pending: Option<VariantRef<'_>> = Some(root);
+    let slice = &mut pool[pool_start..];
+    slice.sort_by(|a, b| cmp_utf16(a.0, b.0));
+    let pool_end = pool_start + dedup_sorted_entries(slice, opts.duplicate_keys)?;
+    pool.truncate(pool_end);
+    if pool_start == pool_end {
+        out.extend_from_slice(b"{}");
+    } else {
+        out.push(b'{');
+        stack.push(JcsFrame::Object {
+            pool_start,
+            cur: pool_start,
+            end: pool_end,
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "__columnar")]
+fn write_jcs_scalar(
+    root: &ScalarValue,
+    opts: JcsOptions,
+    out: &mut Vec<u8>,
+) -> Result<(), WriteError> {
+    let mut stack: Vec<JcsFrame<'_>> = Vec::new();
+    let mut pool: Vec<(&str, JcsNode<'_>)> = Vec::new();
+    let mut scratch: Vec<u8> = Vec::new();
+    let mut pending: Option<JcsNode<'_>> = Some(JcsNode::Scalar(root));
 
     loop {
-        if let Some(vref) = pending.take() {
-            if let Some(view) = vref.as_value_view()
-                && write_jcs_value_view_scalar(view, out, scratch)?
-            {
-                continue;
-            }
-            match vref {
-                VariantRef::Array(arr) => {
-                    if arr.is_empty() {
-                        out.extend_from_slice(b"[]");
-                    } else {
-                        out.push(b'[');
-                        stack.push(VariantJcsFrame::Array { arr, idx: 0 });
+        if let Some(node) = pending.take() {
+            match node {
+                JcsNode::Scalar(val) => match val {
+                    ScalarValue::Null | ScalarValue::Absent => out.extend_from_slice(b"null"),
+                    ScalarValue::Bool(b) => {
+                        out.extend_from_slice(if *b { b"true" } else { b"false" });
                     }
-                }
-                VariantRef::Object(obj) => {
-                    if obj.is_empty() {
+                    ScalarValue::Int32(v) => write_i64_bytes(i64::from(*v), out),
+                    ScalarValue::Int64(v) => write_jcs_i64(*v, out)?,
+                    ScalarValue::UInt64(v) => write_jcs_u64(*v, out)?,
+                    ScalarValue::Int128(v) => write_jcs_int128(*v, out)?,
+                    ScalarValue::Decimal128 { value, scale, .. } => {
+                        scratch.clear();
+                        write_decimal128_bytes(*value, *scale, &mut scratch);
+                        write_jcs_number_raw(&scratch, out)?;
+                    }
+                    ScalarValue::Date32(d) => {
+                        scratch.clear();
+                        write_date32_bytes(*d, &mut scratch);
+                        write_jcs_scratch_str(&scratch, out)?;
+                    }
+                    ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
+                        scratch.clear();
+                        write_timestamp64_bytes(*ticks, *unit, *tz_id, &mut scratch);
+                        write_jcs_scratch_str(&scratch, out)?;
+                    }
+                    ScalarValue::Float64(f) => write_jcs_f64(*f, out)?,
+                    ScalarValue::Utf8(s) => write_jcs_str(s, out),
+                    ScalarValue::Binary(b) => {
+                        let mut b64 = String::new();
+                        encode_base64_std(b, &mut b64);
+                        write_jcs_str(&b64, out);
+                    }
+                    ScalarValue::Variant(_) => {
+                        let (meta, vbytes) = val
+                            .variant_parts()
+                            .ok_or(WriteError::UnsupportedValue("invalid framed variant"))?;
+                        let vref = VariantRef::decode(meta, vbytes)
+                            .ok_or(WriteError::UnsupportedValue("malformed variant payload"))?;
+                        pending = Some(JcsNode::Variant(vref));
+                    }
+                    ScalarValue::List(items) if items.is_empty() => out.extend_from_slice(b"[]"),
+                    ScalarValue::List(items) => {
+                        out.push(b'[');
+                        stack.push(JcsFrame::ScalarList(items, 0));
+                    }
+                    ScalarValue::Struct(fields) if fields.is_empty() => {
                         out.extend_from_slice(b"{}");
+                    }
+                    ScalarValue::Struct(fields) => {
+                        let pool_start = pool.len();
+                        pool.extend(fields.iter().map(|(k, v)| (k.as_ref(), JcsNode::Scalar(v))));
+                        push_jcs_object(&mut pool, pool_start, opts, out, &mut stack)?;
+                    }
+                },
+                JcsNode::Variant(vref) => {
+                    if let Some(view) = vref.as_value_view()
+                        && write_jcs_value_view_scalar(view, out, &mut scratch)?
+                    {
                         continue;
                     }
-                    let pool_start = pool.len();
-                    for i in 0..obj.len() {
-                        if let Some((kb, val)) = obj.get_at(i) {
-                            let k = core::str::from_utf8(kb).map_err(|_| {
-                                WriteError::UnsupportedValue("invalid UTF-8 variant key")
-                            })?;
-                            pool.push((k, val));
+                    match vref {
+                        VariantRef::Array(arr) if arr.is_empty() => out.extend_from_slice(b"[]"),
+                        VariantRef::Array(arr) => {
+                            out.push(b'[');
+                            stack.push(JcsFrame::VariantArray(arr, 0));
+                        }
+                        VariantRef::Object(obj) if obj.is_empty() => out.extend_from_slice(b"{}"),
+                        VariantRef::Object(obj) => {
+                            let pool_start = pool.len();
+                            for i in 0..obj.len() {
+                                if let Some((kb, val)) = obj.get_at(i) {
+                                    let k = core::str::from_utf8(kb).map_err(|_| {
+                                        WriteError::UnsupportedValue("invalid UTF-8 variant key")
+                                    })?;
+                                    pool.push((k, JcsNode::Variant(val)));
+                                }
+                            }
+                            push_jcs_object(&mut pool, pool_start, opts, out, &mut stack)?;
+                        }
+                        _ => {
+                            return Err(WriteError::UnsupportedValue(
+                                "variant value cannot be represented in JCS",
+                            ));
                         }
                     }
-                    let slice = &mut pool[pool_start..];
-                    slice.sort_by(|a, b| cmp_utf16(a.0, b.0));
-                    let unique_len = dedup_sorted_entries(slice, opts.duplicate_keys)?;
-                    let pool_end = pool_start + unique_len;
-                    pool.truncate(pool_end);
-                    if pool_start == pool_end {
-                        out.extend_from_slice(b"{}");
-                    } else {
-                        out.push(b'{');
-                        stack.push(VariantJcsFrame::Object {
-                            pool_start,
-                            cur: pool_start,
-                            end: pool_end,
-                        });
-                    }
-                }
-                _ => {
-                    return Err(WriteError::UnsupportedValue(
-                        "variant value cannot be represented in JCS",
-                    ));
                 }
             }
             continue;
@@ -1022,7 +1062,19 @@ fn write_jcs_variant_ref(
 
         match stack.last_mut() {
             None => return Ok(()),
-            Some(VariantJcsFrame::Array { arr, idx }) => {
+            Some(JcsFrame::ScalarList(items, pos)) => {
+                if *pos >= items.len() {
+                    out.push(b']');
+                    stack.pop();
+                } else {
+                    if *pos > 0 {
+                        out.push(b',');
+                    }
+                    pending = Some(JcsNode::Scalar(&items[*pos]));
+                    *pos += 1;
+                }
+            }
+            Some(JcsFrame::VariantArray(arr, idx)) => {
                 if *idx >= arr.len() {
                     out.push(b']');
                     stack.pop();
@@ -1033,146 +1085,12 @@ fn write_jcs_variant_ref(
                     let i = *idx;
                     *idx += 1;
                     match arr.get(i) {
-                        Some(elem) => pending = Some(elem),
+                        Some(elem) => pending = Some(JcsNode::Variant(elem)),
                         None => out.extend_from_slice(b"null"),
                     }
                 }
             }
-            Some(VariantJcsFrame::Object {
-                pool_start,
-                cur,
-                end,
-            }) => {
-                if *cur >= *end {
-                    let start = *pool_start;
-                    out.push(b'}');
-                    pool.truncate(start);
-                    stack.pop();
-                } else {
-                    if *cur > *pool_start {
-                        out.push(b',');
-                    }
-                    let (k, val) = pool[*cur];
-                    write_jcs_str(k, out);
-                    out.push(b':');
-                    *cur += 1;
-                    pending = Some(val);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(feature = "__columnar")]
-fn write_jcs_scalar(
-    root: &ScalarValue,
-    opts: JcsOptions,
-    out: &mut Vec<u8>,
-) -> Result<(), WriteError> {
-    let mut stack: Vec<ScalarFrame<'_>> = Vec::new();
-    let mut pool: Vec<(&str, &ScalarValue)> = Vec::new();
-    let mut scratch: Vec<u8> = Vec::new();
-    let mut pending: Option<&ScalarValue> = Some(root);
-
-    loop {
-        if let Some(val) = pending.take() {
-            match val {
-                ScalarValue::Null | ScalarValue::Absent => out.extend_from_slice(b"null"),
-                ScalarValue::Bool(false) => out.extend_from_slice(b"false"),
-                ScalarValue::Bool(true) => out.extend_from_slice(b"true"),
-                ScalarValue::Int32(v) => write_i64_bytes(i64::from(*v), out),
-                ScalarValue::Int64(v) => write_jcs_i64(*v, out)?,
-                ScalarValue::UInt64(v) => write_jcs_u64(*v, out)?,
-                ScalarValue::Int128(v) => {
-                    if (-i128::from(MAX_SAFE_INT_I64)..=i128::from(MAX_SAFE_INT_I64)).contains(v) {
-                        write_i64_bytes(*v as i64, out);
-                    } else {
-                        write_jcs_f64(*v as f64, out)?;
-                    }
-                }
-                ScalarValue::Decimal128 { value, scale, .. } => {
-                    scratch.clear();
-                    write_decimal128_bytes(*value, *scale, &mut scratch);
-                    write_jcs_number_raw(&scratch, out)?;
-                }
-                ScalarValue::Date32(d) => {
-                    scratch.clear();
-                    write_date32_bytes(*d, &mut scratch);
-                    let s = core::str::from_utf8(&scratch)
-                        .map_err(|_| WriteError::UnsupportedValue("invalid date encoding"))?;
-                    write_jcs_str(s, out);
-                }
-                ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
-                    scratch.clear();
-                    write_timestamp64_bytes(*ticks, *unit, *tz_id, &mut scratch);
-                    let s = core::str::from_utf8(&scratch)
-                        .map_err(|_| WriteError::UnsupportedValue("invalid timestamp encoding"))?;
-                    write_jcs_str(s, out);
-                }
-                ScalarValue::Float64(f) => write_jcs_f64(*f, out)?,
-                ScalarValue::Utf8(s) => write_jcs_str(s, out),
-                ScalarValue::Binary(b) => {
-                    let mut b64 = String::new();
-                    encode_base64_std(b, &mut b64);
-                    write_jcs_str(&b64, out);
-                }
-                ScalarValue::Variant(_) => {
-                    let Some((meta, vbytes)) = val.variant_parts() else {
-                        return Err(WriteError::UnsupportedValue("invalid framed variant"));
-                    };
-                    let vref = VariantRef::decode(meta, vbytes)
-                        .ok_or(WriteError::UnsupportedValue("malformed variant payload"))?;
-                    write_jcs_variant_ref(vref, opts, out, &mut scratch)?;
-                }
-                ScalarValue::List(items) => {
-                    if items.is_empty() {
-                        out.extend_from_slice(b"[]");
-                    } else {
-                        out.push(b'[');
-                        stack.push(ScalarFrame::List { items, pos: 0 });
-                    }
-                }
-                ScalarValue::Struct(fields) => {
-                    if fields.is_empty() {
-                        out.extend_from_slice(b"{}");
-                    } else {
-                        let pool_start = pool.len();
-                        for (k, v) in fields {
-                            pool.push((k.as_ref(), v));
-                        }
-                        let slice = &mut pool[pool_start..];
-                        slice.sort_by(|a, b| cmp_utf16(a.0, b.0));
-                        let unique_len = dedup_sorted_entries(slice, opts.duplicate_keys)?;
-                        let pool_end = pool_start + unique_len;
-                        pool.truncate(pool_end);
-                        out.push(b'{');
-                        stack.push(ScalarFrame::Struct {
-                            pool_start,
-                            cur: pool_start,
-                            end: pool_end,
-                        });
-                    }
-                }
-            }
-            continue;
-        }
-
-        match stack.last_mut() {
-            None => return Ok(()),
-            Some(ScalarFrame::List { items, pos }) => {
-                if *pos >= items.len() {
-                    out.push(b']');
-                    stack.pop();
-                } else {
-                    if *pos > 0 {
-                        out.push(b',');
-                    }
-                    let elem = &items[*pos];
-                    *pos += 1;
-                    pending = Some(elem);
-                }
-            }
-            Some(ScalarFrame::Struct {
+            Some(JcsFrame::Object {
                 pool_start,
                 cur,
                 end,
@@ -1282,17 +1200,19 @@ mod tests {
             (0x444b_1ae4_d6e2_ef51, "1.0000000000000001e+21"),
             (0x7fef_ffff_ffff_ffff, "1.7976931348623157e+308"),
         ];
+        let fmt_f64 = |f: f64| -> Result<String, WriteError> {
+            let mut b = Vec::new();
+            write_jcs_f64(f, &mut b)?;
+            Ok(String::from_utf8(b).unwrap())
+        };
         for &(bits, want) in hex_cases {
             let f = f64::from_bits(bits);
-            assert_eq!(format_jcs_f64(f).unwrap(), want, "bits={bits:#018x}");
+            assert_eq!(fmt_f64(f).unwrap(), want, "bits={bits:#018x}");
         }
 
         // Non-finite values and f64 overflow must be explicitly rejected.
         for bad in [f64::NAN, -f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(matches!(
-                format_jcs_f64(bad),
-                Err(WriteError::UnsupportedValue(_))
-            ));
+            assert!(matches!(fmt_f64(bad), Err(WriteError::UnsupportedValue(_))));
         }
         assert!(matches!(
             canonicalize_json(b"1e309"),

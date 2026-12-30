@@ -1221,7 +1221,6 @@ fn try_fast_edit(
         .collect();
     match fmt {
         F::Json => EditSession::try_fast_json_commit(raw, &bops, eo),
-        F::Hcl => EditSession::try_fast_hcl_commit(raw, &bops, eo),
         F::Html => match EditSession::try_fast_html_commit(raw, &bops, eo) {
             Err(EditError::NotFound | EditError::InvalidTarget) => Ok(None),
             other => other,

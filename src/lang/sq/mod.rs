@@ -278,6 +278,7 @@ pub fn compile_sq_with_options(
         &checked.shapes,
         checked.input_type.as_ref(),
         &checked.std_aliases,
+        &checked.def_returns_seq,
     );
 
     #[cfg(feature = "cst")]

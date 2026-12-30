@@ -13,11 +13,11 @@ use std::thread;
 use std::time::Duration;
 
 use stury::engine::BudgetPool;
-use stury::host::{ByteWrite, CancelToken, Clock, NeverCancel, SystemClock};
+use stury::host::{CancelToken, Clock, NeverCancel, SystemClock};
 use stury::model::columnar::{BudgetAccount, ScalarValue};
 use stury::model::datetime::civil_from_days_i64;
 use stury::model::format::FormatId as F;
-use stury::model::write::{WriteError, WriteOptions};
+use stury::model::write::WriteOptions;
 use stury::ops::query::QueryEngine;
 
 use super::RunExit;
@@ -26,12 +26,13 @@ use super::cancel;
 use super::diag::{CliError as E, EXIT_OK};
 use super::eval::{
     CompiledQuery, EvalError, QueryInput, compile_query, eval_compiled_with_cancel, scalar_stats,
-    write_scalars_to_format,
 };
-use super::follow::{CarryBuf, DEFAULT_MAX_CARRY_BYTES, DEFAULT_POLL_MS, FollowMode, TrackedFile};
-use super::input::{Res, map_write_err, resolve_filter};
-use super::out::{OutWriter, build_write_options, compact_json_scalar, push_csv_field};
-use super::table::{TableStyle, write_scalars_as_display_table_styled};
+use super::follow::{
+    CarryBuf, DEFAULT_MAX_CARRY_BYTES, DEFAULT_POLL_MS, FollowMode, TrackedFile,
+    emit_streaming_scalars,
+};
+use super::input::{Res, resolve_filter};
+use super::out::{OutWriter, build_write_options};
 
 /// Maximum number of sliding panes (`--window / --every`).
 pub(crate) const MAX_PANES: usize = 360;
@@ -475,14 +476,6 @@ fn attach_window_meta(
     }
 }
 
-fn scalar_to_csv_cell(v: &ScalarValue) -> String {
-    match v {
-        ScalarValue::Null => String::new(),
-        ScalarValue::Utf8(s) => s.to_string(),
-        other => compact_json_scalar(other),
-    }
-}
-
 struct WindowEmitter {
     out_fmt: F,
     wo: WriteOptions,
@@ -501,60 +494,6 @@ impl WindowEmitter {
             wo,
             csv_header: None,
             events_emitted: 0,
-        }
-    }
-
-    fn emit_csv_tsv(
-        &mut self,
-        vals: &[ScalarValue],
-        delim: u8,
-        o: &CliOptions,
-        out: &mut OutWriter,
-    ) -> Result<Option<RunExit>, E> {
-        let mut buf = Vec::new();
-        for v in vals {
-            let row_fields: Vec<(String, &ScalarValue)> = match v {
-                ScalarValue::Struct(fs) => fs.iter().map(|(k, val)| (k.to_string(), val)).collect(),
-                other => vec![("value".to_owned(), other)],
-            };
-            if self.csv_header.is_none() {
-                let hdr: Vec<String> = row_fields.iter().map(|(k, _)| k.clone()).collect();
-                if !o.out_no_header {
-                    for (i, name) in hdr.iter().enumerate() {
-                        if i > 0 {
-                            buf.push(delim);
-                        }
-                        push_csv_field(name, delim, &mut buf);
-                    }
-                    buf.push(b'\n');
-                }
-                self.csv_header = Some(hdr);
-            }
-            let hdr = self.csv_header.as_ref().unwrap();
-            for (k, _) in &row_fields {
-                if !hdr.iter().any(|h| h == k) {
-                    return Err(E::runtime(format!(
-                        "stury: dynamic column '{k}' appeared after {} header was locked",
-                        self.out_fmt.name()
-                    )));
-                }
-            }
-            for (i, col) in hdr.iter().enumerate() {
-                if i > 0 {
-                    buf.push(delim);
-                }
-                if let Some((_, val)) = row_fields.iter().find(|(k, _)| k == col) {
-                    push_csv_field(&scalar_to_csv_cell(val), delim, &mut buf);
-                }
-            }
-            buf.push(b'\n');
-        }
-        if buf.is_empty() {
-            return Ok(None);
-        }
-        match out.write_all(&buf).and_then(|()| out.flush()) {
-            Ok(()) => Ok(None),
-            Err(e) => map_write_err(WriteError::Io(e)).map(Some),
         }
     }
 
@@ -598,80 +537,14 @@ impl WindowEmitter {
             vals
         };
 
-        let write_res = if is_raw {
-            let mut buf = Vec::new();
-            for v in &rendered {
-                match v {
-                    ScalarValue::Utf8(s) => buf.extend_from_slice(s.as_bytes()),
-                    other => buf.extend_from_slice(compact_json_scalar(other).as_bytes()),
-                }
-                if o.raw_output0 {
-                    buf.push(0);
-                } else if !o.join_output {
-                    buf.push(b'\n');
-                }
-            }
-            match out.write_all(&buf).and_then(|()| out.flush()) {
-                Ok(()) => Ok(None),
-                Err(e) => map_write_err(WriteError::Io(e)).map(Some),
-            }
-        } else if matches!(o.to, Some(OutputFormat::Table | OutputFormat::Markdown)) {
-            let style = if matches!(o.to, Some(OutputFormat::Markdown)) {
-                TableStyle::Markdown
-            } else {
-                TableStyle::Box
-            };
-            let mut buf = Vec::new();
-            if let Err(e) = write_scalars_as_display_table_styled(
-                &rendered,
-                o.sort_keys,
-                false,
-                style,
-                o.max_width,
-                !o.out_no_header,
-                &mut buf,
-            ) {
-                map_write_err(WriteError::Io(e)).map(Some)
-            } else {
-                match out.write_all(&buf).and_then(|()| out.flush()) {
-                    Ok(()) => Ok(None),
-                    Err(e) => map_write_err(WriteError::Io(e)).map(Some),
-                }
-            }
-        } else if matches!(self.out_fmt, F::Csv | F::Tsv) {
-            let delim = if self.out_fmt == F::Tsv {
-                b'\t'
-            } else {
-                o.out_delimiter.unwrap_or(b',')
-            };
-            self.emit_csv_tsv(&rendered, delim, o, out)
-        } else {
-            let mut buf = Vec::new();
-            for v in &rendered {
-                match write_scalars_to_format(
-                    std::slice::from_ref(v),
-                    self.out_fmt,
-                    self.wo.clone(),
-                ) {
-                    Ok(mut b) => {
-                        if !crate::cli::io::is_binary_format(self.out_fmt)
-                            && !b.is_empty()
-                            && !b.ends_with(b"\n")
-                        {
-                            b.push(b'\n');
-                        }
-                        buf.extend_from_slice(&b);
-                    }
-                    Err(e) => return map_write_err(e).map(Some),
-                }
-            }
-            match out.write_all(&buf).and_then(|()| out.flush()) {
-                Ok(()) => Ok(None),
-                Err(e) => map_write_err(WriteError::Io(e)).map(Some),
-            }
-        };
-
-        if let Some(exit) = write_res? {
+        if let Some(exit) = emit_streaming_scalars(
+            &rendered,
+            o,
+            self.out_fmt,
+            &self.wo,
+            &mut self.csv_header,
+            out,
+        )? {
             return Ok(Some(exit));
         }
         self.events_emitted = self.events_emitted.saturating_add(1);

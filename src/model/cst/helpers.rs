@@ -75,15 +75,21 @@ use crate::model::write::write_quoted_escaped_str;
 #[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
 use crate::model::write::{JsonSink, WriteError, write_tape_json};
 
+#[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
+use crate::model::cst::editor::TapeProvenance;
 #[cfg(feature = "fmt-json")]
 pub(crate) use crate::model::diag::{MAX_RADIX_DIGITS, radix_to_decimal};
 pub(crate) use crate::model::diag::{canonical_decimal, eol_len};
-#[cfg(any(feature = "fmt-config", feature = "fmt-protobuf"))]
+#[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
+use crate::model::facts::FactStyle;
+#[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
 pub(crate) use crate::model::hex_nibble;
+#[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
+use crate::model::{DemandSink, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, node_flags};
 
 macro_rules! crate_helpers {
-    ($($(#[$m:meta])* fn $name:ident($($a:ident : $t:ty),* $(,)?) $(-> $r:ty)? = $b:expr;)*) => {$(
-        $(#[$m])* pub(crate) fn $name($($a: $t),*) $(-> $r)? { $b }
+    ($($(#[$m:meta])* fn $name:ident $(<$($g:tt),*>)? ($($a:tt)*) $(-> $r:ty)? = $b:expr;)*) => {$(
+        $(#[$m])* pub(crate) fn $name $(<$($g),*>)? ($($a)*) $(-> $r)? { $b }
     )*};
 }
 
@@ -632,9 +638,11 @@ pub(crate) fn find_next_token_in_doc(
     feature = "fmt-json",
     feature = "fmt-yaml",
     feature = "fmt-xml",
+    feature = "fmt-markdown",
     feature = "fmt-config",
     feature = "fmt-protobuf"
 ))]
+#[cfg_attr(feature = "fmt-markdown", allow(dead_code))]
 pub(crate) fn node_parent_and_slot(tree: &CstTree, nid: NodeId) -> Result<(NodeId, usize), EE> {
     let parent = tree.parent_of(nid);
     if parent.is_none() {
@@ -753,7 +761,12 @@ pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(
         })
 }
 
-#[cfg(any(feature = "fmt-html", feature = "fmt-config", feature = "fmt-protobuf"))]
+#[cfg(any(
+    feature = "fmt-html",
+    feature = "fmt-markdown",
+    feature = "fmt-config",
+    feature = "fmt-protobuf"
+))]
 #[inline]
 pub(crate) fn push_src_tok(
     b: &mut crate::model::cst::tree::CstBuilder,
@@ -774,29 +787,114 @@ pub(crate) fn push_src_tok(
     Ok(())
 }
 
+/// Shared CST-to-`TreeTape` + `TreeFacts` + `TapeProvenance` builder for JSON/config/proto projectors.
+#[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
+pub(crate) struct CstTapeProjector<'t> {
+    pub(crate) tree: &'t CstTree,
+    pub(crate) sink: TapeSink<'t>,
+    pub(crate) regs: <TapeSink<'t> as DemandSink>::Regs,
+    pub(crate) facts: TreeFacts,
+    pub(crate) prov: Vec<TapeProvenance>,
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
+#[allow(dead_code)]
+impl<'t> CstTapeProjector<'t> {
+    crate_helpers!(
+        fn new(tree: &'t CstTree, prov_cap: usize) -> Self = { let mut sink = TapeSink::new(tree.source().as_bytes()); let regs = sink.init_regs(); let mut facts = TreeFacts::new(); if let Some(eof) = tree.last_child_token(tree.root()).filter(|&t| tree.is_tok_kind(t, TK::EOF)) { record_token_comments_to_facts(tree, &mut facts, eof, 0); } Self { tree, sink, regs, facts, prov: Vec::with_capacity(prov_cap) } };
+        #[inline] fn step(&mut self, res: (<TapeSink<'t> as DemandSink>::Regs, SinkAction)) -> Result<(), EE> = { self.regs = res.0; (res.1 == SinkAction::Continue).then_some(()).ok_or(EE::InvalidResult) };
+        #[inline] fn open(&mut self, off: u64, nk: NK, cid: ChildId) -> Result<u32, EE> = { let i = self.prov.len() as u32; let r = self.sink.on_open(self.regs, off, nk, NR::Value); self.step(r)?; self.prov.push(TapeProvenance::Direct(cid)); Ok(i) };
+        #[inline] fn open_styled(&mut self, off: u64, nk: NK, cst: NodeId, st: Option<FactStyle>) -> Result<u32, EE> = { let i = self.open(off, nk, ChildId::node(cst)?)?; if let Some(s) = st { self.facts.push(i, FactKind::Style(s)); } Ok(i) };
+        #[inline] fn close(&mut self, off: u64, nk: NK) -> Result<(), EE> = { let r = self.sink.on_close(self.regs, off, nk); self.step(r) };
+        #[inline] fn emit(&mut self, off: Option<u64>, b: &[u8], nk: NK, role: NR, fl: u16, cid: ChildId) -> Result<u32, EE> = { let i = self.prov.len() as u32; let r = match off { Some(o) => self.sink.on_scalar(self.regs, o, b.len() as u32, nk, role, fl), None => self.sink.on_scalar_bytes(self.regs, b, nk, role, fl) }; self.step(r)?; self.prov.push(TapeProvenance::Direct(cid)); Ok(i) };
+        #[inline] fn emit_typed(&mut self, lo: u64, n: u32, nk: NK, role: NR, fl: u16, cid: ChildId) -> Result<u32, EE> = { let i = self.prov.len() as u32; let r = self.sink.on_typed_scalar(self.regs, lo, n, nk, role, fl); self.step(r)?; self.prov.push(TapeProvenance::Direct(cid)); Ok(i) };
+        #[inline] fn str_val(&mut self, off: Option<u64>, b: &[u8], role: NR, extra: u16, cid: ChildId) -> Result<u32, EE> = self.emit(off, b, NK::String, role, extra | if b.is_ascii() { node_flags::PURE_ASCII } else { 0 }, cid);
+        #[inline] fn comments(&mut self, tid: TokenId, ti: u32) = record_token_comments_to_facts(self.tree, &mut self.facts, tid, ti);
+        #[inline] fn trivia_comments(&mut self, pieces: &[TriviaPiece], ti: u32) = record_trivia_comments_to_facts(self.tree, &mut self.facts, pieces, ti);
+        #[inline] fn token_src_offset(&self, tid: TokenId) -> Option<u64> = self.tree.token(tid).filter(|t| !t.span.is_synth()).map(|t| u64::from(t.span.offset()));
+        #[inline] fn emit_token_key(&mut self, tid: TokenId) -> Result<u32, EE> = { let off = self.token_src_offset(tid); self.str_val(off, self.tree.token_bytes(tid), NR::Key, 0, ChildId::token(tid)?) };
+        #[inline] fn emit_decoded_str(&mut self, vt: TokenId, vn: NodeId, dec: &[u8], borrowed: bool, is_quoted: bool) -> Result<u32, EE> = { let off = borrowed.then(|| self.token_src_offset(vt).map(|o| o + u64::from(is_quoted))).flatten(); self.str_val(off, dec, NR::Value, 0, ChildId::node(vn)?) };
+        fn finish(mut self, close_off: u64) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = { self.sink.finish_regs(self.regs); let tape = self.sink.finish(close_off).map_err(|_| EE::InvalidResult)?; Ok((tape, (!self.facts.is_empty()).then(|| { self.facts.finalize(); self.facts }), self.prov)) };
+    );
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn parse_hex_u32(b: &[u8], n: usize) -> Option<u32> {
+    b.get(..n)?.iter().try_fold(0u32, |v, &c| {
+        let d = hex_nibble(c);
+        (d < 16).then_some((v << 4) | u32::from(d))
+    })
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
+#[allow(dead_code)]
+pub(crate) fn decode_unicode_escape_opts(
+    b: &[u8],
+    pos: usize,
+    pair_surrogate: bool,
+    surrogate_err: EE,
+) -> Result<(char, usize), EE> {
+    let hi = parse_hex_u32(b.get(pos..).unwrap_or(&[]), 4).ok_or(EE::SyntaxError)?;
+    if (0xD800..=0xDBFF).contains(&hi) {
+        let lo = (pair_surrogate && b.get(pos + 4..pos + 6) == Some(b"\\u"))
+            .then(|| parse_hex_u32(b.get(pos + 6..).unwrap_or(&[]), 4))
+            .flatten()
+            .filter(|v| (0xDC00..=0xDFFF).contains(v))
+            .ok_or(surrogate_err)?;
+        return Ok((
+            char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+                .ok_or(EE::SyntaxError)?,
+            10,
+        ));
+    }
+    if (0xDC00..=0xDFFF).contains(&hi) {
+        return Err(surrogate_err);
+    }
+    Ok((char::from_u32(hi).ok_or(EE::SyntaxError)?, 4))
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
+#[allow(dead_code)]
+pub(crate) fn decode_unicode_escape(b: &[u8], i: usize) -> Result<(char, usize), EE> {
+    let (ch, adv) = decode_unicode_escape_opts(b, i + 2, true, EE::SyntaxError)?;
+    Ok((ch, adv + 2))
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
+#[inline]
+pub(crate) fn next_utf8_char(src: &[u8], i: usize) -> Option<char> {
+    match core::str::from_utf8(src.get(i..(i + 4).min(src.len()))?) {
+        Ok(s) => s.chars().next(),
+        Err(e) if e.valid_up_to() > 0 => core::str::from_utf8(&src[i..i + e.valid_up_to()])
+            .ok()?
+            .chars()
+            .next(),
+        Err(_) => None,
+    }
+}
+
 #[cfg(any(feature = "fmt-config", feature = "fmt-protobuf"))]
 #[allow(dead_code)]
 mod config {
     use super::*;
     use crate::host::ByteWrite;
+    use crate::model::Node;
     use crate::model::columnar::hash::hash_bytes;
     use crate::model::cst::CstLimitError;
     use crate::model::cst::driver::{FactEdit, FactSelector, Position, ValueSpec};
-    use crate::model::cst::editor::TapeProvenance;
     use crate::model::cst::source::SpanRef;
     use crate::model::cst::tree::{CstBuilder, node_flags as NF};
     use crate::model::cst::trivia::{
         CommentEditor, CommentStyle, classify_inline_trailing, detect_indent, detect_newline_style,
         is_multiline_interior, leading_indent_bytes,
     };
-    use crate::model::facts::{FactMask, FactStyle};
+    use crate::model::facts::FactMask;
     use crate::model::format::Duplicates;
     use crate::model::write::{
         WriteError, WriteOptions, WriteReport, write_f64_json_bytes, write_i64_bytes,
         write_u64_bytes,
-    };
-    use crate::model::{
-        DemandSink, Node, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, node_flags,
     };
     use alloc::{borrow::Cow, string::String};
 
@@ -844,65 +942,28 @@ mod config {
         }
     }
 
-    macro_rules! cfg_fns {
-        ($($(#[$m:meta])* fn $name:ident $(<$($g:tt),*>)? ($($a:tt)*) $(-> $r:ty)? = $b:expr;)*) => {$(
-            $(#[$m])* pub(crate) fn $name $(<$($g),*>)? ($($a)*) $(-> $r)? { $b }
-        )*};
-    }
-
     type KvSepStyle = (Option<&'static [u8]>, Vec<u8>, Vec<u8>);
 
     /// Adaptive linear-to-hash key index that promotes to [`NameIndex`] past [`LINEAR_NAME_LIMIT`].
     pub(crate) struct AdaptiveNameIndex(Option<NameIndex>);
     impl AdaptiveNameIndex {
-        cfg_fns!(
+        crate_helpers!(
             #[inline] fn new() -> Self = Self(None);
             #[inline] fn find<'a>(&self, len: usize, key: &[u8], get: impl Fn(usize) -> &'a [u8]) -> Option<usize> = match &self.0 { Some(ni) => ni.find(key, |i| get(i as usize)).map(|i| i as usize), None => (0..len).find(|&i| get(i) == key) };
             #[inline] fn record<'a>(&mut self, new_len: usize, get: impl Fn(usize) -> &'a [u8]) = if let Some(ref mut ni) = self.0 { if new_len * 2 > ni.len() { *ni = NameIndex::build(0, new_len, |i| get(i as usize)); } else { ni.insert_slot((new_len - 1) as u32, get(new_len - 1)); } } else if new_len > LINEAR_NAME_LIMIT { self.0 = Some(NameIndex::build(0, new_len, |i| get(i as usize))); };
         );
     }
 
-    /// Shared CST-to-`TreeTape` + `TreeFacts` + `TapeProvenance` builder for config projectors.
-    pub(crate) struct CstTapeProjector<'t> {
-        pub(crate) tree: &'t CstTree,
-        pub(crate) sink: TapeSink<'t>,
-        pub(crate) regs: <TapeSink<'t> as DemandSink>::Regs,
-        pub(crate) facts: TreeFacts,
-        pub(crate) prov: Vec<TapeProvenance>,
-    }
-
-    impl<'t> CstTapeProjector<'t> {
-        cfg_fns!(
-            fn new(tree: &'t CstTree, prov_cap: usize) -> Self = { let mut sink = TapeSink::new(tree.source().as_bytes()); let regs = sink.init_regs(); let mut facts = TreeFacts::new(); if let Some(eof) = tree.last_child_token(tree.root()).filter(|&t| tree.is_tok_kind(t, TK::EOF)) { record_token_comments_to_facts(tree, &mut facts, eof, 0); } Self { tree, sink, regs, facts, prov: Vec::with_capacity(prov_cap) } };
-            #[inline] fn step(&mut self, res: (<TapeSink<'t> as DemandSink>::Regs, SinkAction)) -> Result<(), EE> = { self.regs = res.0; (res.1 == SinkAction::Continue).then_some(()).ok_or(EE::InvalidResult) };
-            #[inline] fn open(&mut self, off: u64, nk: NK, cid: ChildId) -> Result<u32, EE> = { let i = self.prov.len() as u32; let r = self.sink.on_open(self.regs, off, nk, NR::Value); self.step(r)?; self.prov.push(TapeProvenance::Direct(cid)); Ok(i) };
-            #[inline] fn open_styled(&mut self, off: u64, nk: NK, cst: NodeId, st: Option<FactStyle>) -> Result<u32, EE> = { let i = self.open(off, nk, ChildId::node(cst)?)?; if let Some(s) = st { self.facts.push(i, FactKind::Style(s)); } Ok(i) };
-            #[inline] fn close(&mut self, off: u64, nk: NK) -> Result<(), EE> = { let r = self.sink.on_close(self.regs, off, nk); self.step(r) };
-            #[inline] fn emit(&mut self, off: Option<u64>, b: &[u8], nk: NK, role: NR, fl: u16, cid: ChildId) -> Result<u32, EE> = { let i = self.prov.len() as u32; let r = match off { Some(o) => self.sink.on_scalar(self.regs, o, b.len() as u32, nk, role, fl), None => self.sink.on_scalar_bytes(self.regs, b, nk, role, fl) }; self.step(r)?; self.prov.push(TapeProvenance::Direct(cid)); Ok(i) };
-            #[inline] fn emit_typed(&mut self, lo: u64, n: u32, nk: NK, role: NR, fl: u16, cid: ChildId) -> Result<u32, EE> = { let i = self.prov.len() as u32; let r = self.sink.on_typed_scalar(self.regs, lo, n, nk, role, fl); self.step(r)?; self.prov.push(TapeProvenance::Direct(cid)); Ok(i) };
-            #[inline] fn str_val(&mut self, off: Option<u64>, b: &[u8], role: NR, extra: u16, cid: ChildId) -> Result<u32, EE> = self.emit(off, b, NK::String, role, extra | if b.is_ascii() { node_flags::PURE_ASCII } else { 0 }, cid);
-            #[inline] fn comments(&mut self, tid: TokenId, ti: u32) = record_token_comments_to_facts(self.tree, &mut self.facts, tid, ti);
-            #[inline] fn trivia_comments(&mut self, pieces: &[TriviaPiece], ti: u32) = record_trivia_comments_to_facts(self.tree, &mut self.facts, pieces, ti);
-            #[inline] fn token_src_offset(&self, tid: TokenId) -> Option<u64> = self.tree.token(tid).filter(|t| !t.span.is_synth()).map(|t| u64::from(t.span.offset()));
-            #[inline] fn emit_token_key(&mut self, tid: TokenId) -> Result<u32, EE> = { let off = self.token_src_offset(tid); self.str_val(off, self.tree.token_bytes(tid), NR::Key, 0, ChildId::token(tid)?) };
-            #[inline] fn emit_decoded_str(&mut self, vt: TokenId, vn: NodeId, dec: &[u8], borrowed: bool, is_quoted: bool) -> Result<u32, EE> = { let off = borrowed.then(|| self.token_src_offset(vt).map(|o| o + u64::from(is_quoted))).flatten(); self.str_val(off, dec, NR::Value, 0, ChildId::node(vn)?) };
-            fn finish(mut self, close_off: u64) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = { self.sink.finish_regs(self.regs); let tape = self.sink.finish(close_off).map_err(|_| EE::InvalidResult)?; Ok((tape, (!self.facts.is_empty()).then(|| { self.facts.finalize(); self.facts }), self.prov)) };
-        );
-    }
-
-    cfg_fns!(
+    crate_helpers!(
         #[inline] fn is_hws(b: u8) -> bool = matches!(b, b' ' | b'\t');
         #[inline] fn push_utf8_bom_trivia(b: &mut CstBuilder) -> Result<usize, EE> = if b.source_bytes().starts_with(&[0xEF, 0xBB, 0xBF]) { b.push_src_trivia(TrK::Other, 0, 3)?; Ok(3) } else { Ok(0) };
         #[inline] fn push_hws_trivia(b: &mut CstBuilder, i: usize) -> Result<usize, EE> = { let mut i = i; loop { let s = b.source_bytes(); let Some(&ch) = s.get(i) else { return Ok(i) }; if !is_hws(ch) { return Ok(i); } let lo = i; i += 1 + s[i + 1..].iter().take_while(|&&c| c == ch).count(); b.push_src_trivia(if ch == b'\t' { TrK::Tab } else { TrK::Space }, lo, i - lo)?; } };
         #[inline] fn push_eol_trivia(b: &mut CstBuilder, i: usize) -> Result<usize, EE> = { let s = b.source_bytes(); if i < s.len() && matches!(s[i], b'\n' | b'\r') { let l = eol_len(s, i); b.push_src_trivia(TrK::Newline, i, l)?; return Ok(i + l); } Ok(i) };
         #[inline] fn push_line_comment_trivia(b: &mut CstBuilder, p: usize) -> Result<usize, EE> = { let s = b.source_bytes(); let ce = s[p..].iter().position(|&c| matches!(c, b'\n' | b'\r')).map_or(s.len(), |d| p + d); b.push_src_trivia(TrK::LineComment, p, ce - p)?; push_eol_trivia(b, ce) };
         #[inline] fn push_src_leaf(b: &mut CstBuilder, k: TK, fl: u8, lo: usize, hi: usize, t0: u32) -> Result<(), EE> = { let t1 = b.mark_trivia(); b.push_leaf_node_marked(SK::SCALAR, 0, k, fl, SpanRef::source(lo, hi - lo)?, (t0, t0, t1))?; Ok(()) };
-        #[inline] fn parse_hex_u32(b: &[u8], n: usize) -> Option<u32> = b.get(..n)?.iter().try_fold(0u32, |v, &c| { let d = hex_nibble(c); (d < 16).then_some((v << 4) | u32::from(d)) });
-        fn decode_unicode_escape(b: &[u8], i: usize) -> Result<(char, usize), EE> = { let hi = parse_hex_u32(&b[i + 2..], 4).ok_or(EE::SyntaxError)?; if !(0xD800..=0xDBFF).contains(&hi) { return Ok((char::from_u32(hi).ok_or(EE::SyntaxError)?, 6)); } let lo = (b.get(i + 6..i + 8) == Some(b"\\u")).then(|| parse_hex_u32(&b[i + 8..], 4)).flatten().filter(|v| (0xDC00..=0xDFFF).contains(v)).ok_or(EE::SyntaxError)?; Ok((char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)).ok_or(EE::SyntaxError)?, 12)) };
-        #[inline] fn next_utf8_char(src: &[u8], i: usize) -> Option<char> = match core::str::from_utf8(&src[i..(i + 4).min(src.len())]) { Ok(s) => s.chars().next(), Err(e) if e.valid_up_to() > 0 => core::str::from_utf8(&src[i..i + e.valid_up_to()]).ok()?.chars().next(), Err(_) => None };
         fn write_u_escape(cp: u32, upper: bool, out: &mut Vec<u8>) = { let h = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" }; let (p, n) = if cp <= 0xFFFF { (b'u', 4) } else { (b'U', 8) }; out.extend_from_slice(&[b'\\', p]); for sh in (0..n).rev() { out.push(h[((cp >> (sh * 4)) & 0xF) as usize]); } };
         fn write_escaped_u_str(s: &[u8], ascii: bool, toml_mode: bool, esc_tpl: bool, out: &mut Vec<u8>) = { let mut i = 0; while i < s.len() { match s[i] { b'"' => out.extend_from_slice(b"\\\""), b'\\' => out.extend_from_slice(b"\\\\"), b'\t' => out.extend_from_slice(b"\\t"), b'\n' => out.extend_from_slice(b"\\n"), b'\r' => out.extend_from_slice(b"\\r"), 0x08 if toml_mode => out.extend_from_slice(b"\\b"), 0x0C if toml_mode => out.extend_from_slice(b"\\f"), b @ (b'$' | b'%') if esc_tpl && s.get(i + 1) == Some(&b'{') => { out.push(b); out.push(b); } b @ (0x00..=0x1F | 0x7F) => write_u_escape(u32::from(b), toml_mode, out), b @ 0x20..=0x7E => out.push(b), b => { if let Some(ch) = next_utf8_char(s, i) { if ascii { write_u_escape(ch as u32, toml_mode, out); } else { out.extend_from_slice(&s[i..i + ch.len_utf8()]); } i += ch.len_utf8(); continue; } write_u_escape(u32::from(b), toml_mode, out); } } i += 1; } };
-        #[inline] fn decode_tape_raw_or_alloc<'a>(tape: &'a TreeTape<'_>, n: Node, buf: &'a mut Vec<u8>) -> &'a [u8] = if (n.flags() & node_flags::NEEDS_DECODE) == 0 { tape.raw_bytes(n).unwrap_or(&[]) } else { buf.clear(); let _ = tape.decode_string(n, buf); buf.as_slice() };
+        #[inline] fn decode_tape_raw_or_alloc<'a>(tape: &'a TreeTape<'_>, n: Node, buf: &'a mut Vec<u8>) -> &'a [u8] = crate::model::write::decode_tape_str_bytes(tape, n, buf);
         fn resolve_child_slot(tree: &CstTree, c: NodeId, slots: &[usize], first: usize, end: usize, pos: Position) -> Result<usize, EE> = match pos { Position::First => Ok(first), Position::Last => Ok(end), Position::At(i) if i < slots.len() => Ok(slots[i]), Position::At(i) if i == slots.len() => Ok(end), Position::At(_) => Err(EE::NotFound), Position::Before(a) | Position::After(a) => { let mut cur = a.as_node().ok_or(EE::InvalidTarget)?; while !cur.is_none() && tree.parent_of(cur) != c { cur = tree.parent_of(cur); } let s = tree.children_of(c).iter().position(|&ch| ch.as_node() == Some(cur)).ok_or(EE::NotFound)?; Ok(s + usize::from(matches!(pos, Position::After(_)))) } };
         fn resolve_entry_by_kind(tree: &CstTree, target: ChildId, is_entry: impl Fn(SK) -> bool, unwrap: impl Fn(SK) -> bool) -> Result<(NodeId, usize, NodeId), EE> = { let mut cur = target.as_node().ok_or(EE::InvalidTarget)?; if tree.kind_of(cur).is_some_and(unwrap) { cur = tree.parent_of(cur); }; if !tree.kind_of(cur).is_some_and(is_entry) { return Err(EE::InvalidTarget); } let (p, s) = node_parent_and_slot(tree, cur).map_err(|_| EE::InvalidTarget)?; Ok((p, s, cur)) };
         #[inline] fn slot_ends_nl(t: &CstTree, p: NodeId, s: usize) -> bool = t.children_of(p).get(s).copied().is_none_or(|c| c.as_token().or_else(|| c.as_node().and_then(|n| t.last_token(n))).is_some_and(|x| has_nl(t.trailing_trivia(x))));
@@ -925,7 +986,7 @@ mod config {
         fn kv_move_member_same(tree: &mut CstTree, src: ChildId, dst: ChildId, pos: Position, policy: CommentPolicy, ensure_nl: impl Fn(&mut BatchEditor<'_>, NodeId, &[u8]) -> Result<(), EE>) -> Result<DeleteOutcome, EE> = { let ((sp, sslot, entry), dn) = (resolve_entry_by_kind(tree, src, |k| k == SK::MEMBER, |k| k == SK::SCALAR)?, dst.as_node().ok_or(EE::InvalidTarget)?); if sp != dn { return Err(EE::InvalidTarget); } let (slots, end) = (kv_member_slots(tree, dn), tree.children_of(dn).len()); let (dslot, d, h, nl, pfx) = (resolve_child_slot(tree, dn, &slots, slots.first().copied().unwrap_or(end), end, pos)?, tree.first_token(entry), compute_hoisted_comment(tree, sp, sslot, entry, policy), detect_newline_with_ancestors(tree, sp), capture_file_prefix(tree, false)); BatchEditor::run(tree, |ed| { let kids = move_within_container(ed, sp, sslot, dslot, h.as_ref()); let len = kids.len(); let items: Vec<NodeId> = kids.iter().filter_map(|c| c.as_node().filter(|&n| ed.tree().kind_of(n) == Some(SK::MEMBER))).collect(); for &n in &items[..items.len().saturating_sub(1)] { ensure_nl(ed, n, nl)?; } ed.splice_children(sp, 0..len, kids); Ok(()) })?; transfer_file_prefix(tree, pfx, false, nl)?; Ok(DeleteOutcome { deleted_first_token: d, hoisted: h }) };
         #[inline] fn tape_style_of(facts: Option<&TreeFacts>, idx: usize) -> Option<FactStyle> = u32::try_from(idx).ok().and_then(|i| facts?.facts_for(i).iter().find_map(|e| match e.kind { FactKind::Style(st) => Some(st), _ => None }));
         fn decode_tape_str(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>) -> Result<String, WriteError> = { let n = *tape.nodes().get(idx).filter(|n| n.kind() == Some(NK::String)).ok_or(WriteError::UnsupportedValue("expected string"))?; let b = if (n.flags() & node_flags::NEEDS_DECODE) == 0 { tape.raw_bytes(n).unwrap_or(&[]) } else { buf.clear(); if !matches!(tape.decode_string(n, buf), Some(Ok(()))) { return Err(WriteError::UnsupportedValue("decode failed")); } buf.as_slice() }; core::str::from_utf8(b).map(String::from).map_err(|_| WriteError::UnsupportedValue("invalid UTF-8")) };
-        fn decode_tape_key(tape: &TreeTape<'_>, kn: Node, sc: &mut Vec<u8>) -> Result<String, WriteError> = match kn.kind() { Some(NK::String) if (kn.flags() & node_flags::NEEDS_DECODE) == 0 => Ok(String::from_utf8_lossy(tape.raw_bytes(kn).unwrap_or(&[])).into_owned()), Some(NK::String) => { sc.clear(); let _ = tape.decode_string(kn, sc); Ok(String::from_utf8_lossy(sc).into_owned()) } Some(NK::Int) => { let mut b = Vec::new(); write_i64_bytes(kn.lo() as i64, &mut b); Ok(String::from_utf8(b).unwrap_or_default()) } Some(NK::Uint) => { let mut b = Vec::new(); write_u64_bytes(kn.lo(), &mut b); Ok(String::from_utf8(b).unwrap_or_default()) } _ => Err(WriteError::UnsupportedValue("unspellable key")) };
+        fn decode_tape_key(tape: &TreeTape<'_>, kn: Node, sc: &mut Vec<u8>) -> Result<String, WriteError> = match kn.kind() { Some(NK::String) => Ok(String::from_utf8_lossy(decode_tape_raw_or_alloc(tape, kn, sc)).into_owned()), Some(NK::Int) => { let mut b = Vec::new(); write_i64_bytes(kn.lo() as i64, &mut b); Ok(String::from_utf8(b).unwrap_or_default()) } Some(NK::Uint) => { let mut b = Vec::new(); write_u64_bytes(kn.lo(), &mut b); Ok(String::from_utf8(b).unwrap_or_default()) } _ => Err(WriteError::UnsupportedValue("unspellable key")) };
         fn collect_tape_members(tape: &TreeTape<'_>, oi: usize, sort_keys: bool, sc: &mut Vec<u8>) -> Result<Vec<(String, usize, usize)>, WriteError> = { let ns = tape.nodes(); let (end, mut ms, mut ki) = (oi.saturating_add(ns[oi].n() as usize).min(ns.len()), Vec::new(), oi + 1); while ki < end { let k = decode_tape_key(tape, ns[ki], sc)?; let vi = tape.next_sibling(ki); if vi >= end { break; } ms.push((k, ki, vi)); ki = tape.next_sibling(vi); } if sort_keys { ms.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes())); } Ok(ms) };
         #[inline] fn push_write_indent(out: &mut Vec<u8>, d: usize, opts: &WriteOptions, zero_fb: u8) = if d > 0 { let ind = if opts.indent == 0 { zero_fb } else { opts.indent }; let (n, ch) = if opts.tab { (d, b'\t') } else { (d.saturating_mul(usize::from(ind)), b' ') }; out.resize(out.len() + n, ch); };
         fn finish_buf_write(buf: &[u8], out: &mut dyn ByteWrite, total: &mut u64, dropped: FactMask) -> Result<WriteReport, WriteError> = { out.write_all(buf)?; let w = buf.len() as u64; *total += w; Ok(WriteReport { bytes_written: w, dropped_facts: dropped }) };

@@ -426,149 +426,88 @@ pub unsafe extern "C" fn stury_fmt_range(
 }
 
 fn parse_sheet_edits_json(raw: &[u8]) -> Result<Vec<stury::CellEdit>, FfiError> {
+    use stury::model::columnar::ScalarValue as SV;
     use stury::model::{NodeKind, node_flags};
     use stury::{CellCoord, CellEdit, CellValue, SheetTarget};
 
     let tape = stury::formats::json::build(raw)
         .map_err(|e| FfiError::invalid_arg(format!("invalid edits JSON: {e}")))?;
-    let nodes = tape.nodes();
-    if nodes.first().and_then(|n| n.kind()) != Some(NodeKind::Array) {
-        return Err(FfiError::invalid_arg("edits JSON must be an array"));
+    for &n in tape.nodes() {
+        if n.kind() == Some(NodeKind::Number)
+            && (n.flags() & node_flags::HAS_FRAC_OR_EXP) == 0
+            && tape
+                .raw_bytes(n)
+                .and_then(|b| core::str::from_utf8(b).ok())
+                .is_none_or(|s| s.parse::<i64>().is_err())
+        {
+            return Err(FfiError::invalid_arg("integer cell value out of i64 range"));
+        }
     }
-    let mut sc = Vec::new();
-    let get_str = |tape: &stury::model::TreeTape<'_>,
-                   idx: usize,
-                   buf: &mut Vec<u8>|
-     -> Result<Option<String>, FfiError> {
-        let Some(&n) = tape.nodes().get(idx) else {
-            return Ok(None);
-        };
-        if n.kind() != Some(NodeKind::String) {
-            return Ok(None);
-        }
-        if (n.flags() & node_flags::NEEDS_DECODE) == 0 {
-            let Some(b) = tape.raw_bytes(n) else {
-                return Ok(None);
-            };
-            core::str::from_utf8(b)
-                .map(|s| Some(String::from(s)))
-                .map_err(|_| FfiError::invalid_arg("invalid UTF-8 in edits JSON"))
-        } else {
-            buf.clear();
-            match tape.decode_string(n, buf) {
-                Some(Ok(())) => {}
-                Some(Err(e)) => {
-                    return Err(FfiError::invalid_arg(format!(
-                        "invalid escape in edits JSON: {e:?}"
-                    )));
-                }
-                None => {
-                    return Err(FfiError::invalid_arg("invalid string node in edits JSON"));
-                }
-            }
-            core::str::from_utf8(buf)
-                .map(|s| Some(String::from(s)))
-                .map_err(|_| FfiError::invalid_arg("invalid UTF-8 in edits JSON"))
-        }
+    let SV::List(items) = tape.to_scalar(0) else {
+        return Err(FfiError::invalid_arg("edits JSON must be an array"));
     };
-    let get_num_str = |tape: &stury::model::TreeTape<'_>, idx: usize| -> Option<String> {
-        let n = *tape.nodes().get(idx)?;
-        (n.kind() == Some(NodeKind::Number))
-            .then(|| {
-                tape.raw_bytes(n)
-                    .and_then(|b| core::str::from_utf8(b).ok())
-                    .map(String::from)
-            })
-            .flatten()
+    let to_u32 = |v: &SV, field: &str| -> Result<u32, FfiError> {
+        match *v {
+            SV::Int64(n) => u32::try_from(n).ok(),
+            SV::UInt64(n) => u32::try_from(n).ok(),
+            _ => None,
+        }
+        .ok_or_else(|| FfiError::invalid_arg(format!("invalid '{field}' field")))
     };
 
-    let mut edits = Vec::new();
-    let end = (nodes[0].n() as usize).min(nodes.len());
-    let mut cur = 1usize;
-    while cur < end {
-        let obj = nodes[cur];
-        if obj.kind() != Some(NodeKind::Object) {
+    let mut edits = Vec::with_capacity(items.len());
+    for item in items {
+        let SV::Struct(fields) = item else {
             return Err(FfiError::invalid_arg("each sheet edit must be an object"));
-        }
-        let oend = cur.saturating_add(obj.n() as usize).min(end);
-        let mut sheet: Option<SheetTarget> = None;
-        let mut cell: Option<String> = None;
-        let mut row: Option<u32> = None;
-        let mut col: Option<u32> = None;
-        let mut value: Option<CellValue> = None;
-        let mut formula: Option<String> = None;
-        let mut clear = false;
-        let mut ki = cur + 1;
-        while ki < oend {
-            let vi = tape.next_sibling(ki);
-            if vi >= oend {
-                break;
-            }
-            let key = get_str(&tape, ki, &mut sc)?.unwrap_or_default();
-            let vn = nodes[vi];
-            match key.as_str() {
-                "sheet" => {
-                    if let Some(s) = get_str(&tape, vi, &mut sc)? {
-                        sheet = Some(SheetTarget::Name(s));
-                    } else if let Some(ns) = get_num_str(&tape, vi)
-                        && let Ok(i) = ns.parse::<usize>()
-                    {
-                        sheet = Some(SheetTarget::Index(i));
-                    } else {
-                        return Err(FfiError::invalid_arg("invalid 'sheet' field"));
+        };
+        let (mut sheet, mut cell, mut row, mut col) = (None, None, None, None);
+        let (mut value, mut formula, mut clear) = (None, None, false);
+        for (k, v) in fields {
+            match k.as_ref() {
+                "sheet" => match v {
+                    SV::Utf8(s) => sheet = Some(SheetTarget::Name(s)),
+                    SV::Int64(n) if n >= 0 => {
+                        sheet =
+                            Some(SheetTarget::Index(usize::try_from(n).map_err(|_| {
+                                FfiError::invalid_arg("invalid 'sheet' field")
+                            })?));
                     }
-                }
-                "cell" => {
-                    cell = Some(
-                        get_str(&tape, vi, &mut sc)?
-                            .ok_or_else(|| FfiError::invalid_arg("'cell' must be a string"))?,
-                    );
-                }
-                "row" => {
-                    row = get_num_str(&tape, vi).and_then(|s| s.parse::<u32>().ok());
-                    if row.is_none() {
-                        return Err(FfiError::invalid_arg("invalid 'row' field"));
+                    SV::UInt64(n) => {
+                        sheet =
+                            Some(SheetTarget::Index(usize::try_from(n).map_err(|_| {
+                                FfiError::invalid_arg("invalid 'sheet' field")
+                            })?));
                     }
-                }
-                "col" => {
-                    col = get_num_str(&tape, vi).and_then(|s| s.parse::<u32>().ok());
-                    if col.is_none() {
-                        return Err(FfiError::invalid_arg("invalid 'col' field"));
-                    }
-                }
-                "formula" => {
-                    formula = Some(
-                        get_str(&tape, vi, &mut sc)?
-                            .ok_or_else(|| FfiError::invalid_arg("'formula' must be a string"))?,
-                    );
-                }
-                "clear" => match vn.kind() {
-                    Some(NodeKind::True) => clear = true,
-                    Some(NodeKind::False) => clear = false,
+                    _ => return Err(FfiError::invalid_arg("invalid 'sheet' field")),
+                },
+                "cell" => match v {
+                    SV::Utf8(s) => cell = Some(s),
+                    _ => return Err(FfiError::invalid_arg("'cell' must be a string")),
+                },
+                "row" => row = Some(to_u32(&v, "row")?),
+                "col" => col = Some(to_u32(&v, "col")?),
+                "formula" => match v {
+                    SV::Utf8(s) => formula = Some(s),
+                    _ => return Err(FfiError::invalid_arg("'formula' must be a string")),
+                },
+                "clear" => match v {
+                    SV::Bool(b) => clear = b,
                     _ => return Err(FfiError::invalid_arg("'clear' must be a boolean")),
                 },
                 "value" => {
-                    value = Some(match vn.kind() {
-                        Some(NodeKind::Null) => CellValue::Empty,
-                        Some(NodeKind::True) => CellValue::Bool(true),
-                        Some(NodeKind::False) => CellValue::Bool(false),
-                        Some(NodeKind::String) => {
-                            CellValue::Str(get_str(&tape, vi, &mut sc)?.unwrap_or_default())
+                    value = Some(match v {
+                        SV::Null => CellValue::Empty,
+                        SV::Bool(b) => CellValue::Bool(b),
+                        SV::Utf8(s) => CellValue::Str(s),
+                        SV::Int64(i) => CellValue::Int(i),
+                        SV::UInt64(_) | SV::Int128(_) => {
+                            return Err(FfiError::invalid_arg(
+                                "integer cell value out of i64 range",
+                            ));
                         }
-                        Some(NodeKind::Number) => {
-                            let ns = get_num_str(&tape, vi).unwrap_or_default();
-                            if (vn.flags() & node_flags::HAS_FRAC_OR_EXP) == 0 {
-                                let i = ns.parse::<i64>().map_err(|_| {
-                                    FfiError::invalid_arg("integer cell value out of i64 range")
-                                })?;
-                                CellValue::Int(i)
-                            } else if let Ok(f) = ns.parse::<f64>()
-                                && f.is_finite()
-                            {
-                                CellValue::Float(f)
-                            } else {
-                                return Err(FfiError::invalid_arg("invalid numeric cell value"));
-                            }
+                        SV::Float64(f) if f.is_finite() => CellValue::Float(f),
+                        SV::Float64(_) => {
+                            return Err(FfiError::invalid_arg("invalid numeric cell value"));
                         }
                         _ => {
                             return Err(FfiError::invalid_arg(
@@ -579,7 +518,6 @@ fn parse_sheet_edits_json(raw: &[u8]) -> Result<Vec<stury::CellEdit>, FfiError> 
                 }
                 _ => {}
             }
-            ki = tape.next_sibling(vi);
         }
         let target = sheet.unwrap_or(SheetTarget::Index(0));
         let coord = match (cell, row, col) {
@@ -622,7 +560,6 @@ fn parse_sheet_edits_json(raw: &[u8]) -> Result<Vec<stury::CellEdit>, FfiError> 
                 value: v,
             });
         }
-        cur = tape.next_sibling(cur);
     }
     Ok(edits)
 }

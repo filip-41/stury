@@ -1247,7 +1247,7 @@ pub(crate) fn reserve_merge_block_size(
 ) -> (MemoryReservation, usize) {
     let reader_res = pool.register_reservation(0);
     let max_reader_budget = (pool.limit() / 2).max(1);
-    let mut block_size = ((pool.limit() / 4).max(256) / fanin).clamp(256, SPILL_BLOCK_BYTES);
+    let mut block_size = ((pool.limit() / 4).max(256) / fanin.max(1)).clamp(256, SPILL_BLOCK_BYTES);
     while block_size > 256
         && (fanin.saturating_mul(block_size) > max_reader_budget
             || reader_res

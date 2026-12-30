@@ -447,6 +447,111 @@ impl<'src> TreeTape<'src> {
         first.map_or(DocElemRoots::Empty, DocElemRoots::Single)
     }
 
+    /// Detaches this tape from its borrowed source slice by relocating any source-backed
+    /// scalar spans into [`Self::arena`], preserving all node metadata, flags, and hashes.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn into_owned(mut self) -> TreeTape<'static> {
+        if !self.src.is_empty() {
+            for node in &mut self.nodes {
+                if (node.flags & node_flags::IN_ARENA) != 0 {
+                    continue;
+                }
+                let Some(kind) = node.kind() else {
+                    continue;
+                };
+                if kind.is_container() || kind.is_inline_typed() {
+                    continue;
+                }
+                let start = (node.lo & SPAN_OFFSET_MASK) as usize;
+                let len = node.n as usize;
+                let new_off = if len == 0 {
+                    0u64
+                } else if let Some(bytes) = start
+                    .checked_add(len)
+                    .and_then(|end| self.src.get(start..end))
+                {
+                    let off = self.arena.len() as u64;
+                    self.arena.extend_from_slice(bytes);
+                    off
+                } else {
+                    node.n = 0;
+                    0u64
+                };
+                node.lo = pack_span_meta(new_off, node.ns_id(), node.name_hash16());
+                node.flags |= node_flags::IN_ARENA;
+            }
+        }
+        TreeTape {
+            src: &[],
+            nodes: self.nodes,
+            arena: self.arena,
+            counts: self.counts,
+            ns_scopes: self.ns_scopes,
+            root_close: self.root_close,
+        }
+    }
+
+    /// Collects direct attribute pairs `(key_idx, attr_idx)`, grouped child `Element` indices,
+    /// direct `Text` node indices, and whether any `Comment` child was encountered under `idx`
+    /// (`Document` when `is_doc`, `Element` otherwise).
+    pub(crate) fn collect_markup_entries<'a>(
+        &'a self,
+        idx: usize,
+        is_doc: bool,
+        fallback_tag: Option<&'a [u8]>,
+    ) -> MarkupEntries<'a> {
+        let nodes = self.nodes();
+        let Some(&parent) = nodes.get(idx) else {
+            return MarkupEntries::default();
+        };
+        let end = idx.saturating_add(parent.n() as usize).min(nodes.len());
+        let mut attrs = Vec::new();
+        let mut children: TagGroups<&'a [u8]> = TagGroups::new();
+        let mut text_nodes = Vec::new();
+        let mut has_comment = false;
+        let mut cur = idx + if is_doc { 1 } else { 2 };
+        while cur < end {
+            let cn = nodes[cur];
+            match cn.kind() {
+                Some(NodeKind::String)
+                    if cur + 1 < end
+                        && matches!(nodes[cur + 1].kind(), Some(NodeKind::Attr | NodeKind::Pi)) =>
+                {
+                    if !is_doc && nodes[cur + 1].kind() == Some(NodeKind::Attr) {
+                        attrs.push((cur, cur + 1));
+                    }
+                    cur += 2;
+                }
+                Some(NodeKind::Element) => {
+                    if let Some(tag) = nodes
+                        .get(cur + 1)
+                        .and_then(|tn| self.raw_bytes(*tn))
+                        .or(fallback_tag)
+                    {
+                        children.push(tag, cur);
+                    }
+                    cur = self.next_sibling(cur);
+                }
+                Some(NodeKind::Text) => {
+                    text_nodes.push(cur);
+                    cur += 1;
+                }
+                Some(NodeKind::Comment) => {
+                    has_comment = true;
+                    cur += 1;
+                }
+                _ => cur = self.next_sibling(cur),
+            }
+        }
+        MarkupEntries {
+            attrs,
+            children: children.into_vec(),
+            text_nodes,
+            has_comment,
+        }
+    }
+
     /// Collects direct `Element` children of a multi-root `Document` (grouped in first-seen tag
     /// order using [`TagGroups`]) and direct non-whitespace `Text` node indices, skipping
     /// processing-instruction `(Key, Pi)` pairs safely within `doc_idx`'s bounds.
@@ -455,43 +560,20 @@ impl<'src> TreeTape<'src> {
         &self,
         doc_idx: usize,
     ) -> (TagGroupList<'_>, Vec<usize>) {
-        let nodes = self.nodes();
-        let Some(&doc) = nodes.get(doc_idx) else {
-            return (Vec::new(), Vec::new());
-        };
-        if doc.kind() != Some(NodeKind::Document) {
+        if self
+            .nodes
+            .get(doc_idx)
+            .is_none_or(|n| n.kind() != Some(NodeKind::Document))
+        {
             return (Vec::new(), Vec::new());
         }
-        let end = doc_idx.saturating_add(doc.n() as usize).min(nodes.len());
-        let mut groups: TagGroups<&[u8]> = TagGroups::new();
-        let mut text_nodes: Vec<usize> = Vec::new();
-        let mut cur = doc_idx + 1;
-        while cur < end {
-            let cn = nodes[cur];
-            match cn.kind() {
-                Some(NodeKind::String)
-                    if cn.role() == Some(NodeRole::Key)
-                        && cur + 1 < end
-                        && nodes[cur + 1].kind() == Some(NodeKind::Pi) =>
-                {
-                    cur += 2;
-                }
-                Some(NodeKind::Element) => {
-                    let tag = nodes
-                        .get(cur + 1)
-                        .and_then(|tn| self.raw_bytes(*tn))
-                        .unwrap_or(&[]);
-                    groups.push(tag, cur);
-                    cur = self.next_sibling(cur);
-                }
-                Some(NodeKind::Text) if !cn.is_ws_only() => {
-                    text_nodes.push(cur);
-                    cur += 1;
-                }
-                _ => cur = self.next_sibling(cur),
-            }
-        }
-        (groups.into_vec(), text_nodes)
+        let m = self.collect_markup_entries(doc_idx, true, Some(&[]));
+        let text_nodes = m
+            .text_nodes
+            .into_iter()
+            .filter(|&ti| !self.nodes[ti].is_ws_only())
+            .collect();
+        (m.children, text_nodes)
     }
 
     /// Returns the index immediately past the subtree rooted at `idx` (`idx + n` for containers,
@@ -794,115 +876,59 @@ impl<'src> TreeTape<'src> {
             Some(NodeKind::Document) => match self.doc_element_roots(idx) {
                 DocElemRoots::Single(el) => self.to_scalar_depth(el, depth + 1),
                 DocElemRoots::Empty => ScalarValue::Null,
-                DocElemRoots::Multi => self.document_multi_to_scalar(idx, depth),
+                DocElemRoots::Multi => self.markup_to_scalar(idx, true, depth),
             },
-            Some(NodeKind::Element) => self.element_to_scalar(idx, depth),
+            Some(NodeKind::Element) => self.markup_to_scalar(idx, false, depth),
             _ => ScalarValue::Null,
         }
     }
 
     #[cfg(feature = "__columnar")]
-    fn document_multi_to_scalar(&self, idx: usize, depth: usize) -> super::columnar::ScalarValue {
+    fn markup_to_scalar(
+        &self,
+        idx: usize,
+        is_doc: bool,
+        depth: usize,
+    ) -> super::columnar::ScalarValue {
         use super::columnar::ScalarValue;
         use alloc::boxed::Box;
         use alloc::string::String;
 
-        let (children, text_nodes) = self.collect_doc_multi_children(idx);
-        let mut non_ws_text = String::new();
-        for ti in text_nodes {
-            if let Some(b) = self.raw_bytes(self.nodes[ti]) {
-                non_ws_text.push_str(&String::from_utf8_lossy(b));
-            }
-        }
-        if children.is_empty() {
-            return ScalarValue::Utf8(non_ws_text);
-        }
-        let mut fields = Vec::with_capacity(children.len() + usize::from(!non_ws_text.is_empty()));
-        if !non_ws_text.is_empty() {
-            fields.push((Box::from("#text"), ScalarValue::Utf8(non_ws_text)));
-        }
-        for (tag, indices) in children {
-            let val = if indices.len() == 1 {
-                self.to_scalar_depth(indices[0], depth + 1)
-            } else {
-                ScalarValue::List(
-                    indices
-                        .into_iter()
-                        .map(|ci| self.to_scalar_depth(ci, depth + 1))
-                        .collect(),
-                )
-            };
-            fields.push((
-                String::from_utf8_lossy(tag).into_owned().into_boxed_str(),
-                val,
-            ));
-        }
-        ScalarValue::Struct(fields)
-    }
-
-    #[cfg(feature = "__columnar")]
-    fn element_to_scalar(&self, idx: usize, depth: usize) -> super::columnar::ScalarValue {
-        use super::columnar::ScalarValue;
-        use alloc::boxed::Box;
-        use alloc::string::String;
-
-        let end = idx
-            .saturating_add(self.nodes[idx].n() as usize)
-            .min(self.nodes.len());
-        let mut attrs: Vec<(Box<str>, ScalarValue)> = Vec::new();
-        let mut children: TagGroups<&[u8]> = TagGroups::new();
+        let m = self.collect_markup_entries(idx, is_doc, Some(&[]));
         let mut all_text = String::new();
         let mut non_ws_text = String::new();
-        let mut buf = Vec::new();
-        let mut cur = idx + 2;
-        while cur < end {
-            let cn = self.nodes[cur];
-            match cn.kind() {
-                Some(NodeKind::String) if cn.role() == Some(NodeRole::Key) => {
-                    if cur + 1 < end && self.nodes[cur + 1].kind() == Some(NodeKind::Attr) {
-                        let mut k = String::from("@");
-                        k.push_str(&self.decode_string_lossy(cn, &mut buf));
-                        let v = self
-                            .raw_bytes(self.nodes[cur + 1])
-                            .map(|b| String::from_utf8_lossy(b).into_owned())
-                            .unwrap_or_default();
-                        attrs.push((k.into_boxed_str(), ScalarValue::Utf8(v)));
-                    }
-                    cur += 2;
+        for ti in m.text_nodes {
+            let cn = self.nodes[ti];
+            if let Some(b) = self.raw_bytes(cn) {
+                let s = String::from_utf8_lossy(b);
+                if !is_doc {
+                    all_text.push_str(&s);
                 }
-                Some(NodeKind::Element) => {
-                    let tag = self
-                        .nodes
-                        .get(cur + 1)
-                        .and_then(|tn| self.raw_bytes(*tn))
-                        .unwrap_or(&[]);
-                    children.push(tag, cur);
-                    cur = self.next_sibling(cur);
+                if !cn.is_ws_only() {
+                    non_ws_text.push_str(&s);
                 }
-                Some(NodeKind::Text) => {
-                    if let Some(b) = self.raw_bytes(cn) {
-                        let s = String::from_utf8_lossy(b);
-                        all_text.push_str(&s);
-                        if !cn.is_ws_only() {
-                            non_ws_text.push_str(&s);
-                        }
-                    }
-                    cur += 1;
-                }
-                _ => cur = self.next_sibling(cur),
             }
         }
-        let children = children.into_vec();
-        if attrs.is_empty() && children.is_empty() {
-            return ScalarValue::Utf8(all_text);
+        if m.attrs.is_empty() && m.children.is_empty() {
+            return ScalarValue::Utf8(if is_doc { non_ws_text } else { all_text });
         }
-        let mut fields =
-            Vec::with_capacity(attrs.len() + children.len() + usize::from(!non_ws_text.is_empty()));
-        fields.extend(attrs);
+        let mut fields = Vec::with_capacity(
+            m.attrs.len() + m.children.len() + usize::from(!non_ws_text.is_empty()),
+        );
+        let mut buf = Vec::new();
+        for (ki, vi) in m.attrs {
+            let mut k = String::from("@");
+            k.push_str(&self.decode_string_lossy(self.nodes[ki], &mut buf));
+            let v = self
+                .raw_bytes(self.nodes[vi])
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .unwrap_or_default();
+            fields.push((k.into_boxed_str(), ScalarValue::Utf8(v)));
+        }
         if !non_ws_text.is_empty() {
             fields.push((Box::from("#text"), ScalarValue::Utf8(non_ws_text)));
         }
-        for (tag, indices) in children {
+        for (tag, indices) in m.children {
             let val = if indices.len() == 1 {
                 self.to_scalar_depth(indices[0], depth + 1)
             } else {
@@ -920,6 +946,17 @@ impl<'src> TreeTape<'src> {
         }
         ScalarValue::Struct(fields)
     }
+}
+
+/// Direct children collected from a markup `Document` or `Element` node by
+/// [`TreeTape::collect_markup_entries`].
+#[derive(Debug, Default)]
+pub(crate) struct MarkupEntries<'a> {
+    pub(crate) attrs: Vec<(usize, usize)>,
+    pub(crate) children: TagGroupList<'a>,
+    pub(crate) text_nodes: Vec<usize>,
+    #[allow(dead_code)]
+    pub(crate) has_comment: bool,
 }
 
 /// Insertion-ordered tag-to-node-index groups (`(raw_tag_bytes, element_node_indices)`).
@@ -1085,5 +1122,22 @@ mod tests {
                 ScalarValue::Binary(alloc::vec![0xDE, 0xAD, 0xBE, 0xEF]),
             ])
         );
+    }
+
+    #[test]
+    fn into_owned_detaches_borrowed_spans_and_preserves_empty_spans() {
+        let owned: TreeTape<'static> = {
+            let local = alloc::vec![b'a', b'b', b'c', b'd'];
+            let mut sink = crate::model::TapeSink::new(&local);
+            let mut regs = sink.init_regs();
+            (regs, _) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
+            (regs, _) = sink.on_scalar(regs, 1, 2, NodeKind::String, NodeRole::Value, 0);
+            (regs, _) = sink.on_scalar(regs, 3, 0, NodeKind::String, NodeRole::Value, 0);
+            (regs, _) = sink.on_close(regs, 4, NodeKind::Array);
+            sink.finish_regs(regs);
+            sink.finish(4).unwrap().into_owned()
+        };
+        assert_eq!(owned.raw_bytes(owned.nodes()[1]), Some(b"bc".as_slice()));
+        assert_eq!(owned.raw_bytes(owned.nodes()[2]), Some(b"".as_slice()));
     }
 }

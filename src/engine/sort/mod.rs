@@ -35,7 +35,7 @@ pub(crate) use gather::{
 };
 pub(crate) use merge::SortCollector;
 pub use merge::sort_batches;
-pub(crate) use merge::{open_sorted_run_merge, reduce_spill_runs_multipass};
+pub(crate) use merge::{kway_merge_group, open_sorted_run_merge, reduce_spill_runs_multipass};
 pub(crate) use radix::{is_dense_sorted_parallel, sort_dense_indices};
 pub use topk::{TopKCollector, topk_batches};
 

@@ -16,7 +16,7 @@ use crate::model::columnar::{
 };
 
 pub use super::decode::CsvWorkerState;
-use super::decode::{ChunkInput, CsvRawPrefilter, CsvScanPlan, WorkerChunkSlab};
+use super::decode::{ChunkInput, CsvScanPlan, WorkerChunkSlab};
 use super::scan::{
     CHUNK_PARITY_ODD, CHUNK_PARITY_ZERO, CHUNK_UNREAD, ENTRY_INSIDE, ENTRY_OUTSIDE, ENTRY_UNKNOWN,
     LOOKAHEAD_STRIP_BYTES, MAX_STREAM_RECORD_BYTES, PAR_CSV_MIN_BYTES, SlicePlan, SliceSpecState,
@@ -351,26 +351,6 @@ macro_rules! csv_source_common_methods {
         pub fn with_dynamic_filter(mut self, slot: Arc<DynamicFilterSlot>) -> Self {
             self.core.dynamic_filter = Some(slot);
             self
-        }
-
-        /// Attaches a [`CsvRawPrefilter`] evaluated on scanned raw field slices before full decoding.
-        pub fn with_raw_prefilter(
-            mut self,
-            prefilter: Arc<dyn CsvRawPrefilter>,
-        ) -> Result<Self, CsvError> {
-            self.core.plan.push_raw_prefilter(prefilter)?;
-            Ok(self)
-        }
-
-        /// Attaches multiple [`CsvRawPrefilter`]s evaluated in order on scanned raw field slices.
-        pub fn with_raw_prefilters(
-            mut self,
-            prefilters: Vec<Arc<dyn CsvRawPrefilter>>,
-        ) -> Result<Self, CsvError> {
-            for pf in prefilters {
-                self.core.plan.push_raw_prefilter(pf)?;
-            }
-            Ok(self)
         }
 
         /// Returns the resolved [`CsvSchema`].

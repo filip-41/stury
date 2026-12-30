@@ -599,122 +599,45 @@ fn build_child_column_from_scalars(
     scalars: &[ScalarValue],
     tzs: &TimezoneTable,
 ) -> Result<ColumnVector<'static>, ArrowError> {
-    match &field.data_type {
-        ArrowType::Struct(cfs) => {
-            let len = scalars.len();
-            let mut val_bm: Option<ValidityBitmap> = None;
-            let mut child_vecs: Vec<Vec<ScalarValue>> =
-                (0..cfs.len()).map(|_| Vec::with_capacity(len)).collect();
-            for (r, s) in scalars.iter().enumerate() {
-                match s {
-                    ScalarValue::Struct(sf) => {
-                        for (fi, cf) in cfs.iter().enumerate() {
-                            let val = sf
-                                .iter()
-                                .find(|(n, _)| n.as_ref() == cf.name.as_str())
-                                .or_else(|| sf.get(fi))
-                                .map_or(ScalarValue::Null, |(_, v)| v.clone());
-                            child_vecs[fi].push(val);
-                        }
-                    }
-                    _ => {
-                        val_bm
-                            .get_or_insert_with(|| ValidityBitmap::all_valid(len))
-                            .set_null(r);
-                        for v in &mut child_vecs {
-                            v.push(ScalarValue::Null);
-                        }
-                    }
+    if let ArrowType::FixedSizeList(cf, list_size) = &field.data_type {
+        let sz = usize::try_from(*list_size)
+            .map_err(|_| ArrowError::InvalidArgument("FixedSizeList negative size"))?;
+        let len = scalars.len();
+        let (mut val_bm, mut offsets, mut flat) = (
+            None,
+            Vec::with_capacity(len + 1),
+            Vec::with_capacity(len.saturating_mul(sz)),
+        );
+        offsets.push(0u32);
+        for (r, s) in scalars.iter().enumerate() {
+            match s {
+                ScalarValue::List(items) if items.len() == sz => flat.extend(items.iter().cloned()),
+                ScalarValue::Null | ScalarValue::Absent => {
+                    val_bm
+                        .get_or_insert_with(|| ValidityBitmap::all_valid(len))
+                        .set_null(r);
+                    flat.extend(core::iter::repeat_n(ScalarValue::Null, sz));
+                }
+                _ => {
+                    return Err(ArrowError::InvalidArgument(
+                        "FixedSizeList element count mismatch",
+                    ));
                 }
             }
-            let mut built_fields = Vec::with_capacity(cfs.len());
-            let mut lt_fields = Vec::with_capacity(cfs.len());
-            for (cf, svs) in cfs.iter().zip(child_vecs) {
-                let col = build_child_column_from_scalars(cf, &svs, tzs)?;
-                let nm = cf.name.clone().into_boxed_str();
-                lt_fields.push((nm.clone(), col.logical_type.clone()));
-                built_fields.push((nm, col));
-            }
-            Ok(ColumnVector::with_validity(
-                LogicalType::Struct(Arc::from(lt_fields)),
-                ColumnData::Struct {
-                    fields: built_fields,
-                    len,
-                },
-                val_bm,
-            ))
+            offsets.push(u32::try_from(flat.len()).map_err(|_| ArrowError::OutOfMemory)?);
         }
-        ArrowType::FixedSizeList(cf, list_size) => {
-            let sz = usize::try_from(*list_size)
-                .map_err(|_| ArrowError::InvalidArgument("FixedSizeList negative size"))?;
-            let len = scalars.len();
-            let mut val_bm: Option<ValidityBitmap> = None;
-            let mut offsets = Vec::with_capacity(len + 1);
-            offsets.push(0u32);
-            let mut flat = Vec::with_capacity(len.saturating_mul(sz));
-            for (r, s) in scalars.iter().enumerate() {
-                match s {
-                    ScalarValue::List(items) if items.len() == sz => {
-                        flat.extend(items.iter().cloned());
-                    }
-                    ScalarValue::Null | ScalarValue::Absent => {
-                        val_bm
-                            .get_or_insert_with(|| ValidityBitmap::all_valid(len))
-                            .set_null(r);
-                        flat.extend(core::iter::repeat_n(ScalarValue::Null, sz));
-                    }
-                    _ => {
-                        return Err(ArrowError::InvalidArgument(
-                            "FixedSizeList element count mismatch",
-                        ));
-                    }
-                }
-                offsets.push(u32::try_from(flat.len()).map_err(|_| ArrowError::OutOfMemory)?);
-            }
-            let inner = build_child_column_from_scalars(cf, &flat, tzs)?;
-            let lt = LogicalType::List(Box::new(inner.logical_type.clone()));
-            Ok(ColumnVector::with_validity(
-                lt,
-                ColumnData::List {
-                    offsets,
-                    values: Box::new(inner),
-                },
-                val_bm,
-            ))
-        }
-        ArrowType::List(cf) | ArrowType::Map { entries: cf, .. } => {
-            let len = scalars.len();
-            let mut val_bm: Option<ValidityBitmap> = None;
-            let mut offsets = Vec::with_capacity(len + 1);
-            offsets.push(0u32);
-            let mut flat = Vec::new();
-            for (r, s) in scalars.iter().enumerate() {
-                match s {
-                    ScalarValue::List(items) => flat.extend(items.iter().cloned()),
-                    _ => {
-                        val_bm
-                            .get_or_insert_with(|| ValidityBitmap::all_valid(len))
-                            .set_null(r);
-                    }
-                }
-                offsets.push(u32::try_from(flat.len()).map_err(|_| ArrowError::OutOfMemory)?);
-            }
-            let inner = build_child_column_from_scalars(cf, &flat, tzs)?;
-            let lt = LogicalType::List(Box::new(inner.logical_type.clone()));
-            Ok(ColumnVector::with_validity(
-                lt,
-                ColumnData::List {
-                    offsets,
-                    values: Box::new(inner),
-                },
-                val_bm,
-            ))
-        }
-        _ => {
-            let lt = field.data_type.logical_type_with_tz_lookup(tzs);
-            ColumnVector::try_from_scalars(lt, scalars).ok_or(ArrowError::OutOfMemory)
-        }
+        let inner = build_child_column_from_scalars(cf, &flat, tzs)?;
+        return Ok(ColumnVector::with_validity(
+            LogicalType::List(Box::new(inner.logical_type.clone())),
+            ColumnData::List {
+                offsets,
+                values: Box::new(inner),
+            },
+            val_bm,
+        ));
     }
+    let lt = field.data_type.logical_type_with_tz_lookup(tzs);
+    ColumnVector::try_from_scalars(lt, scalars).ok_or(ArrowError::OutOfMemory)
 }
 
 fn variant_ref_to_deep_scalar(
@@ -1106,35 +1029,6 @@ pub(crate) fn encode_ree_column(
     let mut vals_col = col.clone().into_owned();
     vals_col.compact_by_sel(&value_rows);
     Ok((run_ends_col, vals_col))
-}
-
-/// Estimates total heap bytes held by a [`VariantColumn`] for dictionary budget accounting.
-#[inline]
-pub(crate) fn variant_mem_bytes(vc: &VariantColumn<'_>) -> usize {
-    let vb = vc
-        .values
-        .len()
-        .saturating_mul(core::mem::size_of::<StringView>());
-    let bb = vc
-        .buffers
-        .as_slice()
-        .iter()
-        .map(|b| b.as_slice().len())
-        .fold(vb, usize::saturating_add);
-    let mb = match &vc.metadata {
-        VariantMeta::Shared(a) => a.len(),
-        VariantMeta::PerRow { views, buffers } => views
-            .len()
-            .saturating_mul(core::mem::size_of::<StringView>())
-            .saturating_add(
-                buffers
-                    .as_slice()
-                    .iter()
-                    .map(|b| b.as_slice().len())
-                    .fold(0, usize::saturating_add),
-            ),
-    };
-    bb.saturating_add(mb)
 }
 
 /// Guarded helper ensuring a slice can be packed into `StringView` buffers within

@@ -15,7 +15,6 @@ mod jq_wire;
 mod sources;
 mod sq_update;
 mod sq_wire;
-mod sql_pushdown;
 
 #[cfg(feature = "fmt-json")]
 pub use crate::formats::json::stream::{fromstream_json_truncated, stream_json_zero_dom};
@@ -51,7 +50,10 @@ pub use sources::SheetTableSource;
 pub use sources::SqliteTableSource;
 #[cfg(feature = "fmt-sty")]
 pub use sources::StyTableSource;
-pub use sources::{BatchTableSource, ScanHint, TableSource, TextSearchHint, UnionTableSource};
+pub use sources::{
+    BatchTableSource, ScanHint, TableSource, TextSearchHint, UnionTableSource,
+    table_source_from_bytes, table_source_from_read_at,
+};
 pub use sq_wire::{SqCheckResult, SqFinding, SqLoc, SqQueryResult, SqRunOptions, SqSeverity};
 
 use alloc::collections::BTreeMap;
@@ -246,11 +248,10 @@ impl QueryPlan {
     #[must_use]
     pub fn format_explain(&self) -> String {
         alloc::format!(
-            "== Logical Plan ==\n{}\n== Optimized Physical Plan ==\n{}\n== Optimizer Stats ==\n{}{}",
+            "== Logical Plan ==\n{}\n== Optimized Physical Plan ==\n{}\n== Optimizer Stats ==\n{}",
             format_plan_tree(&self.logical_plan),
             format_plan_tree(&self.optimized.plan),
             format_opt_stats(&self.optimized.stats),
-            sql_pushdown::explain_section(&self.optimized.plan),
         )
     }
 
@@ -462,7 +463,9 @@ impl QueryEngine {
             param_names,
         } = compile_sql_with_options(sql, &catalog, &self.options.sql)?;
         let mut optimized = optimize_plan(logical_plan.clone(), &opt_cfg)?;
-        sql_pushdown::apply(&mut optimized.plan, &mut optimized.stats);
+        let cb = optimized.plan.optimize_cross_boundary();
+        optimized.stats.predicates_pushed += cb.embed_predicates_pushed;
+        optimized.stats.scans_pruned += cb.embed_scans_pruned;
         Ok(QueryPlan {
             logical_plan,
             optimized,
@@ -743,5 +746,92 @@ mod stream_schema_tests {
             assert_eq!(aligned.columns[0].logical_type, LogicalType::Variant);
             assert_eq!(aligned.columns[1].logical_type, LogicalType::Variant);
         }
+    }
+
+    fn sample_embed_pushdown_source() -> Arc<BatchTableSource> {
+        let schema = TableSchema::from_pairs([
+            ("a", LogicalType::Int64),
+            ("b", LogicalType::Int64),
+            ("c", LogicalType::Utf8),
+            ("d", LogicalType::Utf8),
+        ]);
+        let batch = VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![5, 15, 25])),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3])),
+                ColumnVector::try_from_scalars(
+                    LogicalType::Utf8,
+                    &[
+                        ScalarValue::Utf8("x".into()),
+                        ScalarValue::Utf8("y".into()),
+                        ScalarValue::Utf8("z".into()),
+                    ],
+                )
+                .unwrap(),
+                ColumnVector::try_from_scalars(
+                    LogicalType::Utf8,
+                    &[
+                        ScalarValue::Utf8("p".into()),
+                        ScalarValue::Utf8("q".into()),
+                        ScalarValue::Utf8("r".into()),
+                    ],
+                )
+                .unwrap(),
+            ],
+            3,
+            0,
+        );
+        Arc::new(BatchTableSource::new(schema, vec![batch]))
+    }
+
+    #[test]
+    fn sql_compile_and_exec_cross_jq_embed_pushdown_and_explain() {
+        let eng = QueryEngine::new().with_table("t", sample_embed_pushdown_source());
+        let sql = "SELECT value.a, value.b FROM ~jq(SELECT * FROM t){.} WHERE value.a > 10";
+        let plan = eng.compile_sql(sql).unwrap();
+
+        let explain = plan.format_explain();
+        assert!(
+            explain.contains("pushed_preds=[a > 10]"),
+            "explain missing pushed_preds:\n{explain}"
+        );
+        assert!(
+            explain.contains("proj=[a, b]"),
+            "explain missing pruned projection:\n{explain}"
+        );
+
+        let res = eng.query_sql_serial(sql).unwrap();
+        assert_eq!(res.row_count(), 2);
+        let rows = res.rows();
+        assert_eq!(rows[0], vec![ScalarValue::Int64(15), ScalarValue::Int64(2)]);
+        assert_eq!(rows[1], vec![ScalarValue::Int64(25), ScalarValue::Int64(3)]);
+
+        // Empty-after-pushdown still produces 0 rows (not a bogus synthetic NULL row).
+        let empty = eng
+            .query_sql_serial("SELECT value.a FROM ~jq(SELECT * FROM t){.} WHERE value.a > 1000")
+            .unwrap();
+        assert_eq!(empty.row_count(), 0);
+    }
+
+    #[test]
+    fn sql_impure_jq_embed_does_not_push_or_alter_semantics() {
+        let eng = QueryEngine::new().with_table("t", sample_embed_pushdown_source());
+        let sql = "SELECT value FROM ~jq(SELECT * FROM t){.a + 1} WHERE value > 20";
+        let plan = eng.compile_sql(sql).unwrap();
+        let has_pushed = plan.optimized.plan.nodes().iter().any(|n| match &n.op {
+            crate::ir::PlanOp::Scan {
+                pushed_predicates,
+                projection,
+                ..
+            } => !pushed_predicates.is_empty() || projection.is_some(),
+            _ => false,
+        });
+        assert!(
+            !has_pushed,
+            "impure/computed embed must not push predicates"
+        );
+        let res = eng.query_sql_serial(sql).unwrap();
+        assert_eq!(res.row_count(), 1);
+        assert_eq!(res.rows()[0][0], ScalarValue::Int64(26));
     }
 }

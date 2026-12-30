@@ -32,8 +32,6 @@ use crate::formats::dispatch::{
     emit_batches_to, make_tree_writer, read_table_batches, write_batches_to_tree,
 };
 use crate::host::{CancelToken, Executor, InlineExecutor, IoError, NeverCancel};
-#[cfg(feature = "query-core")]
-use crate::model::columnar::{coerce_scalar_to_type, widen_logical_type};
 use crate::model::facts::FactMask;
 use crate::model::{SourceError, SourceErrorKind as SK, write::WriteError};
 
@@ -526,19 +524,6 @@ pub fn format(bytes: &[u8], format: FormatId, opts: &WriteOptions) -> Result<Vec
     convert(bytes, format, format, opts)
 }
 
-/// Formats or pretty-prints `bytes` in `format` using caller-owned [`Executor`] and cooperative
-/// [`CancelToken`].
-pub fn format_with_exec_and_cancel(
-    bytes: &[u8],
-    format: FormatId,
-    opts: &WriteOptions,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<u8>, Error> {
-    let ro = default_convert_read_options(format, format, opts);
-    convert_with_exec_and_cancel(bytes, format, format, &ro, opts, exec, cancel)
-}
-
 /// Formats or pretty-prints a [`ByteRead`] stream in `format` according to `opts`, writing
 /// directly into `writer` while bounding buffered memory to `max_bytes`.
 pub fn format_stream<R: ByteRead, W: ByteWrite>(
@@ -800,95 +785,40 @@ fn convert_with_read_options_report_inner(
 
     #[cfg(feature = "query-core")]
     if ff.contains(C::READ_TREE) && tf.contains(C::WRITE_BATCH) {
-        use crate::lang::sql::TableSchema;
-        use crate::model::columnar::LogicalType;
-        use crate::ops::query::{BatchTableSource, QueryError, TableSource};
-        let mut sources = Vec::new();
+        use crate::ops::query::{BatchTableSource, QueryError, TableSource, UnionTableSource};
+        use alloc::sync::Arc;
+        let mut sources: Vec<(alloc::string::String, Arc<dyn TableSource>)> = Vec::new();
         for_each_doc_tape::<Error>(bytes, from, ro, |tape, fa| {
             if cancel.is_cancelled() {
                 return Err(Error::msg(ErrorKind::Cancelled, Some(from), "cancelled"));
             }
             let dropped = crate::model::write::present_facts(tape, fa) - tc.native_facts;
             record_dropped_facts(to, opts.facts_policy, dropped, &mut dropped_total)?;
-            sources.push(BatchTableSource::from_tree_tape(tape).map_err(QueryError::Engine)?);
+            let src = BatchTableSource::from_tree_tape(tape).map_err(QueryError::Engine)?;
+            sources.push((alloc::string::String::new(), Arc::new(src)));
             Ok(())
         })?;
-        let (names, schema, batches) = if sources.len() <= 1 {
-            match sources.into_iter().next() {
-                Some(src) => {
-                    let (n, s): (Vec<_>, Vec<_>) = src
-                        .table_schema()
-                        .columns
-                        .into_iter()
-                        .map(|c| (c.name, c.logical_type))
-                        .unzip();
-                    let bs = src
-                        .scan(None, &[], exec, cancel)
-                        .map_err(QueryError::Engine)?;
-                    (n, s, bs)
-                }
-                None => (Vec::new(), Vec::new(), Vec::new()),
-            }
-        } else {
-            let (mut names, mut schema, mut raw_rows) = (
-                Vec::<alloc::string::String>::new(),
-                Vec::<LogicalType>::new(),
-                Vec::<Vec<(usize, ScalarValue)>>::new(),
-            );
-            for src in sources {
-                let col_map: Vec<usize> = src
+        let unified: Option<Arc<dyn TableSource>> = match sources.len() {
+            0 => None,
+            1 => Some(sources.pop().unwrap().1),
+            _ => Some(Arc::new(
+                UnionTableSource::new(sources, false, true).map_err(QueryError::Engine)?,
+            )),
+        };
+        let (names, schema, batches) = match unified {
+            Some(src) => {
+                let (n, s): (Vec<_>, Vec<_>) = src
                     .table_schema()
                     .columns
-                    .iter()
-                    .map(|c| {
-                        if let Some(p) = names.iter().position(|n| n == &c.name) {
-                            schema[p] = widen_logical_type(&schema[p], &c.logical_type);
-                            p
-                        } else {
-                            let p = names.len();
-                            names.push(c.name.clone());
-                            schema.push(c.logical_type.clone());
-                            p
-                        }
-                    })
-                    .collect();
+                    .into_iter()
+                    .map(|c| (c.name, c.logical_type))
+                    .unzip();
                 let bs = src
                     .scan(None, &[], exec, cancel)
                     .map_err(QueryError::Engine)?;
-                for b in &bs {
-                    for r in 0..b.len() {
-                        let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-                        raw_rows.push(
-                            col_map
-                                .iter()
-                                .enumerate()
-                                .map(|(ci, &dst)| (dst, b.columns[ci].slice_row_typed_scalar(phys)))
-                                .collect(),
-                        );
-                    }
-                }
+                (n, s, bs)
             }
-            let aligned: Vec<Vec<ScalarValue>> = raw_rows
-                .into_iter()
-                .map(|r| {
-                    let mut out = alloc::vec![ScalarValue::Null; names.len()];
-                    for (dst, v) in r {
-                        out[dst] = coerce_scalar_to_type(&schema[dst], v);
-                    }
-                    out
-                })
-                .collect();
-            let ts = TableSchema::from_pairs(
-                names
-                    .iter()
-                    .zip(&schema)
-                    .map(|(n, t)| (n.as_str(), t.clone())),
-            );
-            let unified = BatchTableSource::from_rows(ts, &aligned).map_err(QueryError::Engine)?;
-            let bs = unified
-                .scan(None, &[], exec, cancel)
-                .map_err(QueryError::Engine)?;
-            (names, schema, bs)
+            None => (Vec::new(), Vec::new(), Vec::new()),
         };
         let mut out = Vec::new();
         emit_batches_to(to, opts, &names, &schema, &batches, &mut out).map_err(werr)?;

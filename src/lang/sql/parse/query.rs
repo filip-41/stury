@@ -580,25 +580,8 @@ impl<'a> Parser<'a> {
             } else if let Tok::Embed { lang, body, target } = &p.cur().kind {
                 let (lang, body, target_raw) = (lang.clone(), body.clone(), target.clone());
                 p.pos += 1;
-                let target = target_raw
-                    .map(|(sql_src, toff)| -> Result<Box<Stmt>, SqlError> {
-                        let shift = |mut e: SqlError| {
-                            e.offset = e.offset.saturating_add(toff);
-                            e
-                        };
-                        let rem = p.max_depth.saturating_sub(p.depth);
-                        let toks =
-                            super::super::lex::tokenize_with_depth(&sql_src, rem).map_err(shift)?;
-                        super::parse_statement_with_depths(
-                            &toks,
-                            p.depth,
-                            p.stmt_depth,
-                            p.max_depth,
-                        )
-                        .map(Box::new)
-                        .map_err(shift)
-                    })
-                    .transpose()?;
+                let target =
+                    p.parse_embed_target(target_raw, false, super::parse_statement_with_depths)?;
                 (TableFactor::Embed(lang, body, target), false)
             } else if p.is_kw("pivot") {
                 (TableFactor::Pivot(Box::new(p.parse_pivot()?)), false)

@@ -159,6 +159,22 @@ pub(crate) enum Literal {
     Str(String),
 }
 
+impl Literal {
+    #[inline]
+    pub(crate) fn to_scalar(&self) -> Option<crate::model::columnar::ScalarValue> {
+        use crate::model::columnar::ScalarValue;
+        Some(match self {
+            Self::Null => ScalarValue::Null,
+            Self::Absent => ScalarValue::Absent,
+            Self::Bool(b) => ScalarValue::Bool(*b),
+            Self::Int(v) => ScalarValue::Int64(*v),
+            Self::Float(f) => ScalarValue::Float64(*f),
+            Self::Str(s) => ScalarValue::Utf8(s.clone()),
+            Self::BigInt(_) => return None,
+        })
+    }
+}
+
 /// Pattern literal kind (`~r`, `~g`, `~p`, `~peg`).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PatternLit {
@@ -402,6 +418,83 @@ impl Expr {
     #[must_use]
     pub(crate) const fn new(kind: ExprKind, span: Span) -> Self {
         Self { kind, span }
+    }
+
+    /// Visits every direct sub-expression child of this expression node (shallow — does not cross
+    /// into nested `For`/`Group`/`Match`/`Lambda`/`DocUpdate`/`Window` scopes).
+    pub(crate) fn for_each_child<'a>(&'a self, f: &mut impl FnMut(&'a Expr)) {
+        match &self.kind {
+            ExprKind::Unary { expr, .. }
+            | ExprKind::ProjectAll(expr)
+            | ExprKind::Field { base: expr, .. }
+            | ExprKind::FactStep { base: expr, .. } => f(expr),
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Index {
+                base: lhs,
+                index: rhs,
+                ..
+            } => {
+                f(lhs);
+                f(rhs);
+            }
+            ExprKind::Slice { base, lo, hi, .. } => {
+                f(base);
+                if let Some(e) = lo {
+                    f(e);
+                }
+                if let Some(e) = hi {
+                    f(e);
+                }
+            }
+            ExprKind::If { branches, else_br } => {
+                for (c, b) in branches {
+                    f(c);
+                    f(b);
+                }
+                if let Some(eb) = else_br {
+                    f(eb);
+                }
+            }
+            ExprKind::Array(xs) => {
+                for ArrayItem::Elem(x) | ArrayItem::Spread(x) in xs {
+                    f(x);
+                }
+            }
+            ExprKind::Object(xs) => {
+                for it in xs {
+                    if let ObjectItem::Computed { key, .. } = it {
+                        f(key);
+                    }
+                    let (ObjectItem::KeyVal { value, .. }
+                    | ObjectItem::Spread(value)
+                    | ObjectItem::Computed { value, .. }) = it;
+                    f(value);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                f(callee);
+                args.iter().for_each(&mut *f);
+            }
+            ExprKind::FStr(parts) => {
+                for p in parts {
+                    if let FStrPart::Expr(x) = p {
+                        f(x);
+                    }
+                }
+            }
+            ExprKind::WithFacts { base, entries } => {
+                f(base);
+                for fe in entries {
+                    f(&fe.value);
+                }
+            }
+            ExprKind::Embed(em) => {
+                if let Some(t) = &em.target {
+                    f(t);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -859,7 +952,7 @@ pub(crate) fn extract_pat_lit_binds(pl: &PatternLit) -> Vec<String> {
             collect_pat_names(inner, &mut out);
             out
         }
-        PatternLit::Peg { source, .. } => extract_peg_entry_fields(source),
+        PatternLit::Peg { source, .. } => crate::lang::peg::entry_field_names(source),
         PatternLit::Glob(_) => Vec::new(),
     }
 }
@@ -888,105 +981,6 @@ pub(crate) fn extract_regex_named_groups(pat: &str) -> Vec<String> {
             continue;
         }
         i += 1;
-    }
-    out
-}
-
-fn peg_rule_header_rhs(trimmed: &str) -> Option<&str> {
-    let b = trimmed.as_bytes();
-    if b.is_empty() || !(b[0].is_ascii_alphabetic() || b[0] == b'_') {
-        return None;
-    }
-    let mut i = 1;
-    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-        i += 1;
-    }
-    while i < b.len() && matches!(b[i], b' ' | b'\t') {
-        i += 1;
-    }
-    let rest = &trimmed[i..];
-    rest.strip_prefix("<-").or_else(|| rest.strip_prefix(":="))
-}
-
-pub(crate) fn extract_peg_entry_fields(src: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut body = String::new();
-    let mut in_entry = false;
-    for line in src.lines() {
-        let t = line.trim();
-        if !in_entry {
-            if t.is_empty() || t.starts_with('#') || t.starts_with('%') {
-                continue;
-            }
-            if let Some(rhs) = peg_rule_header_rhs(t) {
-                body.push_str(rhs);
-                body.push('\n');
-                in_entry = true;
-            }
-        } else {
-            if t.starts_with('%') || peg_rule_header_rhs(t).is_some() {
-                break;
-            }
-            body.push_str(line);
-            body.push('\n');
-        }
-    }
-    if !in_entry {
-        return out;
-    }
-    let (b, mut i) = (body.as_bytes(), 0usize);
-    while i < b.len() {
-        match b[i] {
-            b'#' => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'"' | b'\'' => {
-                let q = b[i];
-                i += 1;
-                while i < b.len() {
-                    if b[i] == b'\\' && i + 1 < b.len() {
-                        i += 2;
-                    } else if b[i] == q {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            b'[' => {
-                i += 1;
-                while i < b.len() {
-                    if b[i] == b'\\' && i + 1 < b.len() {
-                        i += 2;
-                    } else if b[i] == b']' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
-            }
-            c if c.is_ascii_alphabetic() || c == b'_' => {
-                let s = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                    i += 1;
-                }
-                let j = i + b[i..]
-                    .iter()
-                    .take_while(|&&ch| matches!(ch, b' ' | b'\t'))
-                    .count();
-                let is_f = (b.get(i) == Some(&b':') && b.get(i + 1) != Some(&b'='))
-                    || (b.get(j) == Some(&b'=') && b.get(j + 1) != Some(&b'='));
-                let n = &body[s..i];
-                if is_f && !out.iter().any(|x| x == n) {
-                    out.push(String::from(n));
-                }
-            }
-            _ => i += 1,
-        }
     }
     out
 }

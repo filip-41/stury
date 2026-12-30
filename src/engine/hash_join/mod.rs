@@ -1,11 +1,9 @@
 //! Adaptive hash join (`PerfectArrayTable`, `UnchainedTable`, dual-hash `htFull`/`htProj`,
-//! Grace `ProbeAndSpill` with `>= 80%` skew horizontal chunk-sliced rounds) and streaming
-//! `SortMergeJoin`.
+//! Grace `ProbeAndSpill` with `>= 80%` skew horizontal chunk-sliced rounds).
 
 mod asof_join;
 mod asof_keys;
 mod asof_sort;
-mod merge_join;
 mod probe;
 mod range_join;
 mod spill;
@@ -177,54 +175,6 @@ pub(crate) fn hash_join_batches_into_sink(
         resident_partitions: 1,
         ..Default::default()
     })
-}
-
-/// Executes a streaming sort-merge join over pre-sorted `left_batches` and `right_batches`
-/// (sorted ascending, nulls last on `spec.left_keys` / `spec.right_keys`).
-pub fn sort_merge_join_batches(
-    left_batches: &[VectorBatch<'_>],
-    left_schema: &[LogicalType],
-    right_batches: &[VectorBatch<'_>],
-    right_schema: &[LogicalType],
-    spec: &JoinSpec,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    let mut collect = CollectBatchSink::new();
-    sort_merge_join_batches_into_sink(
-        left_batches,
-        left_schema,
-        right_batches,
-        right_schema,
-        spec,
-        cancel,
-        &mut collect,
-    )?;
-    Ok(collect.into_batches())
-}
-
-/// Streaming variant of [`sort_merge_join_batches`] pushing output batches directly into `sink`.
-pub(crate) fn sort_merge_join_batches_into_sink(
-    left_batches: &[VectorBatch<'_>],
-    left_schema: &[LogicalType],
-    right_batches: &[VectorBatch<'_>],
-    right_schema: &[LogicalType],
-    spec: &JoinSpec,
-    cancel: &dyn CancelToken,
-    sink: &mut dyn BatchSink,
-) -> Result<(), EngineError> {
-    if cancel.is_cancelled() {
-        return Err(EngineError::Cancelled);
-    }
-    let _ = join_output_schema(left_schema, right_schema, spec)?;
-    merge_join::execute_sort_merge_join(
-        left_batches,
-        left_schema,
-        right_batches,
-        right_schema,
-        spec,
-        cancel,
-        sink,
-    )
 }
 
 /// Executes an `ASOF [INNER | LEFT] JOIN` over `left_batches` and `right_batches`, streaming

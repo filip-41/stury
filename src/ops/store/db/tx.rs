@@ -969,11 +969,20 @@ impl DbEngine {
         ckpt: Option<(CommitSeq, SegmentId)>,
         clean: bool,
     ) -> Result<(), DbError> {
-        let mlog = ws
-            .rt
-            .manifest
-            .as_mut()
-            .ok_or(DbError::CorruptManifest("missing ManifestLog"))?;
+        self.persist_superblock_flip_opt_sync(ws, edits, new_roots, new_alloc, ckpt, clean, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn persist_superblock_flip_opt_sync(
+        &self,
+        ws: &mut WriterState,
+        edits: &[VersionEdit],
+        new_roots: CowRoots,
+        new_alloc: u64,
+        ckpt: Option<(CommitSeq, SegmentId)>,
+        clean: bool,
+        sync_slot: bool,
+    ) -> Result<(), DbError> {
         let wal_slice: &[VersionEdit] = if ckpt.is_some() {
             &ws.rt.pending_wal_edits
         } else {
@@ -982,6 +991,11 @@ impl DbEngine {
         let has_manifest_edits =
             !wal_slice.is_empty() || !ws.rt.pending_maint_edits.is_empty() || !edits.is_empty();
         let (mlog_ckpt, mid, mlen, mcrc) = if has_manifest_edits {
+            let mlog = ws
+                .rt
+                .manifest
+                .as_mut()
+                .ok_or(DbError::CorruptManifest("missing ManifestLog"))?;
             let ck = mlog.checkpoint();
             let all_edits: Vec<_> = wal_slice
                 .iter()
@@ -1002,7 +1016,7 @@ impl DbEngine {
         };
         let next =
             self.build_next_superblock(ws, new_roots, new_alloc, ckpt, clean, mid, mlen, mcrc)?;
-        if let Err(e) = self.write_and_sync_slot(ws, &next) {
+        if let Err(e) = self.write_slot_opt_sync(ws, &next, sync_slot) {
             if let Some(ck) = mlog_ckpt
                 && self.state() == EngineState::Ready
                 && ws.rt.manifest.as_mut().unwrap().rollback(ck).is_err()

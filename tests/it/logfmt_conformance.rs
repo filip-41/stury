@@ -1,7 +1,7 @@
 //! Integration & CLI conformance tests for `FormatId::Logfmt` and Apache/Nginx CLF/Combined logs.
 
 use stury::formats::logfmt::{
-    LogfmtMode, LogfmtOptions, inspect_logfmt, is_clf_line, parse_clf_line, parse_logfmt_tape,
+    LogfmtMode, LogfmtOptions, inspect_logfmt, is_clf_line, parse_logfmt_tape,
     stream_logfmt_zero_dom, stream_logfmt_zero_dom_with_bom, validate_logfmt_with_bom,
 };
 use stury::model::format::Duplicates;
@@ -109,21 +109,23 @@ fn sink_action_key_before_value_and_skip_subtree_dedup_max_nodes() {
 
 #[test]
 fn clf_requires_horizontal_whitespace_separators() {
+    let clf_opts = LogfmtOptions {
+        mode: LogfmtMode::Clf,
+        ..Default::default()
+    };
     let glued = br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700]"GET /a HTTP/1.1" 200 100"#;
     assert!(!is_clf_line(glued));
-    assert!(parse_clf_line(glued).is_err());
+    assert!(parse_logfmt_tape(glued, clf_opts).is_err());
 
     let glued_ref_ua =
         br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100 "https://a""ua""#;
     assert!(!is_clf_line(glued_ref_ua));
-    assert!(parse_clf_line(glued_ref_ua).is_err());
+    assert!(parse_logfmt_tape(glued_ref_ua, clf_opts).is_err());
 
     let ok = br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100 "https://a" "ua""#;
     assert!(is_clf_line(ok));
-    let rec = parse_clf_line(ok).unwrap();
-    assert_eq!(rec.method.as_deref(), Some("GET"));
-    assert_eq!(rec.status, Some(200));
-    assert_eq!(rec.user_agent, Some(Some(String::from("ua"))));
+    let tape = parse_logfmt_tape(ok, clf_opts).unwrap();
+    assert_eq!(tape.container_len(0), Some(11));
 }
 
 #[test]

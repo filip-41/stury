@@ -205,14 +205,6 @@ pub(crate) fn infer_schema_str(
         inf.observe_json(raw).map_err(|e| e.to_string())?;
     } else if fmt == F::Ndjson && !limited {
         inf.observe_ndjson(raw).map_err(|e| e.to_string())?;
-    } else if fmt == F::Ndjson {
-        for line in raw.split(|&b| b == b'\n') {
-            let t = line.strip_suffix(b"\r").unwrap_or(line);
-            if !t.iter().all(u8::is_ascii_whitespace) {
-                inf.observe_tape(&parse_json_tape(t, o)?)
-                    .map_err(|e| e.to_string())?;
-            }
-        }
     } else {
         let ro = read_opts_from_cli(o).map_err(|e| e.message)?;
         for_each_doc_tape::<StrErr>(raw, fmt, &ro, |t, _| {
@@ -553,9 +545,10 @@ pub(crate) fn eval_compiled_with_cancel(
     }
 }
 
-pub(crate) fn collect_nav_scalars(
+pub(crate) fn collect_nav_scalars_with(
     nr: &NavResult,
     tape: &TreeTape<'_>,
+    raw_elements: bool,
     out: &mut Vec<ScalarValue>,
     cancel_tok: &dyn stury::host::CancelToken,
 ) {
@@ -588,10 +581,20 @@ pub(crate) fn collect_nav_scalars(
             }
             DisplaySuffix::Json => out.push(node_pup_json(tape, idx)),
             DisplaySuffix::Default => out.push(match tape.nodes()[idx].kind() {
+                Some(NodeKind::Element) if raw_elements => ScalarValue::Utf8(node_text(tape, idx)),
                 Some(NodeKind::Element) => node_pup_json(tape, idx),
                 Some(NodeKind::Attr) => ScalarValue::Utf8(node_text(tape, idx)),
                 _ => tape.to_scalar(idx),
             }),
         }
     }
+}
+
+pub(crate) fn collect_nav_scalars(
+    nr: &NavResult,
+    tape: &TreeTape<'_>,
+    out: &mut Vec<ScalarValue>,
+    cancel_tok: &dyn stury::host::CancelToken,
+) {
+    collect_nav_scalars_with(nr, tape, false, out, cancel_tok);
 }

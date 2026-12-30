@@ -14,13 +14,14 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::formats::avro::schema::{check_decimal_params, is_valid_avro_ident, qualify_name};
 use crate::formats::json;
 use crate::model::{NodeKind as TapeKind, TreeTape};
 
 use super::ir::{
     ArraySpec, BinSpec, BinaryEncoding, Decimal128, NodeKind, NodeMeta, NumSpec, ObjectSpec,
     POW10_U128, PropEntry, SchemaDoc, SchemaLiteral, SchemaNodeId, SchemaType, StrSpec,
-    StringFormat, WhiteSpaceMode,
+    StringFormat, WhiteSpaceMode, tape_children, tape_obj_entries, tape_to_literal,
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions};
 
@@ -32,87 +33,14 @@ fn avro_syn(offset: usize, msg: impl Into<String>) -> SchemaError {
     }
 }
 
-fn is_valid_avro_ident(s: &str) -> bool {
-    let mut bytes = s.bytes();
-    let Some(first) = bytes.next() else {
-        return false;
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn is_primitive_name(name: &str) -> bool {
-    matches!(
-        name,
-        "null" | "boolean" | "int" | "long" | "float" | "double" | "bytes" | "string"
-    )
-}
-
-fn qualify_name(
+fn qualify_avro_name(
     raw_name: &str,
     explicit_ns: Option<&str>,
     enclosing_ns: Option<&str>,
     ptr: &str,
 ) -> Result<(String, Option<String>, String), SchemaError> {
-    if raw_name.is_empty() {
-        return Err(SchemaError::invalid(ptr, "empty Avro type name"));
-    }
-    if raw_name.contains('.') {
-        if !raw_name.split('.').all(is_valid_avro_ident) {
-            return Err(SchemaError::invalid(
-                ptr,
-                format!("invalid Avro fullname `{raw_name}`"),
-            ));
-        }
-        let (ns, name) = raw_name.rsplit_once('.').unwrap_or(("", raw_name));
-        if is_primitive_name(name) {
-            return Err(SchemaError::invalid(
-                ptr,
-                format!("primitive type name `{name}` cannot be used as an Avro named type"),
-            ));
-        }
-        Ok((
-            String::from(name),
-            Some(String::from(ns)),
-            String::from(raw_name),
-        ))
-    } else {
-        if !is_valid_avro_ident(raw_name) {
-            return Err(SchemaError::invalid(
-                ptr,
-                format!("invalid Avro name `{raw_name}`"),
-            ));
-        }
-        if is_primitive_name(raw_name) {
-            return Err(SchemaError::invalid(
-                ptr,
-                format!("primitive type name `{raw_name}` cannot be used as an Avro named type"),
-            ));
-        }
-        // Per Avro 1.11.1, explicit empty `"namespace": ""` clears the enclosing namespace.
-        let eff_ns = match explicit_ns {
-            Some("") => None,
-            Some(ns) => Some(ns),
-            None => enclosing_ns.filter(|s| !s.is_empty()),
-        };
-        if let Some(ns) = eff_ns {
-            if !ns.split('.').all(is_valid_avro_ident) {
-                return Err(SchemaError::invalid(
-                    ptr,
-                    format!("invalid Avro namespace `{ns}`"),
-                ));
-            }
-            Ok((
-                String::from(raw_name),
-                Some(String::from(ns)),
-                format!("{ns}.{raw_name}"),
-            ))
-        } else {
-            Ok((String::from(raw_name), None, String::from(raw_name)))
-        }
-    }
+    qualify_name(raw_name, explicit_ns, enclosing_ns)
+        .map_err(|e| SchemaError::invalid(ptr, format!("{e}")))
 }
 
 struct AvroLowerer<'a> {
@@ -162,21 +90,12 @@ impl<'a> AvroLowerer<'a> {
     }
 
     fn obj_entries(&mut self, idx: usize) -> Option<Vec<(String, usize)>> {
-        let node = *self.tape.nodes().get(idx)?;
-        if node.kind() != Some(TapeKind::Object) {
-            return None;
-        }
-        let end = idx + (node.n() as usize).max(1);
-        let mut cur = idx + 1;
-        let mut out = Vec::new();
-        while cur + 1 < end {
-            let knode = self.tape.nodes()[cur];
-            let k = self.tape.decode_string_lossy(knode, &mut self.scratch);
-            let v_idx = cur + 1;
-            out.push((k, v_idx));
-            cur = self.tape.next_sibling(v_idx);
-        }
-        Some(out)
+        (self.kind(idx) == Some(TapeKind::Object)).then(|| {
+            tape_obj_entries(self.tape, idx, &mut self.scratch)
+                .into_iter()
+                .map(|(k, _, v)| (k, v))
+                .collect()
+        })
     }
 
     fn obj_get(entries: &[(String, usize)], key: &str) -> Option<usize> {
@@ -188,54 +107,17 @@ impl<'a> AvroLowerer<'a> {
     }
 
     fn arr_items(&self, idx: usize) -> Option<Vec<usize>> {
-        let node = *self.tape.nodes().get(idx)?;
-        if node.kind() != Some(TapeKind::Array) {
-            return None;
-        }
-        let end = idx + (node.n() as usize).max(1);
-        let mut cur = idx + 1;
-        let mut out = Vec::new();
-        while cur < end {
-            out.push(cur);
-            cur = self.tape.next_sibling(cur);
-        }
-        Some(out)
+        (self.kind(idx) == Some(TapeKind::Array)).then(|| tape_children(self.tape, idx))
     }
 
     fn tape_to_literal(&mut self, idx: usize, depth: usize) -> Option<SchemaLiteral> {
-        if depth > self.opts.max_depth {
-            return None;
-        }
-        let node = *self.tape.nodes().get(idx)?;
-        match node.kind()? {
-            TapeKind::Null => Some(SchemaLiteral::Null),
-            TapeKind::False => Some(SchemaLiteral::Bool(false)),
-            TapeKind::True => Some(SchemaLiteral::Bool(true)),
-            TapeKind::String => Some(SchemaLiteral::String(
-                self.tape.decode_string_lossy(node, &mut self.scratch),
-            )),
-            TapeKind::Number => {
-                let s = core::str::from_utf8(self.tape.raw_bytes(node)?).ok()?;
-                Decimal128::from_str_exact(s).map(SchemaLiteral::Number)
-            }
-            TapeKind::Array => {
-                let items = self.arr_items(idx)?;
-                let mut out = Vec::with_capacity(items.len());
-                for it in items {
-                    out.push(self.tape_to_literal(it, depth + 1)?);
-                }
-                Some(SchemaLiteral::Array(out))
-            }
-            TapeKind::Object => {
-                let entries = self.obj_entries(idx)?;
-                let mut out = Vec::with_capacity(entries.len());
-                for (k, v) in entries {
-                    out.push((k, self.tape_to_literal(v, depth + 1)?));
-                }
-                Some(SchemaLiteral::object(out))
-            }
-            _ => None,
-        }
+        tape_to_literal(
+            self.tape,
+            idx,
+            depth,
+            self.opts.max_depth,
+            &mut self.scratch,
+        )
     }
 
     fn push_str_format(&mut self, fmt: StringFormat) -> Result<SchemaNodeId, SchemaError> {
@@ -273,32 +155,11 @@ impl<'a> AvroLowerer<'a> {
         fixed_size: Option<usize>,
     ) -> Option<(u8, u8)> {
         let prec_raw = Self::obj_get(entries, "precision").and_then(|i| self.decode_i64(i))?;
-        if !(1..=38).contains(&prec_raw) {
-            return None;
-        }
         let scale_raw = match Self::obj_get(entries, "scale") {
             Some(i) => self.decode_i64(i)?,
             None => 0,
         };
-        if scale_raw < 0 || scale_raw > prec_raw {
-            return None;
-        }
-        if let Some(sz) = fixed_size {
-            if sz == 0 {
-                return None;
-            }
-            if sz <= 16 {
-                let max_unscaled = (1u128 << (8 * sz - 1)) - 1;
-                let mut need = 1u128;
-                for _ in 0..prec_raw {
-                    need = need.checked_mul(10)?;
-                }
-                if need - 1 > max_unscaled {
-                    return None;
-                }
-            }
-        }
-        Some((prec_raw as u8, scale_raw as u8))
+        check_decimal_params(prec_raw, scale_raw, fixed_size).ok()
     }
 
     /// Lowers an Avro schema node and returns `(SchemaNodeId, union_uniqueness_key, is_shared_named)`.
@@ -573,7 +434,7 @@ impl<'a> AvroLowerer<'a> {
             .ok_or_else(|| SchemaError::invalid(ptr, "Avro record schema missing `name`"))?;
         let explicit_ns = Self::obj_get(entries, "namespace").and_then(|i| self.decode_str(i));
         let (name, namespace, fullname) =
-            qualify_name(&raw_name, explicit_ns.as_deref(), enclosing_ns, ptr)?;
+            qualify_avro_name(&raw_name, explicit_ns.as_deref(), enclosing_ns, ptr)?;
         if self.named_nodes.contains_key(&fullname) {
             return Err(SchemaError::invalid(
                 ptr,
@@ -696,7 +557,7 @@ impl<'a> AvroLowerer<'a> {
             .ok_or_else(|| SchemaError::invalid(ptr, "Avro enum schema missing `name`"))?;
         let explicit_ns = Self::obj_get(entries, "namespace").and_then(|i| self.decode_str(i));
         let (name, _ns, fullname) =
-            qualify_name(&raw_name, explicit_ns.as_deref(), enclosing_ns, ptr)?;
+            qualify_avro_name(&raw_name, explicit_ns.as_deref(), enclosing_ns, ptr)?;
         if self.named_nodes.contains_key(&fullname) {
             return Err(SchemaError::invalid(
                 ptr,
@@ -782,7 +643,7 @@ impl<'a> AvroLowerer<'a> {
             .ok_or_else(|| SchemaError::invalid(ptr, "Avro fixed schema missing `name`"))?;
         let explicit_ns = Self::obj_get(entries, "namespace").and_then(|i| self.decode_str(i));
         let (name, _ns, fullname) =
-            qualify_name(&raw_name, explicit_ns.as_deref(), enclosing_ns, ptr)?;
+            qualify_avro_name(&raw_name, explicit_ns.as_deref(), enclosing_ns, ptr)?;
         if self.named_nodes.contains_key(&fullname) {
             return Err(SchemaError::invalid(
                 ptr,

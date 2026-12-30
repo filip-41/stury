@@ -466,7 +466,11 @@ fn leading_spaces_at(line: &str, start_col: usize) -> (usize, usize) {
 /// spaces left over when a `\t` straddles the column boundary, and `tail` is the exact unconsumed
 /// slice of `line` immediately after the consumed spaces/tabs.
 #[inline]
-fn strip_indent_cols_parts(line: &str, start_col: usize, max_cols: usize) -> (u8, &str, usize) {
+pub(super) fn strip_indent_cols_parts(
+    line: &str,
+    start_col: usize,
+    max_cols: usize,
+) -> (u8, &str, usize) {
     if max_cols == 0 {
         return (0, line, 0);
     }
@@ -688,20 +692,20 @@ fn strip_indent_cols_cow_counted<'a>(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ListMarker {
-    ordered: bool,
-    delim: u8,
-    start: u32,
-    content_cols: usize,
-    after_idx: usize,
-    marker_end_idx: usize,
-    marker_end_col: usize,
-    strip_one_col: bool,
-    next_col: usize,
+pub(super) struct ListMarker {
+    pub ordered: bool,
+    pub delim: u8,
+    pub start: u32,
+    pub content_cols: usize,
+    pub after_idx: usize,
+    pub marker_end_idx: usize,
+    pub marker_end_col: usize,
+    pub strip_one_col: bool,
+    pub next_col: usize,
 }
 
 #[inline]
-fn parse_list_marker_at(line: &str, start_col: usize) -> Option<ListMarker> {
+pub(super) fn parse_list_marker_at(line: &str, start_col: usize) -> Option<ListMarker> {
     let (cols, idx) = leading_spaces_at(line, start_col);
     if cols > 3 {
         return None;
@@ -882,7 +886,7 @@ fn parse_ref_label_colon(rest: &str) -> Option<(String, &str)> {
 
 /// Parses a GFM task list item prefix (`[ ] `, `[x] `, `[X] `).
 #[inline]
-fn is_task_marker(line: &str) -> Option<(bool, &str)> {
+pub(super) fn is_task_marker(line: &str) -> Option<(bool, &str)> {
     let bytes = line.as_bytes();
     if bytes.len() >= 3 && bytes[0] == b'[' && bytes[2] == b']' {
         let checked = match bytes[1] {
@@ -920,6 +924,50 @@ impl TableAlign {
             Self::Right => Some(b"right"),
         }
     }
+}
+
+/// Splits a GFM table row slice into trimmed `(start, end)` byte spans per cell, honoring escaped
+/// `\|` per GFM §4.10. Used by the lossless Markdown CST builder.
+#[cfg(feature = "cst")]
+pub(super) fn split_table_row_spans(bytes: &[u8]) -> Vec<(usize, usize)> {
+    let mut lo = 0usize;
+    let mut hi = bytes.len();
+    while lo < hi && matches!(bytes[lo], b' ' | b'\t') {
+        lo += 1;
+    }
+    while hi > lo && matches!(bytes[hi - 1], b' ' | b'\t') {
+        hi -= 1;
+    }
+    if lo < hi && bytes[lo] == b'|' {
+        lo += 1;
+    }
+    if hi > lo && bytes[hi - 1] == b'|' && !(hi >= lo + 2 && bytes[hi - 2] == b'\\') {
+        hi -= 1;
+    }
+    let trim = |mut s: usize, mut e: usize| {
+        while s < e && matches!(bytes[s], b' ' | b'\t') {
+            s += 1;
+        }
+        while e > s && matches!(bytes[e - 1], b' ' | b'\t') {
+            e -= 1;
+        }
+        (s, e)
+    };
+    let mut cells = Vec::new();
+    let (mut cell_s, mut i) = (lo, lo);
+    while i < hi {
+        if bytes[i] == b'\\' && i + 1 < hi && bytes[i + 1] == b'|' {
+            i += 2;
+        } else if bytes[i] == b'|' {
+            cells.push(trim(cell_s, i));
+            i += 1;
+            cell_s = i;
+        } else {
+            i += 1;
+        }
+    }
+    cells.push(trim(cell_s, hi));
+    cells
 }
 
 /// Splits a GFM table row into cell slices, honoring escaped `\|` per GFM §4.10 Example 200.

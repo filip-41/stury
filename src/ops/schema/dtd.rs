@@ -631,17 +631,6 @@ pub fn parse_dtd(src: &[u8], opts: &SchemaLoadOptions) -> Res<SchemaDoc> {
 }
 
 /// Extracts and compiles the embedded `<!DOCTYPE root [...]>` internal DTD subset from `xml` and
-/// validates the XML document against it with default options.
-#[cfg(test)]
-fn validate_xml_internal_dtd(xml: &[u8]) -> Res<ValidationReport> {
-    validate_xml_internal_dtd_with_options(
-        xml,
-        &SchemaLoadOptions::default(),
-        &ValidateOptions::default(),
-    )
-}
-
-/// Extracts and compiles the embedded `<!DOCTYPE root [...]>` internal DTD subset from `xml` and
 /// validates the XML document against it using the supplied load and validation limits.
 pub fn validate_xml_internal_dtd_with_options(
     xml: &[u8],
@@ -796,7 +785,14 @@ mod tests {
         let sub = extract_internal_dtd_subset(xml_ok).expect("subset should extract");
         assert!(sub.starts_with(b"\n                <!ELEMENT note"));
 
-        let rep = validate_xml_internal_dtd(xml_ok).expect("internal DTD should compile");
+        let run = |xml: &[u8]| {
+            validate_xml_internal_dtd_with_options(
+                xml,
+                &SchemaLoadOptions::default(),
+                &ValidateOptions::default(),
+            )
+        };
+        let rep = run(xml_ok).expect("internal DTD should compile");
         assert!(rep.valid, "expected valid XML, got {:?}", rep.details);
 
         let tight = ValidateOptions::default().with_max_nodes(Some(2));
@@ -815,13 +811,13 @@ mod tests {
             <!ELEMENT to (#PCDATA)>
             <!ELEMENT body (#PCDATA)>
         ]><note><body>wrong order</body><to>Alice</to></note>"#;
-        assert!(!validate_xml_internal_dtd(xml_bad).unwrap().valid);
+        assert!(!run(xml_bad).unwrap().valid);
 
         let xml_wrong_root = br#"<!DOCTYPE note [
             <!ELEMENT note (to)>
             <!ELEMENT to (#PCDATA)>
         ]><to>wrong root</to>"#;
-        assert!(!validate_xml_internal_dtd(xml_wrong_root).unwrap().valid);
+        assert!(!run(xml_wrong_root).unwrap().valid);
 
         let doc = load_schema(
             sub,

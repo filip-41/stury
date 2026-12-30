@@ -124,7 +124,7 @@ pub(super) fn try_eval_view(
                 .min(clen);
             let take = if args.len() == 3 {
                 let n = view_req_i64(args[2])?;
-                let adj = if signed_start < 0 {
+                let adj = if dialect.config().index_base == 1 && signed_start < 0 {
                     n.saturating_add(signed_start)
                 } else {
                     n
@@ -1019,47 +1019,6 @@ fn push_bounded(out: &mut String, piece: &str, limit: usize) -> Result<(), ViewE
     Ok(())
 }
 
-fn push_replacement(
-    out: &mut String,
-    repl: &str,
-    hay: &str,
-    caps: &regex_automata::util::captures::Captures,
-    limit: usize,
-) -> Result<(), ViewErr> {
-    let mut chars = repl.chars().peekable();
-    let mut buf = [0u8; 4];
-    while let Some(ch) = chars.next() {
-        if (ch == '\\' || ch == '$')
-            && let Some(&next) = chars.peek()
-        {
-            if next == ch {
-                chars.next();
-                push_bounded(out, ch.encode_utf8(&mut buf), limit)?;
-                continue;
-            }
-            if next.is_ascii_digit() {
-                chars.next();
-                let mut g = (next as u8 - b'0') as usize;
-                if let Some(&d2) = chars.peek()
-                    && d2.is_ascii_digit()
-                {
-                    let cand = g * 10 + (d2 as u8 - b'0') as usize;
-                    if cand < caps.group_len() {
-                        chars.next();
-                        g = cand;
-                    }
-                }
-                if let Some(sp) = caps.get_group(g) {
-                    push_bounded(out, &hay[sp.start..sp.end], limit)?;
-                }
-                continue;
-            }
-        }
-        push_bounded(out, ch.encode_utf8(&mut buf), limit)?;
-    }
-    Ok(())
-}
-
 fn regexp_replace_one(
     vm: &PikeVM,
     cache: &mut regex_automata::nfa::thompson::pikevm::Cache,
@@ -1081,22 +1040,25 @@ fn regexp_replace_one(
             break;
         };
         push_bounded(&mut out, &hay[pos..m.start()], limit)?;
-        push_replacement(&mut out, repl, hay, &caps, limit)?;
-        if !global {
-            pos = m.end();
+        crate::engine::auto::regex::expand_replacement_template(
+            repl,
+            true,
+            false,
+            caps.group_len(),
+            |g| caps.get_group(g).map(|sp| &hay[sp.start..sp.end]),
+            |_| None,
+            |piece| push_bounded(&mut out, piece, limit),
+        )?;
+        let (last, next_pos) = crate::engine::auto::regex::step_after_replace_match(
+            hay,
+            m.start(),
+            m.end(),
+            global,
+            |piece| push_bounded(&mut out, piece, limit),
+        )?;
+        pos = last;
+        if next_pos.is_none() {
             break;
-        }
-        if m.start() == m.end() {
-            if m.end() >= hay.len() {
-                pos = hay.len();
-                break;
-            }
-            let ch = hay[m.end()..].chars().next().unwrap();
-            let next_pos = m.end() + ch.len_utf8();
-            push_bounded(&mut out, &hay[m.end()..next_pos], limit)?;
-            pos = next_pos;
-        } else {
-            pos = m.end();
         }
     }
     push_bounded(&mut out, &hay[pos..], limit)?;

@@ -21,6 +21,7 @@ use super::atoms::{
     is_mathml_text_integration_point, is_special_foreign, is_svg_html_integration, meta,
 };
 use super::tokenizer::{is_html_ws, is_script_delim_tag, is_tag_delimiter};
+use super::write::{is_valid_html_attr_name, is_valid_html_tag_name};
 use super::{HtmlParseOptions, parse_html};
 use crate::model::html_entities::decode_attr_entities;
 
@@ -321,18 +322,13 @@ impl core::error::Error for HtmlEditError {}
 // ================================================================================================
 
 #[inline]
-const fn is_bad_name_byte(b: u8) -> bool {
-    b < 0x20 || b == 0x7F || is_html_ws(b) || matches!(b, b'<' | b'>' | b'/' | b'=' | b'"' | b'\'')
-}
-
-#[inline]
 fn is_valid_attr_name_strict(name: &str) -> bool {
-    !name.is_empty() && !name.bytes().any(is_bad_name_byte)
+    is_valid_html_attr_name(name.as_bytes())
 }
 
 #[inline]
 fn is_valid_tag_name_strict(name: &str) -> bool {
-    name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && is_valid_attr_name_strict(name)
+    is_valid_html_tag_name(name.as_bytes())
 }
 
 #[inline]
@@ -347,23 +343,21 @@ fn is_safe_unquoted_attr(val: &str) -> bool {
 /// escapes attribute values for that quote character.
 fn escape_html(val: &str, quote: u8, out: &mut Vec<u8>) {
     let bytes = val.as_bytes();
-    let mut start = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let rep: Option<&[u8]> = match b {
-            b'&' => Some(b"&amp;"),
-            b'<' if quote == 0 => Some(b"&lt;"),
-            b'>' if quote == 0 => Some(b"&gt;"),
-            b'"' if quote == b'"' => Some(b"&quot;"),
-            b'\'' if quote == b'\'' => Some(b"&#39;"),
-            _ => None,
-        };
-        if let Some(r) = rep {
-            out.extend_from_slice(&bytes[start..i]);
-            out.extend_from_slice(r);
-            start = i + 1;
-        }
+    if quote != b'\'' {
+        let _ = crate::model::write::escape_html(out, bytes, quote == b'"', quote == 0, false);
+        return;
     }
-    out.extend_from_slice(&bytes[start..]);
+    let mut i = 0usize;
+    while let Some(rel) = memchr::memchr2(b'&', b'\'', &bytes[i..]) {
+        out.extend_from_slice(&bytes[i..i + rel]);
+        out.extend_from_slice(if bytes[i + rel] == b'&' {
+            b"&amp;"
+        } else {
+            b"&#39;"
+        });
+        i += rel + 1;
+    }
+    out.extend_from_slice(&bytes[i..]);
 }
 
 fn write_attr_kv(k: &str, v: &str, out: &mut Vec<u8>) {
@@ -1366,19 +1360,6 @@ impl HtmlEditor {
         self.get_live(id)?.canon_name()
     }
 
-    /// Returns the original-casing tag name for a live element.
-    #[must_use]
-    pub fn raw_tag_name(&self, id: HtmlNodeId) -> Option<&str> {
-        match &self.get_live(id)?.kind {
-            EditNodeKind::Source(s) => s
-                .renamed_tag
-                .as_deref()
-                .or_else(|| core::str::from_utf8(s.tag_name.as_bytes(&self.src)).ok()),
-            EditNodeKind::SynthElem { tag, .. } => Some(tag),
-            EditNodeKind::Document | EditNodeKind::RawBytes(_) => None,
-        }
-    }
-
     /// Returns the namespace of a live element.
     #[must_use]
     pub fn namespace(&self, id: HtmlNodeId) -> Option<Namespace> {
@@ -1457,20 +1438,6 @@ impl HtmlEditor {
         out
     }
 
-    /// Finds the first live element with `id == want` in document order.
-    #[must_use]
-    pub fn find_element_by_id(&self, want: &str) -> Option<HtmlNodeId> {
-        let mut found = None;
-        self.walk_elements(|id, _| {
-            if self.get_attribute(id, "id").as_deref() == Some(want) {
-                found = Some(id);
-                return false;
-            }
-            true
-        });
-        found
-    }
-
     fn matching_children<'a>(
         &'a self,
         parent: HtmlNodeId,
@@ -1516,8 +1483,9 @@ impl HtmlEditor {
                 old_name,
                 new_name,
             } => self.rename_attribute(node, &old_name, &new_name),
-            HtmlEditOp::SetText { node, text } => self.set_text(node, &text),
-            HtmlEditOp::SetValue { node, value } => self.set_value(node, &value),
+            HtmlEditOp::SetText { node, text } | HtmlEditOp::SetValue { node, value: text } => {
+                self.set_text(node, &text)
+            }
             HtmlEditOp::RemoveElement { node } => self.remove_element(node),
             HtmlEditOp::InsertChild { parent, pos, child } => {
                 self.insert_child(parent, pos, child).map(|_| ())
@@ -1527,17 +1495,6 @@ impl HtmlEditor {
             }
             HtmlEditOp::RenameElement { node, new_tag } => self.rename_element(node, &new_tag),
         }
-    }
-
-    /// Applies a sequence of [`HtmlEditOp`]s in order.
-    pub fn apply_all(
-        &mut self,
-        ops: impl IntoIterator<Item = HtmlEditOp>,
-    ) -> Result<(), HtmlEditError> {
-        for op in ops {
-            self.apply(op)?;
-        }
-        Ok(())
     }
 
     #[inline]
@@ -1696,12 +1653,6 @@ impl HtmlEditor {
     /// `<script>` / `<style>`).
     pub fn set_text(&mut self, node: HtmlNodeId, text: &str) -> Result<(), HtmlEditError> {
         self.set_inner_content_impl(node, text, false)
-    }
-
-    /// Alias for [`Self::set_text`].
-    #[inline]
-    pub fn set_value(&mut self, node: HtmlNodeId, value: &str) -> Result<(), HtmlEditError> {
-        self.set_text(node, value)
     }
 
     /// Replaces `node`'s inner content with raw HTML bytes (validating rawtext breakout if

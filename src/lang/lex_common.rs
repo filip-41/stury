@@ -2,19 +2,24 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
+#[cfg(any(
+    feature = "query-core",
+    feature = "__sql_lex",
+    feature = "query-nav",
+    feature = "query-peg"
+))]
 use alloc::string::String;
 
 #[cfg(feature = "query-core")]
 use crate::lang::decode_json_unicode_escape;
 
-#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
+#[cfg(any(feature = "query-core", feature = "__sql_lex", feature = "query-peg"))]
 #[inline]
 pub(crate) const fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_'
 }
 
-#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
+#[cfg(any(feature = "query-core", feature = "__sql_lex", feature = "query-peg"))]
 #[inline]
 pub(crate) const fn is_ident_cont(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
@@ -27,12 +32,92 @@ pub(crate) fn scan_while(bytes: &[u8], i: &mut usize, pred: impl Fn(u8) -> bool)
     }
 }
 
-#[cfg(any(feature = "query-core", feature = "__sql_lex"))]
+#[cfg(any(
+    feature = "query-core",
+    feature = "__sql_lex",
+    feature = "query-nav",
+    feature = "query-peg"
+))]
 #[inline]
 pub(crate) fn push_utf8_char(src: &str, i: &mut usize, out: &mut String) {
     let ch = src[*i..].chars().next().unwrap();
     out.push(ch);
     *i += ch.len_utf8();
+}
+
+/// Scans a `/.../` regex (or glob) literal starting immediately after the opening `/`.
+///
+/// Honors `[...]` character classes (including a literal leading `]` or `^]`), optional
+/// `\/` unescaping inside/outside character classes, and optional `(...)` nesting depth cap.
+/// Returns `Ok((pattern, end_after_slash))`, or `Err(Some(offset))` on paren depth overflow,
+/// or `Err(None)` if unterminated.
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
+pub(crate) fn scan_slash_regex(
+    src: &str,
+    mut i: usize,
+    track_char_class: bool,
+    keep_other_backslash: bool,
+    unescape_slash_in_class: bool,
+    max_paren_depth: Option<usize>,
+) -> Result<(String, usize), Option<usize>> {
+    let bytes = src.as_bytes();
+    let mut pat = String::new();
+    let (mut in_class, mut class_first, mut pdepth) = (false, false, 0usize);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 1 >= bytes.len() {
+                return Err(None);
+            }
+            if bytes[i + 1] == b'/' && (!in_class || unescape_slash_in_class) {
+                pat.push('/');
+                i += 2;
+            } else {
+                if keep_other_backslash {
+                    pat.push('\\');
+                }
+                i += 1;
+                push_utf8_char(src, &mut i, &mut pat);
+            }
+            class_first = false;
+            continue;
+        }
+        if in_class {
+            if b == b']' && !class_first {
+                in_class = false;
+            } else {
+                class_first = false;
+            }
+            push_utf8_char(src, &mut i, &mut pat);
+            continue;
+        }
+        if b == b'/' {
+            return Ok((pat, i + 1));
+        }
+        if track_char_class && b == b'[' {
+            in_class = true;
+            class_first = true;
+            pat.push('[');
+            i += 1;
+            if bytes.get(i) == Some(&b'^') {
+                pat.push('^');
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(max_d) = max_paren_depth {
+            if b == b'(' {
+                pdepth += 1;
+                if pdepth > max_d {
+                    return Err(Some(i));
+                }
+            } else if b == b')' {
+                pdepth = pdepth.saturating_sub(1);
+            }
+        }
+        push_utf8_char(src, &mut i, &mut pat);
+    }
+    Err(None)
 }
 
 /// Scans a doubled-delimiter quoted literal (`''`, `""`, `` `` ``, `]]`) after its opening byte.

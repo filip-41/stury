@@ -1521,14 +1521,22 @@ impl DbEngine {
         res
     }
 
-    fn write_and_sync_slot(&self, ws: &WriterState, next: &SuperblockSlot) -> Result<(), DbError> {
+    fn write_slot_opt_sync(
+        &self,
+        ws: &WriterState,
+        next: &SuperblockSlot,
+        sync: bool,
+    ) -> Result<(), DbError> {
         let cur = ws
             .rt
             .current_file
             .as_ref()
             .ok_or(DbError::InvalidArgument("missing CURRENT"))?;
         self.guard_write(write_superblock_slot(cur.as_ref(), next))?;
-        self.guard_sync(cur.sync_data().map_err(DbError::from))
+        if sync {
+            self.guard_sync(cur.sync_data().map_err(DbError::from))?;
+        }
+        Ok(())
     }
 
     /// Returns the current lifecycle state of this engine.
@@ -1702,35 +1710,16 @@ impl DbEngine {
             }
             let clean_shutdown =
                 strict && gc_guard.is_some() && ws.catalog.retired_files.is_empty();
-            if strict || !ws.rt.pending_maint_edits.is_empty() {
-                self.persist_superblock_flip(
-                    ws,
-                    &[],
-                    ws.roots,
-                    ws.index_allocated_pages,
-                    None,
-                    clean_shutdown,
-                )?;
-            } else {
-                let next = self.build_next_superblock(
-                    ws,
-                    ws.roots,
-                    ws.index_allocated_pages,
-                    None,
-                    false,
-                    ws.current_slot.active_manifest_id,
-                    ws.current_slot.active_manifest_valid_len,
-                    ws.current_slot.active_manifest_crc32c_masked,
-                )?;
-                let cur = ws
-                    .rt
-                    .current_file
-                    .as_ref()
-                    .ok_or(DbError::InvalidArgument("missing CURRENT"))?;
-                self.guard_write(write_superblock_slot(cur.as_ref(), &next))?;
-                ws.btree.on_superblock_synced();
-                ws.current_slot = next;
-            }
+            let sync_slot = strict || !ws.rt.pending_maint_edits.is_empty();
+            self.persist_superblock_flip_opt_sync(
+                ws,
+                &[],
+                ws.roots,
+                ws.index_allocated_pages,
+                None,
+                clean_shutdown,
+                sync_slot,
+            )?;
             ws.rt._lock = None;
             Ok(())
         })?;

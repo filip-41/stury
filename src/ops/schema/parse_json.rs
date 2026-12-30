@@ -24,7 +24,8 @@ use super::ir::{
     ArraySpec, CondSpec, Decimal128, DepRequiredEntry, DepSchemaEntry, DynRefSpec, NodeKind,
     NodeMeta, NumSpec, ObjectSpec, PatternPropEntry, PropEntry, RegexDialect, ResourceScope,
     SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType, StrSpec, StringFormat,
-    WhiteSpaceMode, escape_json_pointer_seg, node_flags, normalize_pattern, to_u32,
+    WhiteSpaceMode, escape_json_pointer_seg, node_flags, normalize_pattern, tape_children,
+    tape_obj_entries, to_u32,
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions, SchemaResolver};
 
@@ -171,21 +172,16 @@ fn tape_to_jval(
             JVal::Number(d)
         }
         Some(TapeKind::Array) => {
-            let (end, mut cur, mut items) = (idx + (node.n() as usize).max(1), idx + 1, Vec::new());
-            while cur < end {
+            let mut items = Vec::new();
+            for cur in tape_children(tape, idx) {
                 items.push(tape_to_jval(tape, cur, depth + 1, max_depth, scratch)?);
-                cur = tape.next_sibling(cur);
             }
             JVal::Array(items)
         }
         Some(TapeKind::Object) => {
-            let (end, mut cur, mut entries) =
-                (idx + (node.n() as usize).max(1), idx + 1, Vec::new());
-            while cur + 1 < end {
-                let k = tape.decode_string_lossy(tape.nodes()[cur], scratch);
-                let v = tape_to_jval(tape, cur + 1, depth + 1, max_depth, scratch)?;
-                entries.push((k, v));
-                cur = tape.next_sibling(cur + 1);
+            let mut entries = Vec::new();
+            for (k, _, vi) in tape_obj_entries(tape, idx, scratch) {
+                entries.push((k, tape_to_jval(tape, vi, depth + 1, max_depth, scratch)?));
             }
             JVal::Object(entries)
         }
@@ -483,7 +479,6 @@ impl JsonSchemaLoader<'_> {
         self.doc.resources.push(ResourceScope {
             base_uri: sym,
             root_node: SchemaNodeId::NONE,
-            static_anchors: Vec::new(),
             dynamic_anchors: Vec::new(),
         });
         self.resource_meta.push(ResourceIndex {
@@ -844,25 +839,18 @@ impl JsonSchemaLoader<'_> {
         if is_res_root {
             self.doc.resources[res_id as usize].root_node = placeholder;
         }
-        let collect_anc = |m: &BTreeMap<String, usize>| -> Vec<String> {
-            m.iter()
-                .filter(|&(_, &v)| v == local_idx)
-                .map(|(k, _)| k.clone())
-                .collect()
-        };
-        let static_names = collect_anc(&self.resource_meta[res_id as usize].static_anchors);
-        let dyn_names = collect_anc(&self.resource_meta[res_id as usize].dynamic_anchors);
+        let dyn_names: Vec<String> = self.resource_meta[res_id as usize]
+            .dynamic_anchors
+            .iter()
+            .filter(|&(_, &v)| v == local_idx)
+            .map(|(k, _)| k.clone())
+            .collect();
         let has_dyn = !dyn_names.is_empty();
-        for (names, is_dyn) in [(static_names, false), (dyn_names, true)] {
-            for name in names {
-                let sym = self.doc.intern(&name);
-                let res = &mut self.doc.resources[res_id as usize];
-                if is_dyn {
-                    res.dynamic_anchors.push((sym, placeholder));
-                } else {
-                    res.static_anchors.push((sym, placeholder));
-                }
-            }
+        for name in dyn_names {
+            let sym = self.doc.intern(&name);
+            self.doc.resources[res_id as usize]
+                .dynamic_anchors
+                .push((sym, placeholder));
         }
         let ctx = CompileCtx {
             doc_idx,
@@ -1836,17 +1824,25 @@ mod tests {
         }"##;
         let doc = parse_json_schema(src, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
         let res = &doc.resources[0];
-        let s_sym = doc.symbols.lookup("staticTarget").unwrap();
         let d_sym = doc.symbols.lookup("dynTarget").unwrap();
-        let s_node = res.find_static_anchor(s_sym).expect("$anchor preserved");
-        let d_static = res
-            .find_static_anchor(d_sym)
-            .expect("$dynamicAnchor static alias");
         let d_dyn = res
             .find_dynamic_anchor(d_sym)
             .expect("$dynamicAnchor dynamic entry");
-        assert_eq!(s_node, d_static);
-        assert_eq!(s_node, d_dyn);
+        let crate::ops::schema::Constraint::Object(obj) = doc.constraint(doc.root) else {
+            panic!("expected Object");
+        };
+        let a_prop = doc.deref_static(
+            obj.find_prop(doc.symbols.lookup("a").unwrap())
+                .unwrap()
+                .schema,
+        );
+        let b_prop = doc.deref_static(
+            obj.find_prop(doc.symbols.lookup("b").unwrap())
+                .unwrap()
+                .schema,
+        );
+        assert_eq!(a_prop, d_dyn);
+        assert_eq!(b_prop, d_dyn);
         // Root resource has dynamic_anchors and doc has $dynamicRef -> Tier3Dynamic
         assert_eq!(doc.node_tier(doc.root), ExecTier::Tier3Dynamic);
     }

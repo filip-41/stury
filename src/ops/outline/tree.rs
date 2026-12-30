@@ -269,90 +269,23 @@ fn find_doc_root(tape: &TreeTape<'_>) -> Option<usize> {
     }
 }
 
-fn collect_document_children(
+fn collect_markup_children(
     tape: &TreeTape<'_>,
-    doc_idx: usize,
-    max_children: usize,
-    max_preview_bytes: usize,
-) -> (Vec<(String, usize)>, u64, Option<String>) {
-    let nodes = tape.nodes();
-    let end = doc_idx
-        .saturating_add(nodes[doc_idx].n() as usize)
-        .min(nodes.len());
-    let max_scan = max_children.saturating_mul(2).max(64);
-    let mut items = Vec::new();
-    let mut omitted = 0u64;
-    let mut scanned = 0usize;
-    let mut text = String::new();
-    let text_cap = max_preview_bytes.saturating_add(4);
-    let mut cur = doc_idx + 1;
-    while cur < end {
-        if scanned >= max_scan {
-            omitted = omitted.saturating_add(1);
-            break;
-        }
-        scanned += 1;
-        let cn = nodes[cur];
-        match cn.kind() {
-            Some(NodeKind::Element) => {
-                if items.len() < max_children {
-                    let tag = nodes
-                        .get(cur + 1)
-                        .and_then(|tn| tape.raw_bytes(*tn))
-                        .map(|b| String::from_utf8_lossy(b).into_owned())
-                        .unwrap_or_default();
-                    items.push((tag, cur));
-                } else {
-                    omitted = omitted.saturating_add(1);
-                }
-                cur = tape.next_sibling(cur);
-            }
-            Some(NodeKind::Text) if !cn.is_ws_only() => {
-                if text.len() < text_cap
-                    && let Some(b) = tape.raw_bytes(cn)
-                {
-                    let rem = text_cap - text.len();
-                    let mut take = b.len().min(rem.saturating_add(4));
-                    while take > 0 && take < b.len() && (b[take] & 0xC0) == 0x80 {
-                        take -= 1;
-                    }
-                    let decoded = String::from_utf8_lossy(&b[..take]);
-                    text.push_str(&truncate_to_utf8_budget(&decoded, rem));
-                }
-                cur += 1;
-            }
-            Some(NodeKind::String)
-                if cn.role() == Some(NodeRole::Key)
-                    && cur + 1 < end
-                    && nodes[cur + 1].kind() == Some(NodeKind::Pi) =>
-            {
-                cur += 2;
-            }
-            _ => cur = tape.next_sibling(cur),
-        }
-    }
-    let text_opt = (!text.is_empty()).then_some(text);
-    (items, omitted, text_opt)
-}
-
-fn collect_element_children(
-    tape: &TreeTape<'_>,
-    elem_idx: usize,
+    idx: usize,
+    is_elem: bool,
     max_children: usize,
     max_preview_bytes: usize,
     scratch: &mut Vec<u8>,
 ) -> (Vec<(String, usize)>, u64, Option<String>) {
     let nodes = tape.nodes();
-    let end = elem_idx
-        .saturating_add(nodes[elem_idx].n() as usize)
-        .min(nodes.len());
+    let end = idx.saturating_add(nodes[idx].n() as usize).min(nodes.len());
     let max_scan = max_children.saturating_mul(2).max(64);
     let mut items = Vec::new();
     let mut omitted = 0u64;
     let mut scanned = 0usize;
     let mut text = String::new();
     let text_cap = max_preview_bytes.saturating_add(4);
-    let mut cur = elem_idx + 2;
+    let mut cur = idx + if is_elem { 2 } else { 1 };
     while cur < end {
         if scanned >= max_scan {
             omitted = omitted.saturating_add(1);
@@ -361,7 +294,7 @@ fn collect_element_children(
         scanned += 1;
         let cn = nodes[cur];
         match cn.kind() {
-            Some(NodeKind::String) if cn.role() == Some(NodeRole::Key) => {
+            Some(NodeKind::String) if is_elem && cn.role() == Some(NodeRole::Key) => {
                 if cur + 1 < end && nodes[cur + 1].kind() == Some(NodeKind::Attr) {
                     if items.len() < max_children {
                         let mut k = String::from("@");
@@ -371,6 +304,14 @@ fn collect_element_children(
                         omitted = omitted.saturating_add(1);
                     }
                 }
+                cur += 2;
+            }
+            Some(NodeKind::String)
+                if !is_elem
+                    && cn.role() == Some(NodeRole::Key)
+                    && cur + 1 < end
+                    && nodes[cur + 1].kind() == Some(NodeKind::Pi) =>
+            {
                 cur += 2;
             }
             Some(NodeKind::Element) => {
@@ -504,6 +445,7 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                     preview: None,
                     samples: Vec::new(),
                     omitted_children: doc_omitted,
+                    node_idx: root_idx,
                 });
             }
         }
@@ -572,6 +514,7 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                     preview: None,
                     samples: Vec::new(),
                     omitted_children: entry_omitted,
+                    node_idx: item.idx,
                 });
             }
             Some(NodeKind::Array) => {
@@ -629,25 +572,18 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                     preview: None,
                     samples,
                     omitted_children: entry_omitted,
+                    node_idx: item.idx,
                 });
             }
             Some(kind @ (NodeKind::Document | NodeKind::Element)) => {
-                let (children, skipped_children, text) = if kind == NodeKind::Document {
-                    collect_document_children(
-                        tape,
-                        item.idx,
-                        max_children_per_container,
-                        opts.max_preview_bytes,
-                    )
-                } else {
-                    collect_element_children(
-                        tape,
-                        item.idx,
-                        max_children_per_container,
-                        opts.max_preview_bytes,
-                        &mut scratch,
-                    )
-                };
+                let (children, skipped_children, text) = collect_markup_children(
+                    tape,
+                    item.idx,
+                    kind == NodeKind::Element,
+                    max_children_per_container,
+                    opts.max_preview_bytes,
+                    &mut scratch,
+                );
                 let total = (children.len() as u64).saturating_add(skipped_children);
                 let mut entry_omitted = skipped_children;
                 let preview = text.map(|t| {
@@ -710,6 +646,7 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                     preview,
                     samples: Vec::new(),
                     omitted_children: entry_omitted,
+                    node_idx: item.idx,
                 });
             }
             _ => {
@@ -722,6 +659,7 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                     preview,
                     samples: Vec::new(),
                     omitted_children: 0,
+                    node_idx: item.idx,
                 });
             }
         }
@@ -899,6 +837,7 @@ impl StreamMerger {
                 preview: None,
                 samples: self.root_samples,
                 omitted_children: omitted_fields,
+                node_idx: 0,
             });
             for (k, st) in self.fields {
                 entries.push(OutlineEntry {
@@ -909,6 +848,7 @@ impl StreamMerger {
                     preview: None,
                     samples: st.samples,
                     omitted_children: 0,
+                    node_idx: 0,
                 });
             }
         }

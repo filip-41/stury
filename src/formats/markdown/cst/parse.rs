@@ -7,20 +7,23 @@ use alloc::vec::Vec;
 use crate::host::{NeverCancel, SliceReadAt};
 use crate::kern::markdown as kern_md;
 use crate::model::cst::editor::TapeProvenance;
+use crate::model::cst::helpers::push_src_tok as push_cst_tok;
 use crate::model::cst::layout::EditError;
-use crate::model::cst::source::{SourceBuf, SpanRef};
+use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{ChildId, CstBuilder, CstTree, NodeId};
-use crate::model::cst::{CstLimitError, FormatId, SyntaxKind as SK, TokenKind as TK};
+use crate::model::cst::{FormatId, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::TreeFacts;
-use crate::model::{DemandSink, NodeKind as NK, NodeRole, SinkAction, TapeSink, TreeTape};
+use crate::model::{NodeKind as NK, TreeTape};
 
 use super::super::block::{
     BlockMachine, BlockSink, ContainerFrame, ContainerKind, HtmlBlockType, LineMeta, TAB_SIZE,
-    parse_table_delim, run_block_machine_read_at, split_fence_info,
+    is_task_marker, parse_list_marker_at, parse_table_delim, run_block_machine_read_at,
+    split_fence_info, split_table_row_spans, strip_indent_cols_parts,
 };
-use super::super::inline_fast::try_angle_autolink;
+use super::super::inline::BacktickLastPos;
+use super::super::inline_fast::{scan_inline_link_tail_raw, try_angle_autolink};
 use super::super::scan::{FrontmatterSpan, HeadingStyle, probe_frontmatter_read_at};
-use super::super::{MarkdownError, MarkdownOptions, parse_markdown, parse_markdown_with_sink};
+use super::super::{MarkdownError, MarkdownOptions, parse_markdown};
 use super::{
     ITEM_PLAIN, ITEM_TASK_CHECKED, ITEM_TASK_UNCHECKED, LIST_OL, LIST_UL, SK_CODE_BLOCK,
     SK_CODE_BODY, SK_CODE_LANG, SK_FM_BODY, SK_FRONTMATTER, SK_HEADING, SK_HEADING_TEXT, SK_LINK,
@@ -28,12 +31,6 @@ use super::{
     SK_SECTION, SK_SECTION_BODY, SK_TABLE, SK_TABLE_BODY, SK_TABLE_CELL, SK_TABLE_HEAD,
     SK_TABLE_ROW, SK_TASK_CHECK, doc_node, fm_lang_to_meta, map_md_err,
 };
-
-#[inline]
-fn push_src_tok(b: &mut CstBuilder, k: TK, fl: u8, lo: usize, hi: usize) -> Result<(), EditError> {
-    b.push_token(k, fl, SpanRef::source(lo, hi - lo)?, &[], &[])?;
-    Ok(())
-}
 
 // ---------------------------------------------------------------------------
 // Pass-1 Span Collector over BlockMachine
@@ -252,49 +249,38 @@ impl<'a> CstSpanSink<'a> {
 #[inline]
 fn advance_indent_cols(
     src: &[u8],
-    mut p: usize,
+    p: usize,
     end: usize,
-    mut col: usize,
+    col: usize,
     max_cols: usize,
 ) -> (usize, usize) {
-    let target = col.saturating_add(max_cols);
-    while p < end && col < target {
-        match src[p] {
-            b' ' => {
-                p += 1;
-                col += 1;
-            }
-            b'\t' => {
-                let next_col = col + (4 - (col & 3));
-                if next_col <= target {
-                    p += 1;
-                    col = next_col;
-                } else {
-                    break;
-                }
-            }
-            _ => break,
-        }
+    let Ok(line) = core::str::from_utf8(&src[p..end]) else {
+        return (p, col);
+    };
+    let (rem, tail, consumed) = strip_indent_cols_parts(line, col, max_cols);
+    let bytes_used = line.len() - tail.len();
+    if rem == 0 {
+        (p + bytes_used, col + consumed)
+    } else {
+        // Stop before a tab that straddles the column boundary.
+        let stop = bytes_used.saturating_sub(1);
+        let actual_cols = consumed.saturating_sub(4 - usize::from(rem));
+        (p + stop, col + actual_cols)
     }
-    (p, col)
 }
 
 #[inline]
 fn skip_blockquote_marker(src: &[u8], p: usize, end: usize, col: usize) -> (usize, usize) {
-    let (mut q, mut c) = advance_indent_cols(src, p, end, col, 3);
+    let (q, c) = advance_indent_cols(src, p, end, col, 3);
     if q < end && src[q] == b'>' {
-        q += 1;
-        c += 1;
-        if q < end && (src[q] == b' ' || (src[q] == b'\t' && (4 - (c & 3)) == 1)) {
-            q += 1;
-            c += 1;
-        }
-        return (q, c);
+        advance_indent_cols(src, q + 1, end, c + 1, 1)
+    } else {
+        (p, col)
     }
-    (p, col)
 }
 
 /// Skips one CommonMark list marker + post-marker whitespace up to `required_indent` virtual columns.
+#[inline]
 fn skip_list_item_marker(
     src: &[u8],
     start: usize,
@@ -302,49 +288,17 @@ fn skip_list_item_marker(
     start_col: usize,
     required_indent: usize,
 ) -> (usize, usize) {
-    let (mut p, mut col) = advance_indent_cols(src, start, line_end, start_col, 3);
-    if p < line_end && matches!(src[p], b'-' | b'*' | b'+') {
-        p += 1;
-        col += 1;
-    } else {
-        let d0 = p;
-        while p < line_end && src[p].is_ascii_digit() {
-            p += 1;
-            col += 1;
-        }
-        if p > d0 && p < line_end && matches!(src[p], b'.' | b')') {
-            p += 1;
-            col += 1;
-        }
-    }
+    let Ok(line) = core::str::from_utf8(&src[start..line_end]) else {
+        return (start, start_col);
+    };
+    let (p, col) = match parse_list_marker_at(line, start_col) {
+        Some(m) => (start + m.marker_end_idx, m.marker_end_col),
+        None => (start, start_col),
+    };
     let rem = start_col
         .saturating_add(required_indent)
         .saturating_sub(col);
     advance_indent_cols(src, p, line_end, col, rem)
-}
-
-/// Detects a GFM task checkbox (`[ ]`, `[x]`, `[X]`) starting at `content_start` on `line_end`.
-#[inline]
-fn detect_task_checkbox(
-    src: &[u8],
-    content_start: usize,
-    line_end: usize,
-) -> Option<(usize, usize)> {
-    let p = content_start;
-    if p + 3 <= line_end
-        && src[p] == b'['
-        && matches!(src[p + 1], b' ' | b'x' | b'X')
-        && src[p + 2] == b']'
-        && (p + 3 == line_end || matches!(src[p + 3], b' ' | b'\t'))
-    {
-        let check_byte = p + 1;
-        let mut text_start = p + 3;
-        if text_start < line_end && matches!(src[text_start], b' ' | b'\t') {
-            text_start += 1;
-        }
-        return Some((check_byte, text_start));
-    }
-    None
 }
 
 /// Locates the primary language token byte span on a fenced code opening line.
@@ -484,11 +438,12 @@ impl BlockSink for CstSpanSink<'_> {
                 checked: ref mut ck,
                 text_start: ref mut ts,
             } = rec.data
-            && let Some((check_pos, new_ts)) = detect_task_checkbox(self.src, *ts, line_end)
+            && let Ok(slice) = core::str::from_utf8(&self.src[*ts..line_end])
+            && let Some((_, rest)) = is_task_marker(slice)
         {
-            *cb = Some(check_pos);
+            *cb = Some(*ts + 1);
             *ck = checked;
-            *ts = new_ts;
+            *ts = line_end - rest.len();
         }
     }
 
@@ -797,21 +752,16 @@ struct LinkSpan {
 }
 
 /// Memoization state preventing $O(N^2)$ rescans on adversarial inputs (`"[[[[..."`, `"<<<<..."`,
-/// unmatched backticks, unbalanced parens/quotes).
+/// unmatched backticks, unbalanced parens).
 struct LinkScanMemo {
     no_rbracket_from: usize,
     no_gt_from: usize,
     no_rparen_from: usize,
-    no_dquote_from: usize,
-    no_squote_from: usize,
-    unmatched_ticks_lo: u64,
-    unmatched_ticks_hi: Vec<usize>,
     /// Lazy single-pass `(open_br, close_br)` table built once if bracket scans exceed budget.
     bracket_map: Option<Vec<(usize, usize)>>,
     bracket_work: usize,
-    /// Lazy single-pass `last_pos` table per backtick run length built once if tick scans exceed budget.
-    tick_last_pos: Option<Vec<(usize, usize)>>,
-    tick_work: usize,
+    /// Shared O(N) last-occurrence table per backtick run length (`inline::BacktickLastPos`).
+    bt_last: Option<BacktickLastPos>,
 }
 
 impl LinkScanMemo {
@@ -820,59 +770,10 @@ impl LinkScanMemo {
             no_rbracket_from: len,
             no_gt_from: len,
             no_rparen_from: len,
-            no_dquote_from: len,
-            no_squote_from: len,
-            unmatched_ticks_lo: 0,
-            unmatched_ticks_hi: Vec::new(),
             bracket_map: None,
             bracket_work: 0,
-            tick_last_pos: None,
-            tick_work: 0,
+            bt_last: None,
         }
-    }
-
-    #[inline]
-    fn is_tick_unmatched(&self, run: usize, pos: usize) -> bool {
-        if run > 0 && run <= 64 && (self.unmatched_ticks_lo & (1u64 << (run - 1))) != 0 {
-            return true;
-        }
-        if run > 64 && self.unmatched_ticks_hi.contains(&run) {
-            return true;
-        }
-        if let Some(ref map) = self.tick_last_pos {
-            return match map.binary_search_by_key(&run, |&(r, _)| r) {
-                Ok(idx) => pos >= map[idx].1,
-                Err(_) => true,
-            };
-        }
-        false
-    }
-
-    #[inline]
-    fn mark_tick_unmatched(&mut self, run: usize) {
-        if run > 0 && run <= 64 {
-            self.unmatched_ticks_lo |= 1u64 << (run - 1);
-        } else if run > 64 && !self.unmatched_ticks_hi.contains(&run) {
-            self.unmatched_ticks_hi.push(run);
-        }
-    }
-
-    fn ensure_tick_last_pos(&mut self, bytes: &[u8]) {
-        if self.tick_last_pos.is_some() {
-            return;
-        }
-        let mut pairs: Vec<(usize, usize)> = Vec::new();
-        let mut j = 0usize;
-        while let Some(rel) = kern_md::memchr_byte(b'`', &bytes[j..]) {
-            let p = j + rel;
-            let run = kern_md::count_byte_run(&bytes[p..], b'`');
-            match pairs.binary_search_by_key(&run, |&(r, _)| r) {
-                Ok(idx) => pairs[idx].1 = p,
-                Err(idx) => pairs.insert(idx, (run, p)),
-            }
-            j = p + run;
-        }
-        self.tick_last_pos = Some(pairs);
     }
 
     fn ensure_bracket_map(&mut self, bytes: &[u8]) {
@@ -911,13 +812,16 @@ impl LinkScanMemo {
     }
 }
 
-/// Deduplicated CommonMark backtick code-span skipper with O(N) memoization.
+/// Deduplicated CommonMark backtick code-span skipper using [`BacktickLastPos`].
 fn skip_code_span(bytes: &[u8], start: usize, memo: &mut LinkScanMemo) -> usize {
     let run = kern_md::count_byte_run(&bytes[start..], b'`');
-    if memo.is_tick_unmatched(run, start) {
-        return start + run;
+    let after = start + run;
+    if let Some(bt) = &memo.bt_last
+        && !bt.has_closing(after, run)
+    {
+        return after;
     }
-    let mut j = start + run;
+    let mut j = after;
     while let Some(rel) = kern_md::memchr_byte(b'`', &bytes[j..]) {
         let p = j + rel;
         let k = p + kern_md::count_byte_run(&bytes[p..], b'`');
@@ -926,12 +830,10 @@ fn skip_code_span(bytes: &[u8], start: usize, memo: &mut LinkScanMemo) -> usize 
         }
         j = k;
     }
-    memo.tick_work = memo.tick_work.saturating_add(bytes.len() - start);
-    memo.mark_tick_unmatched(run);
-    if memo.tick_work > bytes.len().max(256) {
-        memo.ensure_tick_last_pos(bytes);
+    if memo.bt_last.is_none() {
+        memo.bt_last = Some(BacktickLastPos::build_from(bytes, after));
     }
-    start + run
+    after
 }
 
 /// Scans `src[lo..hi]` for CommonMark inline links `[text](dest "title")` and autolinks `<url>`,
@@ -1067,197 +969,26 @@ fn try_parse_inline_link(
     memo: &mut LinkScanMemo,
 ) -> Option<(LinkSpan, usize)> {
     let close_br = find_matching_rbracket(bytes, open_br, memo)?;
-    if bytes.get(close_br + 1) != Some(&b'(') {
+    if bytes.get(close_br + 1) != Some(&b'(') || close_br + 2 >= memo.no_rparen_from {
         return None;
     }
-    let n = bytes.len();
-    let mut p = close_br + 2;
-    if p >= memo.no_rparen_from {
-        return None;
-    }
-    while p < n && matches!(bytes[p], b' ' | b'\t' | b'\r' | b'\n') {
-        p += 1;
-    }
-    if p >= n {
+    let mut failed_rparen = false;
+    let tail = scan_inline_link_tail_raw(bytes, close_br + 1, &mut failed_rparen);
+    if failed_rparen {
         memo.no_rparen_from = memo.no_rparen_from.min(close_br + 2);
-        return None;
     }
-    // Parse destination.
-    let (href_s, href_e, angle_bracketed) = if bytes[p] == b'<' {
-        if p >= memo.no_gt_from {
-            return None;
-        }
-        let hs = p + 1;
-        p += 1;
-        while p < n {
-            match bytes[p] {
-                b'\\' if p + 1 < n => p += 2,
-                b'>' => break,
-                b'\n' | b'\r' | b'<' => return None,
-                _ => p += 1,
-            }
-        }
-        if p >= n || bytes[p] != b'>' {
-            memo.no_gt_from = memo.no_gt_from.min(hs - 1);
-            return None;
-        }
-        let he = p;
-        p += 1;
-        (hs, he, true)
-    } else if bytes[p] == b')' {
-        (p, p, false)
-    } else {
-        let hs = p;
-        let mut parens = 0usize;
-        let mut saw_rparen = false;
-        while p < n {
-            match bytes[p] {
-                b'\\' if p + 1 < n => p += 2,
-                b'(' => {
-                    parens += 1;
-                    p += 1;
-                }
-                b')' => {
-                    saw_rparen = true;
-                    if parens == 0 {
-                        break;
-                    }
-                    parens -= 1;
-                    p += 1;
-                }
-                b if b <= 0x20 || b == 0x7F => break,
-                _ => p += 1,
-            }
-        }
-        if p >= n && !saw_rparen {
-            memo.no_rparen_from = memo.no_rparen_from.min(hs);
-        }
-        if parens != 0 {
-            return None;
-        }
-        (hs, p, false)
-    };
-    let ws_start = p;
-    while p < n && matches!(bytes[p], b' ' | b'\t' | b'\r' | b'\n') {
-        p += 1;
-    }
-    // Optional title.
-    let title = if p < n && p > ws_start && matches!(bytes[p], b'"' | b'\'' | b'(') {
-        let open_q = bytes[p];
-        let close_q = if open_q == b'(' { b')' } else { open_q };
-        let no_close = match close_q {
-            b'"' => memo.no_dquote_from,
-            b'\'' => memo.no_squote_from,
-            _ => memo.no_rparen_from,
-        };
-        if p + 1 >= no_close {
-            return None;
-        }
-        let ts = p + 1;
-        p += 1;
-        while p < n {
-            match bytes[p] {
-                b'\\' if p + 1 < n => p += 2,
-                b if b == close_q => break,
-                b'(' if open_q == b'(' => return None,
-                _ => p += 1,
-            }
-        }
-        if p >= n || bytes[p] != close_q {
-            match close_q {
-                b'"' => memo.no_dquote_from = memo.no_dquote_from.min(ts),
-                b'\'' => memo.no_squote_from = memo.no_squote_from.min(ts),
-                _ => memo.no_rparen_from = memo.no_rparen_from.min(ts),
-            }
-            return None;
-        }
-        let te = p;
-        p += 1;
-        while p < n && matches!(bytes[p], b' ' | b'\t' | b'\r' | b'\n') {
-            p += 1;
-        }
-        Some((base + ts, base + te, open_q))
-    } else {
-        None
-    };
-    if p >= n || bytes[p] != b')' {
-        if p >= n {
-            memo.no_rparen_from = memo.no_rparen_from.min(close_br + 2);
-        }
-        return None;
-    }
-    let outer_end = base + p + 1;
+    let tail = tail?;
     Some((
         LinkSpan {
             outer_start: base + open_br,
-            outer_end,
+            outer_end: base + tail.end,
             text: Some((base + open_br + 1, base + close_br)),
-            href: (base + href_s, base + href_e),
-            angle_bracketed,
-            title,
+            href: (base + tail.href.0, base + tail.href.1),
+            angle_bracketed: tail.angle_bracketed,
+            title: tail.title.map(|(s, e, q)| (base + s, base + e, q)),
         },
-        p + 1,
+        tail.end,
     ))
-}
-
-/// Splits a GFM table row `src[row_start..row_end]` into `(raw_start, trim_start, trim_end, raw_end)`
-/// byte spans per cell, skipping any enclosing blockquote prefixes and matching `block::split_table_row`.
-fn split_table_row_spans(
-    src: &[u8],
-    row_start: usize,
-    row_end: usize,
-) -> Vec<(usize, usize, usize, usize)> {
-    let mut lo = row_start;
-    let mut hi = row_end;
-    // Skip any enclosing blockquote `>` prefixes on the row line.
-    loop {
-        let (next_lo, _) = skip_blockquote_marker(src, lo, hi, 0);
-        if next_lo == lo {
-            break;
-        }
-        lo = next_lo;
-    }
-    while lo < hi && matches!(src[lo], b' ' | b'\t') {
-        lo += 1;
-    }
-    while hi > lo && matches!(src[hi - 1], b' ' | b'\t') {
-        hi -= 1;
-    }
-    if lo < hi && src[lo] == b'|' {
-        lo += 1;
-    }
-    if hi > lo && src[hi - 1] == b'|' && !(hi >= lo + 2 && src[hi - 2] == b'\\') {
-        hi -= 1;
-    }
-    let mut cells = Vec::new();
-    let mut cell_s = lo;
-    let mut i = lo;
-    while i < hi {
-        if src[i] == b'\\' && i + 1 < hi && src[i + 1] == b'|' {
-            i += 2;
-        } else if src[i] == b'|' {
-            cells.push(trim_cell_span(src, cell_s, i));
-            i += 1;
-            cell_s = i;
-        } else {
-            i += 1;
-        }
-    }
-    cells.push(trim_cell_span(src, cell_s, hi));
-    cells
-}
-
-#[inline]
-fn trim_cell_span(src: &[u8], raw_s: usize, raw_e: usize) -> (usize, usize, usize, usize) {
-    let mut ts = raw_s;
-    let mut te = raw_e;
-    while ts < te && matches!(src[ts], b' ' | b'\t') {
-        ts += 1;
-    }
-    while te > ts && matches!(src[te - 1], b' ' | b'\t') {
-        te -= 1;
-    }
-    (raw_s, ts, te, raw_e)
 }
 
 // ---------------------------------------------------------------------------
@@ -1284,7 +1015,7 @@ impl CstEmitter {
     fn advance_raw(&mut self, to: usize, kind: TK) -> Result<(), EditError> {
         let to = to.min(self.src_len());
         if to > self.cur {
-            push_src_tok(&mut self.b, kind, 0, self.cur, to)?;
+            push_cst_tok(&mut self.b, kind, 0, self.cur, to, (0, 0, 0))?;
             self.cur = to;
         }
         Ok(())
@@ -1306,7 +1037,7 @@ impl CstEmitter {
             if let Some((ts, te)) = lk.text {
                 self.advance_raw(ts, TK::PUNCT)?;
                 let _ = self.b.start_node(SK_LINK_TEXT, 0, 0)?;
-                push_src_tok(&mut self.b, TK::TEXT, 0, ts, te)?;
+                push_cst_tok(&mut self.b, TK::TEXT, 0, ts, te, (0, 0, 0))?;
                 self.cur = te;
                 self.b.finish_node()?;
             }
@@ -1314,13 +1045,13 @@ impl CstEmitter {
             let _ = self
                 .b
                 .start_node(SK_LINK_HREF, 0, u32::from(lk.angle_bracketed))?;
-            push_src_tok(&mut self.b, TK::TEXT, 0, lk.href.0, lk.href.1)?;
+            push_cst_tok(&mut self.b, TK::TEXT, 0, lk.href.0, lk.href.1, (0, 0, 0))?;
             self.cur = lk.href.1;
             self.b.finish_node()?;
             if let Some((tis, tie, qch)) = lk.title {
                 self.advance_raw(tis, TK::PUNCT)?;
                 let _ = self.b.start_node(SK_LINK_TITLE, 0, u32::from(qch))?;
-                push_src_tok(&mut self.b, TK::TEXT, 0, tis, tie)?;
+                push_cst_tok(&mut self.b, TK::TEXT, 0, tis, tie, (0, 0, 0))?;
                 self.cur = tie;
                 self.b.finish_node()?;
             }
@@ -1338,15 +1069,25 @@ impl CstEmitter {
         }
         self.advance_raw(rs, TK::SCALAR)?;
         let _ = self.b.start_node(SK_TABLE_ROW, 0, u32::from(is_header))?;
-        let spans = split_table_row_spans(self.b.source_bytes(), rs, re);
-        for (_, ts, te, _) in spans {
+        let src = self.b.source_bytes();
+        let mut lo = rs;
+        loop {
+            let (next_lo, _) = skip_blockquote_marker(src, lo, re, 0);
+            if next_lo == lo {
+                break;
+            }
+            lo = next_lo;
+        }
+        let spans = split_table_row_spans(&src[lo..re]);
+        for (rel_s, rel_e) in spans {
+            let (ts, te) = (lo + rel_s, lo + rel_e);
             if ts < self.cur || te > re {
                 continue;
             }
             self.advance_raw(ts, TK::PUNCT)?;
             let _ = self.b.start_node(SK_TABLE_CELL, 0, u32::from(is_header))?;
             if ts == te {
-                push_src_tok(&mut self.b, TK::TEXT, 0, ts, te)?;
+                push_cst_tok(&mut self.b, TK::TEXT, 0, ts, te, (0, 0, 0))?;
             } else {
                 self.emit_inline_region(te)?;
             }
@@ -1419,7 +1160,7 @@ impl CstEmitter {
                 {
                     self.advance_raw(cb, TK::PUNCT)?;
                     let _ = self.b.start_node(SK_TASK_CHECK, 0, u32::from(checked))?;
-                    push_src_tok(&mut self.b, TK::SCALAR, 0, cb, cb + 1)?;
+                    push_cst_tok(&mut self.b, TK::SCALAR, 0, cb, cb + 1, (0, 0, 0))?;
                     self.cur = cb + 1;
                     self.b.finish_node()?;
                 }
@@ -1452,20 +1193,20 @@ impl CstEmitter {
                 if fence_char != b' ' && lang_start >= self.cur && lang_end <= end {
                     self.advance_raw(lang_start, TK::PUNCT)?;
                     let _ = self.b.start_node(SK_CODE_LANG, 0, 0)?;
-                    push_src_tok(&mut self.b, TK::IDENT, 0, lang_start, lang_end)?;
+                    push_cst_tok(&mut self.b, TK::IDENT, 0, lang_start, lang_end, (0, 0, 0))?;
                     self.cur = lang_end;
                     self.b.finish_node()?;
                     let bs = body_start.max(self.cur).min(end);
                     self.advance_raw(bs, TK::PUNCT)?;
                     let be = body_end.max(self.cur).min(end);
                     let _ = self.b.start_node(SK_CODE_BODY, 0, 0)?;
-                    push_src_tok(&mut self.b, TK::TEXT, 0, self.cur, be)?;
+                    push_cst_tok(&mut self.b, TK::TEXT, 0, self.cur, be, (0, 0, 0))?;
                     self.cur = be;
                     self.b.finish_node()?;
                     self.advance_raw(end, TK::PUNCT)?;
                 } else {
                     let _ = self.b.start_node(SK_CODE_BODY, 0, 0)?;
-                    push_src_tok(&mut self.b, TK::TEXT, 0, self.cur, end)?;
+                    push_cst_tok(&mut self.b, TK::TEXT, 0, self.cur, end, (0, 0, 0))?;
                     self.cur = end;
                     self.b.finish_node()?;
                 }
@@ -1518,7 +1259,7 @@ impl CstEmitter {
         self.advance_raw(ts, TK::PUNCT)?;
         let _ = self.b.start_node(SK_HEADING_TEXT, 0, 0)?;
         if ts == te {
-            push_src_tok(&mut self.b, TK::TEXT, 0, ts, te)?;
+            push_cst_tok(&mut self.b, TK::TEXT, 0, ts, te, (0, 0, 0))?;
         } else {
             self.emit_inline_region(te)?;
         }
@@ -1528,7 +1269,7 @@ impl CstEmitter {
 
         let _ = self.b.start_node(SK_SECTION_BODY, 0, 0)?;
         if h.byte_end == h.section_end {
-            push_src_tok(&mut self.b, TK::TEXT, 0, self.cur, self.cur)?;
+            push_cst_tok(&mut self.b, TK::TEXT, 0, self.cur, self.cur, (0, 0, 0))?;
         } else {
             let subs = self.child_sections[sec_idx].clone();
             for sub_idx in subs {
@@ -1646,7 +1387,7 @@ pub(crate) fn parse_markdown_cst(src: SourceBuf) -> Result<CstTree, EditError> {
             em.b.start_node(SK_FRONTMATTER, 0, fm_lang_to_meta(fm.lang))?;
         em.advance_raw(body_start, TK::PUNCT)?;
         let _ = em.b.start_node(SK_FM_BODY, 0, 0)?;
-        push_src_tok(&mut em.b, TK::TEXT, 0, body_start, close_start)?;
+        push_cst_tok(&mut em.b, TK::TEXT, 0, body_start, close_start, (0, 0, 0))?;
         em.cur = close_start;
         em.b.finish_node()?;
         em.advance_raw(fm_end, TK::PUNCT)?;
@@ -1665,7 +1406,7 @@ pub(crate) fn parse_markdown_cst(src: SourceBuf) -> Result<CstTree, EditError> {
     em.emit_blocks_in_range(&mut root_blk_cursor, total_len)?;
 
     em.b.finish_node()?; // SK_MD_DOC
-    push_src_tok(&mut em.b, TK::EOF, 0, total_len, total_len)?;
+    push_cst_tok(&mut em.b, TK::EOF, 0, total_len, total_len, (0, 0, 0))?;
     em.b.finish_node()?; // SK::ROOT
     em.b.finish().map_err(EditError::from)
 }
@@ -1674,150 +1415,45 @@ pub(crate) fn parse_markdown_cst(src: SourceBuf) -> Result<CstTree, EditError> {
 // Owned-Arena TreeTape Projection & TapeProvenance Alignment
 // ---------------------------------------------------------------------------
 
-struct ArenaTapeSink<'a> {
-    src: &'a [u8],
-    inner: TapeSink<'static>,
-}
-
-impl<'a> ArenaTapeSink<'a> {
-    fn new(src: &'a [u8]) -> Self {
-        let est = (src.len() / 24).clamp(16, 1 << 20);
-        Self {
-            src,
-            inner: TapeSink::with_capacity(&[], est),
+fn cst_node_tag(tree: &CstTree, nid: NodeId) -> Option<&'static [u8]> {
+    let n = tree.node(nid)?;
+    Some(match n.syntax_kind() {
+        SK_FRONTMATTER => b"frontmatter",
+        SK_SECTION => b"section",
+        SK_HEADING => match (n.meta & 0xFF) as u8 {
+            1 => b"h1",
+            2 => b"h2",
+            3 => b"h3",
+            4 => b"h4",
+            5 => b"h5",
+            6 => b"h6",
+            _ => return None,
+        },
+        SK_PARAGRAPH => b"p",
+        SK_TABLE => b"table",
+        SK_TABLE_HEAD => b"thead",
+        SK_TABLE_BODY => b"tbody",
+        SK_TABLE_ROW => b"tr",
+        SK_TABLE_CELL => {
+            if n.meta == 1 {
+                b"th"
+            } else {
+                b"td"
+            }
         }
-    }
-
-    fn finish(self, close_off: u64) -> Result<TreeTape<'static>, EditError> {
-        self.inner
-            .finish(close_off)
-            .map_err(|_| EditError::Limit(CstLimitError::NodeLimitExceeded))
-    }
-}
-
-impl DemandSink for ArenaTapeSink<'_> {
-    const IS_NOOP: bool = false;
-    const CAN_SKIP: bool = false;
-    type Regs = <TapeSink<'static> as DemandSink>::Regs;
-
-    #[inline(always)]
-    fn init_regs(&mut self) -> Self::Regs {
-        self.inner.init_regs()
-    }
-    #[inline(always)]
-    fn finish_regs(&mut self, regs: Self::Regs) {
-        self.inner.finish_regs(regs);
-    }
-    #[inline(always)]
-    fn on_scalar(
-        &mut self,
-        regs: Self::Regs,
-        lo: u64,
-        len: u32,
-        kind: NK,
-        role: NodeRole,
-        flags: u16,
-    ) -> (Self::Regs, SinkAction) {
-        if len == 0 {
-            return self.inner.on_scalar(regs, 0, 0, kind, role, flags);
+        SK_LIST => {
+            if n.meta == LIST_OL {
+                b"ol"
+            } else {
+                b"ul"
+            }
         }
-        let s = lo as usize;
-        let e = s.saturating_add(len as usize).min(self.src.len());
-        self.inner
-            .on_scalar_bytes(regs, &self.src[s..e], kind, role, flags)
-    }
-    #[inline(always)]
-    fn on_scalar_bytes(
-        &mut self,
-        regs: Self::Regs,
-        bytes: &[u8],
-        kind: NK,
-        role: NodeRole,
-        flags: u16,
-    ) -> (Self::Regs, SinkAction) {
-        self.inner.on_scalar_bytes(regs, bytes, kind, role, flags)
-    }
-    #[inline(always)]
-    fn on_typed_scalar(
-        &mut self,
-        regs: Self::Regs,
-        payload: u64,
-        meta: u32,
-        kind: NK,
-        role: NodeRole,
-        flags: u16,
-    ) -> (Self::Regs, SinkAction) {
-        self.inner
-            .on_typed_scalar(regs, payload, meta, kind, role, flags)
-    }
-    #[inline(always)]
-    fn on_open(
-        &mut self,
-        regs: Self::Regs,
-        lo: u64,
-        kind: NK,
-        role: NodeRole,
-    ) -> (Self::Regs, SinkAction) {
-        self.inner.on_open(regs, lo, kind, role)
-    }
-    #[inline(always)]
-    fn on_close(
-        &mut self,
-        regs: Self::Regs,
-        close_offset: u64,
-        kind: NK,
-    ) -> (Self::Regs, SinkAction) {
-        self.inner.on_close(regs, close_offset, kind)
-    }
-}
-
-fn cst_node_tag_matches(tree: &CstTree, nid: NodeId, tag: &[u8]) -> bool {
-    let Some(n) = tree.node(nid) else {
-        return false;
-    };
-    match n.syntax_kind() {
-        SK_FRONTMATTER => tag == b"frontmatter",
-        SK_SECTION => tag == b"section",
-        SK_HEADING => {
-            let lvl = (n.meta & 0xFF) as u8;
-            matches!(
-                (lvl, tag),
-                (1, b"h1") | (2, b"h2") | (3, b"h3") | (4, b"h4") | (5, b"h5") | (6, b"h6")
-            )
-        }
-        SK_PARAGRAPH => tag == b"p",
-        SK_TABLE => tag == b"table",
-        SK_TABLE_HEAD => tag == b"thead",
-        SK_TABLE_BODY => tag == b"tbody",
-        SK_TABLE_ROW => tag == b"tr",
-        SK_TABLE_CELL => (n.meta == 1 && tag == b"th") || (n.meta == 0 && tag == b"td"),
-        SK_LIST => (n.meta == LIST_UL && tag == b"ul") || (n.meta == LIST_OL && tag == b"ol"),
-        SK_LIST_ITEM => tag == b"li",
-        SK_TASK_CHECK => tag == b"input",
-        SK_LINK => tag == b"a",
-        SK_CODE_BLOCK => tag == b"pre",
-        _ => false,
-    }
-}
-
-fn is_provenance_elem(kind: SK) -> bool {
-    matches!(
-        kind,
-        SK_FRONTMATTER
-            | SK_SECTION
-            | SK_HEADING
-            | SK_PARAGRAPH
-            | SK_TABLE
-            | SK_TABLE_HEAD
-            | SK_TABLE_BODY
-            | SK_TABLE_ROW
-            | SK_TABLE_CELL
-            | SK_LIST
-            | SK_LIST_ITEM
-            | SK_TASK_CHECK
-            | SK_LINK
-            | SK_CODE_BLOCK
-    )
+        SK_LIST_ITEM => b"li",
+        SK_TASK_CHECK => b"input",
+        SK_LINK => b"a",
+        SK_CODE_BLOCK => b"pre",
+        _ => return None,
+    })
 }
 
 fn collect_direct_prov_children(
@@ -1826,41 +1462,59 @@ fn collect_direct_prov_children(
     include_sections: bool,
 ) -> Vec<NodeId> {
     let mut out = Vec::new();
-    let mut stack: Vec<NodeId> = Vec::new();
-    for c in tree.children_of(parent).iter().rev() {
-        if let Some(cn) = c.as_node() {
-            stack.push(cn);
-        }
-    }
+    let mut stack: Vec<NodeId> = tree
+        .children_of(parent)
+        .iter()
+        .rev()
+        .filter_map(|c| c.as_node())
+        .collect();
     while let Some(nid) = stack.pop() {
-        if let Some(k) = tree.kind_of(nid) {
-            if is_provenance_elem(k) && (include_sections || k != SK_SECTION) {
-                out.push(nid);
-                continue;
-            }
-            // Step through transparent structural wrappers (`SK_SECTION_BODY`, `SK_HEADING_TEXT`,
-            // and `SK_SECTION` when the tape is flat without `<section>` wrappers).
-            if matches!(k, SK_SECTION_BODY | SK_HEADING_TEXT)
-                || (!include_sections && k == SK_SECTION)
-            {
-                for c in tree.children_of(nid).iter().rev() {
-                    if let Some(cn) = c.as_node() {
-                        stack.push(cn);
-                    }
-                }
-            }
+        let Some(k) = tree.kind_of(nid) else {
+            continue;
+        };
+        if cst_node_tag(tree, nid).is_some() && (include_sections || k != SK_SECTION) {
+            out.push(nid);
+        } else if matches!(k, SK_SECTION_BODY | SK_HEADING_TEXT)
+            || (!include_sections && k == SK_SECTION)
+        {
+            stack.extend(
+                tree.children_of(nid)
+                    .iter()
+                    .rev()
+                    .filter_map(|c| c.as_node()),
+            );
         }
     }
     out
 }
 
-fn cst_node_src_span(tree: &CstTree, nid: NodeId) -> Option<(usize, usize)> {
-    let ft = tree.first_token(nid).and_then(|t| tree.token(t))?;
-    let lt = tree.last_token(nid).and_then(|t| tree.token(t))?;
-    if ft.span.is_synth() || lt.span.is_synth() {
-        return None;
+fn collect_clean_prov_spans(
+    tree: &CstTree,
+    root: NodeId,
+    include_sections: bool,
+) -> Vec<(usize, usize, NodeId, &'static [u8])> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(nid) = stack.pop() {
+        if let Some(tag) = cst_node_tag(tree, nid)
+            && (include_sections || tag != b"section")
+            && let (Some(ft), Some(lt)) = (
+                tree.first_token(nid).and_then(|t| tree.token(t)),
+                tree.last_token(nid).and_then(|t| tree.token(t)),
+            )
+            && !ft.span.is_synth()
+            && !lt.span.is_synth()
+        {
+            out.push((ft.span.offset() as usize, lt.span.end(), nid, tag));
+        }
+        stack.extend(
+            tree.children_of(nid)
+                .iter()
+                .rev()
+                .filter_map(|c| c.as_node()),
+        );
     }
-    Some((ft.span.offset() as usize, lt.span.end()))
+    out
 }
 
 fn tape_elem_src_span(
@@ -1870,95 +1524,32 @@ fn tape_elem_src_span(
 ) -> Option<(usize, usize)> {
     use crate::model::{SPAN_OFFSET_MASK, node_flags};
     let nodes = tape.nodes();
-    let mut lo = usize::MAX;
-    let mut hi = 0usize;
-    let end = elem_end.min(nodes.len());
-    for &n in &nodes[elem_idx + 1..end] {
+    let (mut lo, mut hi) = (usize::MAX, 0usize);
+    for &n in &nodes[elem_idx + 1..elem_end.min(nodes.len())] {
         if matches!(n.kind(), Some(NK::Text | NK::Attr))
             && n.n() > 0
             && (n.flags() & node_flags::IN_ARENA) == 0
         {
             let s = (n.lo() & SPAN_OFFSET_MASK) as usize;
-            let e = s.saturating_add(n.n() as usize);
             lo = lo.min(s);
-            hi = hi.max(e);
+            hi = hi.max(s.saturating_add(n.n() as usize));
         }
     }
     (lo < hi).then_some((lo, hi))
-}
-
-fn tape_elem_attr<'a>(
-    tape: &'a TreeTape<'a>,
-    elem_idx: usize,
-    attr_name: &[u8],
-) -> Option<&'a [u8]> {
-    let nodes = tape.nodes();
-    let elem = *nodes.get(elem_idx)?;
-    let attr_count = (elem.lo() & 0xFFFF) as usize;
-    let mut cur = elem_idx + 2;
-    for _ in 0..attr_count {
-        let kn = *nodes.get(cur)?;
-        let vn = *nodes.get(cur + 1)?;
-        if tape.raw_bytes(kn) == Some(attr_name) {
-            return tape.raw_bytes(vn);
-        }
-        cur += 2;
-    }
-    None
-}
-
-fn cst_link_href_bytes(tree: &CstTree, link_nid: NodeId) -> Option<&[u8]> {
-    for &c in tree.children_of(link_nid) {
-        if let Some(cn) = c.as_node()
-            && tree.kind_of(cn) == Some(SK_LINK_HREF)
-            && let Some(tid) = tree.first_token(cn)
-        {
-            return Some(tree.token_bytes(tid));
-        }
-    }
-    None
-}
-
-fn list_item_has_leading_inline_text(tree: &CstTree, li_nid: NodeId) -> bool {
-    for &c in tree.children_of(li_nid) {
-        if let Some(cn) = c.as_node() {
-            if tree.kind_of(cn) == Some(SK_PARAGRAPH) {
-                return false;
-            }
-            if tree.kind_of(cn) == Some(SK_LINK) {
-                return true;
-            }
-        } else if let Some(tid) = c.as_token()
-            && tree.is_tok_kind(tid, TK::TEXT)
-            && tree
-                .token_bytes(tid)
-                .iter()
-                .any(|b| !b.is_ascii_whitespace())
-        {
-            return true;
-        }
-    }
-    false
 }
 
 pub(crate) fn build_markdown_tape_provenance(
     tape: &TreeTape<'_>,
     tree: &CstTree,
 ) -> Vec<TapeProvenance> {
-    struct ProvFrame {
+    struct Frame {
         end: usize,
         cst_nid: NodeId,
-        /// `true` for non-CST opaque block containers (`blockquote`, `pre > code`, etc.)
-        /// whose descendants must never steal CST nodes from enclosing containers.
         opaque: bool,
-        /// `true` when this frame owns its own `children` cursor (matched a real CST node);
-        /// `false` for inline/loose-`<p>` pass-through wrappers that share the enclosing CST
-        /// container's `children` cursor.
         owns_cursor: bool,
         children: Vec<NodeId>,
         cursor: usize,
-        /// For `SK_LIST_ITEM`, whether we have already seen the unwrapped first `<p>`.
-        seen_li_unwrapped_p: bool,
+        seen_li_p: bool,
     }
 
     let nodes = tape.nodes();
@@ -1969,36 +1560,33 @@ pub(crate) fn build_markdown_tape_provenance(
         n.kind() == Some(NK::Element)
             && nodes.get(i + 1).and_then(|&tn| tape.raw_bytes(tn)) == Some(b"section")
     });
+    let clean_spans = if is_clean {
+        collect_clean_prov_spans(tree, doc_id, tape_has_sections)
+    } else {
+        Vec::new()
+    };
 
     let mut prov = Vec::with_capacity(nodes.len());
-    let mut open_stack: Vec<ProvFrame> = vec![ProvFrame {
+    let mut stack = vec![Frame {
         end: nodes.len(),
         cst_nid: doc_id,
         opaque: false,
         owns_cursor: true,
         children: collect_direct_prov_children(tree, doc_id, tape_has_sections),
         cursor: 0,
-        seen_li_unwrapped_p: false,
+        seen_li_p: false,
     }];
 
     for (i, &node) in nodes.iter().enumerate() {
-        while open_stack.len() > 1 && open_stack.last().is_some_and(|f| i >= f.end) {
-            open_stack.pop();
+        while stack.len() > 1 && stack.last().is_some_and(|f| i >= f.end) {
+            stack.pop();
         }
-        let parent_nid = open_stack.last().map_or(doc_id, |f| f.cst_nid);
+        let parent_nid = stack.last().map_or(doc_id, |f| f.cst_nid);
         let mapped = match node.kind() {
             Some(NK::Document) => {
-                let end = i.saturating_add(node.n().max(1) as usize);
-                open_stack.clear();
-                open_stack.push(ProvFrame {
-                    end,
-                    cst_nid: doc_id,
-                    opaque: false,
-                    owns_cursor: true,
-                    children: collect_direct_prov_children(tree, doc_id, tape_has_sections),
-                    cursor: 0,
-                    seen_li_unwrapped_p: false,
-                });
+                stack.truncate(1);
+                stack[0].end = i.saturating_add(node.n().max(1) as usize);
+                stack[0].cursor = 0;
                 doc_id
             }
             Some(NK::Element) => {
@@ -2007,115 +1595,110 @@ pub(crate) fn build_markdown_tape_provenance(
                     .get(i + 1)
                     .and_then(|&tn| tape.raw_bytes(tn))
                     .unwrap_or(b"");
-                let parent_opaque = open_stack.last().is_some_and(|f| f.opaque);
+                let parent_opaque = stack.last().is_some_and(|f| f.opaque);
+                let mut matched = None;
 
-                // Find the nearest enclosing CST container frame that owns a child cursor.
-                let owner_idx = open_stack.iter().rposition(|f| f.owns_cursor);
-                let mut matched_nid = None;
-
-                if !parent_opaque && let Some(oidx) = owner_idx {
-                    let owner_nid = open_stack[oidx].cst_nid;
-                    let is_unwrapped_li_p = tag == b"p"
-                        && tree.kind_of(owner_nid) == Some(SK_LIST_ITEM)
-                        && !open_stack[oidx].seen_li_unwrapped_p
-                        && list_item_has_leading_inline_text(tree, owner_nid);
-                    if is_unwrapped_li_p {
-                        open_stack[oidx].seen_li_unwrapped_p = true;
+                if !parent_opaque && let Some(oidx) = stack.iter().rposition(|f| f.owns_cursor) {
+                    let owner_nid = stack[oidx].cst_nid;
+                    let tape_span = is_clean
+                        .then(|| tape_elem_src_span(tape, i, elem_end))
+                        .flatten();
+                    if let Some((tlo, thi)) = tape_span {
+                        // Clean-tree byte-span containment over pre-sorted `(start, end, NodeId)`
+                        // intervals: pick the innermost containing CST node inside `owner_nid`.
+                        let hi = clean_spans.partition_point(|s| s.0 <= tlo);
+                        for &(clo, chi, nid, ctag) in clean_spans[..hi].iter().rev() {
+                            if chi >= thi
+                                && ctag == tag
+                                && nid != owner_nid
+                                && tree.is_ancestor_of(owner_nid, nid)
+                            {
+                                matched = Some(nid);
+                                if let Some(pos) = stack[oidx].children[stack[oidx].cursor..]
+                                    .iter()
+                                    .position(|&c| c == nid)
+                                {
+                                    stack[oidx].cursor += pos + 1;
+                                }
+                                break;
+                            }
+                            if clo == 0 && chi < thi {
+                                break;
+                            }
+                        }
                     } else {
-                        let tape_span = is_clean
-                            .then(|| tape_elem_src_span(tape, i, elem_end))
-                            .flatten();
-                        let tape_href = (tag == b"a")
-                            .then(|| tape_elem_attr(tape, i, b"href"))
-                            .flatten();
-
-                        let owner = &mut open_stack[oidx];
-                        let mut scan = owner.cursor;
-                        while scan < owner.children.len() {
-                            let cand = owner.children[scan];
-                            let cand_span =
-                                is_clean.then(|| cst_node_src_span(tree, cand)).flatten();
-
-                            // Clean-tree byte-span containment: never match a CST node that starts
-                            // strictly after this tape element, and skip CST nodes that ended
-                            // strictly before this tape element (e.g. link-reference definitions).
-                            if let (Some((tlo, thi)), Some((clo, chi))) = (tape_span, cand_span) {
-                                if chi <= tlo {
+                        // Dirty tree or empty source-less element (e.g. `<input>`, empty `<td>`):
+                        // advance the owner's direct child cursor without leaping past siblings.
+                        let is_unwrapped_li_p = tag == b"p"
+                            && tree.kind_of(owner_nid) == Some(SK_LIST_ITEM)
+                            && !stack[oidx].seen_li_p
+                            && tree.children_of(owner_nid).iter().any(|c| {
+                                c.as_node()
+                                    .is_some_and(|n| tree.kind_of(n) == Some(SK_LINK))
+                                    || c.as_token().is_some_and(|t| {
+                                        tree.is_tok_kind(t, TK::TEXT)
+                                            && !tree
+                                                .token_bytes(t)
+                                                .iter()
+                                                .all(u8::is_ascii_whitespace)
+                                    })
+                            });
+                        if is_unwrapped_li_p {
+                            stack[oidx].seen_li_p = true;
+                        } else {
+                            let owner = &mut stack[oidx];
+                            let mut scan = owner.cursor;
+                            while scan < owner.children.len() {
+                                let cand = owner.children[scan];
+                                if cst_node_tag(tree, cand) == Some(tag) {
+                                    matched = Some(cand);
+                                    owner.cursor = scan + 1;
+                                    break;
+                                }
+                                if tree.kind_of(cand) == Some(SK_PARAGRAPH)
+                                    && !matches!(
+                                        tag,
+                                        b"p" | b"a"
+                                            | b"em"
+                                            | b"strong"
+                                            | b"del"
+                                            | b"code"
+                                            | b"img"
+                                            | b"br"
+                                    )
+                                {
                                     scan += 1;
                                     continue;
                                 }
-                                if clo >= thi {
-                                    break;
-                                }
-                                if tlo < clo || thi > chi {
-                                    break;
-                                }
-                            }
-
-                            if cst_node_tag_matches(tree, cand, tag) {
-                                if tag == b"a"
-                                    && let (Some(th), Some(ch)) =
-                                        (tape_href, cst_link_href_bytes(tree, cand))
-                                {
-                                    let href_ok =
-                                        th == ch || th.strip_prefix(b"mailto:") == Some(ch);
-                                    if !href_ok {
-                                        // Unmatched ref-link / GFM bare autolink must not steal
-                                        // a later inline `SK_LINK`.
-                                        break;
-                                    }
-                                }
-                                matched_nid = Some(cand);
-                                owner.cursor = scan + 1;
                                 break;
                             }
-
-                            // Without a span showing `cand` lies strictly before `tape_span`, do
-                            // not leap over unrelated CST siblings (except skipping an earlier
-                            // link-ref-def paragraph only if we know `cand` is a paragraph and we
-                            // are looking for a non-paragraph block after it).
-                            if tape_span.is_none()
-                                && tree.kind_of(cand) == Some(SK_PARAGRAPH)
-                                && tag != b"p"
-                                && !matches!(
-                                    tag,
-                                    b"a" | b"em" | b"strong" | b"del" | b"code" | b"img" | b"br"
-                                )
-                            {
-                                scan += 1;
-                                continue;
-                            }
-                            break;
                         }
                     }
                 }
 
-                if let Some(nid) = matched_nid {
-                    let children = collect_direct_prov_children(tree, nid, tape_has_sections);
-                    open_stack.push(ProvFrame {
+                if let Some(nid) = matched {
+                    stack.push(Frame {
                         end: elem_end,
                         cst_nid: nid,
                         opaque: false,
                         owns_cursor: true,
-                        children,
+                        children: collect_direct_prov_children(tree, nid, tape_has_sections),
                         cursor: 0,
-                        seen_li_unwrapped_p: false,
+                        seen_li_p: false,
                     });
                     nid
                 } else {
-                    // Block-level non-CST containers (like `blockquote`) are opaque so their
-                    // inner headings/paragraphs/links never steal CST nodes from outer containers.
-                    let becomes_opaque = parent_opaque
+                    let opaque = parent_opaque
                         || matches!(tag, b"blockquote" | b"hr" | b"html-block")
                         || (tag == b"code" && tree.kind_of(parent_nid) == Some(SK_CODE_BLOCK));
-                    open_stack.push(ProvFrame {
+                    stack.push(Frame {
                         end: elem_end,
                         cst_nid: parent_nid,
-                        opaque: becomes_opaque,
+                        opaque,
                         owns_cursor: false,
                         children: Vec::new(),
                         cursor: 0,
-                        seen_li_unwrapped_p: false,
+                        seen_li_p: false,
                     });
                     parent_nid
                 }
@@ -2134,16 +1717,8 @@ pub(crate) fn project_markdown_tape_owned(
     tree: &CstTree,
 ) -> Result<(TreeTape<'static>, Option<TreeFacts>), EditError> {
     let rendered = tree.render();
-    let mut sink = ArenaTapeSink::new(&rendered);
-    let close = parse_markdown_with_sink(
-        &rendered,
-        &MarkdownOptions::default(),
-        &NeverCancel,
-        &mut sink,
-    )
-    .map_err(map_md_err)?;
-    let tape = sink.finish(close as u64)?;
-    Ok((tape, None))
+    let (tape, facts) = parse_markdown(&rendered).map_err(map_md_err)?;
+    Ok((tape.into_owned(), facts))
 }
 
 pub(crate) fn project_markdown_tape<'t>(

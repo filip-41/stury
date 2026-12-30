@@ -83,13 +83,13 @@ pub(crate) use hash_agg::aggregate_output_schema;
 #[cfg(feature = "query-core")]
 pub use hash_join::{
     HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource, JoinBuildArtifact, JoinStats,
-    JoinTableKind, hash_join_batches, sort_merge_join_batches,
+    JoinTableKind, hash_join_batches,
 };
 #[cfg(feature = "query-core")]
 #[allow(unused_imports)]
 pub(crate) use hash_join::{
     PERFECT_ARRAY_MAX_SPAN, asof_merge_join_batches_into_sink, hash_join_batches_into_sink,
-    join_output_schema, range_merge_join_batches_into_sink, sort_merge_join_batches_into_sink,
+    join_output_schema, range_merge_join_batches_into_sink,
 };
 #[cfg(feature = "query-core")]
 pub use pipeline::{
@@ -285,6 +285,70 @@ pub(crate) fn check_col(index: usize, num_columns: usize) -> Result<(), EngineEr
     } else {
         Ok(())
     }
+}
+
+/// Runs `work(&mut state, idx)` over `0..count` using atomic work stealing across `workers`,
+/// propagating the first error or cancellation cleanly.
+#[cfg(feature = "query-core")]
+pub(crate) fn run_work_stealing<S>(
+    count: usize,
+    workers: usize,
+    exec: &dyn crate::host::Executor,
+    cancel: &dyn crate::host::CancelToken,
+    init: impl Fn() -> S + Sync,
+    work: impl Fn(&mut S, usize) -> Result<(), EngineError> + Sync,
+) -> Result<(), EngineError> {
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    if count == 0 {
+        return Ok(());
+    }
+    if workers <= 1 {
+        let mut state = init();
+        for idx in 0..count {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            work(&mut state, idx)?;
+        }
+        return Ok(());
+    }
+    let first_err: crate::host::SyncLock<Option<EngineError>> = crate::host::SyncLock::new(None);
+    let next_idx = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let cancelled = AtomicBool::new(false);
+    exec.run_parallel(workers, &|_, _| {
+        let mut state = init();
+        loop {
+            if aborted.load(Ordering::Relaxed) || cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            if cancel.is_cancelled() {
+                cancelled.store(true, Ordering::Release);
+                break;
+            }
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= count {
+                break;
+            }
+            if let Err(e) = work(&mut state, idx) {
+                aborted.store(true, Ordering::Relaxed);
+                first_err.with(|slot| {
+                    if slot.is_none() {
+                        *slot = Some(e);
+                    }
+                });
+                break;
+            }
+        }
+    });
+    if let Some(err) = first_err.into_inner() {
+        return Err(err);
+    }
+    if cancelled.load(Ordering::Acquire) || cancel.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "query-core"))]

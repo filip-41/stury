@@ -716,14 +716,14 @@ impl GroupAggCol {
                     + v.iter()
                         .map(|o| {
                             o.as_ref()
-                                .map_or(0, |w| est_scalar_heap(&w.ord) + est_scalar_heap(&w.val))
+                                .map_or(0, |w| w.ord.heap_bytes() + w.val.heap_bytes())
                         })
                         .sum::<usize>()
             }
             Self::AnyValue(v) => {
                 v.capacity() * size_of::<Option<ScalarValue>>()
                     + v.iter()
-                        .map(|o| o.as_ref().map_or(0, est_scalar_heap))
+                        .map(|o| o.as_ref().map_or(0, ScalarValue::heap_bytes))
                         .sum::<usize>()
             }
             Self::BoolAgg(v, _) => v.capacity(),
@@ -1947,25 +1947,6 @@ impl GroupAggStates {
             agg_col.update_op(op, batch, sel, group_ids)?;
         }
         Ok(())
-    }
-}
-
-fn est_scalar_heap(sc: &ScalarValue) -> usize {
-    match sc {
-        ScalarValue::Utf8(s) => s.capacity(),
-        ScalarValue::Binary(b) | ScalarValue::Variant(b) => b.capacity(),
-        ScalarValue::List(items) => {
-            items.capacity() * size_of::<ScalarValue>()
-                + items.iter().map(est_scalar_heap).sum::<usize>()
-        }
-        ScalarValue::Struct(fields) => {
-            fields.capacity() * size_of::<(Box<str>, ScalarValue)>()
-                + fields
-                    .iter()
-                    .map(|(k, v)| k.len() + est_scalar_heap(v))
-                    .sum::<usize>()
-        }
-        _ => 0,
     }
 }
 

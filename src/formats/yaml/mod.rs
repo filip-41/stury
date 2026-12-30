@@ -49,18 +49,18 @@ impl YamlSchema {
     }
 }
 
+pub use cst::{
+    YamlReadOptions, parse_yaml_to_tape, parse_yaml_to_tape_with_limits,
+    parse_yaml_to_tape_with_limits_and_seed, parse_yaml_to_tape_with_opts,
+    parse_yaml_to_tape_with_schema, validate_yaml_with_limits, validate_yaml_with_opts,
+};
 #[cfg(feature = "cst")]
 pub use cst::{parse_yaml_cst, project_yaml_tape};
-pub use cst::{
-    parse_yaml_to_tape, parse_yaml_to_tape_with_limits, parse_yaml_to_tape_with_limits_and_schema,
-    parse_yaml_to_tape_with_limits_and_seed, parse_yaml_to_tape_with_schema,
-    validate_yaml_with_limits, validate_yaml_with_limits_and_schema,
-};
 #[cfg(feature = "__columnar")]
 pub use write::YamlBatchWriter;
 pub use write::{YamlWriteOptions, YamlWriter};
 
 /// Validates raw UTF-8 bytes as YAML 1.2 without allocating a CST.
 pub fn validate(src: &[u8]) -> Result<(), EditError> {
-    cst::validate_yaml_with_depth(src, 128)
+    cst::validate_yaml(src)
 }

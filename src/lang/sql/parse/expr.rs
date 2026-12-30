@@ -265,32 +265,11 @@ impl<'a> Parser<'a> {
             Tok::Embed { lang, body, target } => {
                 let (lang, body, target_raw) = (lang.clone(), body.clone(), target.clone());
                 self.pos += 1;
-                let target_expr = target_raw
-                    .map(|(expr_src, toff)| -> Result<Box<SqlExpr>, SqlError> {
-                        if expr_src.is_empty() {
-                            return Err(SqlError::new(
-                                toff,
-                                CompileErrorKind::Syntax,
-                                "empty embed target expression",
-                            ));
-                        }
-                        let shift = |mut e: SqlError| {
-                            e.offset = e.offset.saturating_add(toff);
-                            e
-                        };
-                        let rem = self.max_depth.saturating_sub(self.depth);
-                        let toks = super::super::lex::tokenize_with_depth(&expr_src, rem)
-                            .map_err(shift)?;
-                        super::parse_single_expr_with_depths(
-                            &toks,
-                            self.depth,
-                            self.stmt_depth,
-                            self.max_depth,
-                        )
-                        .map(Box::new)
-                        .map_err(shift)
-                    })
-                    .transpose()?;
+                let target_expr = self.parse_embed_target(
+                    target_raw,
+                    true,
+                    super::parse_single_expr_with_depths,
+                )?;
                 Ok(expr(off, ExprKind::Embed(lang, body, target_expr)))
             }
             Tok::Ident(_) | Tok::QuotedIdent(_) => {

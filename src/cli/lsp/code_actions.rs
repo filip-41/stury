@@ -384,55 +384,16 @@ fn add_schema_quick_fixes(
     }
 }
 
-/// Validates canonical RFC 8259 integer grammar `-?(0|[1-9][0-9]*)` (no whitespace, no `+`, no leading zeros).
-fn is_rfc8259_int(s: &str) -> bool {
-    let b = s.as_bytes();
-    let rest = b.strip_prefix(b"-").unwrap_or(b);
-    match rest {
-        [b'0'] => true,
-        [b'1'..=b'9', tail @ ..] => tail.iter().all(u8::is_ascii_digit),
-        _ => false,
-    }
+/// Validates canonical RFC 8259 number grammar (no surrounding whitespace) via `fjson::validate`.
+fn is_rfc8259_number(s: &str) -> bool {
+    matches!(s.as_bytes().first(), Some(b'-' | b'0'..=b'9'))
+        && s.as_bytes().last().is_some_and(u8::is_ascii_digit)
+        && fjson::validate(s.as_bytes()).is_ok()
 }
 
-/// Validates canonical RFC 8259 number grammar `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
-fn is_rfc8259_number(s: &str) -> bool {
-    let b = s.as_bytes();
-    let mut i = usize::from(b.first() == Some(&b'-'));
-    match b.get(i) {
-        Some(b'0') => i += 1,
-        Some(b'1'..=b'9') => {
-            i += 1;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-        _ => return false,
-    }
-    if b.get(i) == Some(&b'.') {
-        i += 1;
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    if matches!(b.get(i), Some(b'e' | b'E')) {
-        i += 1;
-        if matches!(b.get(i), Some(b'+' | b'-')) {
-            i += 1;
-        }
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == start {
-            return false;
-        }
-    }
-    i == b.len()
+/// Validates canonical RFC 8259 integer grammar `-?(0|[1-9][0-9]*)`.
+fn is_rfc8259_int(s: &str) -> bool {
+    is_rfc8259_number(s) && !s.bytes().any(|b| matches!(b, b'.' | b'e' | b'E'))
 }
 
 pub(super) fn coerce_unambiguous_scalar(
@@ -684,11 +645,15 @@ fn ranges_touch_or_same_line(
     al0 <= bl1 && bl0 <= al1
 }
 
-pub(super) fn find_trailing_comma(text: &str) -> Option<usize> {
-    let b = text.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut esc = false;
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_outside_strings<T>(b: &[u8], mut f: impl FnMut(usize, u8) -> Option<T>) -> Option<T> {
+    let (mut i, mut in_str, mut esc) = (0, false, false);
     while i < b.len() {
         let c = b[i];
         if in_str {
@@ -699,26 +664,21 @@ pub(super) fn find_trailing_comma(text: &str) -> Option<usize> {
             } else if c == b'"' {
                 in_str = false;
             }
-            i += 1;
-            continue;
-        }
-        if c == b'"' {
+        } else if c == b'"' {
             in_str = true;
-            i += 1;
-            continue;
-        }
-        if c == b',' {
-            let mut j = i + 1;
-            while j < b.len() && matches!(b[j], b' ' | b'\t' | b'\r' | b'\n') {
-                j += 1;
-            }
-            if j < b.len() && matches!(b[j], b'}' | b']') {
-                return Some(i);
-            }
+        } else if let Some(hit) = f(i, c) {
+            return Some(hit);
         }
         i += 1;
     }
     None
+}
+
+pub(super) fn find_trailing_comma(text: &str) -> Option<usize> {
+    let b = text.as_bytes();
+    scan_json_outside_strings(b, |i, c| {
+        (c == b',' && matches!(b.get(skip_ws(b, i + 1)), Some(b'}' | b']'))).then_some(i)
+    })
 }
 
 fn rewrite_single_quoted_key(inner: &str) -> String {
@@ -747,72 +707,29 @@ fn rewrite_single_quoted_key(inner: &str) -> String {
 
 pub(super) fn find_unquoted_or_single_quoted_key(text: &str) -> Option<(usize, usize, String)> {
     let b = text.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    let mut esc = false;
-    while i < b.len() {
-        let c = b[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if c == b'\\' {
-                esc = true;
-            } else if c == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
+    scan_json_outside_strings(b, |i, c| {
+        if !matches!(c, b'{' | b',') {
+            return None;
         }
-        if c == b'"' {
-            in_str = true;
-            i += 1;
-            continue;
-        }
-        if matches!(c, b'{' | b',') {
-            let mut j = i + 1;
-            while j < b.len() && matches!(b[j], b' ' | b'\t' | b'\r' | b'\n') {
-                j += 1;
+        let j = skip_ws(b, i + 1);
+        let &ch = b.get(j)?;
+        if ch == b'\'' {
+            let mut k = j + 1;
+            while k < b.len() && !matches!(b[k], b'\'' | b'\n' | b'\r') {
+                k += usize::from(b[k] == b'\\') + 1;
             }
-            if j >= b.len() {
-                break;
+            if b.get(k) == Some(&b'\'') && b.get(skip_ws(b, k + 1)) == Some(&b':') {
+                return Some((j, k + 1, rewrite_single_quoted_key(&text[j + 1..k])));
             }
-            if b[j] == b'\'' {
-                let mut k = j + 1;
-                while k < b.len() && b[k] != b'\'' && b[k] != b'\n' && b[k] != b'\r' {
-                    if b[k] == b'\\' {
-                        k += 1;
-                        if k >= b.len() {
-                            break;
-                        }
-                    }
-                    k += 1;
-                }
-                if k < b.len() && b[k] == b'\'' {
-                    let mut m = k + 1;
-                    while m < b.len() && matches!(b[m], b' ' | b'\t' | b'\r' | b'\n') {
-                        m += 1;
-                    }
-                    if m < b.len() && b[m] == b':' {
-                        let inner = &text[j + 1..k];
-                        return Some((j, k + 1, rewrite_single_quoted_key(inner)));
-                    }
-                }
-            } else if b[j].is_ascii_alphabetic() || b[j] == b'_' {
-                let mut k = j + 1;
-                while k < b.len() && (b[k].is_ascii_alphanumeric() || matches!(b[k], b'_' | b'-')) {
-                    k += 1;
-                }
-                let mut m = k;
-                while m < b.len() && matches!(b[m], b' ' | b'\t' | b'\r' | b'\n') {
-                    m += 1;
-                }
-                if m < b.len() && b[m] == b':' {
-                    let key = &text[j..k];
-                    return Some((j, k, format!("\"{key}\"")));
-                }
+        } else if ch.is_ascii_alphabetic() || ch == b'_' {
+            let mut k = j + 1;
+            while k < b.len() && (b[k].is_ascii_alphanumeric() || matches!(b[k], b'_' | b'-')) {
+                k += 1;
+            }
+            if b.get(skip_ws(b, k)) == Some(&b':') {
+                return Some((j, k, format!("\"{}\"", &text[j..k])));
             }
         }
-        i += 1;
-    }
-    None
+        None
+    })
 }

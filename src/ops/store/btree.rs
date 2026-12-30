@@ -349,16 +349,6 @@ fn branch_slot(page: &[u8], (off, klen, _): SlotEntry) -> Result<(PageId, u32, &
     Ok((cp, cc, &page[ks..ke]))
 }
 
-#[cfg(test)]
-fn branch_child_at(hdr: &PageHeader, page: &[u8], idx: usize) -> Result<PagePtr, DbError> {
-    if idx < usize::from(hdr.slot_count) {
-        let (cp, cc, _) = branch_slot(page, hdr.slot(page, idx)?)?;
-        Ok((cp, cc))
-    } else {
-        Ok(hdr.right_most)
-    }
-}
-
 #[inline(always)]
 fn page_slots<'a>(hdr: &PageHeader, page: &'a [u8]) -> Result<&'a [[u8; SLOT_LEN]], DbError> {
     let n = usize::from(hdr.slot_count);
@@ -836,44 +826,6 @@ fn decode_branch_all(hdr: &PageHeader, page: &[u8]) -> Result<BranchContents, Db
         seps.push((cp, cc, join_bytes(pfx, ks)?));
     }
     Ok((seps, hdr.right_most))
-}
-
-#[cfg(test)]
-enum SeekStep {
-    Found(Option<KvEntry>),
-    Next(PagePtr, u8),
-}
-
-#[cfg(test)]
-fn seek_step(
-    hdr: &PageHeader,
-    buf: &[u8],
-    domain: PageDomain,
-    exp_lvl: Option<u8>,
-    probe: &[u8],
-) -> Result<SeekStep, DbError> {
-    check_tree_node(hdr, domain, exp_lvl)?;
-    match hdr.kind {
-        KIND_LEAF => {
-            let idx = lower_bound_slot(hdr, buf, probe)?;
-            if idx >= usize::from(hdr.slot_count) {
-                return Ok(SeekStep::Found(None));
-            }
-            let (ks, val) = leaf_slot(buf, hdr.slot(buf, idx)?)?;
-            Ok(SeekStep::Found(Some((
-                join_bytes(hdr.common_prefix(buf)?, ks)?,
-                copy_vec(val)?,
-            ))))
-        }
-        KIND_BRANCH => {
-            let idx = lower_bound_slot(hdr, buf, probe)?;
-            Ok(SeekStep::Next(
-                branch_child_at(hdr, buf, idx)?,
-                hdr.level - 1,
-            ))
-        }
-        _ => Err(DbError::CorruptIndex("unexpected page kind")),
-    }
 }
 
 /// Decodes `(user_key_matches, commit_seq)` from a split `(common_prefix, key_suffix)` MVCC leaf
@@ -2412,9 +2364,29 @@ mod tests {
         for _ in 0..=MAX_TREE_LEVEL {
             ensure_idx(cur.0 > 0 && cur.0 < max_pages, "B+Tree page_id OOB")?;
             let hdr = read_verified_page(reader, ps, cur.0, Some(cur.1), &mut buf)?;
-            match seek_step(&hdr, &buf, domain, exp_lvl, probe)? {
-                SeekStep::Found(res) => return Ok(res),
-                SeekStep::Next(next, lvl) => (cur, exp_lvl) = (next, Some(lvl)),
+            check_tree_node(&hdr, domain, exp_lvl)?;
+            let idx = lower_bound_slot(&hdr, &buf, probe)?;
+            match hdr.kind {
+                KIND_LEAF => {
+                    if idx >= usize::from(hdr.slot_count) {
+                        return Ok(None);
+                    }
+                    let (ks, val) = leaf_slot(&buf, hdr.slot(&buf, idx)?)?;
+                    return Ok(Some((
+                        join_bytes(hdr.common_prefix(&buf)?, ks)?,
+                        copy_vec(val)?,
+                    )));
+                }
+                KIND_BRANCH => {
+                    let next = if idx < usize::from(hdr.slot_count) {
+                        let (cp, cc, _) = branch_slot(&buf, hdr.slot(&buf, idx)?)?;
+                        (cp, cc)
+                    } else {
+                        hdr.right_most
+                    };
+                    (cur, exp_lvl) = (next, Some(hdr.level - 1));
+                }
+                _ => return Err(DbError::CorruptIndex("unexpected page kind")),
             }
         }
         Err(DbError::CorruptIndex("B+Tree depth exceeded"))
