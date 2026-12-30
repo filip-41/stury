@@ -475,8 +475,9 @@ jobs:
           tgz="$(ls ../../dist-wasm-pkg/*.tgz | head -n1)"
           dst="../../dist-wasm-pkg/stury-wasm-${ver}.tgz"
           [ "$tgz" = "$dst" ] || mv "$tgz" "$dst"
-          tar -tzf "$dst" | grep -q '^package/pkg/stury_wasm_bg\.wasm$'
-          tar -tzf "$dst" | grep -q '^package/pkg-all/stury_wasm_bg\.wasm$'
+          contents="$(tar -tzf "$dst")"
+          grep -qx 'package/pkg/stury_wasm_bg.wasm' <<< "$contents"
+          grep -qx 'package/pkg-all/stury_wasm_bg.wasm' <<< "$contents"
           (cd ../../dist-wasm-pkg && sha256sum "stury-wasm-${ver}.tgz" > "stury-wasm-${ver}.tgz.sha256")
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
