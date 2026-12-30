@@ -248,6 +248,7 @@ class PackagesTest(unittest.TestCase):
             self.assertIn('name: "stury"', deb_amd64)
             self.assertIn('arch: "amd64"', deb_amd64)
             self.assertIn('version: "0.6.0"', deb_amd64)
+            self.assertIn('release: "1"', deb_amd64)
             self.assertIn('"libc6 (>= 2.35)"', deb_amd64)
             self.assertIn('dst: "/usr/bin/stury"', deb_amd64)
             self.assertIn('dst: "/usr/share/man/man1/stury.1"', deb_amd64)
@@ -256,9 +257,11 @@ class PackagesTest(unittest.TestCase):
 
             rpm_arm64 = (out / "nfpm-rpm-arm64.yaml").read_text(encoding="utf-8")
             self.assertIn('arch: "arm64"', rpm_arm64)
+            self.assertIn('release: "1"', rpm_arm64)
             self.assertIn('"glibc >= 2.35"', rpm_arm64)
 
             apk_amd64 = (out / "nfpm-apk-amd64.yaml").read_text(encoding="utf-8")
+            self.assertIn('release: "0"', apk_amd64)
             self.assertIn("depends: []", apk_amd64)
             self.assertIn("/stage/linux-x86_64-musl/stury", apk_amd64)
 
@@ -323,6 +326,19 @@ class PackagesTest(unittest.TestCase):
             self.assertIn(f"\tsha256sums_x86_64 = {shas['linux-x86_64']}", srcinfo)
             self.assertIn(f"\tsha256sums_aarch64 = {shas['linux-aarch64']}", srcinfo)
             self.assertTrue(srcinfo.endswith("\npkgname = stury-bin\n"))
+
+        # Prerelease versions sanitize `-` in Arch `pkgver` while keeping `_pkgver` for URLs.
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = Path(tmp) / "dist"
+            dist.mkdir()
+            populate_dist(dist, version="0.7.0-rc.1", include_musl=False)
+            pkgbuild, srcinfo = packages.render_pkgbuild(packages.load_archives(str(dist)))
+            self.assertIn("\n_pkgver=0.7.0-rc.1\n", pkgbuild)
+            self.assertIn("\npkgver=0.7.0_rc.1\n", pkgbuild)
+            self.assertNotIn("\npkgver=0.7.0-rc.1", pkgbuild)
+            self.assertIn("releases/download/v${_pkgver}/stury-${_pkgver}-linux-x86_64.tar.gz", pkgbuild)
+            self.assertIn("\tpkgver = 0.7.0_rc.1\n", srcinfo)
+            self.assertIn("releases/download/v0.7.0-rc.1/stury-0.7.0-rc.1-linux-x86_64.tar.gz", srcinfo)
 
     def test_scoop_manifest_generation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

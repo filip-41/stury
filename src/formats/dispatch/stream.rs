@@ -64,7 +64,10 @@ use crate::model::{SourceError, SourceErrorKind as K};
 #[cfg(feature = "fmt-csv")]
 use super::read::csv_options_for;
 #[cfg(all(feature = "fmt-json", feature = "__columnar"))]
-use super::read::{compile_ndjson_plan, infer_json_stream_schema, scan_json_stream_with_plan};
+use super::read::{
+    compile_ndjson_plan, infer_json_stream_schema, infer_json_stream_schema_raw,
+    scan_json_stream_with_plan,
+};
 #[cfg(all(
     feature = "__columnar",
     any(
@@ -777,10 +780,17 @@ pub(crate) fn try_convert_stream(
                     ar.schema().fields.iter().map(|f| f.name.clone()).collect();
                 let ltypes = ar.schema().logical_types();
                 let mut first = true;
-                while let Some(b) = ar
-                    .next_batch()
-                    .map_err(|e| StreamConvertError::Source(e.into()))?
-                {
+                while let Some(b) = {
+                    if cancel.is_cancelled() {
+                        return Err(StreamConvertError::Source(se(
+                            from,
+                            K::Cancelled,
+                            "cancelled",
+                        )));
+                    }
+                    ar.next_batch()
+                        .map_err(|e| StreamConvertError::Source(e.into()))?
+                } {
                     sink.push(to, &names, &ltypes, &[b], first, writer)?;
                     first = false;
                 }
@@ -836,7 +846,7 @@ fn try_stream_json_records(
     cancel: &dyn CancelToken,
 ) -> Result<Option<StreamConvertOutcome>, StreamConvertError> {
     let (tf, werr) = (to.caps().flags, |e| StreamConvertError::Write(to, e));
-    let _ = (exec, cancel);
+    let _ = exec;
     if tf.contains(C::WRITE_TREE) && tf.contains(C::MULTI_DOC) {
         let mut w = make_tree_writer(to, opts.clone()).map_err(werr)?;
         for_each_json_chunk(
@@ -845,6 +855,13 @@ fn try_stream_json_records(
             max_bytes,
             StreamConvertError::Source,
             |chunk, base| {
+                if cancel.is_cancelled() {
+                    return Err(StreamConvertError::Source(se(
+                        from,
+                        K::Cancelled,
+                        "cancelled",
+                    )));
+                }
                 super::for_each_doc_tape::<StreamConvertError>(chunk, from, ro, |t, fa| {
                     w.write_tree(t, fa, writer).map(|_| ()).map_err(werr)
                 })
@@ -865,6 +882,13 @@ fn try_stream_json_records(
             max_bytes,
             StreamConvertError::Source,
             |chunk, base| {
+                if cancel.is_cancelled() {
+                    return Err(StreamConvertError::Source(se(
+                        from,
+                        K::Cancelled,
+                        "cancelled",
+                    )));
+                }
                 super::for_each_doc_tape::<StreamConvertError>(chunk, from, ro, |t, fa| {
                     doc_buf.clear();
                     w.write_tree(t, fa, &mut doc_buf).map_err(werr)?;
@@ -894,20 +918,57 @@ fn try_stream_json_records(
         writer.flush()?;
         return Ok(Some(StreamConvertOutcome::Done));
     }
-    #[cfg(feature = "__columnar")]
+    #[cfg(all(feature = "fmt-json", feature = "__columnar"))]
     if matches!(from, F::Ndjson | F::Rfc7464) && tf.contains(C::WRITE_BATCH) && to != F::Json {
+        use crate::model::columnar::{LogicalType, widen_logical_type};
         let mut w = make_batch_writer(to, opts.clone()).map_err(werr)?;
-        let mut plan = None::<crate::model::columnar::ProjectionPlan>;
+        let mut state: Option<(
+            crate::model::columnar::ProjectionPlan,
+            alloc::collections::BTreeMap<String, usize>,
+            Vec<LogicalType>,
+        )> = None;
         for_each_json_chunk(
             r,
             from,
             max_bytes,
             StreamConvertError::Source,
             |chunk, base| {
-                let batches = if let Some(p) = &plan {
-                    scan_json_stream_with_plan(chunk, from, p.clone(), exec, cancel)
-                        .map_err(|e| StreamConvertError::Source(shift_off(e, base)))?
-                        .1
+                if cancel.is_cancelled() {
+                    return Err(StreamConvertError::Source(se(
+                        from,
+                        K::Cancelled,
+                        "cancelled",
+                    )));
+                }
+                let batches = if let Some((p, locked_map, locked_schema)) = &state {
+                    let (chunk_names, chunk_schema) = infer_json_stream_schema_raw(chunk, from, ro)
+                        .map_err(|e| StreamConvertError::Source(shift_off(e, base)))?;
+                    for (cname, cty) in chunk_names.iter().zip(chunk_schema.iter()) {
+                        let Some(&idx) = locked_map.get(cname) else {
+                            return Err(StreamConvertError::Source(shift_off(
+                                se(
+                                    from,
+                                    K::TypeMismatch,
+                                    "streaming JSON schema drift: new column appeared after initial chunk",
+                                ),
+                                base,
+                            )));
+                        };
+                        let ltype = &locked_schema[idx];
+                        if *cty != LogicalType::Null && widen_logical_type(ltype, cty) != *ltype {
+                            return Err(StreamConvertError::Source(shift_off(
+                                se(
+                                    from,
+                                    K::TypeMismatch,
+                                    "streaming JSON schema drift: column type changed after initial chunk",
+                                ),
+                                base,
+                            )));
+                        }
+                    }
+                    let (_, bs) = scan_json_stream_with_plan(chunk, from, p.clone(), exec, cancel)
+                        .map_err(|e| StreamConvertError::Source(shift_off(e, base)))?;
+                    bs
                 } else {
                     let (names, schema) = infer_json_stream_schema(chunk, from, ro)
                         .map_err(|e| StreamConvertError::Source(shift_off(e, base)))?;
@@ -920,16 +981,28 @@ fn try_stream_json_records(
                             .map_err(|e| StreamConvertError::Source(shift_off(e, base)))?;
                     let refs: Vec<&str> = names.iter().map(alloc::string::String::as_str).collect();
                     w.begin(&refs, &out_schema, writer).map_err(werr)?;
-                    plan = Some(p);
+                    let locked_map: alloc::collections::BTreeMap<String, usize> =
+                        names.into_iter().enumerate().map(|(i, n)| (n, i)).collect();
+                    state = Some((p, locked_map, out_schema));
                     bs
                 };
                 for b in &batches {
+                    if b.has_outliers() {
+                        return Err(StreamConvertError::Source(shift_off(
+                            se(
+                                from,
+                                K::TypeMismatch,
+                                "streaming JSON schema drift: incompatible row value",
+                            ),
+                            base,
+                        )));
+                    }
                     w.write_batch(b, writer).map_err(werr)?;
                 }
                 Ok(())
             },
         )?;
-        if plan.is_none() {
+        if state.is_none() {
             w.begin(&[], &[], writer).map_err(werr)?;
         }
         w.finish(writer).map_err(werr)?;

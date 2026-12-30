@@ -922,6 +922,18 @@ fn parse_variants(
             }
             Fields::Unit
         };
+        let has_redact = match &fields {
+            Fields::Named(fs) | Fields::Tuple(fs) => {
+                fs.iter().any(|f| !f.skip && f.constraints.redact)
+            }
+            Fields::Unit => false,
+        };
+        if has_redact {
+            bail!(
+                sp,
+                "`#[stury(redact)]` is not supported on enum variant fields; redact the enclosing field or use `DumpOptions::redact_paths`"
+            );
+        }
         if !skip {
             push_uniq(borrowed, vlts);
         }

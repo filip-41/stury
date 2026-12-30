@@ -124,6 +124,14 @@ impl<T: JqInputSource + ?Sized> JqInputSource for &mut T {
     fn current_location(&self) -> Option<(&str, i64)> {
         (**self).current_location()
     }
+
+    fn supports_rewind(&self) -> bool {
+        (**self).supports_rewind()
+    }
+
+    fn rewind(&mut self) -> Result<bool, String> {
+        (**self).rewind()
+    }
 }
 
 /// Explicit runtime capabilities injected into jq evaluation (zero ambient OS access).

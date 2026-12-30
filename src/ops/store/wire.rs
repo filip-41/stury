@@ -505,13 +505,10 @@ impl LeafValue {
 
 #[inline]
 fn encode_f64_ordered(v: f64) -> [u8; 8] {
-    let bits = if v.is_nan() {
-        0x7FF8_0000_0000_0000
-    } else if v == 0.0 {
-        0
-    } else {
-        v.to_bits()
-    };
+    if v.is_nan() {
+        return 0u64.to_be_bytes();
+    }
+    let bits = if v == 0.0 { 0 } else { v.to_bits() };
     (if (bits >> 63) != 0 {
         !bits
     } else {
@@ -1478,6 +1475,9 @@ mod tests {
 
     fn decode_f64_ordered(raw: [u8; 8]) -> f64 {
         let enc = u64::from_be_bytes(raw);
+        if enc == 0 {
+            return f64::NAN;
+        }
         let bits = if (enc & (1u64 << 63)) == 0 {
             !enc
         } else {
@@ -1673,6 +1673,7 @@ mod tests {
         assert!(null_k < enc_ints[0]);
 
         let floats = [
+            f64::NAN,
             f64::NEG_INFINITY,
             -1e100,
             -1.0,
@@ -1684,7 +1685,6 @@ mod tests {
             1.0,
             1e100,
             f64::INFINITY,
-            f64::NAN,
         ];
         let enc_floats: Vec<Vec<u8>> = floats
             .iter()
@@ -1699,7 +1699,7 @@ mod tests {
         }
         let mut neg_zero = Vec::new();
         encode_pk_key(2, &[ScalarValue::Float64(-0.0)], &mut neg_zero).unwrap();
-        assert_eq!(neg_zero, enc_floats[5]);
+        assert_eq!(neg_zero, enc_floats[6]);
         let mut sig_nan = Vec::new();
         encode_pk_key(
             2,
@@ -1707,7 +1707,7 @@ mod tests {
             &mut sig_nan,
         )
         .unwrap();
-        assert_eq!(sig_nan, *enc_floats.last().unwrap());
+        assert_eq!(sig_nan, *enc_floats.first().unwrap());
 
         let pairs: &[(&str, &str)] = &[
             ("", "z"),

@@ -305,7 +305,7 @@ impl BlockReaderState {
         cancel: &dyn CancelToken,
     ) -> Result<bool, AvroError> {
         let next = if plan.is_empty_proj() {
-            skip_and_verify_next_block_src(src, meta, opts, cancel)?
+            skip_and_verify_next_block_src(src, meta, opts, &mut self.zero_byte_elems, cancel)?
         } else {
             read_next_block_src(
                 src,
@@ -409,6 +409,7 @@ impl BlockReaderState {
                     opts,
                     plan.is_empty_proj(),
                     &mut self.cumulative,
+                    &mut self.zero_byte_elems,
                     &mut self.raw_buf,
                     &mut self.raw_hwm,
                     &mut self.lease,
@@ -537,11 +538,12 @@ impl<R: ByteRead> AvroStreamReader<R> {
         &mut self,
         cancel: &dyn CancelToken,
     ) -> Result<(u64, u64), AvroError> {
-        let (mut blocks, mut rows) = (0u64, 0u64);
+        let (mut blocks, mut rows, mut zero_byte_elems) = (0u64, 0u64, 0usize);
         while let Some(count) = skip_and_verify_next_block_src(
             &mut StreamBlockSrc(&mut self.reader),
             &self.meta,
             &self.opts,
+            &mut zero_byte_elems,
             cancel,
         )? {
             blocks = blocks.saturating_add(1);

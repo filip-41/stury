@@ -167,14 +167,34 @@ impl<'a, F: FnMut(StreamEvent) -> bool> StreamSink<'a, F> {
         SinkAction::Continue
     }
 
-    fn decode_str(&mut self, lo: u64, len: u32, flags: u16) -> String {
-        decode_json_str(self.src, lo, len, flags, &mut self.unesc_buf)
+    fn emit_leaf_scalar(&mut self, val: ScalarValue) -> SinkAction {
+        let has_parent = if let Some(parent) = self.stack.last_mut() {
+            parent.had_child = true;
+            if parent.is_array {
+                let step = StreamPathStep::Index(parent.next_idx);
+                parent.next_idx += 1;
+                self.path.push(step);
+            }
+            true
+        } else {
+            false
+        };
+        let act = self.emit(StreamEvent::Leaf {
+            path: self.path.clone(),
+            value: val,
+        });
+        if has_parent {
+            let popped = self.path.pop();
+            if let Some(parent) = self.stack.last_mut() {
+                parent.last_step = popped;
+            }
+        }
+        act
     }
 }
 
 #[inline]
-fn decode_json_str(src: &[u8], lo: u64, len: u32, flags: u16, unesc_buf: &mut Vec<u8>) -> String {
-    let raw = &src[lo as usize..lo as usize + len as usize];
+fn decode_json_str_bytes(raw: &[u8], flags: u16, unesc_buf: &mut Vec<u8>) -> String {
     if (flags & node_flags::NEEDS_DECODE) == 0 {
         String::from_utf8_lossy(raw).into_owned()
     } else {
@@ -252,36 +272,43 @@ impl<F: FnMut(StreamEvent) -> bool> DemandSink for StreamSink<'_, F> {
         flags: u16,
     ) -> ((), SinkAction) {
         self.last_end = lo as usize + len as usize;
+        let raw = &self.src[lo as usize..lo as usize + len as usize];
+        self.on_scalar_bytes((), raw, kind, role, flags)
+    }
+
+    fn on_scalar_bytes(
+        &mut self,
+        _: (),
+        bytes: &[u8],
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> ((), SinkAction) {
         if role == NodeRole::Key {
-            let key = self.decode_str(lo, len, flags);
+            let key = decode_json_str_bytes(bytes, flags, &mut self.unesc_buf);
             self.path.push(StreamPathStep::Key(key));
             return ((), SinkAction::Continue);
         }
-        let has_parent = if let Some(parent) = self.stack.last_mut() {
-            parent.had_child = true;
-            if parent.is_array {
-                let step = StreamPathStep::Index(parent.next_idx);
-                parent.next_idx += 1;
-                self.path.push(step);
-            }
-            true
-        } else {
-            false
-        };
+        let val = decode_bytes_scalar(bytes, kind, flags, &mut self.unesc_buf);
+        ((), self.emit_leaf_scalar(val))
+    }
 
-        let val = decode_node_scalar(self.src, lo, len, kind, flags, &mut self.unesc_buf);
-
-        let act = self.emit(StreamEvent::Leaf {
-            path: self.path.clone(),
-            value: val,
-        });
-        if has_parent {
-            let popped = self.path.pop();
-            if let Some(parent) = self.stack.last_mut() {
-                parent.last_step = popped;
-            }
+    fn on_typed_scalar(
+        &mut self,
+        _: (),
+        payload: u64,
+        meta: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        _flags: u16,
+    ) -> ((), SinkAction) {
+        if role == NodeRole::Key {
+            let key = format_typed_key(payload, meta, kind);
+            self.path.push(StreamPathStep::Key(key));
+            return ((), SinkAction::Continue);
         }
-        ((), act)
+        let val = decode_typed_scalar(payload, meta, kind);
+        ((), self.emit_leaf_scalar(val))
     }
 
     fn on_close(&mut self, _: (), close_off: u64, kind: NodeKind) -> ((), SinkAction) {
@@ -317,10 +344,8 @@ impl<F: FnMut(StreamEvent) -> bool> DemandSink for StreamSink<'_, F> {
 }
 
 #[inline]
-fn decode_node_scalar(
-    src: &[u8],
-    lo: u64,
-    len: u32,
+fn decode_bytes_scalar(
+    raw: &[u8],
     kind: NodeKind,
     flags: u16,
     unesc_buf: &mut Vec<u8>,
@@ -328,12 +353,72 @@ fn decode_node_scalar(
     match kind {
         NodeKind::False => ScalarValue::Bool(false),
         NodeKind::True => ScalarValue::Bool(true),
-        NodeKind::String => ScalarValue::Utf8(decode_json_str(src, lo, len, flags, unesc_buf)),
-        NodeKind::Number => {
-            decode_scalar_number(&src[lo as usize..lo as usize + len as usize], flags)
-        }
+        NodeKind::String => ScalarValue::Utf8(decode_json_str_bytes(raw, flags, unesc_buf)),
+        NodeKind::Bytes => ScalarValue::Binary(raw.to_vec()),
+        NodeKind::Number => decode_scalar_number(raw, flags),
         _ => ScalarValue::Null,
     }
+}
+
+#[inline]
+fn decode_typed_scalar(payload: u64, meta: u32, kind: NodeKind) -> ScalarValue {
+    use crate::model::columnar::TimeUnit;
+    match kind {
+        NodeKind::False => ScalarValue::Bool(false),
+        NodeKind::True => ScalarValue::Bool(true),
+        NodeKind::Int => ScalarValue::Int64(payload as i64),
+        NodeKind::Uint => ScalarValue::UInt64(payload),
+        NodeKind::Float => ScalarValue::Float64(f64::from_bits(payload)),
+        NodeKind::Date32 => ScalarValue::Date32(payload as i32),
+        NodeKind::Timestamp64 => {
+            let unit = match (meta >> 16) & 3 {
+                0 => TimeUnit::Second,
+                1 => TimeUnit::Millisecond,
+                2 => TimeUnit::Microsecond,
+                _ => TimeUnit::Nanosecond,
+            };
+            ScalarValue::Timestamp64 {
+                ticks: payload as i64,
+                unit,
+                tz_id: meta as u16,
+            }
+        }
+        NodeKind::Decimal64 => ScalarValue::Decimal128 {
+            value: i128::from(payload as i64),
+            precision: meta as u8,
+            scale: (meta >> 8) as i8,
+        },
+        _ => ScalarValue::Null,
+    }
+}
+
+fn format_typed_key(payload: u64, meta: u32, kind: NodeKind) -> String {
+    use crate::model::write::{
+        write_date32_bytes, write_decimal128_bytes, write_f64_json_bytes, write_i64_bytes,
+        write_timestamp64_raw_bytes, write_u64_bytes,
+    };
+    let mut buf = Vec::new();
+    match kind {
+        NodeKind::Int => write_i64_bytes(payload as i64, &mut buf),
+        NodeKind::Uint => write_u64_bytes(payload, &mut buf),
+        NodeKind::Float => write_f64_json_bytes(f64::from_bits(payload), &mut buf),
+        NodeKind::True => buf.extend_from_slice(b"true"),
+        NodeKind::False => buf.extend_from_slice(b"false"),
+        NodeKind::Date32 => write_date32_bytes(payload as i32, &mut buf),
+        NodeKind::Timestamp64 => {
+            write_timestamp64_raw_bytes(
+                payload as i64,
+                ((meta >> 16) & 3) as u8,
+                meta as u16,
+                &mut buf,
+            );
+        }
+        NodeKind::Decimal64 => {
+            write_decimal128_bytes(i128::from(payload as i64), (meta >> 8) as i8, &mut buf);
+        }
+        _ => buf.extend_from_slice(b"null"),
+    }
+    String::from_utf8(buf).unwrap_or_default()
 }
 
 #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
@@ -452,14 +537,13 @@ impl<'a, F: FnMut(ScalarValue) -> bool> FusedStreamSink<'a, F> {
     }
 
     #[inline]
-    fn decode_boxed_str(&mut self, lo: u64, len: u32, flags: u16) -> Box<str> {
-        let raw = &self.src[lo as usize..lo as usize + len as usize];
+    fn decode_boxed_str_bytes(&mut self, raw: &[u8], flags: u16) -> Box<str> {
         if (flags & node_flags::NEEDS_DECODE) == 0
             && let Ok(s) = core::str::from_utf8(raw)
         {
             return Box::from(s);
         }
-        decode_json_str(self.src, lo, len, flags, &mut self.unesc_buf).into_boxed_str()
+        decode_json_str_bytes(raw, flags, &mut self.unesc_buf).into_boxed_str()
     }
 
     #[inline]
@@ -594,9 +678,21 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
         role: NodeRole,
         flags: u16,
     ) -> ((), SinkAction) {
+        let raw = &self.src[lo as usize..lo as usize + len as usize];
+        self.on_scalar_bytes((), raw, kind, role, flags)
+    }
+
+    fn on_scalar_bytes(
+        &mut self,
+        _: (),
+        bytes: &[u8],
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> ((), SinkAction) {
         if role == NodeRole::Key {
             if self.depth > self.truncate_depth {
-                let k = self.decode_boxed_str(lo, len, flags);
+                let k = self.decode_boxed_str_bytes(bytes, flags);
                 if let Some(FusedFrame::Obj { pending_key, .. }) = self.build_stack.last_mut() {
                     *pending_key = Some(k);
                 }
@@ -610,7 +706,36 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
             self.error = Some(String::from("fromstream depth limit exceeded"));
             return ((), SinkAction::Abort);
         }
-        let val = decode_node_scalar(self.src, lo, len, kind, flags, &mut self.unesc_buf);
+        let val = decode_bytes_scalar(bytes, kind, flags, &mut self.unesc_buf);
+        ((), self.attach_scalar_to_parent(val))
+    }
+
+    fn on_typed_scalar(
+        &mut self,
+        _: (),
+        payload: u64,
+        meta: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        _flags: u16,
+    ) -> ((), SinkAction) {
+        if role == NodeRole::Key {
+            if self.depth > self.truncate_depth {
+                let k = format_typed_key(payload, meta, kind).into_boxed_str();
+                if let Some(FusedFrame::Obj { pending_key, .. }) = self.build_stack.last_mut() {
+                    *pending_key = Some(k);
+                }
+            }
+            return ((), SinkAction::Continue);
+        }
+        if self.truncate_depth > 0 && self.depth <= self.truncate_depth {
+            return ((), SinkAction::Continue);
+        }
+        if self.depth - self.truncate_depth > self.max_depth {
+            self.error = Some(String::from("fromstream depth limit exceeded"));
+            return ((), SinkAction::Abort);
+        }
+        let val = decode_typed_scalar(payload, meta, kind);
         ((), self.attach_scalar_to_parent(val))
     }
 
@@ -1185,6 +1310,60 @@ mod tests {
                     ScalarValue::Struct(vec![(Box::from("d"), ScalarValue::Int64(99))]),
                 ]),
             )])]
+        );
+    }
+
+    #[test]
+    fn stream_and_fused_sinks_handle_bytes_and_typed_scalars() {
+        let mut events = Vec::new();
+        {
+            let mut s = StreamSink::new(b"", 0, 0, |ev| {
+                events.push(ev);
+                true
+            });
+            let _ = s.on_open((), 0, NodeKind::Object, NodeRole::Value);
+            let _ = s.on_scalar_bytes((), b"k", NodeKind::String, NodeRole::Key, 0);
+            let _ = s.on_typed_scalar((), 42, 0, NodeKind::Int, NodeRole::Value, 0);
+            let _ = s.on_typed_scalar((), 7, 0, NodeKind::Int, NodeRole::Key, 0);
+            let _ = s.on_scalar_bytes((), b"hi", NodeKind::String, NodeRole::Value, 0);
+            let _ = s.on_close((), 0, NodeKind::Object);
+        }
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::Leaf {
+                    path: vec![StreamPathStep::Key(String::from("k"))],
+                    value: ScalarValue::Int64(42),
+                },
+                StreamEvent::Leaf {
+                    path: vec![StreamPathStep::Key(String::from("7"))],
+                    value: ScalarValue::Utf8(String::from("hi")),
+                },
+                StreamEvent::Close {
+                    path: vec![StreamPathStep::Key(String::from("7"))],
+                },
+            ]
+        );
+
+        let mut docs = Vec::new();
+        {
+            let mut f = FusedStreamSink::new(b"", 0, 32, 0, |v| {
+                docs.push(v);
+                true
+            });
+            let _ = f.on_open((), 0, NodeKind::Object, NodeRole::Value);
+            let _ = f.on_scalar_bytes((), b"k", NodeKind::String, NodeRole::Key, 0);
+            let _ = f.on_typed_scalar((), 42, 0, NodeKind::Int, NodeRole::Value, 0);
+            let _ = f.on_typed_scalar((), 7, 0, NodeKind::Int, NodeRole::Key, 0);
+            let _ = f.on_scalar_bytes((), b"hi", NodeKind::String, NodeRole::Value, 0);
+            let _ = f.on_close((), 0, NodeKind::Object);
+        }
+        assert_eq!(
+            docs,
+            vec![ScalarValue::Struct(vec![
+                (Box::from("k"), ScalarValue::Int64(42)),
+                (Box::from("7"), ScalarValue::Utf8(String::from("hi"))),
+            ])]
         );
     }
 }

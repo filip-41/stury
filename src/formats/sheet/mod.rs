@@ -121,9 +121,9 @@ use xlsx::{parse_workbook_meta, read_xlsx_single_sheet, read_xlsx_workbook};
 pub use formula::{BinaryOp, CellRef, Expr, UnaryOp, eval_expr, parse_formula};
 pub use write::{
     CellEdit, PatchOptions, SheetBatchWriter, SheetTarget, SheetWriteOptions, XlsxWriteOptions,
-    patch_ods, patch_workbook, patch_xlsx, write_ods_batches, write_ods_batches_with_options,
-    write_ods_workbook, write_xlsx_batches, write_xlsx_batches_with_options, write_xlsx_workbook,
-    write_xlsx_workbook_with_options,
+    patch_ods, patch_workbook, patch_xlsx, patch_xlsx_with_strip_signatures, write_ods_batches,
+    write_ods_batches_with_options, write_ods_workbook, write_xlsx_batches,
+    write_xlsx_batches_with_options, write_xlsx_workbook, write_xlsx_workbook_with_options,
 };
 
 /// Default cumulative decompression budget (`256 MiB`).

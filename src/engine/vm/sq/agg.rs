@@ -9,37 +9,129 @@ use crate::engine::sketches::{DdSketch, KllSketch, UltraLogLog};
 use crate::engine::stdlib::stats;
 use crate::host::CancelToken;
 use crate::ir::{Op, SqSpecs};
-use crate::model::columnar::ScalarValue;
-use crate::model::columnar::hash::hash_bytes;
-
-use super::super::jq::{cmp_jq_checked, handle_to_json, jq_equal, type_name_of};
-use super::super::jq_exec::JqRuntimeHooks;
-use super::super::store::VmStore;
-use super::super::value::{ValueHandle as VH, ValueTag as VT};
-use super::{
-    Cx, SqBuiltinOut, SqEvalHost, as_f64, as_i64, eval_host, find_entry, make_obj, obj,
-    push_unique, raw_f64, sq_cmp_sort, unwrap_val, upsert_entry, vh_display, vh_obj_get, vh_str,
-    vh_to_arr, vh_to_obj,
+use crate::model::columnar::hash::{hash_bytes, mix64};
+use crate::model::columnar::{
+    ScalarValue, TimeUnit, VariantRef, decode_variant_framed, timestamp_to_nanos,
 };
 
-pub(super) fn eval_agg_builtin(id: u16, c: &mut Cx<'_, '_>) -> Result<SqBuiltinOut, String> {
+use super::super::jq::{EvalLimits, MAX_FLATTEN_ELEMS, cmp_jq_checked, jq_equal, type_name_of};
+use super::super::jq_exec::JqRuntimeHooks;
+use super::super::store::{MAX_JSON_DEPTH, VmStore};
+use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as VT};
+use super::{
+    Cx, SqBuiltinOut, SqEvalHost, as_f64, as_i64, check_sq_mem, eval_host, find_entry, make_obj,
+    obj, raw_f64, sq_cmp_sort, unwrap_val, upsert_entry, vh_display, vh_obj_get, vh_str, vh_to_arr,
+    vh_to_obj,
+};
+
+struct AggBudget<'a> {
+    work: u64,
+    max_steps: u64,
+    cancel: Option<&'a dyn CancelToken>,
+}
+
+impl<'a> AggBudget<'a> {
+    fn new(hooks: &'a JqRuntimeHooks<'_>, limits: EvalLimits<'a>) -> Self {
+        let max_steps =
+            eval_host(hooks).map_or(super::super::DEFAULT_MAX_STEPS, SqEvalHost::max_steps);
+        Self {
+            work: 0,
+            max_steps,
+            cancel: limits.cancel.or(hooks.cancel),
+        }
+    }
+
+    #[inline]
+    fn tick(&mut self, n: u64) -> Result<(), String> {
+        self.work = self.work.saturating_add(n);
+        if self.work > self.max_steps {
+            return Err(String::from("step budget exceeded"));
+        }
+        if (self.work & 63) == 0 && self.cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(String::from("cancelled"));
+        }
+        Ok(())
+    }
+}
+
+struct HashValSet {
+    vals: Vec<VH>,
+    index: Vec<Vec<usize>>,
+    mask: usize,
+}
+
+impl HashValSet {
+    fn with_capacity(est: usize) -> Self {
+        let nbuckets = est.next_power_of_two().max(16);
+        Self {
+            vals: Vec::new(),
+            index: vec![Vec::new(); nbuckets],
+            mask: nbuckets - 1,
+        }
+    }
+
+    fn contains(
+        &self,
+        val: VH,
+        st: &mut VmStore<'_>,
+        budget: &mut AggBudget<'_>,
+    ) -> Result<bool, String> {
+        let slot = (hash_single_key(val, st) as usize) & self.mask;
+        for &idx in &self.index[slot] {
+            budget.tick(1)?;
+            if sq_group_key_eq(self.vals[idx], val, st, budget.cancel)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn insert(
+        &mut self,
+        val: VH,
+        st: &mut VmStore<'_>,
+        budget: &mut AggBudget<'_>,
+    ) -> Result<bool, String> {
+        let slot = (hash_single_key(val, st) as usize) & self.mask;
+        for &idx in &self.index[slot] {
+            budget.tick(1)?;
+            if sq_group_key_eq(self.vals[idx], val, st, budget.cancel)? {
+                return Ok(false);
+            }
+        }
+        let pos = self.vals.len();
+        self.vals.push(val);
+        self.index[slot].push(pos);
+        Ok(true)
+    }
+}
+
+pub(super) fn eval_agg_builtin(
+    id: u16,
+    c: &mut Cx<'_, '_>,
+    hooks: &JqRuntimeHooks<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<SqBuiltinOut, String> {
     let one = |v: VH| Ok(SqBuiltinOut::One(v));
     let is_nullish = |u: VH| matches!(u.tag(), VT::Null | VT::Absent);
     match id {
         Op::SQ_BI_COUNT => one(VH::from_i64(c.arr(0)?.len() as i64)),
         Op::SQ_BI_COUNT_DISTINCT | Op::SQ_BI_DISTINCT | Op::SQ_BI_DEDUP => {
             let drop_null = id == Op::SQ_BI_COUNT_DISTINCT;
-            let mut uniq = Vec::new();
-            for it in c.arr(0)? {
+            let items = c.arr(0)?;
+            let mut budget = AggBudget::new(hooks, limits);
+            let mut set = HashValSet::with_capacity(items.len());
+            for it in items {
+                budget.tick(1)?;
                 let u = if drop_null { unwrap_val(it, c.st) } else { it };
                 if !drop_null || !is_nullish(u) {
-                    push_unique(&mut uniq, u, c.st);
+                    set.insert(u, c.st, &mut budget)?;
                 }
             }
             if drop_null {
-                one(VH::from_i64(uniq.len() as i64))
+                one(VH::from_i64(set.vals.len() as i64))
             } else {
-                c.ao(uniq)
+                c.ao(set.vals)
             }
         }
         Op::SQ_BI_APPROX_COUNT_DISTINCT => {
@@ -47,10 +139,25 @@ pub(super) fn eval_agg_builtin(id: u16, c: &mut Cx<'_, '_>) -> Result<SqBuiltinO
             for it in c.arr(0)? {
                 let u = unwrap_val(it, c.st);
                 if !is_nullish(u) {
-                    ull.insert_hash(hash_bytes(
-                        vh_display(u, c.st)?.as_bytes(),
-                        0x9e37_79b9_7f4a_7c15,
-                    ));
+                    let disc: u8 = match u.tag() {
+                        VT::Bool => 1,
+                        VT::Int
+                        | VT::UInt
+                        | VT::Float
+                        | VT::Decimal64
+                        | VT::ArenaDecimal128
+                        | VT::ArenaBigInt => 2,
+                        VT::StrInline | VT::StrSpan => 3,
+                        VT::BytesInline | VT::BytesSpan => 4,
+                        VT::Date32 => 5,
+                        VT::Timestamp64 => 6,
+                        _ => 7,
+                    };
+                    let disp = vh_display(u, c.st)?;
+                    let mut keyed = Vec::with_capacity(1 + disp.len());
+                    keyed.push(disc);
+                    keyed.extend_from_slice(disp.as_bytes());
+                    ull.insert_hash(hash_bytes(&keyed, 0x9e37_79b9_7f4a_7c15));
                 }
             }
             one(VH::from_i64(ull.estimate_i64()))
@@ -173,7 +280,7 @@ pub(super) fn eval_agg_builtin(id: u16, c: &mut Cx<'_, '_>) -> Result<SqBuiltinO
         Op::SQ_BI_FLATTEN => {
             let (items, d) = (c.arr(0)?, c.i(1).map_or(usize::MAX, |n| n.max(0) as usize));
             let mut out = Vec::new();
-            flatten_vh(&items, d, c.st, &mut out);
+            flatten_vh(items, d, c.st, limits, &mut out)?;
             c.ao(out)
         }
         Op::SQ_BI_CHUNK | Op::SQ_BI_WINDOWS => {
@@ -182,15 +289,44 @@ pub(super) fn eval_agg_builtin(id: u16, c: &mut Cx<'_, '_>) -> Result<SqBuiltinO
                 return Err(alloc::format!("{} size must be > 0", c.name));
             }
             let w = sz as usize;
-            let slices: Vec<&[VH]> = if id == Op::SQ_BI_CHUNK {
-                items.chunks(w).collect()
-            } else {
-                items.windows(w).collect()
-            };
-            let out = slices
-                .into_iter()
-                .map(|ch| c.st.alloc_array(ch.to_vec()))
-                .collect();
+            let cancel = limits.cancel.or(hooks.cancel);
+            if id == Op::SQ_BI_WINDOWS {
+                if w > items.len() {
+                    return c.ao(Vec::new());
+                }
+                let n_win = items.len() - w + 1;
+                let est_bytes = n_win
+                    .saturating_mul(w)
+                    .saturating_add(n_win)
+                    .saturating_mul(core::mem::size_of::<VH>());
+                if limits.max_mem_bytes > 0
+                    && c.st.estimated_owned_bytes().saturating_add(est_bytes) > limits.max_mem_bytes
+                {
+                    return Err(String::from("windows() exceeds memory limit"));
+                }
+                let mut out = Vec::with_capacity(n_win);
+                for (i, ch) in items.windows(w).enumerate() {
+                    if (i & 63) == 0 {
+                        if cancel.is_some_and(CancelToken::is_cancelled) {
+                            return Err(String::from("cancelled"));
+                        }
+                        check_sq_mem(c.st, limits, "windows() exceeds memory limit")?;
+                    }
+                    out.push(c.st.alloc_array(ch.to_vec()));
+                }
+                check_sq_mem(c.st, limits, "windows() exceeds memory limit")?;
+                return c.ao(out);
+            }
+            let mut out = Vec::with_capacity(items.len().div_ceil(w));
+            for (i, ch) in items.chunks(w).enumerate() {
+                if (i & 63) == 0 {
+                    if cancel.is_some_and(CancelToken::is_cancelled) {
+                        return Err(String::from("cancelled"));
+                    }
+                    check_sq_mem(c.st, limits, "chunk() exceeds memory limit")?;
+                }
+                out.push(c.st.alloc_array(ch.to_vec()));
+            }
             c.ao(out)
         }
         Op::SQ_BI_ZIP => {
@@ -208,20 +344,29 @@ pub(super) fn eval_agg_builtin(id: u16, c: &mut Cx<'_, '_>) -> Result<SqBuiltinO
         }
         Op::SQ_BI_UNION | Op::SQ_BI_INTERSECT | Op::SQ_BI_EXCEPT => {
             let (a, b) = (c.arr(0)?, c.arr(1)?);
-            let mut out = Vec::new();
-            let extra = if id == Op::SQ_BI_UNION {
-                b.as_slice()
-            } else {
-                &[]
-            };
-            for x in a.into_iter().chain(extra.iter().copied()) {
-                if id == Op::SQ_BI_UNION
-                    || (b.iter().any(|&y| jq_equal(x, y, c.st)) == (id == Op::SQ_BI_INTERSECT))
-                {
-                    push_unique(&mut out, x, c.st);
+            let mut budget = AggBudget::new(hooks, limits);
+            if id == Op::SQ_BI_UNION {
+                let mut out = HashValSet::with_capacity(a.len().saturating_add(b.len()));
+                for x in a.into_iter().chain(b) {
+                    budget.tick(1)?;
+                    out.insert(x, c.st, &mut budget)?;
+                }
+                return c.ao(out.vals);
+            }
+            let mut b_set = HashValSet::with_capacity(b.len());
+            for y in b {
+                budget.tick(1)?;
+                b_set.insert(y, c.st, &mut budget)?;
+            }
+            let want_in_b = id == Op::SQ_BI_INTERSECT;
+            let mut out = HashValSet::with_capacity(a.len());
+            for x in a {
+                budget.tick(1)?;
+                if b_set.contains(x, c.st, &mut budget)? == want_in_b {
+                    out.insert(x, c.st, &mut budget)?;
                 }
             }
-            c.ao(out)
+            c.ao(out.vals)
         }
         Op::SQ_BI_FROM_MEMBERS => {
             let mut es = Vec::new();
@@ -256,11 +401,16 @@ pub(super) fn eval_agg_builtin(id: u16, c: &mut Cx<'_, '_>) -> Result<SqBuiltinO
         Op::SQ_BI_UNSPARSIFY..=Op::SQ_BI_MELT => {
             eval_wrangle(id, c.args, c.st).map(SqBuiltinOut::One)
         }
-        _ => eval_stats_builtin(id, c),
+        _ => eval_stats_builtin(id, c, hooks, limits),
     }
 }
 
-fn eval_stats_builtin(id: u16, c: &mut Cx<'_, '_>) -> Result<SqBuiltinOut, String> {
+fn eval_stats_builtin(
+    id: u16,
+    c: &mut Cx<'_, '_>,
+    hooks: &JqRuntimeHooks<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<SqBuiltinOut, String> {
     let opt = |o: Option<f64>| Ok(SqBuiltinOut::One(o.map_or(VH::NULL, VH::from_f64)));
     type StatScalar = fn(&[f64]) -> Option<f64>;
     type StatVec = fn(&[f64]) -> Vec<f64>;
@@ -326,11 +476,22 @@ fn eval_stats_builtin(id: u16, c: &mut Cx<'_, '_>) -> Result<SqBuiltinOut, Strin
                 .collect())
         }
         Op::SQ_BI_HISTOGRAM => {
-            let (nums, bins) = (c.nums(0)?, c.i(1).unwrap_or(10).max(1) as usize);
-            let hs = stats::histogram(&nums, bins)
-                .into_iter()
-                .map(|b| obj!(c.st; "lo" => VH::from_f64(b.low), "hi" => VH::from_f64(b.high), "count" => VH::from_i64(b.count as i64)))
-                .collect();
+            let bins = c
+                .i(1)
+                .unwrap_or(10)
+                .clamp(1, stats::MAX_HISTOGRAM_BINS as i64) as usize;
+            let cancel = limits.cancel.or(hooks.cancel);
+            let raw = stats::histogram(&c.nums(0)?, bins);
+            let mut hs = Vec::with_capacity(raw.len());
+            for (i, b) in raw.into_iter().enumerate() {
+                if (i & 255) == 0 {
+                    if cancel.is_some_and(CancelToken::is_cancelled) {
+                        return Err(String::from("cancelled"));
+                    }
+                    check_sq_mem(c.st, limits, "histogram() exceeds memory limit")?;
+                }
+                hs.push(obj!(c.st; "lo" => VH::from_f64(b.low), "hi" => VH::from_f64(b.high), "count" => VH::from_i64(b.count as i64)));
+            }
             c.ao(hs)
         }
         Op::SQ_BI_SUMMARY => Ok(SqBuiltinOut::One(match stats::summary(&c.nums(0)?) {
@@ -391,43 +552,149 @@ pub(super) fn eval_sort_by_keys(
     Ok(st.alloc_array(idxs.into_iter().map(|i| rows[i]).collect()))
 }
 
-fn sq_group_key_eq(a: VH, b: VH, st: &mut VmStore<'_>) -> bool {
+fn sq_group_key_eq(
+    a: VH,
+    b: VH,
+    st: &mut VmStore<'_>,
+    cancel: Option<&dyn CancelToken>,
+) -> Result<bool, String> {
     let (au, bu) = (unwrap_val(a, st), unwrap_val(b, st));
     match (au.tag() == VT::Absent, bu.tag() == VT::Absent) {
-        (true, true) => true,
-        (true, false) | (false, true) => false,
-        (false, false) => jq_equal(au, bu, st),
+        (true, true) => Ok(true),
+        (true, false) | (false, true) => Ok(false),
+        (false, false) => Ok(cmp_jq_checked(au, bu, st, cancel)? == Ordering::Equal),
     }
 }
 
-fn hash_group_key(kv: &[VH], st: &mut VmStore<'_>) -> u64 {
-    let mut acc = 0xcbf2_9ce4_8422_2325u64;
-    let mut mix = |v: u64| acc = (acc ^ v).wrapping_mul(0x0000_0100_0000_01b3);
-    for &k in kv {
-        let u = unwrap_val(k, st);
-        match u.tag() {
-            VT::Absent => mix(0),
-            VT::Null => mix(1),
-            VT::Bool => mix(2 + u64::from(u.as_bool().unwrap_or(false))),
-            VT::Int | VT::UInt | VT::Float | VT::Decimal64 | VT::ArenaDecimal128 => {
-                let f = as_f64(u, st).unwrap_or(0.0);
-                mix(4);
-                mix(if f == 0.0 { 0 } else { f.to_bits() });
-            }
-            VT::StrInline | VT::StrSpan | VT::BytesInline | VT::BytesSpan => {
-                mix(5);
-                mix(hash_bytes(st.str_bytes(&u), 0x9e37_79b9_7f4a_7c15));
-            }
-            _ => {
-                mix(6);
-                mix(hash_bytes(
-                    handle_to_json(u, st).as_bytes(),
-                    0x517c_c1b7_2722_0a95,
-                ));
+fn mix_key_val(acc: &mut u64, seed: u64, k: VH, st: &mut VmStore<'_>) {
+    let mut mix = |v: u64| *acc = (*acc ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+    let u = unwrap_val(k, st);
+    match u.tag() {
+        VT::Absent => mix(0),
+        VT::Null => mix(1),
+        VT::Bool => mix(2 + u64::from(u.as_bool().unwrap_or(false))),
+        VT::Int | VT::UInt | VT::Float | VT::Decimal64 | VT::ArenaDecimal128 | VT::ArenaBigInt => {
+            let f = as_f64(u, st).unwrap_or(0.0);
+            mix(4);
+            if f.is_nan() {
+                mix(f64::NAN.to_bits());
+            } else if f == 0.0 {
+                mix(0);
+            } else if u.tag() == VT::ArenaBigInt && !f.is_finite() {
+                mix(0x5a5a_5a5a_5a5a_5a5a);
+                if let Some(slot) = u.arena_slot()
+                    && let Some(ASK::BigInt(bi)) = st.arena.slot(slot).map(|s| &s.kind)
+                {
+                    mix(u64::from(bi.neg));
+                    for &limb in &bi.limbs {
+                        mix(limb);
+                    }
+                }
+            } else {
+                mix(f.to_bits());
             }
         }
+        VT::StrInline | VT::StrSpan => {
+            mix(5);
+            mix(hash_bytes(st.str_bytes(&u), seed));
+        }
+        VT::BytesInline | VT::BytesSpan => {
+            mix(6);
+            mix(hash_bytes(st.str_bytes(&u), seed));
+        }
+        VT::Date32 => {
+            mix(7);
+            mix(u.as_date32().unwrap_or(0) as u64);
+        }
+        VT::Timestamp64 => {
+            let (t, _, unit) = u.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
+            let ns = timestamp_to_nanos(t, unit);
+            mix(8);
+            mix(ns as u64);
+            mix((ns >> 64) as u64);
+        }
+        VT::ArenaArr => {
+            let len = u
+                .arena_slot()
+                .and_then(|s| st.arena.slot(s))
+                .map_or(0, |s| match &s.kind {
+                    ASK::Array(v) => v.len(),
+                    _ => 0,
+                });
+            mix(9);
+            mix(len as u64);
+        }
+        VT::ArenaObj => {
+            let len = u
+                .arena_slot()
+                .and_then(|s| st.arena.slot(s))
+                .map_or(0, |s| match &s.kind {
+                    ASK::Object(o) => o.entries.len(),
+                    _ => 0,
+                });
+            mix(10);
+            mix(len as u64);
+        }
+        VT::TreeNode => {
+            if let Some((tid, nidx)) = u.as_tree_node()
+                && let Some(tv) = st.tape_view(tid)
+                && let Some(&node) = tv.nodes.get(nidx as usize)
+            {
+                match node.kind() {
+                    Some(crate::model::NodeKind::Array) => {
+                        mix(9);
+                        mix(u64::from(tv.container_len(nidx).unwrap_or(0)));
+                        return;
+                    }
+                    Some(crate::model::NodeKind::Object) => {
+                        mix(10);
+                        mix(tv.container_len_jq(nidx as usize).unwrap_or(0) as u64);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            mix(11);
+        }
+        VT::VariantRef => {
+            if let Some(vr) =
+                decode_variant_framed(st.str_bytes(&u)).and_then(|(m, v)| VariantRef::decode(m, v))
+            {
+                match vr {
+                    VariantRef::Array(a) => {
+                        mix(9);
+                        mix(a.len() as u64);
+                        return;
+                    }
+                    VariantRef::Object(o) => {
+                        mix(10);
+                        mix(o.len() as u64);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            mix(11);
+        }
+        _ => mix(11),
     }
-    acc
+}
+
+#[inline]
+fn hash_single_key(k: VH, st: &mut VmStore<'_>) -> u64 {
+    let seed = st.arena.hash_seed();
+    let mut acc = mix64(seed ^ 0xcbf2_9ce4_8422_2325u64);
+    mix_key_val(&mut acc, seed, k, st);
+    mix64(acc)
+}
+
+fn hash_group_key(kv: &[VH], st: &mut VmStore<'_>) -> u64 {
+    let seed = st.arena.hash_seed();
+    let mut acc = mix64(seed ^ 0xcbf2_9ce4_8422_2325u64);
+    for &k in kv {
+        mix_key_val(&mut acc, seed, k, st);
+    }
+    mix64(acc)
 }
 
 type GroupBucket = (Vec<VH>, Vec<VH>);
@@ -490,12 +757,14 @@ pub(super) fn eval_group_by_keys(
             let mut found = None;
             for &bi in &index[slot] {
                 tick(1)?;
-                if buckets[bi]
-                    .0
-                    .iter()
-                    .zip(&kv)
-                    .all(|(&a, &b)| sq_group_key_eq(a, b, st))
-                {
+                let mut eq = true;
+                for (&a, &b) in buckets[bi].0.iter().zip(&kv) {
+                    if !sq_group_key_eq(a, b, st, hooks.cancel)? {
+                        eq = false;
+                        break;
+                    }
+                }
+                if eq {
                     found = Some(bi);
                     break;
                 }
@@ -536,17 +805,46 @@ fn extract_str_list(h: VH, st: &mut VmStore<'_>) -> Result<Vec<String>, String> 
         .collect()
 }
 
-fn flatten_vh(items: &[VH], depth: usize, st: &mut VmStore<'_>, out: &mut Vec<VH>) {
-    for &it in items {
-        if depth > 0
+fn flatten_vh(
+    items: Vec<VH>,
+    depth: usize,
+    st: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+    out: &mut Vec<VH>,
+) -> Result<(), String> {
+    let max_elems = limits
+        .avail_elems(st.estimated_owned_bytes(), core::mem::size_of::<VH>())
+        .min(MAX_FLATTEN_ELEMS);
+    let mut stack: Vec<(Vec<VH>, usize, usize)> = vec![(items, 0, depth)];
+    let mut ticks = 0u64;
+    while let Some((cur, idx, rem)) = stack.last_mut() {
+        if *idx >= cur.len() {
+            stack.pop();
+            continue;
+        }
+        ticks = ticks.wrapping_add(1);
+        if (ticks & 63) == 0 && limits.cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(String::from("cancelled"));
+        }
+        let it = cur[*idx];
+        let rem_val = *rem;
+        *idx += 1;
+        if rem_val > 0
             && !matches!(unwrap_val(it, st).tag(), VT::Null | VT::Absent)
             && let Ok(sub) = vh_to_arr(it, st)
         {
-            flatten_vh(&sub, depth - 1, st, out);
+            if stack.len() >= MAX_JSON_DEPTH {
+                return Err(String::from("flatten: maximum nesting depth exceeded"));
+            }
+            stack.push((sub, 0, rem_val - 1));
         } else {
+            if out.len() >= max_elems {
+                return Err(String::from("flatten: output size limit exceeded"));
+            }
             out.push(it);
         }
     }
+    Ok(())
 }
 
 fn eval_wrangle(id: u16, args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String> {
@@ -677,4 +975,91 @@ fn eval_wrangle(id: u16, args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String
         }
     }
     Ok(st.alloc_array(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::vm::value::BigIntVal;
+
+    #[test]
+    fn sq_agg_nan_bigint_approx_disc_histogram_cap_windows_oom_and_flatten_depth() {
+        let mut st = VmStore::new(&[]);
+        let hooks = JqRuntimeHooks::default();
+        let lim = EvalLimits {
+            max_mem_bytes: 0,
+            max_work: usize::MAX,
+            cancel: None,
+            work_used: None,
+        };
+
+        // 1. `distinct` / `count_distinct` / `intersect` / `union` / `except` unify `NaN`s and
+        //    match `ArenaBigInt` with equal `Float`.
+        let nan1 = VH::from_f64(f64::NAN);
+        let nan2 = VH::from_f64(f64::from_bits(0x7ff8_0000_0000_0001));
+        let bi = st.alloc_bigint(BigIntVal::from_i128(1i128 << 64));
+        let fl = VH::from_f64((1i128 << 64) as f64);
+        let arr = st.alloc_array(vec![nan1, nan2, bi, fl]);
+        let args = [arr];
+        let mut cx = Cx {
+            name: "distinct",
+            args: &args,
+            st: &mut st,
+        };
+        let SqBuiltinOut::One(dist) =
+            eval_agg_builtin(Op::SQ_BI_DISTINCT, &mut cx, &hooks, lim).unwrap()
+        else {
+            panic!("expected single array");
+        };
+        assert_eq!(vh_to_arr(dist, &mut st).unwrap().len(), 2);
+
+        // 2. `approx_count_distinct` distinguishes `1` vs `"1"` via type discriminant.
+        let one_int = VH::from_i64(1);
+        let one_str = st.alloc_owned_str(b"1");
+        let mixed = st.alloc_array(vec![one_int, one_str]);
+        let margs = [mixed];
+        let mut cx = Cx {
+            name: "approx_count_distinct",
+            args: &margs,
+            st: &mut st,
+        };
+        let SqBuiltinOut::One(est) =
+            eval_agg_builtin(Op::SQ_BI_APPROX_COUNT_DISTINCT, &mut cx, &hooks, lim).unwrap()
+        else {
+            panic!("expected estimate");
+        };
+        assert_eq!(est.as_i64(), Some(2));
+
+        // 3. `stats::histogram` caps bins at `MAX_HISTOGRAM_BINS` (65_536).
+        let bins = stats::histogram(&[1.0, 2.0, 3.0], usize::MAX);
+        assert_eq!(bins.len(), stats::MAX_HISTOGRAM_BINS);
+
+        // 4. `SQ_BI_WINDOWS` enforces `max_mem_bytes`.
+        let big_arr = st.alloc_array((0..500).map(VH::from_i64).collect());
+        let wargs = [big_arr, VH::from_i64(250)];
+        let tight = EvalLimits {
+            max_mem_bytes: 16 * 1024,
+            max_work: usize::MAX,
+            cancel: None,
+            work_used: None,
+        };
+        let mut cx = Cx {
+            name: "windows",
+            args: &wargs,
+            st: &mut st,
+        };
+        let Err(err) = eval_agg_builtin(Op::SQ_BI_WINDOWS, &mut cx, &hooks, tight) else {
+            panic!("expected memory limit error");
+        };
+        assert!(err.contains("memory limit"), "unexpected err: {err}");
+
+        // 5. `flatten_vh` is iterative and rejects nesting past `MAX_JSON_DEPTH`.
+        let mut nested = st.alloc_array(vec![VH::from_i64(1)]);
+        for _ in 0..=MAX_JSON_DEPTH {
+            nested = st.alloc_array(vec![nested]);
+        }
+        let mut out = Vec::new();
+        let ferr = flatten_vh(vec![nested], usize::MAX, &mut st, lim, &mut out).unwrap_err();
+        assert!(ferr.contains("depth"), "unexpected flatten err: {ferr}");
+    }
 }

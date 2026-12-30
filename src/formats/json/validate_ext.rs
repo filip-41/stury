@@ -32,7 +32,7 @@ fn skip_ws_jsonc(src: &[u8], mut p: usize) -> Result<usize, ParseError> {
                     .get(p + 1)
                     .ok_or_else(|| err(p, ParseErrorKind::UnexpectedByte))?;
                 if next == b'/' {
-                    p = match memchr::memchr(b'\n', &src[p + 2..]) {
+                    p = match memchr::memchr2(b'\n', b'\r', &src[p + 2..]) {
                         Some(rel) => p + 2 + rel + 1,
                         None => len,
                     };
@@ -208,11 +208,17 @@ fn scan_json5_number(src: &[u8], start: usize) -> Result<usize, ParseError> {
         while p < len && src[p].is_ascii_hexdigit() {
             p += 1;
         }
-        return if p > d0 {
-            Ok(p)
-        } else {
-            Err(err(start, ParseErrorKind::InvalidNumber))
-        };
+        if p == d0 {
+            return Err(err(start, ParseErrorKind::InvalidNumber));
+        }
+        let mut nz = d0;
+        while nz < p && src[nz] == b'0' {
+            nz += 1;
+        }
+        if p - nz > crate::model::diag::MAX_RADIX_DIGITS {
+            return Err(err(start, ParseErrorKind::InvalidNumber));
+        }
+        return Ok(p);
     }
     let mut has_digits = false;
     if src[p] == b'0' {
@@ -675,5 +681,29 @@ mod tests {
         );
         // Non-ASCII identifier key defers to full Unicode JSON5 CST parser.
         assert!(validate_json5_fast("{\u{00E9}: 1}".as_bytes(), 64).is_none());
+
+        // CR-only `//` comment terminates at `\r` in JSONC just like CST parser.
+        assert!(validate_jsonc(b"// note\r{\"a\": 1}", 64).is_ok());
+
+        // JSON5 hex digits exceeding MAX_RADIX_DIGITS (256) rejected by fast validator.
+        let mut big_hex = alloc::vec::Vec::from(&b"0x"[..]);
+        big_hex.resize(2 + crate::model::diag::MAX_RADIX_DIGITS + 1, b'f');
+        assert_eq!(
+            validate_json5_fast(&big_hex, 64).map(|r| r.is_err()),
+            Some(true)
+        );
+
+        #[cfg(feature = "cst")]
+        {
+            use super::super::cst::{JsonDialect, parse_json_cst};
+            use crate::model::cst::source::SourceBuf;
+            let bom_jsonc = b"\xEF\xBB\xBF// lead\r{\"a\": 1}\n";
+            let tree = parse_json_cst(
+                SourceBuf::from_utf8(bom_jsonc.to_vec()).unwrap(),
+                JsonDialect::Jsonc,
+            )
+            .expect("JSONC CST must accept leading UTF-8 BOM matching validate_jsonc");
+            assert_eq!(tree.render(), bom_jsonc);
+        }
     }
 }

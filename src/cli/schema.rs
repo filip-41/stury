@@ -1149,7 +1149,8 @@ fn classify_source_error(
         || e.message.contains("node limit")
         || e.message.contains("node or scalar")
         || e.message.contains("exceeds max_nodes")
-        || e.message.contains("exceeds --max-nodes");
+        || e.message.contains("exceeds --max-nodes")
+        || (matches!(fmt, F::Cbor | F::MsgPack) && e.message.contains("limit exceeded"));
     if is_depth {
         ("max-depth", format!("{} {}", fmt.name(), e.message), true)
     } else if e.kind == SourceErrorKind::OutOfMemory && eff_max_nodes.is_some() && is_node_limit {
@@ -1319,12 +1320,14 @@ fn load_schema_raw(path: &str, o: &CliOptions) -> Result<LoadedRaw, E> {
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let resolver = FsResolver::new(dir, o.max_memory, o.schema_file_refs.unwrap_or(true));
-    let mut opts = SchemaLoadOptions {
-        dialect: o.schema_draft,
-        base_uri: Some(String::from(FS_BASE_URI)),
-        assert_format: o.schema_format_assert,
-        root_name: o.proto_message.clone(),
-        ..SchemaLoadOptions::default()
+    #[allow(clippy::field_reassign_with_default)]
+    let mut opts = {
+        let mut opts = SchemaLoadOptions::default();
+        opts.dialect = o.schema_draft;
+        opts.base_uri = Some(String::from(FS_BASE_URI));
+        opts.assert_format = o.schema_format_assert;
+        opts.root_name = o.proto_message.clone();
+        opts
     };
     if let Some(d) = o.max_depth {
         opts.max_depth = d;
@@ -1385,6 +1388,9 @@ fn validate_opts(o: &CliOptions) -> ValidateOptions {
     }
     if let Some(s) = o.max_steps {
         vo.max_steps = usize::try_from(s).unwrap_or(usize::MAX);
+    }
+    if let Some(m) = o.max_errors {
+        vo.max_errors = m;
     }
     vo.max_nodes = o.max_nodes;
     vo
@@ -3619,5 +3625,15 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_opts_honors_max_errors() {
+        let o = CliOptions {
+            max_errors: Some(3),
+            ..CliOptions::default()
+        };
+        let vo = validate_opts(&o);
+        assert_eq!(vo.max_errors, 3);
     }
 }

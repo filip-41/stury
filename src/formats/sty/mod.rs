@@ -1393,6 +1393,45 @@ mod tests {
         assert_eq!(b_batch, b_stream);
     }
 
+    #[test]
+    fn zone_map_counts_nulls_stored_in_dictionary_values() {
+        use crate::model::columnar::{
+            ColumnData, ColumnVector, DictKeys, LogicalType, ValidityBitmap,
+        };
+        use alloc::sync::Arc;
+        use footer::StringPoolBuilder;
+        use stats::ZoneMapAccum;
+
+        // Dictionary values: [Some(10), None, Some(30)] (nullable values vector!).
+        let mut val_valid = ValidityBitmap::all_null(3);
+        val_valid.set_valid(0);
+        val_valid.set_valid(2);
+        let values = ColumnVector::with_validity(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![10, 0, 30]),
+            Some(val_valid),
+        );
+        // All 5 keys are valid (`col.validity == None`), but 3 rows point to dict entry 1 (NULL).
+        let dict_col = ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::Dictionary {
+                keys: DictKeys::from_u32_vec(vec![0, 1, 2, 1, 1], 3),
+                values: Arc::new(values),
+            },
+        );
+
+        let mut acc = ZoneMapAccum::new(&LogicalType::Int64);
+        acc.observe_column(&dict_col, 0, 5);
+        let mut pool = StringPoolBuilder::default();
+        let entry = acc.finish(&mut pool, None).unwrap();
+        assert_eq!(entry.value_count, 5);
+        assert_eq!(
+            entry.null_count, 3,
+            "dictionary NULL entries referenced by valid keys must be counted"
+        );
+        assert_eq!(acc.int_bounds_i64(), Some((10, 30)));
+    }
+
     // Keep helper imports live when compiled in minimal feature sets
     const _: fn() = || {
         let _ = (

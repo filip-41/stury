@@ -742,6 +742,26 @@ impl<'src> TreeTape<'src> {
                 })
                 .unwrap_or(ScalarValue::Null),
             Some(NodeKind::String) => ScalarValue::Utf8(self.decode_string_lossy(n, &mut buf)),
+            Some(NodeKind::Bytes) => ScalarValue::Binary(self.raw_bytes(n).unwrap_or(&[]).to_vec()),
+            Some(NodeKind::Date32) => ScalarValue::Date32(n.lo() as i32),
+            Some(NodeKind::Timestamp64) => {
+                let unit = match (n.n() >> 16) & 3 {
+                    0 => super::columnar::TimeUnit::Second,
+                    1 => super::columnar::TimeUnit::Millisecond,
+                    2 => super::columnar::TimeUnit::Microsecond,
+                    _ => super::columnar::TimeUnit::Nanosecond,
+                };
+                ScalarValue::Timestamp64 {
+                    ticks: n.lo() as i64,
+                    unit,
+                    tz_id: n.n() as u16,
+                }
+            }
+            Some(NodeKind::Decimal64) => ScalarValue::Decimal128 {
+                value: i128::from(n.lo() as i64),
+                precision: n.n() as u8,
+                scale: (n.n() >> 8) as i8,
+            },
             Some(NodeKind::Array) => {
                 let end = idx.saturating_add(n.n() as usize).min(self.nodes.len());
                 let (mut items, mut ci) = (Vec::new(), idx + 1);
@@ -1003,5 +1023,67 @@ mod tests {
                 assert_eq!(idxs, &[i]);
             }
         }
+    }
+
+    #[cfg(feature = "__columnar")]
+    #[test]
+    fn to_scalar_unpacks_typed_scalars_and_bytes() {
+        use super::super::columnar::{ScalarValue, TimeUnit};
+
+        let mut sink = TapeSink::new(&[]);
+        let mut regs = sink.init_regs();
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
+        (regs, _) = sink.on_typed_scalar(
+            regs,
+            (-5i64) as u64,
+            0,
+            NodeKind::Date32,
+            NodeRole::Value,
+            0,
+        );
+        (regs, _) = sink.on_typed_scalar(
+            regs,
+            1_700_000_000_123u64,
+            (1u32 << 16) | 7, // Millisecond, tz_id=7
+            NodeKind::Timestamp64,
+            NodeRole::Value,
+            0,
+        );
+        (regs, _) = sink.on_typed_scalar(
+            regs,
+            (-12345i64) as u64,
+            (2u32 << 8) | 10, // precision=10, scale=2
+            NodeKind::Decimal64,
+            NodeRole::Value,
+            0,
+        );
+        (regs, _) = sink.on_scalar_bytes(
+            regs,
+            b"\xDE\xAD\xBE\xEF",
+            NodeKind::Bytes,
+            NodeRole::Value,
+            0,
+        );
+        (regs, _) = sink.on_close(regs, 0, NodeKind::Array);
+        sink.finish_regs(regs);
+        let tape = sink.finish(0).unwrap();
+
+        assert_eq!(
+            tape.to_scalar(0),
+            ScalarValue::List(alloc::vec![
+                ScalarValue::Date32(-5),
+                ScalarValue::Timestamp64 {
+                    ticks: 1_700_000_000_123,
+                    unit: TimeUnit::Millisecond,
+                    tz_id: 7,
+                },
+                ScalarValue::Decimal128 {
+                    value: -12345,
+                    precision: 10,
+                    scale: 2,
+                },
+                ScalarValue::Binary(alloc::vec![0xDE, 0xAD, 0xBE, 0xEF]),
+            ])
+        );
     }
 }

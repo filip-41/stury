@@ -17,7 +17,7 @@ use crate::model::MAX_SCALAR_LEN;
 use crate::model::columnar::BudgetAccount;
 use crate::model::wire::{write_uleb128, zigzag_decode_64, zigzag_encode_64};
 
-use super::codec::min_encoded_size;
+use super::codec::{MAX_ZERO_BYTE_ELEMS, min_encoded_size};
 use super::schema::AvroSchema;
 use super::{AVRO_MAGIC, AVRO_SYNC_SIZE, AvroCodec, AvroError, AvroReadOptions, ensure};
 
@@ -690,6 +690,38 @@ fn read_slice_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<Option<i64>, Avr
 /// Parsed block header/payload outcome from [`read_next_block_from_slice`].
 pub(crate) type SliceBlockResult = Option<(usize, Option<(usize, usize)>)>;
 
+fn check_skipped_block_count(
+    meta: &AvroFileMeta,
+    count: usize,
+    comp_len: usize,
+    opts: &AvroReadOptions,
+    zero_byte_elems: &mut usize,
+) -> Result<(), AvroError> {
+    let min_row = min_encoded_size(&meta.schema.root, 0, opts.max_depth);
+    if comp_len == 0 && count > 0 && min_row > 0 {
+        return Err(AvroError::Corrupt(
+            "empty Avro block payload with non-empty schema",
+        ));
+    }
+    let bound_len = if meta.codec == AvroCodec::Null {
+        comp_len
+    } else {
+        opts.max_block_bytes
+    };
+    if let Some(max_count) = bound_len.checked_div(min_row) {
+        ensure(
+            count <= max_count,
+            "Avro block object count exceeds decompressed block size",
+        )?;
+    } else {
+        *zero_byte_elems = zero_byte_elems
+            .checked_add(count)
+            .filter(|&n| n <= MAX_ZERO_BYTE_ELEMS)
+            .ok_or(AvroError::OutOfMemory)?;
+    }
+    Ok(())
+}
+
 /// Zero-copy block header/payload reader when `ReadAt::as_slice()` is available.
 /// Returns `Ok(Some((count, Some((payload_start, payload_end)))))` for uncompressed `Null` blocks
 /// (avoiding both `comp_buf` and `raw_buf` copies) or `Ok(Some((count, None)))` when decompressed
@@ -702,6 +734,7 @@ pub(crate) fn read_next_block_from_slice(
     opts: &AvroReadOptions,
     skip_payload: bool,
     cumulative: &mut usize,
+    zero_byte_elems: &mut usize,
     out: &mut Vec<u8>,
     raw_hwm: &mut usize,
     lease: &mut BudgetLease,
@@ -739,12 +772,7 @@ pub(crate) fn read_next_block_from_slice(
     *pos = sync_end;
 
     if skip_payload {
-        if comp_len == 0 && count > 0 && min_encoded_size(&meta.schema.root, 0, opts.max_depth) > 0
-        {
-            return Err(AvroError::Corrupt(
-                "empty Avro block payload with non-empty schema",
-            ));
-        }
+        check_skipped_block_count(meta, count, comp_len, opts, zero_byte_elems)?;
         return Ok(Some((count, None)));
     }
 
@@ -798,6 +826,7 @@ pub(crate) fn skip_and_verify_next_block_src(
     src: &mut impl AvroBlockSrc,
     meta: &AvroFileMeta,
     opts: &AvroReadOptions,
+    zero_byte_elems: &mut usize,
     cancel: &dyn CancelToken,
 ) -> Result<Option<usize>, AvroError> {
     if cancel.is_cancelled() {
@@ -816,11 +845,7 @@ pub(crate) fn skip_and_verify_next_block_src(
     if comp_len > opts.max_block_bytes {
         return Err(AvroError::OutOfMemory);
     }
-    if comp_len == 0 && count > 0 && min_encoded_size(&meta.schema.root, 0, opts.max_depth) > 0 {
-        return Err(AvroError::Corrupt(
-            "empty Avro block payload with non-empty schema",
-        ));
-    }
+    check_skipped_block_count(meta, count, comp_len, opts, zero_byte_elems)?;
     src.skip_exact(comp_len)?;
     let mut sync = [0u8; AVRO_SYNC_SIZE];
     src.read_exact_slice(&mut sync)?;

@@ -858,9 +858,20 @@ fn parse_config_doc_scalar(bytes: &[u8], fmt: FormatId) -> Result<ScalarValue, P
             .map(|t| t.to_scalar(0))
             .map_err(|e| PipelineError::Spec(format!("TOML parse error: {e}"))),
         #[cfg(feature = "fmt-json")]
-        FormatId::Json | FormatId::Jsonc | FormatId::Json5 => crate::formats::json::build(bytes)
+        FormatId::Json => crate::formats::json::build(bytes)
             .map(|t| t.to_scalar(0))
             .map_err(|e| PipelineError::Spec(format!("JSON parse error: {e}"))),
+        #[cfg(all(feature = "fmt-json", feature = "cst"))]
+        FormatId::Jsonc | FormatId::Json5 => {
+            let dialect = crate::formats::json::cst::JsonDialect::from_format_id(fmt).unwrap();
+            let src = crate::model::cst::SourceBuf::from_utf8(bytes.to_vec())
+                .map_err(|e| PipelineError::Spec(format!("{} UTF-8 error: {e:?}", fmt.name())))?;
+            let tree = crate::formats::json::cst::parse_json_cst(src, dialect)
+                .map_err(|e| PipelineError::Spec(format!("{} parse error: {e:?}", fmt.name())))?;
+            let (tape, _, _) = crate::formats::json::cst::project_json_tape(&tree)
+                .map_err(|e| PipelineError::Spec(format!("{} project error: {e:?}", fmt.name())))?;
+            Ok(tape.to_scalar(0))
+        }
         #[cfg(feature = "fmt-yaml")]
         FormatId::Yaml => crate::formats::yaml::parse_yaml_to_tape(bytes)
             .map(|t| t.to_scalar(0))

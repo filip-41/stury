@@ -1316,4 +1316,49 @@ mod tests {
             assert_eq!(got, want);
         }
     }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn pipeline_nested_thread_pool_active_workers_lt_workers_no_deadlock() {
+        use crate::host::ThreadPoolExecutor;
+        use crate::model::columnar::ColumnVector;
+        use core::sync::atomic::AtomicBool;
+
+        let batches: Vec<OwnedBatch> = (0u64..40)
+            .map(|seq| {
+                VectorBatch::dense(
+                    vec![ColumnVector::new(
+                        LogicalType::Int64,
+                        ColumnData::FlatI64(vec![seq as i64]),
+                    )],
+                    1,
+                    seq,
+                )
+            })
+            .collect();
+
+        let pool = ThreadPoolExecutor::new(4);
+        let ok = Arc::new(AtomicBool::new(false));
+        let ok2 = Arc::clone(&ok);
+        pool.run_parallel(2, &|wid, _| {
+            if wid != 0 {
+                return;
+            }
+            let src = BatchSliceSource::from_batches(&batches);
+            let (out, _) = PipelineGraph::new()
+                .with_sink(Sink::Collect)
+                .execute(&src, &pool, &NeverCancel, &NoopClock)
+                .unwrap();
+            let got: Vec<i64> = out
+                .iter()
+                .map(|b| match b.columns[0].slice_row_scalar(0) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect();
+            assert_eq!(got, (0i64..40).collect::<Vec<_>>());
+            ok2.store(true, Ordering::Release);
+        });
+        assert!(ok.load(Ordering::Acquire));
+    }
 }

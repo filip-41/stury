@@ -1176,9 +1176,11 @@ impl ShadowOracle {
                         let q_toks_set: BTreeSet<String> = oracle_tokenize(q).into_iter().collect();
                         let q_toks_vec: Vec<String> = q_toks_set.iter().cloned().collect();
                         for req_all in [false, true] {
-                            let sopts = SearchOptions {
-                                require_all_terms: req_all,
-                                ..SearchOptions::default()
+                            #[allow(clippy::field_reassign_with_default)]
+                            let sopts = {
+                                let mut o = SearchOptions::default();
+                                o.require_all_terms = req_all;
+                                o
                             };
                             let hits =
                                 rtx.search(tname, &idx.name, q, &sopts).unwrap_or_else(|e| {

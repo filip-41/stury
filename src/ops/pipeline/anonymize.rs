@@ -11,7 +11,8 @@ use alloc::vec::Vec;
 use crate::host::CancelToken;
 use crate::model::columnar::{
     BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, OwnedBatch,
-    StringView, TimeUnit, ValidityBitmap, VariantRef, decode_variant_framed,
+    ScalarValue, StringView, TimeUnit, ValidityBitmap, VariantRef, decode_variant_framed,
+    widen_logical_type,
 };
 use crate::model::decimal::decimal_to_f64;
 use crate::model::value_view::ValueView;
@@ -185,11 +186,42 @@ fn value_view_to_string<'a>(view: ValueView<'_>, buf: &'a mut String) -> Option<
     Some(buf.as_str())
 }
 
+fn variant_ref_to_f64(vref: VariantRef<'_>) -> Option<f64> {
+    match vref {
+        VariantRef::Int8(v) => Some(f64::from(v)),
+        VariantRef::Int16(v) => Some(f64::from(v)),
+        VariantRef::Int32(v) => Some(f64::from(v)),
+        VariantRef::Int64(v) => Some(v as f64),
+        VariantRef::Float64(f) if f.is_finite() => Some(f),
+        VariantRef::Decimal4 { value, scale } => {
+            let f = decimal_to_f64(i128::from(value), scale);
+            f.is_finite().then_some(f)
+        }
+        VariantRef::Decimal8 { value, scale } => {
+            let f = decimal_to_f64(i128::from(value), scale);
+            f.is_finite().then_some(f)
+        }
+        VariantRef::Decimal16 { value, scale } => {
+            let f = decimal_to_f64(value, scale);
+            f.is_finite().then_some(f)
+        }
+        VariantRef::Str(b) => core::str::from_utf8(b)
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|f| f.is_finite()),
+        _ => None,
+    }
+}
+
 fn value_view_to_f64(view: ValueView<'_>) -> Option<f64> {
     match view {
         ValueView::Int32(v) => Some(f64::from(v)),
         ValueView::Int64(v) => Some(v as f64),
         ValueView::UInt64(v) => Some(v as f64),
+        ValueView::Int128(v) => {
+            let f = v.get() as f64;
+            f.is_finite().then_some(f)
+        }
         ValueView::Float64(f) if f.is_finite() => Some(f),
         ValueView::Decimal128 { value, scale, .. } => {
             let f = decimal_to_f64(value.get(), scale);
@@ -199,31 +231,53 @@ fn value_view_to_f64(view: ValueView<'_>) -> Option<f64> {
             .ok()
             .and_then(|s| s.trim().parse::<f64>().ok())
             .filter(|f| f.is_finite()),
+        ValueView::Variant(raw) => {
+            let (meta, val) = decode_variant_framed(raw)?;
+            let vref = VariantRef::decode(meta, val)?;
+            variant_ref_to_f64(vref)
+        }
         _ => None,
     }
 }
 
-/// Replaces every non-null row in `col` with `"[REDACTED]"` while preserving `NULL`s.
+/// Replaces every valid row in `col` with `"[REDACTED]"` while preserving `NULL`s and `Absent`s.
 fn redact_column(
     col: &ColumnVector<'_>,
     n_rows: usize,
     stats: &mut AnonBatchStats,
 ) -> Result<ColumnVector<'static>, PipelineError> {
     let mut builder = Utf8ColBuilder::with_capacity(n_rows);
+    let mut absent_bm = col.absent().cloned();
+    if absent_bm.is_none()
+        && matches!(
+            col.data,
+            ColumnData::Constant {
+                value: ScalarValue::Absent,
+                ..
+            }
+        )
+    {
+        absent_bm = Some(ValidityBitmap::all_valid(n_rows));
+    }
     for r in 0..n_rows {
-        if col.is_null(r) {
+        if !col.is_valid(r) {
             builder.push_null(r);
         } else {
             builder.push_str("[REDACTED]")?;
             stats.cells_transformed += 1;
         }
     }
-    Ok(builder.finish())
+    let mut out = builder.finish();
+    if let Some(ab) = absent_bm {
+        let valid = out.validity().cloned();
+        out.set_validity_and_absent(valid, Some(Box::new(ab)));
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn anonymize_column(
-    col: ColumnVector<'static>,
+    mut col: ColumnVector<'static>,
     path: &mut Vec<String>,
     anonymizer: &mut Anonymizer,
     key_bytes: &[u8],
@@ -239,6 +293,113 @@ fn anonymize_column(
     }
     let n_rows = col.len();
     let matched_rule = anonymizer.match_rule(path).cloned();
+
+    // Materialize `Constant { value: Struct | List }` into container columns so nested rules
+    // recurse cleanly instead of passing constant containers through untouched.
+    if matches!(
+        &col.data,
+        ColumnData::Constant {
+            value: ScalarValue::Struct(_) | ScalarValue::List(_),
+            ..
+        }
+    ) {
+        let validity = col.validity().cloned();
+        let absent = col.absent().cloned().map(Box::new);
+        let orig_ty = col.logical_type;
+        match col.data {
+            ColumnData::Constant {
+                value: ScalarValue::Struct(fields),
+                len,
+            } => {
+                let declared: Option<&[(Box<str>, LogicalType)]> = match &orig_ty {
+                    LogicalType::Struct(fs) => Some(fs.as_ref()),
+                    _ => None,
+                };
+                let mut cfields = Vec::with_capacity(fields.len());
+                let mut ctypes = Vec::with_capacity(fields.len());
+                for (i, (fname, fval)) in fields.into_iter().enumerate() {
+                    let fty = declared
+                        .and_then(|ds| {
+                            ds.get(i)
+                                .filter(|(n, _)| n == &fname)
+                                .map(|(_, t)| t.clone())
+                        })
+                        .unwrap_or_else(|| fval.logical_type());
+                    ctypes.push((fname.clone(), fty.clone()));
+                    cfields.push((
+                        fname,
+                        ColumnVector::new(fty, ColumnData::Constant { value: fval, len }),
+                    ));
+                }
+                col = ColumnVector::with_validity_and_absent(
+                    LogicalType::Struct(ctypes.into()),
+                    ColumnData::Struct {
+                        fields: cfields,
+                        len,
+                    },
+                    validity,
+                    absent,
+                );
+            }
+            ColumnData::Constant {
+                value: ScalarValue::List(items),
+                len,
+            } => {
+                let mut elem_ty = match orig_ty {
+                    LogicalType::List(inner) => *inner,
+                    _ => LogicalType::Null,
+                };
+                if elem_ty == LogicalType::Null {
+                    for it in &items {
+                        elem_ty = widen_logical_type(&elem_ty, &it.logical_type());
+                    }
+                }
+                let mut offsets = Vec::with_capacity(len.saturating_add(1));
+                offsets.push(0u32);
+                let total = len.checked_mul(items.len()).ok_or_else(|| {
+                    PipelineError::Stage(String::from("constant list element count overflow"))
+                })?;
+                let mut flat = Vec::with_capacity(total);
+                let mut cur = 0u32;
+                for r in 0..len {
+                    let row_valid = validity.as_ref().is_none_or(|bm| bm.is_valid(r));
+                    if row_valid && !items.is_empty() {
+                        flat.extend(items.iter().cloned());
+                        let add = u32::try_from(items.len()).map_err(|_| {
+                            PipelineError::Stage(String::from("constant list offset overflow"))
+                        })?;
+                        cur = cur.checked_add(add).ok_or_else(|| {
+                            PipelineError::Stage(String::from("constant list offset overflow"))
+                        })?;
+                    }
+                    offsets.push(cur);
+                }
+                let values = if flat.is_empty() {
+                    ColumnVector::new(
+                        elem_ty.clone(),
+                        ColumnData::Constant {
+                            value: ScalarValue::Null,
+                            len: 0,
+                        },
+                    )
+                } else {
+                    ColumnVector::try_from_scalars(elem_ty.clone(), &flat).ok_or_else(|| {
+                        PipelineError::Stage(String::from("constant list materialization failed"))
+                    })?
+                };
+                col = ColumnVector::with_validity_and_absent(
+                    LogicalType::List(Box::new(values.logical_type.clone())),
+                    ColumnData::List {
+                        offsets,
+                        values: Box::new(values),
+                    },
+                    validity,
+                    absent,
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
 
     // Handle container columns (`Struct` / `List`) safely without turning non-null cells into NULL.
     if matches!(
@@ -303,10 +464,14 @@ fn anonymize_column(
                 )));
             }
             ColumnData::List { offsets, values } => {
-                // Expand per-row entity values to per-element only when needed.
+                // Expand per-row entity values to per-element only when needed, padding leading
+                // `offsets[0]` elements so sliced `ColumnData::List` aligns with `values`.
                 let expanded_entity: Option<Vec<Option<String>>> = entity_vals.map(|ev| {
                     let total_elems = values.len();
                     let mut out = Vec::with_capacity(total_elems);
+                    let start_pad =
+                        (offsets.first().copied().unwrap_or(0) as usize).min(total_elems);
+                    out.resize(start_pad, None);
                     for (r, win) in offsets.windows(2).enumerate() {
                         let count = (win[1].saturating_sub(win[0])) as usize;
                         let ent = ev.get(r).and_then(|o| o.as_ref());
@@ -398,7 +563,7 @@ fn anonymize_column(
                                 effective_per_field,
                                 path,
                                 *max_days,
-                                entity_vals.and_then(|v| v[r].as_deref()),
+                                entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref())),
                             )
                         });
                         let shifted = i64::from(d) + i64::from(shift);
@@ -460,7 +625,7 @@ fn anonymize_column(
                                 effective_per_field,
                                 path,
                                 *max_days,
-                                entity_vals.and_then(|v| v[r].as_deref()),
+                                entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref())),
                             )
                         });
                         let shifted = i128::from(ticks) + i128::from(shift) * ticks_per_day;
@@ -494,7 +659,11 @@ fn anonymize_column(
             let mut valid = ValidityBitmap::all_valid(n_rows);
             let mut any_null = false;
             for r in 0..n_rows {
-                if let Some(v) = dec.row_view(r).and_then(value_view_to_f64)
+                let num_opt = dec
+                    .row_view(r)
+                    .and_then(value_view_to_f64)
+                    .or_else(|| dec.row_variant_ref(r).and_then(variant_ref_to_f64));
+                if let Some(v) = num_opt
                     && let Some(bucketed) = anon_numeric_bucket(v, *width)
                 {
                     vals.push(bucketed);
@@ -518,9 +687,14 @@ fn anonymize_column(
             let mut any_null = false;
             let scope = build_scope(salt_tag, effective_per_field, path);
             for r in 0..n_rows {
-                if let Some(s) = dec
-                    .row_view(r)
-                    .and_then(|v| value_view_to_string(v, scratch))
+                let raw_opt = if let Some(view) = dec.row_view(r) {
+                    value_view_to_string(view, scratch)
+                } else if let Some(vref) = dec.row_variant_ref(r) {
+                    variant_ref_to_string(vref, scratch)
+                } else {
+                    None
+                };
+                if let Some(s) = raw_opt
                     && let Some(jittered) = anon_numeric_jitter(key_bytes, &scope, s, *rel)
                 {
                     vals.push(jittered);
@@ -557,7 +731,7 @@ fn anonymize_column(
                     builder.push_null(r);
                     continue;
                 };
-                let ent = entity_vals.and_then(|v| v[r].as_deref());
+                let ent = entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref()));
                 let (replaced, _, clamped, changed) =
                     anonymizer.transform_str_with_status(&rule, path, raw_str, ent);
                 if clamped {

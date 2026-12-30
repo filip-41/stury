@@ -413,24 +413,29 @@ pub(crate) fn write_variant_scalar_inline(
     row: usize,
     val: VariantScalar,
 ) -> bool {
-    let mut tmp = Vec::with_capacity(16);
-    match val {
-        VariantScalar::Bool(b) => variant_enc::encode_bool(&mut tmp, b),
-        VariantScalar::I64(n) => variant_enc::encode_i64(&mut tmp, n),
-        VariantScalar::F64(f) => variant_enc::encode_f64(&mut tmp, f),
+    let inline = match val {
+        VariantScalar::Bool(b) => {
+            let hdr = super::make_header(
+                super::BASIC_PRIMITIVE,
+                if b {
+                    super::PRIM_TRUE
+                } else {
+                    super::PRIM_FALSE
+                },
+            );
+            StringView::from_inline_masked(1, u32::from(hdr), 0)
+        }
+        VariantScalar::I64(n) => variant_enc::int64_view(n),
+        VariantScalar::F64(f) => variant_enc::f64_view(f),
         VariantScalar::Str(sv) => {
-            let Some(bytes) = sv.inline_bytes().filter(|b| b.len() <= 11) else {
+            let Some(inline) = sv.inline_bytes().and_then(variant_enc::short_str_view) else {
                 return false;
             };
-            variant_enc::encode_str(&mut tmp, bytes);
+            inline
         }
-    }
-    if let Some(inline) = StringView::try_new_inline(&tmp) {
-        vc.values[row] = inline;
-        true
-    } else {
-        false
-    }
+    };
+    vc.values[row] = inline;
+    true
 }
 
 fn has_i64_gt_2p53(vals: &[i64], col: &ColumnVector<'_>) -> bool {

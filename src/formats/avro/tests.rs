@@ -1450,3 +1450,56 @@ fn non_slice_read_at_persists_read_ahead_and_absent_encodes_null() {
     );
     assert!(enc.is_empty());
 }
+
+#[test]
+fn empty_projection_and_inspect_enforce_block_count_bounds() {
+    use super::codec::MAX_ZERO_BYTE_ELEMS;
+    use crate::host::ReadAt;
+
+    // 1. Null codec with non-zero-byte schema (`int`, min_encoded_size == 1):
+    //    declaring count = 10_000 on a 4-byte payload must fail under empty projection & inspect!
+    let sync = [0xABu8; 16];
+    let mut ocf_int = Vec::new();
+    write_avro_header(r#""int""#, AvroCodec::Null, &sync, &mut ocf_int).unwrap();
+    write_zigzag_i64(10_000, &mut ocf_int);
+    write_zigzag_i64(4, &mut ocf_int);
+    ocf_int.extend_from_slice(&[0u8; 4]);
+    ocf_int.extend_from_slice(&sync);
+
+    let empty_proj_opts = AvroReadOptions {
+        projection: Some(Vec::new()),
+        ..Default::default()
+    };
+    let rd_int: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(ocf_int.clone()));
+    let err = read_avro_file(rd_int, empty_proj_opts.clone(), &NeverCancel).unwrap_err();
+    assert!(
+        matches!(err, AvroError::Corrupt(_)),
+        "expected Corrupt on forged Null block count, got {err:?}"
+    );
+    let mut stream_int = AvroStreamReader::try_new(ocf_int.as_slice(), Default::default()).unwrap();
+    assert!(matches!(
+        stream_int.count_blocks_and_rows(&NeverCancel),
+        Err(AvroError::Corrupt(_))
+    ));
+
+    // 2. Zero-byte schema (`null`, min_encoded_size == 0):
+    //    declaring count > MAX_ZERO_BYTE_ELEMS must fail with OutOfMemory under empty projection!
+    let mut ocf_null = Vec::new();
+    write_avro_header(r#""null""#, AvroCodec::Null, &sync, &mut ocf_null).unwrap();
+    write_zigzag_i64((MAX_ZERO_BYTE_ELEMS as i64) + 1, &mut ocf_null);
+    write_zigzag_i64(0, &mut ocf_null);
+    ocf_null.extend_from_slice(&sync);
+
+    let rd_null: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(ocf_null.clone()));
+    let err_zero = read_avro_file(rd_null, empty_proj_opts, &NeverCancel).unwrap_err();
+    assert!(
+        matches!(err_zero, AvroError::OutOfMemory),
+        "expected OutOfMemory on zero-byte count bomb, got {err_zero:?}"
+    );
+    let mut stream_null =
+        AvroStreamReader::try_new(ocf_null.as_slice(), Default::default()).unwrap();
+    assert!(matches!(
+        stream_null.count_blocks_and_rows(&NeverCancel),
+        Err(AvroError::OutOfMemory)
+    ));
+}

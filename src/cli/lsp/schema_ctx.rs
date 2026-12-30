@@ -615,16 +615,25 @@ pub(super) fn resolve_jailed_schema_path(
         &owned_fallback
     };
 
+    let file_target = if is_file_uri {
+        Some(uri_to_local_path(trimmed)?)
+    } else {
+        None
+    };
+
     for root in roots {
         let jail = JailedWorkspace::from_root(root);
-        let canon = if is_file_uri {
-            let target = uri_to_local_path(trimmed)?;
+        let canon = if let Some(ref target) = file_target {
             let raw_clean_root = lexical_clean(&strip_win_verbatim_path(root));
-            let rel = target
+            let Ok(rel) = target
                 .strip_prefix(jail.canon_root())
                 .or_else(|_| target.strip_prefix(&raw_clean_root))
-                .ok()?;
-            let rel_str = rel.to_str()?;
+            else {
+                continue;
+            };
+            let Some(rel_str) = rel.to_str() else {
+                continue;
+            };
             if rel_str.is_empty() {
                 continue;
             }
@@ -665,10 +674,18 @@ pub(super) fn head_slice_4k(text: &str) -> &str {
 /// Decodes a `file://` URI (UTF-8 percent-encoded bytes) or raw filesystem path to a [`PathBuf`].
 pub(super) fn uri_to_local_path(uri: &str) -> Option<PathBuf> {
     if let Some(rest) = uri.strip_prefix("file://") {
-        let path_part = rest
-            .strip_prefix("localhost")
-            .filter(|s| s.starts_with('/'))
-            .unwrap_or(rest);
+        let path_part = if rest.starts_with('/') {
+            rest
+        } else if let Some((auth, _)) = rest.split_once('/')
+            && auth.eq_ignore_ascii_case("localhost")
+        {
+            &rest[auth.len()..]
+        } else {
+            return None;
+        };
+        let path_part = path_part
+            .split_once(['?', '#'])
+            .map_or(path_part, |(p, _)| p);
         let bytes = path_part.as_bytes();
         let mut decoded = Vec::with_capacity(bytes.len());
         let mut i = 0;
@@ -692,7 +709,18 @@ pub(super) fn uri_to_local_path(uri: &str) -> Option<PathBuf> {
             i += 1;
         }
         let s = String::from_utf8(decoded).ok()?;
-        return Some(PathBuf::from(s));
+        let sb = s.as_bytes();
+        let normalized = if sb.len() >= 3
+            && sb[0] == b'/'
+            && sb[1].is_ascii_alphabetic()
+            && sb[2] == b':'
+            && (sb.len() == 3 || matches!(sb[3], b'/' | b'\\'))
+        {
+            &s[1..]
+        } else {
+            &s
+        };
+        return Some(PathBuf::from(normalized));
     }
     if !uri.contains("://") && !uri.contains('\0') {
         return Some(PathBuf::from(uri));

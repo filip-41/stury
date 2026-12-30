@@ -1071,32 +1071,84 @@ impl DbEngine {
         Ok(vw)
     }
 
-    pub(super) fn sync_active_vlog_stats(
+    pub(super) fn sync_vlog_stats_edits(
         &self,
         ws: &WriterState,
+        sync_active: bool,
+        persist_all: bool,
         extra_dead: &[(SegmentId, u64)],
+        skip_vids: &[SegmentId],
         edits: &mut Vec<VersionEdit>,
     ) -> Result<(), DbError> {
-        if let Some(ref vw) = ws.rt.active_vlog {
+        let mut bumps: BTreeMap<SegmentId, u64> = BTreeMap::new();
+        for &(vid, d) in extra_dead {
+            if d > 0 {
+                *bumps.entry(vid).or_insert(0) =
+                    bumps.get(&vid).copied().unwrap_or(0).saturating_add(d);
+            }
+        }
+        let latest_meta = |vid: SegmentId, edits: &[VersionEdit]| -> Option<VLogFileMeta> {
+            for e in edits.iter().rev() {
+                match e {
+                    VersionEdit::AddVLog(m) | VersionEdit::UpdateVLogStats(m)
+                        if m.vlog_id == vid =>
+                    {
+                        return Some(*m);
+                    }
+                    _ => {}
+                }
+            }
+            ws.catalog.vlogs.get(&vid).copied()
+        };
+
+        let mut handled_active: Option<SegmentId> = None;
+        if sync_active
+            && let Some(ref vw) = ws.rt.active_vlog
+            && !skip_vids.contains(&vw.file_id())
+        {
             self.guard_sync(vw.sync_data())?;
             let (vid, nlen) = (vw.file_id(), vw.len());
-            let bump: u64 = extra_dead
-                .iter()
-                .filter(|&&(v, _)| v == vid)
-                .map(|&(_, d)| d)
-                .sum();
-            let dead = ws
-                .catalog
-                .vlogs
-                .get(&vid)
-                .map_or(0, |m| m.dead_bytes)
-                .saturating_add(bump)
-                .min(nlen);
+            let bump = bumps.remove(&vid).unwrap_or(0);
+            let base_dead = latest_meta(vid, edits).map_or(0, |m| m.dead_bytes);
+            let dead = base_dead.saturating_add(bump).min(nlen);
             edits.push(VersionEdit::UpdateVLogStats(VLogFileMeta {
                 vlog_id: vid,
                 total_bytes: nlen,
                 dead_bytes: dead,
             }));
+            handled_active = Some(vid);
+        }
+
+        if persist_all {
+            for (&vid, meta) in &ws.catalog.vlogs {
+                if handled_active == Some(vid) || skip_vids.contains(&vid) {
+                    continue;
+                }
+                let bump = bumps.remove(&vid).unwrap_or(0);
+                let cur = latest_meta(vid, edits).unwrap_or(*meta);
+                let dead = cur.dead_bytes.saturating_add(bump).min(cur.total_bytes);
+                if bump > 0 || dead > 0 {
+                    edits.push(VersionEdit::UpdateVLogStats(VLogFileMeta {
+                        vlog_id: vid,
+                        total_bytes: cur.total_bytes,
+                        dead_bytes: dead,
+                    }));
+                }
+            }
+        }
+
+        for (vid, bump) in bumps {
+            if skip_vids.contains(&vid) {
+                continue;
+            }
+            if let Some(cur) = latest_meta(vid, edits) {
+                let dead = cur.dead_bytes.saturating_add(bump).min(cur.total_bytes);
+                edits.push(VersionEdit::UpdateVLogStats(VLogFileMeta {
+                    vlog_id: vid,
+                    total_bytes: cur.total_bytes,
+                    dead_bytes: dead,
+                }));
+            }
         }
         Ok(())
     }
@@ -1117,6 +1169,18 @@ impl DbEngine {
         }
         if let Some(ref existing) = ws.rt.active_vlog {
             self.guard_sync(existing.sync_data())?;
+            let (evid, elen) = (existing.file_id(), existing.len());
+            let edead = ws
+                .catalog
+                .vlogs
+                .get(&evid)
+                .map_or(0, |m| m.dead_bytes)
+                .min(elen);
+            edits.push(VersionEdit::UpdateVLogStats(VLogFileMeta {
+                vlog_id: evid,
+                total_bytes: elen,
+                dead_bytes: edead,
+            }));
         }
         let vid = ws.alloc_file_id();
         ws.rt.active_vlog = Some(self.create_synced_vlog(vid)?);
@@ -1479,9 +1543,27 @@ impl DbEngine {
                             }
                         };
                         wkeys.push(user_key);
-                        mem_added = mem_added.saturating_add(mk.len() + entry.est_bytes());
-                        new_mem.insert(mk, entry);
-                        live_delta += if is_put { 1 } else { -1 };
+                        let (mk_len, new_est) = (mk.len(), entry.est_bytes());
+                        match new_mem.insert(mk, entry) {
+                            Some(prev) => {
+                                if let MemEntry::PutVLog(p) = prev {
+                                    vdead.push((p.vlog_file_id, u64::from(p.stored_val_len) + 32));
+                                }
+                                mem_added = mem_added
+                                    .saturating_sub(prev.est_bytes())
+                                    .saturating_add(new_est);
+                                let prev_is_put = !matches!(prev, MemEntry::Delete);
+                                live_delta += match (prev_is_put, is_put) {
+                                    (false, true) => 1,
+                                    (true, false) => -1,
+                                    _ => 0,
+                                };
+                            }
+                            None => {
+                                mem_added = mem_added.saturating_add(mk_len + new_est);
+                                live_delta += if is_put { 1 } else { -1 };
+                            }
+                        }
                     }
                 }
             }
@@ -1523,8 +1605,8 @@ impl DbEngine {
         }
         let (mut new_sec, mut sec_added) = (BTreeMap::new(), 0usize);
         flush_sec_batch(commit_seq, &mut st_sec, &mut new_sec, &mut sec_added)?;
-        if wrote_vlog {
-            self.sync_active_vlog_stats(ws, &vdead, &mut edits)?;
+        if wrote_vlog || !vdead.is_empty() {
+            self.sync_vlog_stats_edits(ws, wrote_vlog, false, &vdead, &[], &mut edits)?;
         }
         let (wal_buf, has_vlog_ptrs) = wal_enc.finish();
         let compress_wal = self.opts.durability == Durability::Immediate;
@@ -1551,7 +1633,6 @@ impl DbEngine {
                 e,
             )?;
         }
-        ws.apply_vdead(vdead);
         if !vlog_tids.is_empty() {
             ws.rt.vlog_tables.extend(vlog_tids);
         }

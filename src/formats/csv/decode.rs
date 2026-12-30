@@ -581,7 +581,9 @@ impl CsvScanPlan {
             out.clear_for_reuse();
             let (row_count, batch_start, batch_end) = {
                 let src = input.as_slice();
-                if has_quotes {
+                if let Some(comment) = self.opts.comment {
+                    self.scan_batch_commented(src, cursor, end, &mut state.spans, comment)?
+                } else if has_quotes {
                     self.scan_batch_quoted(src, cursor, end, &mut state.spans)?
                 } else if proven_quote_free {
                     self.scan_batch_quote_free(src, cursor, end, &mut state.spans)?

@@ -197,6 +197,7 @@ pub(crate) struct BinaryDecoder<
     pub(crate) stack: Vec<BinaryFrame>,
     pub(crate) scratch: Vec<u8>,
     pub(crate) state: D::State,
+    cur_role: NodeRole,
 }
 
 impl<'src, D: BinaryDecodeDriver, S: DemandSink, const TRACK_FACTS: bool>
@@ -216,6 +217,7 @@ impl<'src, D: BinaryDecodeDriver, S: DemandSink, const TRACK_FACTS: bool>
             stack: Vec::with_capacity(16),
             scratch: Vec::new(),
             state: D::State::default(),
+            cur_role: NodeRole::Value,
         }
     }
 
@@ -223,6 +225,7 @@ impl<'src, D: BinaryDecodeDriver, S: DemandSink, const TRACK_FACTS: bool>
     pub(crate) fn reset_item(&mut self) {
         D::reset_state(&mut self.state);
         self.node_count = 0;
+        self.cur_role = NodeRole::Value;
         self.regs = self.sink.init_regs();
     }
 
@@ -337,10 +340,7 @@ impl<'src, D: BinaryDecodeDriver, S: DemandSink, const TRACK_FACTS: bool>
             }
         };
         let k = [NK::Array, NK::Object][usize::from(map)];
-        // `TapeSink::on_open` enforces `NodeRole::Value` on container nodes.
-        let r = self
-            .sink
-            .on_open(self.regs, start as u64, k, NodeRole::Value);
+        let r = self.sink.on_open(self.regs, start as u64, k, self.cur_role);
         if !self.step_ok(r, true) {
             fail_binary(err, D::err(BinaryErr::Limit, start as u64));
             return false;
@@ -411,6 +411,7 @@ impl<'src, D: BinaryDecodeDriver, S: DemandSink, const TRACK_FACTS: bool>
                     r
                 }
             };
+            self.cur_role = role;
             pos = D::decode_item(self, src, opts, stack, pos, lead, role, &mut err);
             if pos == usize::MAX {
                 return Err(err.unwrap_or_else(|| D::err(BinaryErr::Limit, 0)));
@@ -934,12 +935,20 @@ pub(crate) fn encode_scalar<C: BinaryCodec>(
             C::write_decimal128(*value, *scale, opts, out, scratch)?;
         }
         ScalarValue::Date32(d) => {
-            write_typed_shared::<C>(*d as u64, 0, NK::Date32, dctx, opts, out, scratch)?;
+            write_typed_shared::<C>(
+                i64::from(*d) as u64,
+                0,
+                NK::Date32,
+                dctx,
+                opts,
+                out,
+                scratch,
+            )?;
         }
-        ScalarValue::Timestamp64 { ticks, unit, .. } => {
+        ScalarValue::Timestamp64 { ticks, unit, tz_id } => {
             write_typed_shared::<C>(
                 *ticks as u64,
-                (*unit as u32) << 16,
+                ((*unit as u32) << 16) | u32::from(*tz_id),
                 NK::Timestamp64,
                 dctx,
                 opts,
@@ -949,7 +958,16 @@ pub(crate) fn encode_scalar<C: BinaryCodec>(
         }
         ScalarValue::Float64(v) => C::write_float(*v, opts, out),
         ScalarValue::Utf8(s) => C::write_str(s.as_bytes(), out)?,
-        ScalarValue::Binary(b) | ScalarValue::Variant(b) => C::write_bin(b, out)?,
+        ScalarValue::Binary(b) => C::write_bin(b, out)?,
+        ScalarValue::Variant(b) => {
+            if let Some((meta, val_bytes)) = crate::model::columnar::decode_variant_framed(b)
+                && let Some(vref) = crate::model::columnar::VariantRef::decode(meta, val_bytes)
+            {
+                encode_variant_ref::<C>(vref, opts, depth, out, scratch)?;
+            } else {
+                out.push(C::NULL_BYTE);
+            }
+        }
         ScalarValue::List(xs) => {
             C::write_container_head(false, xs.len(), out)?;
             for x in xs {
@@ -970,6 +988,90 @@ pub(crate) fn encode_scalar<C: BinaryCodec>(
                 for (k, v) in fs {
                     C::write_str(k.as_bytes(), out)?;
                     encode_scalar::<C>(v, opts, depth + 1, out, scratch)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "__columnar")]
+fn encode_variant_ref<C: BinaryCodec>(
+    vref: crate::model::columnar::VariantRef<'_>,
+    opts: C::WriteOpts,
+    depth: usize,
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> Result<(), C::Err> {
+    use crate::model::columnar::VariantRef;
+    let (max_depth, sort) = C::cfg(opts);
+    if depth > max_depth {
+        return Err(C::err(Some(0)));
+    }
+    let dctx = C::FactCtx::default();
+    match vref {
+        VariantRef::Null => out.push(C::NULL_BYTE),
+        VariantRef::Bool(b) => out.push(C::FALSE_BYTE + u8::from(b)),
+        VariantRef::Int8(v) => C::write_i64(i64::from(v), out),
+        VariantRef::Int16(v) => C::write_i64(i64::from(v), out),
+        VariantRef::Int32(v) => C::write_i64(i64::from(v), out),
+        VariantRef::Int64(v) => C::write_i64(v, out),
+        VariantRef::Float64(v) => C::write_float(v, opts, out),
+        VariantRef::Decimal4 { value, scale } => {
+            C::write_decimal128(i128::from(value), scale, opts, out, scratch)?;
+        }
+        VariantRef::Decimal8 { value, scale } => {
+            C::write_decimal128(i128::from(value), scale, opts, out, scratch)?;
+        }
+        VariantRef::Decimal16 { value, scale } => {
+            C::write_decimal128(value, scale, opts, out, scratch)?;
+        }
+        VariantRef::Date32(d) => {
+            write_typed_shared::<C>(i64::from(d) as u64, 0, NK::Date32, dctx, opts, out, scratch)?;
+        }
+        VariantRef::Timestamp64 { ticks, tz_id, unit } => {
+            write_typed_shared::<C>(
+                ticks as u64,
+                ((unit as u32) << 16) | u32::from(tz_id),
+                NK::Timestamp64,
+                dctx,
+                opts,
+                out,
+                scratch,
+            )?;
+        }
+        VariantRef::Str(s) => C::write_str(s, out)?,
+        VariantRef::Binary(b) => C::write_bin(b, out)?,
+        VariantRef::Array(arr) => {
+            C::write_container_head(false, arr.len(), out)?;
+            for i in 0..arr.len() {
+                encode_variant_ref::<C>(
+                    arr.get(i).unwrap_or(VariantRef::Null),
+                    opts,
+                    depth + 1,
+                    out,
+                    scratch,
+                )?;
+            }
+        }
+        VariantRef::Object(obj) => {
+            if sort {
+                let mut enc = Vec::with_capacity(obj.len());
+                for i in 0..obj.len() {
+                    if let Some((k, v)) = obj.get_at(i) {
+                        let mut vb = Vec::new();
+                        encode_variant_ref::<C>(v, opts, depth + 1, &mut vb, scratch)?;
+                        enc.push(C::str_entry(k, vb)?);
+                    }
+                }
+                C::finish_map(enc, opts, out)?;
+            } else {
+                C::write_container_head(true, obj.len(), out)?;
+                for i in 0..obj.len() {
+                    if let Some((k, v)) = obj.get_at(i) {
+                        C::write_str(k, out)?;
+                        encode_variant_ref::<C>(v, opts, depth + 1, out, scratch)?;
+                    }
                 }
             }
         }
@@ -1223,3 +1325,209 @@ macro_rules! define_binary_writer {
     };
 }
 pub(crate) use define_binary_writer;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{NodeKind, TapeSink};
+
+    struct MiniDriver;
+    impl BinaryDecodeDriver for MiniDriver {
+        type Opts = ();
+        type Err = BinaryErr;
+        type State = ();
+        fn clamp_opts(_: &mut ()) {}
+        fn max_depth(_: ()) -> usize {
+            16
+        }
+        fn err(kind: BinaryErr, _: u64) -> BinaryErr {
+            kind
+        }
+        fn decode_item<'src, S: DemandSink, const TRACK_FACTS: bool>(
+            dec: &mut BinaryDecoder<'src, Self, S, TRACK_FACTS>,
+            src: &'src [u8],
+            opts: (),
+            stack: &mut Vec<BinaryFrame>,
+            pos: usize,
+            lead: u8,
+            role: NodeRole,
+            err: &mut Option<BinaryErr>,
+        ) -> usize {
+            match lead {
+                b'M' | b'A' => {
+                    let count = u64::from(src[pos + 1]);
+                    if !dec.open_container(
+                        src.len(),
+                        opts,
+                        stack,
+                        pos,
+                        pos,
+                        pos + 2,
+                        lead == b'M',
+                        Some(count),
+                        err,
+                    ) {
+                        return usize::MAX;
+                    }
+                    pos + 2
+                }
+                v => {
+                    if !dec.emit_typed_ok(u64::from(v), 0, NodeKind::Int, role) {
+                        return fail_binary(err, BinaryErr::Limit);
+                    }
+                    pos + 1
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn open_container_forwards_key_role_for_container_map_keys() {
+        // Map(1) { Array(1) [ 7 ] : 9 }
+        let src = [b'M', 1, b'A', 1, 7, 9];
+        let mut dec =
+            BinaryDecoder::<MiniDriver, TapeSink<'_>, false>::new(&src, (), TapeSink::new(&src));
+        let end = dec.decode_one(0).ok().unwrap();
+        assert_eq!(end, src.len());
+        let tape = dec.sink.finish(end as u64).unwrap();
+        assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Object));
+        assert_eq!(tape.container_len(0), Some(1));
+        assert_eq!(tape.nodes()[1].kind(), Some(NodeKind::Array));
+        assert_eq!(tape.nodes()[1].role(), Some(NodeRole::Key));
+        assert_eq!(tape.nodes()[3].kind(), Some(NodeKind::Int));
+        assert_eq!(tape.nodes()[3].role(), Some(NodeRole::Value));
+    }
+
+    #[cfg(feature = "__columnar")]
+    #[test]
+    fn encode_scalar_preserves_tz_id_and_decodes_variant() {
+        use crate::model::columnar::{TimeUnit, VariantSubtreeEncoder, frame_variant_into};
+
+        struct MockCodec;
+        impl BinaryCodec for MockCodec {
+            type WriteOpts = ();
+            type Err = ();
+            type FactCtx = ();
+            type CurKey = ();
+            type MapEntry = ();
+            const FORMAT: FormatId = FormatId::Cbor;
+            const NULL_BYTE: u8 = b'N';
+            const FALSE_BYTE: u8 = b'F';
+            const SUPPORTS_BIGNUM: bool = false;
+            fn cfg(_: ()) -> (usize, bool) {
+                (16, false)
+            }
+            fn from_wopts(_: WriteOptions) {}
+            fn err(_: Option<u64>) {}
+            fn err_to_write((): ()) -> WriteError {
+                WriteError::UnsupportedValue("mock")
+            }
+            fn write_i64(v: i64, out: &mut Vec<u8>) {
+                out.push(b'I');
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            fn write_u64(v: u64, out: &mut Vec<u8>) {
+                out.push(b'U');
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            fn write_i128(_: i128, _: (), _: &mut Vec<u8>, _: &mut Vec<u8>) -> Result<(), ()> {
+                Ok(())
+            }
+            fn write_float(_: f64, _: (), out: &mut Vec<u8>) {
+                out.push(b'D');
+            }
+            fn write_str(s: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
+                out.push(b'S');
+                out.push(s.len() as u8);
+                out.extend_from_slice(s);
+                Ok(())
+            }
+            fn write_bin(b: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
+                out.push(b'B');
+                out.push(b.len() as u8);
+                out.extend_from_slice(b);
+                Ok(())
+            }
+            fn write_temporal_or_dec(
+                p: u64,
+                m: u32,
+                _k: NK,
+                _ctx: (),
+                _opts: (),
+                out: &mut Vec<u8>,
+                _sc: &mut Vec<u8>,
+            ) -> Result<(), ()> {
+                out.push(b'T');
+                out.extend_from_slice(&p.to_le_bytes());
+                out.extend_from_slice(&m.to_le_bytes());
+                Ok(())
+            }
+            fn write_container_head(is_map: bool, n: usize, out: &mut Vec<u8>) -> Result<(), ()> {
+                out.push(if is_map { b'M' } else { b'A' });
+                out.push(n as u8);
+                Ok(())
+            }
+            fn finish_map(_: Vec<()>, _: (), _: &mut Vec<u8>) -> Result<(), ()> {
+                Ok(())
+            }
+            fn sink_cur_key(_: Option<bool>, _: &[u8], _: &[u8], _: Vec<u8>) {}
+            fn sink_entry(_: (), _: Vec<u8>) {}
+            fn node_entry(_: &TreeTape<'_>, _: usize, _: Vec<u8>, _: Vec<u8>, _: &mut Vec<u8>) {}
+            fn str_entry(_: &[u8], _: Vec<u8>) -> Result<(), ()> {
+                Ok(())
+            }
+            fn handle_facts(
+                _: &TreeTape<'_>,
+                _: &TreeFacts,
+                _: usize,
+                _: (),
+                _: &mut Vec<u8>,
+            ) -> Result<Option<()>, ()> {
+                Ok(Some(()))
+            }
+            fn write_decimal128(
+                _: i128,
+                _: i8,
+                _: (),
+                out: &mut Vec<u8>,
+                _: &mut Vec<u8>,
+            ) -> Result<(), ()> {
+                out.push(b'C');
+                Ok(())
+            }
+        }
+
+        // 1. Timestamp64 must preserve tz_id in meta low 16 bits.
+        let ts = ScalarValue::Timestamp64 {
+            ticks: 1234,
+            unit: TimeUnit::Millisecond,
+            tz_id: 7,
+        };
+        let (mut out, mut sc) = (Vec::new(), Vec::new());
+        encode_scalar::<MockCodec>(&ts, (), 0, &mut out, &mut sc).unwrap();
+        assert_eq!(out[0], b'T');
+        let ticks = u64::from_le_bytes(out[1..9].try_into().unwrap());
+        let meta = u32::from_le_bytes(out[9..13].try_into().unwrap());
+        assert_eq!(ticks, 1234);
+        assert_eq!(meta, (1u32 << 16) | 7);
+
+        // 2. ScalarValue::Variant must decode variant structure instead of calling write_bin.
+        let mut enc = VariantSubtreeEncoder::new();
+        assert!(enc.open_container(true));
+        enc.push_key(b"k");
+        enc.push_i64(99);
+        assert!(enc.close_container());
+        let (mut meta_b, mut val_b) = (Vec::new(), Vec::new());
+        assert!(enc.finish_into(&mut meta_b, &mut val_b));
+        let mut framed = Vec::new();
+        frame_variant_into(&meta_b, &val_b, &mut framed);
+        let sv = ScalarValue::Variant(framed);
+
+        out.clear();
+        encode_scalar::<MockCodec>(&sv, (), 0, &mut out, &mut sc).unwrap();
+        assert_ne!(out[0], b'B', "Variant must not be emitted as raw binary");
+        let mut expected = alloc::vec![b'M', 1, b'S', 1, b'k', b'I'];
+        expected.extend_from_slice(&99i64.to_le_bytes());
+        assert_eq!(out, expected);
+    }
+}

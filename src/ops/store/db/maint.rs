@@ -260,17 +260,20 @@ impl DbEngine {
             };
             prune_sec_btree(ws, None, gc_h, elide, &mut sec_ops)?;
             if !pk_ops.is_empty() || !sec_ops.is_empty() || ws.roots.pages[4] != 0 {
+                let mut edits = Vec::new();
+                if !vdead.is_empty() {
+                    self.sync_vlog_stats_edits(ws, false, false, &vdead, &[], &mut edits)?;
+                }
                 let gc_guard = self.try_lock_gc_exclusive()?;
                 let r = self.apply_cow_and_flip(
                     ws,
                     (&pk_ops, &sec_ops),
-                    &[],
+                    &edits,
                     (pub_seq, gc_h),
                     gc_guard.is_some(),
                     None,
                     &[],
                     |ws| {
-                        ws.apply_vdead(vdead);
                         prune_dropped_indexes_mvcc(ws, None, gc_h);
                     },
                 )?;
@@ -591,7 +594,7 @@ impl DbEngine {
             return Err(e);
         }
         let mut staged_names = staged_file_names(&staged_segs, &staged_sidxs);
-        self.sync_active_vlog_stats(ws, &[], &mut edits)?;
+        self.sync_vlog_stats_edits(ws, true, true, &[], &[], &mut edits)?;
         let (new_wal_id, old_wals) = (
             ws.alloc_file_id(),
             ws.rt.live_wal_ids.iter().copied().collect::<Vec<_>>(),
@@ -856,12 +859,14 @@ impl DbEngine {
             let (mut pk_ops, mut sec_ops) = (Vec::new(), Vec::new());
             let (_, vdead) = prune_mvcc_btree(ws, &tid.to_be_bytes(), gc_h, true, &mut pk_ops)?;
             prune_sec_btree(ws, Some(tid), gc_h, elide_tomb, &mut sec_ops)?;
-            let edits: Vec<_> = inputs
+            let mut edits: Vec<_> = inputs
                 .iter()
                 .map(|s| VersionEdit::RetireSegment(s.seg_id, pub_seq))
                 .collect();
+            if !vdead.is_empty() {
+                self.sync_vlog_stats_edits(ws, false, false, &vdead, &[], &mut edits)?;
+            }
             let finish_purge = |ws: &mut WriterState| {
-                ws.apply_vdead(vdead);
                 ws.rt.tables_mvcc.remove(&tid);
                 prune_dropped_indexes_mvcc(ws, Some(tid), gc_h);
             };
@@ -963,6 +968,9 @@ impl DbEngine {
         }
         let mut sec_ops = Vec::new();
         prune_sec_btree(ws, Some(tid), gc_h, elide_tomb, &mut sec_ops)?;
+        if !vdead.is_empty() {
+            self.sync_vlog_stats_edits(ws, false, false, &vdead, &[], &mut edits)?;
+        }
         let staged_names = staged_file_names(&staged_segs, &staged_sidxs);
         let gc_guard = self.try_lock_gc_exclusive()?;
         stats.reclaimed_pages = self.apply_cow_and_flip(
@@ -974,7 +982,6 @@ impl DbEngine {
             None,
             &staged_names,
             |ws| {
-                ws.apply_vdead(vdead);
                 ws.rt.sty_readers.extend(staged_segs);
                 ws.rt.sidx_readers.extend(staged_sidxs);
                 prune_dropped_indexes_mvcc(ws, Some(tid), gc_h);
@@ -1086,6 +1093,9 @@ impl DbEngine {
                 self.sync_dir()?;
             }
         }
+        if !vdead.is_empty() {
+            self.sync_vlog_stats_edits(ws, false, false, &vdead, &cands, &mut edits)?;
+        }
         let staged_names: Vec<_> = staged_dest
             .as_ref()
             .map(|(id, _, _)| SegmentKind::VLog.file_name(*id))
@@ -1101,7 +1111,6 @@ impl DbEngine {
             None,
             &staged_names,
             |ws| {
-                ws.apply_vdead(vdead);
                 if let Some((did, dest, ro)) = staged_dest {
                     ws.rt.vlog_readers.insert(did, ro);
                     ws.rt.active_vlog = Some(dest);

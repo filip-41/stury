@@ -1772,4 +1772,90 @@ mod error_conversion_tests {
             ErrorKind::TypeMismatch,
         );
     }
+
+    #[cfg(all(feature = "derive", feature = "fmt-json"))]
+    #[test]
+    fn derive_enum_validation_tuple_redact_bare_default_crate_path_and_flat_deny_unknown() {
+        use crate::formats::json::{from_json_slice, to_json_vec};
+        use crate::model::typed_model::{DumpOptions, SturyModel, tape_to_compact_json};
+        use stury_derive::{SturyDecode, SturyEncode, SturyModel};
+
+        // 1. Enum variant validation + crate path with literal `::stury::` in pattern & rename.
+        #[derive(Debug, PartialEq, SturyDecode, SturyEncode, SturyModel)]
+        #[stury(crate = "crate")]
+        enum Action {
+            Named {
+                #[stury(min_length = 3, pattern = "^::stury::[a-z]+$")]
+                #[stury(rename = "::stury::key")]
+                key: String,
+            },
+            Range(#[stury(minimum = 10)] i32),
+        }
+        let ok_a = Action::Named {
+            key: String::from("::stury::abc"),
+        };
+        assert!(ok_a.validate_model().is_ok());
+        let encoded_a = String::from_utf8(to_json_vec(&ok_a)).unwrap();
+        assert!(
+            encoded_a.contains("\"::stury::key\""),
+            "crate path must not corrupt string literal: {encoded_a}"
+        );
+        let bad_a = Action::Named {
+            key: String::from("x"),
+        };
+        assert!(bad_a.validate_model().is_err());
+        assert!(Action::Range(5).validate_model().is_err());
+        assert!(Action::Range(15).validate_model().is_ok());
+
+        // 2. Tuple struct `#[stury(redact)]` redacts in `to_dump_tape`.
+        #[derive(Debug, PartialEq, SturyEncode, SturyModel)]
+        #[stury(crate = "crate")]
+        struct PairSecret(String, #[stury(redact)] String);
+        let ps = PairSecret(String::from("pub"), String::from("topsecret"));
+        let dumped_ps = tape_to_compact_json(&ps.to_dump_tape(&DumpOptions::default()).unwrap());
+        assert_eq!(dumped_ps, r#"["pub","[REDACTED]"]"#);
+
+        // 3. Bare `#[stury(default)]` excludes non-zero custom Default::default() in `to_dump_tape`.
+        #[derive(Debug, PartialEq, SturyEncode)]
+        #[stury(crate = "crate")]
+        struct CustomPort(u16);
+        impl Default for CustomPort {
+            fn default() -> Self {
+                Self(8080)
+            }
+        }
+        #[derive(Debug, PartialEq, SturyEncode, SturyModel)]
+        #[stury(crate = "crate")]
+        struct ServerCfg {
+            name: String,
+            #[stury(default)]
+            port: CustomPort,
+        }
+        let cfg = ServerCfg {
+            name: String::from("api"),
+            port: CustomPort(8080),
+        };
+        let opts = DumpOptions {
+            exclude_defaults: true,
+            ..DumpOptions::default()
+        };
+        let dumped_cfg = tape_to_compact_json(&cfg.to_dump_tape(&opts).unwrap());
+        assert_eq!(dumped_cfg, r#"{"name":"api"}"#);
+
+        // 4. Internally-tagged newtype variant enforces inner `deny_unknown_fields` regardless of key order.
+        #[derive(Debug, PartialEq, SturyDecode)]
+        #[stury(crate = "crate", deny_unknown_fields)]
+        struct StrictInner {
+            x: i32,
+        }
+        #[derive(Debug, PartialEq, SturyDecode)]
+        #[stury(crate = "crate", tag = "type")]
+        enum LooseOuter {
+            A(StrictInner),
+        }
+        assert!(from_json_slice::<LooseOuter>(br#"{"type":"A","x":1}"#).is_ok());
+        assert!(from_json_slice::<LooseOuter>(br#"{"x":1,"type":"A"}"#).is_ok());
+        assert!(from_json_slice::<LooseOuter>(br#"{"type":"A","x":1,"extra":2}"#).is_err());
+        assert!(from_json_slice::<LooseOuter>(br#"{"x":1,"type":"A","extra":2}"#).is_err());
+    }
 }

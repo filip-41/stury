@@ -346,6 +346,7 @@ macro_rules! tb_fns { ($($(#[$m:meta])* fn $name:ident ($($a:ident : $t:ty),*) =
         #[must_use] pub fn with_capacity(nodes: usize) -> Self { let mut sink = TapeSink::with_capacity(b"", nodes.max(32)); let regs = sink.init_regs(); Self { sink, regs, depth: 0, err: None } }
         #[inline] fn step(&mut self, (regs, act): (TapeRegs, SinkAction)) { self.regs = regs; if act == SinkAction::Abort && self.err.is_none() { self.err = Some(ParseError::new(0, self.sink.failure_kind().unwrap_or(ParseErrorKind::SinkAborted))); } }
         #[inline] fn emit(&mut self, p: u64, b: Option<(&[u8], u16)>, k: NodeKind, role: NodeRole) { if self.err.is_none() { let r = match b { Some((sl, fl)) => self.sink.on_scalar_bytes(self.regs, sl, k, role, fl), None => self.sink.on_typed_scalar(self.regs, p, 0, k, role, 0) }; self.step(r); } }
+        #[inline] fn emit_typed(&mut self, lo: u64, meta: u32, k: NodeKind, role: NodeRole) { if self.err.is_none() { let r = self.sink.on_typed_scalar(self.regs, lo, meta, k, role, 0); self.step(r); } }
         #[inline] fn container(&mut self, k: NodeKind, open: bool) {
             if self.err.is_some() { return; }
             if open && self.depth >= MAX_TAPE_DEPTH { self.err = Some(ParseError::new(0, ParseErrorKind::DepthExceeded)); }
@@ -587,12 +588,12 @@ fn is_default_tape_node(tp: &TreeTape<'_>, idx: usize) -> bool {
     })
 }
 
-/// Returns `true` when two [`TreeTape`]s encode to the same canonical JSON value.
+/// Returns `true` when the subtrees at `ai` and `bi` encode to the same canonical JSON value.
 #[doc(hidden)]
 #[inline]
 #[must_use]
-pub fn tape_eq(a: &TreeTape<'_>, _ai: usize, b: &TreeTape<'_>, _bi: usize) -> bool {
-    tape_to_compact_json(a) == tape_to_compact_json(b)
+pub fn tape_eq(a: &TreeTape<'_>, ai: usize, b: &TreeTape<'_>, bi: usize) -> bool {
+    tape_node_to_compact_json(a, ai) == tape_node_to_compact_json(b, bi)
 }
 
 enum Dst<'a> {
@@ -608,6 +609,9 @@ dst_fn! {
     i64(v: i64) => t |b| b.i64(v), j |o| write_i64_bytes(v, o);
     u64(v: u64) => t |b| b.u64(v), j |o| write_u64_bytes(v, o);
     f64(v: f64) => t |b| b.f64(v), j |o| write_f64_json_bytes(v, o);
+    date32(days: i32) => t |b| b.emit_typed(i64::from(days) as u64, 0, NodeKind::Date32, NodeRole::Value), j |o| { o.push(b'"'); write_date32_bytes(days, o); o.push(b'"'); };
+    timestamp64(lo: u64, meta: u32) => t |b| b.emit_typed(lo, meta, NodeKind::Timestamp64, NodeRole::Value), j |o| { o.push(b'"'); write_timestamp64_raw_bytes(lo as i64, ((meta >> 16) & 3) as u8, meta as u16, o); o.push(b'"'); };
+    decimal64(lo: u64, meta: u32) => t |b| b.emit_typed(lo, meta, NodeKind::Decimal64, NodeRole::Value), j |o| write_decimal128_bytes(i128::from(lo as i64), (meta >> 8) as i8, o);
     num(r: &[u8]) => t |b| b.emit(0, Some((r, node_flags::PURE_ASCII)), NodeKind::Number, NodeRole::Value), j |o| o.extend_from_slice(r);
     str(s: &str) => t |b| b.str(s), j |o| write_json_escaped_str(s.as_bytes(), false, o);
     bytes(r: &[u8]) => t |b| b.bytes(r), j |o| { let mut s = String::new(); encode_base64_std(r, &mut s); write_json_escaped_str(s.as_bytes(), false, o); };
@@ -619,166 +623,319 @@ dst_fn! {
 
 fn walk_tape(
     tp: &TreeTape<'_>,
-    idx: usize,
-    ptr: &str,
+    root_idx: usize,
+    root_ptr: &str,
     cfg: Option<(&DumpOptions<'_>, &[&str], &[&str])>,
     dst: &mut Dst<'_>,
 ) {
-    if let Some((o, xr, _)) = cfg
-        && (o.redact_paths.contains(&ptr) || xr.contains(&ptr))
-    {
-        return dst.str(o.redaction_mask);
+    enum XmlEntry {
+        Text(String),
+        Single(String, usize),
+        Multi(String, Vec<usize>),
     }
-    let Some((idx, n)) = resolve_node(tp, idx) else {
-        return dst.null();
-    };
-    let end = node_end(tp, idx, n);
-    match n.kind() {
-        Some(NodeKind::Null) => dst.null(),
-        Some(NodeKind::False) => dst.bool(false),
-        Some(NodeKind::True) => dst.bool(true),
-        Some(NodeKind::Int) => dst.i64(n.lo() as i64),
-        Some(NodeKind::Uint) => dst.u64(n.lo()),
-        Some(NodeKind::Float) => dst.f64(f64::from_bits(n.lo())),
-        Some(NodeKind::Number) => dst.num(tp.raw_bytes(n).unwrap_or(b"0")),
-        Some(NodeKind::Bytes) => dst.bytes(tp.raw_bytes(n).unwrap_or(&[])),
-        Some(NodeKind::Array) => {
-            dst.arr(true);
-            let (mut cur, mut i) = (idx + 1, 0usize);
-            while cur < end {
-                if i > 0 {
-                    dst.comma();
-                }
-                walk_tape(
-                    tp,
-                    cur,
-                    &cfg.map_or_else(String::new, |_| format!("{ptr}/{i}")),
-                    cfg,
-                    dst,
-                );
-                (cur, i) = (tp.next_sibling(cur), i + 1);
-            }
-            dst.arr(false);
+    enum WalkFrame {
+        Array {
+            cur: usize,
+            end: usize,
+            i: usize,
+            ptr: String,
+        },
+        Object {
+            ki: usize,
+            end: usize,
+            first: bool,
+            ptr: String,
+        },
+        Entries {
+            entries: Vec<XmlEntry>,
+            first: bool,
+            ptr: String,
+        },
+        IdxList {
+            indices: Vec<usize>,
+            idx: usize,
+            ptr: String,
+        },
+    }
+
+    fn visit_node(
+        tp: &TreeTape<'_>,
+        idx: usize,
+        ptr: String,
+        cfg: Option<(&DumpOptions<'_>, &[&str], &[&str])>,
+        dst: &mut Dst<'_>,
+        stack: &mut Vec<WalkFrame>,
+    ) {
+        if let Some((o, xr, _)) = cfg
+            && (o.redact_paths.contains(&ptr.as_str()) || xr.contains(&ptr.as_str()))
+        {
+            dst.str(o.redaction_mask);
+            return;
         }
-        Some(NodeKind::Object) => {
-            dst.obj(true);
-            let (mut ki, mut first) = (idx + 1, true);
-            while ki < end {
-                let vi = tp.next_sibling(ki);
-                if vi >= end {
-                    break;
+        let Some((idx, n)) = resolve_node(tp, idx) else {
+            dst.null();
+            return;
+        };
+        let end = node_end(tp, idx, n);
+        match n.kind() {
+            Some(NodeKind::Null) => dst.null(),
+            Some(NodeKind::False) => dst.bool(false),
+            Some(NodeKind::True) => dst.bool(true),
+            Some(NodeKind::Int) => dst.i64(n.lo() as i64),
+            Some(NodeKind::Uint) => dst.u64(n.lo()),
+            Some(NodeKind::Float) => dst.f64(f64::from_bits(n.lo())),
+            Some(NodeKind::Date32) => dst.date32(n.lo() as i32),
+            Some(NodeKind::Timestamp64) => dst.timestamp64(n.lo(), n.n()),
+            Some(NodeKind::Decimal64) => dst.decimal64(n.lo(), n.n()),
+            Some(NodeKind::Number) => dst.num(tp.raw_bytes(n).unwrap_or(b"0")),
+            Some(NodeKind::Bytes) => dst.bytes(tp.raw_bytes(n).unwrap_or(&[])),
+            Some(NodeKind::Array) => {
+                dst.arr(true);
+                stack.push(WalkFrame::Array {
+                    cur: idx + 1,
+                    end,
+                    i: 0,
+                    ptr,
+                });
+            }
+            Some(NodeKind::Object) => {
+                dst.obj(true);
+                stack.push(WalkFrame::Object {
+                    ki: idx + 1,
+                    end,
+                    first: true,
+                    ptr,
+                });
+            }
+            Some(NodeKind::Document) => {
+                if tp.doc_element_roots(idx) != DocElemRoots::Multi {
+                    dst.null();
+                    return;
                 }
-                if let Some(k) = decode_key_str(tp, ki) {
-                    let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, &k));
-                    let skip = cfg.is_some_and(|(o, xr, xe)| {
-                        !(o.redact_paths.contains(&cp.as_str()) || xr.contains(&cp.as_str()))
-                            && ((o.exclude_none && is_null_node(tp, vi))
-                                || (o.exclude_defaults
-                                    && (is_default_tape_node(tp, vi) || xe.contains(&cp.as_str()))))
-                    });
-                    if !skip {
-                        dst.key(&k, first);
-                        first = false;
-                        walk_tape(tp, vi, &cp, cfg, dst);
+                let (groups, text_nodes) = tp.collect_doc_multi_children(idx);
+                let mut non_ws_text = String::new();
+                for ti in text_nodes {
+                    if let Some(s) = decode_str_node(tp, ti) {
+                        non_ws_text.push_str(&s);
                     }
                 }
-                ki = tp.next_sibling(vi);
-            }
-            dst.obj(false);
-        }
-        Some(NodeKind::Document) => {
-            if tp.doc_element_roots(idx) != DocElemRoots::Multi {
-                return dst.null();
-            }
-            let (groups, text_nodes) = tp.collect_doc_multi_children(idx);
-            let mut non_ws_text = String::new();
-            for ti in text_nodes {
-                if let Some(s) = decode_str_node(tp, ti) {
-                    non_ws_text.push_str(&s);
+                if groups.is_empty() {
+                    dst.str(&non_ws_text);
+                    return;
                 }
+                let mut entries =
+                    Vec::with_capacity(groups.len() + usize::from(!non_ws_text.is_empty()));
+                if !non_ws_text.is_empty() {
+                    entries.push(XmlEntry::Text(non_ws_text));
+                }
+                for (tag_bytes, list) in groups {
+                    let tag = String::from(core::str::from_utf8(tag_bytes).unwrap_or(""));
+                    if list.len() == 1 {
+                        entries.push(XmlEntry::Single(tag, list[0]));
+                    } else {
+                        entries.push(XmlEntry::Multi(tag, list));
+                    }
+                }
+                entries.reverse();
+                dst.obj(true);
+                stack.push(WalkFrame::Entries {
+                    entries,
+                    first: true,
+                    ptr,
+                });
             }
-            if groups.is_empty() {
-                return dst.str(&non_ws_text);
-            }
-            dst.obj(true);
-            let mut first = true;
-            if !non_ws_text.is_empty() {
-                dst.key("#text", first);
-                first = false;
-                dst.str(&non_ws_text);
-            }
-            for (tag_bytes, list) in groups {
-                let tag = core::str::from_utf8(tag_bytes).unwrap_or("");
-                let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, tag));
-                dst.key(tag, first);
-                first = false;
-                if list.len() == 1 {
-                    walk_tape(tp, list[0], &cp, cfg, dst);
-                } else {
-                    dst.arr(true);
-                    for (ai, ci) in list.into_iter().enumerate() {
-                        if ai > 0 {
-                            dst.comma();
+            Some(NodeKind::Element) => {
+                let nodes = tp.nodes();
+                let mut cur = idx + 2;
+                let mut attrs: Vec<(String, usize)> = Vec::new();
+                let mut children: crate::model::tape::TagGroups<&[u8]> =
+                    crate::model::tape::TagGroups::new();
+                let mut all_text = String::new();
+                let mut non_ws_text = String::new();
+                while cur < end {
+                    let cn = nodes[cur];
+                    if cn.kind() == Some(NodeKind::String)
+                        && cn.role() == Some(NodeRole::Key)
+                        && nodes
+                            .get(cur + 1)
+                            .is_some_and(|x| x.kind() == Some(NodeKind::Attr))
+                    {
+                        if let Some(k) = decode_str_node(tp, cur) {
+                            attrs.push((format!("@{k}"), cur + 1));
                         }
-                        let ap = cfg.map_or_else(String::new, |_| format!("{cp}/{ai}"));
-                        walk_tape(tp, ci, &ap, cfg, dst);
+                        cur += 2;
+                        continue;
                     }
+                    if cn.kind() == Some(NodeKind::Element) {
+                        let tag = nodes
+                            .get(cur + 1)
+                            .and_then(|t| tp.raw_bytes(*t))
+                            .unwrap_or(&[]);
+                        children.push(tag, cur);
+                    } else if cn.kind() == Some(NodeKind::Text)
+                        && let Some(s) = decode_str_node(tp, cur)
+                    {
+                        all_text.push_str(&s);
+                        if !cn.is_ws_only() {
+                            non_ws_text.push_str(&s);
+                        }
+                    }
+                    cur = tp.next_sibling(cur);
+                }
+                let children = children.into_vec();
+                if attrs.is_empty() && children.is_empty() {
+                    dst.str(&all_text);
+                    return;
+                }
+                let mut entries = Vec::with_capacity(
+                    attrs.len() + children.len() + usize::from(!non_ws_text.is_empty()),
+                );
+                for (k, vi) in attrs {
+                    entries.push(XmlEntry::Single(k, vi));
+                }
+                if !non_ws_text.is_empty() {
+                    entries.push(XmlEntry::Text(non_ws_text));
+                }
+                for (tag_bytes, list) in children {
+                    let tag = String::from(core::str::from_utf8(tag_bytes).unwrap_or(""));
+                    if list.len() == 1 {
+                        entries.push(XmlEntry::Single(tag, list[0]));
+                    } else {
+                        entries.push(XmlEntry::Multi(tag, list));
+                    }
+                }
+                entries.reverse();
+                dst.obj(true);
+                stack.push(WalkFrame::Entries {
+                    entries,
+                    first: true,
+                    ptr,
+                });
+            }
+            _ => match decode_str_node(tp, idx) {
+                Some(s) => dst.str(&s),
+                None => dst.null(),
+            },
+        }
+    }
+
+    let mut stack: Vec<WalkFrame> = Vec::with_capacity(16);
+    visit_node(tp, root_idx, String::from(root_ptr), cfg, dst, &mut stack);
+    while let Some(frame) = stack.last_mut() {
+        match frame {
+            WalkFrame::Array { cur, end, i, ptr } => {
+                if *cur < *end {
+                    let c = *cur;
+                    let idx_i = *i;
+                    *cur = tp.next_sibling(c);
+                    *i += 1;
+                    if idx_i > 0 {
+                        dst.comma();
+                    }
+                    let cp = cfg.map_or_else(String::new, |_| format!("{ptr}/{idx_i}"));
+                    visit_node(tp, c, cp, cfg, dst, &mut stack);
+                } else {
+                    stack.pop();
                     dst.arr(false);
                 }
             }
-            dst.obj(false);
-        }
-        Some(NodeKind::Element) => {
-            let (nodes, mut cur, mut ents, mut text) =
-                (tp.nodes(), idx + 2, Vec::new(), String::new());
-            while cur < end {
-                let cn = nodes[cur];
-                if cn.kind() == Some(NodeKind::String)
-                    && cn.role() == Some(NodeRole::Key)
-                    && nodes
-                        .get(cur + 1)
-                        .is_some_and(|x| x.kind() == Some(NodeKind::Attr))
-                {
-                    if let Some(k) = decode_str_node(tp, cur) {
-                        ents.push((format!("@{k}"), cur + 1));
+            WalkFrame::Object {
+                ki,
+                end,
+                first,
+                ptr,
+            } => {
+                let mut emitted = None;
+                while *ki < *end {
+                    let k_idx = *ki;
+                    let vi = tp.next_sibling(k_idx);
+                    if vi >= *end {
+                        *ki = *end;
+                        break;
                     }
-                    cur += 2;
-                    continue;
+                    *ki = tp.next_sibling(vi);
+                    if let Some(k) = decode_key_str(tp, k_idx) {
+                        let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, &k));
+                        let skip = cfg.is_some_and(|(o, xr, xe)| {
+                            !(o.redact_paths.contains(&cp.as_str()) || xr.contains(&cp.as_str()))
+                                && ((o.exclude_none && is_null_node(tp, vi))
+                                    || (o.exclude_defaults
+                                        && (is_default_tape_node(tp, vi)
+                                            || xe.contains(&cp.as_str()))))
+                        });
+                        if !skip {
+                            dst.key(&k, *first);
+                            *first = false;
+                            emitted = Some((vi, cp));
+                            break;
+                        }
+                    }
                 }
-                if cn.kind() == Some(NodeKind::Element) {
-                    let tag = nodes
-                        .get(cur + 1)
-                        .and_then(|t| tp.raw_bytes(*t))
-                        .and_then(|b| core::str::from_utf8(b).ok())
-                        .unwrap_or("");
-                    ents.push((String::from(tag), cur));
-                } else if cn.kind() == Some(NodeKind::Text)
-                    && let Some(s) = decode_str_node(tp, cur)
-                {
-                    text.push_str(&s);
+                if let Some((vi, cp)) = emitted {
+                    visit_node(tp, vi, cp, cfg, dst, &mut stack);
+                } else {
+                    stack.pop();
+                    dst.obj(false);
                 }
-                cur = tp.next_sibling(cur);
             }
-            if ents.is_empty() {
-                return dst.str(&text);
+            WalkFrame::Entries {
+                entries,
+                first,
+                ptr,
+            } => {
+                if let Some(entry) = entries.pop() {
+                    let f = *first;
+                    *first = false;
+                    match entry {
+                        XmlEntry::Text(text) => {
+                            let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, "#text"));
+                            dst.key("#text", f);
+                            if let Some((o, xr, _)) = cfg
+                                && (o.redact_paths.contains(&cp.as_str())
+                                    || xr.contains(&cp.as_str()))
+                            {
+                                dst.str(o.redaction_mask);
+                            } else {
+                                dst.str(&text);
+                            }
+                        }
+                        XmlEntry::Single(k, vi) => {
+                            let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, &k));
+                            dst.key(&k, f);
+                            visit_node(tp, vi, cp, cfg, dst, &mut stack);
+                        }
+                        XmlEntry::Multi(k, indices) => {
+                            let cp = cfg.map_or_else(String::new, |_| join_pointer(ptr, &k));
+                            dst.key(&k, f);
+                            dst.arr(true);
+                            stack.push(WalkFrame::IdxList {
+                                indices,
+                                idx: 0,
+                                ptr: cp,
+                            });
+                        }
+                    }
+                } else {
+                    stack.pop();
+                    dst.obj(false);
+                }
             }
-            dst.obj(true);
-            for (i, (k, vi)) in ents.iter().enumerate() {
-                dst.key(k, i == 0);
-                walk_tape(
-                    tp,
-                    *vi,
-                    &cfg.map_or_else(String::new, |_| join_pointer(ptr, k)),
-                    cfg,
-                    dst,
-                );
+            WalkFrame::IdxList { indices, idx, ptr } => {
+                if *idx < indices.len() {
+                    let i = *idx;
+                    let ci = indices[i];
+                    *idx += 1;
+                    if i > 0 {
+                        dst.comma();
+                    }
+                    let ap = cfg.map_or_else(String::new, |_| format!("{ptr}/{i}"));
+                    visit_node(tp, ci, ap, cfg, dst, &mut stack);
+                } else {
+                    stack.pop();
+                    dst.arr(false);
+                }
             }
-            dst.obj(false);
         }
-        _ => match decode_str_node(tp, idx) {
-            Some(s) => dst.str(&s),
-            None => dst.null(),
-        },
     }
 }
 
@@ -1095,5 +1252,89 @@ mod tests {
             ),
             r#"{"keep":"ok"}"#
         );
+    }
+
+    #[test]
+    fn walk_tape_handles_deep_nesting_xml_groups_and_typed_scalars() {
+        // 1. Deeply nested array (2000 levels) must not stack-overflow in walk_tape.
+        let depth = 2000usize;
+        let mut sink = TapeSink::new(&[]);
+        let mut regs = sink.init_regs();
+        for _ in 0..depth {
+            (regs, _) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
+        }
+        (regs, _) = sink.on_typed_scalar(regs, 7, 0, NodeKind::Int, NodeRole::Value, 0);
+        for _ in 0..depth {
+            (regs, _) = sink.on_close(regs, 0, NodeKind::Array);
+        }
+        sink.finish_regs(regs);
+        let deep_tape = sink.finish(0).unwrap();
+        let json = tape_to_compact_json(&deep_tape);
+        assert!(json.starts_with("[[[["));
+        assert!(json.ends_with("]]]]"));
+        assert!(json.contains("[7]"));
+        assert_eq!(json.len(), depth * 2 + 1);
+
+        // 2. XML Element with repeated sibling tags + `#text` + `@attr`.
+        let mut xsink = TapeSink::new(&[]);
+        let mut xregs = xsink.init_regs();
+        (xregs, _) = xsink.on_open(xregs, 0, NodeKind::Element, NodeRole::Value);
+        (xregs, _) = xsink.on_scalar_bytes(xregs, b"r", NodeKind::String, NodeRole::Value, 0);
+        (xregs, _) = xsink.on_scalar_bytes(xregs, b"a", NodeKind::String, NodeRole::Key, 0);
+        (xregs, _) = xsink.on_scalar_bytes(xregs, b"1", NodeKind::Attr, NodeRole::Value, 0);
+        (xregs, _) = xsink.on_scalar_bytes(xregs, b"hi", NodeKind::Text, NodeRole::Value, 0);
+        for txt in [&b"x"[..], &b"y"[..]] {
+            (xregs, _) = xsink.on_open(xregs, 0, NodeKind::Element, NodeRole::Value);
+            (xregs, _) = xsink.on_scalar_bytes(xregs, b"b", NodeKind::String, NodeRole::Value, 0);
+            (xregs, _) = xsink.on_scalar_bytes(xregs, txt, NodeKind::Text, NodeRole::Value, 0);
+            (xregs, _) = xsink.on_close(xregs, 0, NodeKind::Element);
+        }
+        (xregs, _) = xsink.on_close(xregs, 0, NodeKind::Element);
+        xsink.finish_regs(xregs);
+        let xml_tape = xsink.finish(0).unwrap();
+        assert_eq!(
+            tape_to_compact_json(&xml_tape),
+            r##"{"@a":"1","#text":"hi","b":["x","y"]}"##
+        );
+
+        // 3. Typed scalars (Date32, Timestamp64, Decimal64) format to JSON and round-trip in copy_tape_into.
+        let mut tsink = TapeSink::new(&[]);
+        let mut tregs = tsink.init_regs();
+        (tregs, _) = tsink.on_open(tregs, 0, NodeKind::Array, NodeRole::Value);
+        (tregs, _) = tsink.on_typed_scalar(tregs, 0, 0, NodeKind::Date32, NodeRole::Value, 0);
+        (tregs, _) = tsink.on_typed_scalar(
+            tregs,
+            0,
+            1, // Second + UTC
+            NodeKind::Timestamp64,
+            NodeRole::Value,
+            0,
+        );
+        (tregs, _) = tsink.on_typed_scalar(
+            tregs,
+            12_345,
+            (2u32 << 8) | 9, // precision=9, scale=2
+            NodeKind::Decimal64,
+            NodeRole::Value,
+            0,
+        );
+        (tregs, _) = tsink.on_close(tregs, 0, NodeKind::Array);
+        tsink.finish_regs(tregs);
+        let typed_tape = tsink.finish(0).unwrap();
+        assert_eq!(
+            tape_to_compact_json(&typed_tape),
+            r#"["1970-01-01","1970-01-01T00:00:00Z",123.45]"#
+        );
+        let mut copied = TapeBuilder::new();
+        copy_tape_into(&typed_tape, &mut copied);
+        let copied_tape = copied.finish().unwrap();
+        assert_eq!(
+            tape_to_compact_json(&copied_tape),
+            r#"["1970-01-01","1970-01-01T00:00:00Z",123.45]"#
+        );
+
+        // 4. tape_eq compares subtrees at the given indices ai, bi.
+        assert!(tape_eq(&typed_tape, 1, &copied_tape, 1));
+        assert!(!tape_eq(&typed_tape, 1, &copied_tape, 3));
     }
 }

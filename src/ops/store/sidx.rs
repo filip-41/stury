@@ -1890,6 +1890,7 @@ impl ReParser {
 
 /// Ranking and filtering options for [`super::ReadTx::search`] BM25F queries.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SearchOptions {
     /// Optional maximum number of top-ranked hits to return.
     pub limit: Option<usize>,

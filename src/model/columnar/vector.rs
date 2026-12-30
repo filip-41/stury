@@ -1455,7 +1455,7 @@ impl<'src> ColumnVector<'src> {
                         let off = u32::try_from(cur.len()).ok()?;
                         cur.try_reserve(b.len()).ok()?;
                         cur.extend_from_slice(b);
-                        views.push(StringView::new_outline(b, bidx, off));
+                        views.push(StringView::try_new_outline(b, bidx, off)?);
                     }
                 }
                 if !cur.is_empty() {
@@ -1493,7 +1493,17 @@ impl<'src> ColumnVector<'src> {
                     col_buf.clear();
                     for s in scalars {
                         col_buf.push(match s {
-                            S::Struct(sf) => sf.get(fi).map_or(S::Null, |(_, v)| v.clone()),
+                            S::Struct(sf) => {
+                                if let Some((k, v)) = sf.get(fi)
+                                    && k.as_ref() == fname.as_ref()
+                                {
+                                    v.clone()
+                                } else {
+                                    sf.iter()
+                                        .find(|(k, _)| k.as_ref() == fname.as_ref())
+                                        .map_or(S::Null, |(_, v)| v.clone())
+                                }
+                            }
                             _ => S::Null,
                         });
                     }
@@ -2684,5 +2694,28 @@ mod slice_and_gather_tests {
             || "depth",
         );
         assert!(matches!(res, Err("depth")));
+    }
+
+    #[test]
+    fn try_from_scalars_matches_struct_fields_by_name() {
+        let ty = LogicalType::Struct(Arc::from([
+            (Box::from("a"), LogicalType::Int64),
+            (Box::from("b"), LogicalType::Int64),
+        ]));
+        let scalars = vec![
+            ScalarValue::Struct(vec![
+                (Box::from("b"), ScalarValue::Int64(20)),
+                (Box::from("a"), ScalarValue::Int64(10)),
+            ]),
+            ScalarValue::Struct(vec![(Box::from("b"), ScalarValue::Int64(40))]),
+        ];
+        let col = ColumnVector::try_from_scalars(ty, &scalars).unwrap();
+        let ColumnData::Struct { fields, .. } = &col.data else {
+            panic!("expected struct");
+        };
+        assert_eq!(fields[0].1.slice_row_scalar(0), ScalarValue::Int64(10));
+        assert_eq!(fields[1].1.slice_row_scalar(0), ScalarValue::Int64(20));
+        assert_eq!(fields[0].1.slice_row_scalar(1), ScalarValue::Null);
+        assert_eq!(fields[1].1.slice_row_scalar(1), ScalarValue::Int64(40));
     }
 }

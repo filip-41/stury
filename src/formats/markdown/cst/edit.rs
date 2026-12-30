@@ -65,14 +65,124 @@ fn escape_table_cell(text: &str) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn escape_link_text(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b']' && (i == 0 || bytes[i - 1] != b'\\') {
-            out.push(b'\\');
+fn has_blank_line(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' || bytes[i] == b'\r' {
+            if bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i < bytes.len() && matches!(bytes[i], b'\n' | b'\r') {
+                return true;
+            }
+        } else {
+            i += 1;
         }
-        out.push(b);
+    }
+    false
+}
+
+fn escape_link_text(text: &str) -> Result<Vec<u8>, EditError> {
+    if has_blank_line(text) {
+        return Err(EditError::UnspellableValue);
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut backslashes = 0usize;
+    for &b in bytes {
+        match b {
+            b'\\' => {
+                out.push(b'\\');
+                out.push(b'\\');
+                backslashes += 1;
+            }
+            b'[' | b']' => {
+                let _ = backslashes;
+                out.push(b'\\');
+                out.push(b);
+                backslashes = 0;
+            }
+            _ => {
+                out.push(b);
+                backslashes = 0;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn max_closing_fence_run(body: &[u8], fence_char: u8) -> usize {
+    let mut max_run = 0usize;
+    let mut i = 0usize;
+    while i < body.len() {
+        let line_start = i;
+        let line_end = body[i..]
+            .iter()
+            .position(|&b| b == b'\n' || b == b'\r')
+            .map_or(body.len(), |r| i + r);
+        let mut p = line_start;
+        while p < line_end && body[p] == b' ' {
+            p += 1;
+        }
+        let run_start = p;
+        while p < line_end && body[p] == fence_char {
+            p += 1;
+        }
+        let run = p - run_start;
+        if run >= 3 && body[p..line_end].iter().all(|&b| matches!(b, b' ' | b'\t')) {
+            max_run = max_run.max(run);
+        }
+        i = line_end;
+        if i < body.len() {
+            if body[i] == b'\r' && body.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    max_run
+}
+
+fn replace_fence_run(bytes: &[u8], fence_char: u8, new_len: usize) -> Option<(usize, Vec<u8>)> {
+    let start = bytes.iter().position(|&b| b == fence_char)?;
+    let mut end = start;
+    while end < bytes.len() && bytes[end] == fence_char {
+        end += 1;
+    }
+    let old_len = end - start;
+    if old_len < 3 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() - old_len + new_len);
+    out.extend_from_slice(&bytes[..start]);
+    for _ in 0..new_len {
+        out.push(fence_char);
+    }
+    out.extend_from_slice(&bytes[end..]);
+    Some((old_len, out))
+}
+
+fn indent_code_body(raw: &str, eol: &[u8]) -> Vec<u8> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = raw
+        .strip_suffix("\r\n")
+        .or_else(|| raw.strip_suffix('\n'))
+        .unwrap_or(raw);
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    for line in trimmed.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        out.extend_from_slice(b"    ");
+        out.extend_from_slice(line.as_bytes());
+        out.extend_from_slice(eol);
     }
     out
 }
@@ -1244,7 +1354,7 @@ pub(super) fn set_node_value(
         },
         SK_LINK_TEXT => {
             let s = value_spec_to_string(&value)?;
-            let escaped = escape_link_text(&s);
+            let escaped = escape_link_text(&s)?;
             let tok = tree.first_token(nid).ok_or(EditError::InvalidTarget)?;
             if tree.token_bytes(tok) == escaped.as_slice() {
                 return Ok(());
@@ -1321,7 +1431,9 @@ pub(super) fn set_node_value(
         },
         SK_CODE_LANG => {
             let s = value_spec_to_string(&value)?;
-            if s.contains(['\n', '\r']) {
+            let parent = tree.parent_of(nid);
+            let fence_char = tree.node(parent).map_or(0, |n| n.meta as u8);
+            if s.contains(['\n', '\r']) || (fence_char == b'`' && s.contains('`')) {
                 return Err(EditError::UnspellableValue);
             }
             let tok = tree.first_token(nid).ok_or(EditError::InvalidTarget)?;
@@ -1336,13 +1448,54 @@ pub(super) fn set_node_value(
             set_node_value(tree, body_nid, value)
         }
         SK_CODE_BODY => {
-            let mut s = value_spec_to_string(&value)?.into_bytes();
+            let raw_str = value_spec_to_string(&value)?;
             let eol = detect_eol(tree.source().as_bytes());
+            let parent = tree.parent_of(nid);
+            let fence_char = tree.node(parent).map_or(0, |n| n.meta as u8);
+            if fence_char == b' ' {
+                let indented = indent_code_body(&raw_str, eol);
+                let tok = tree.first_token(nid).ok_or(EditError::InvalidTarget)?;
+                return BatchEditor::run(tree, |ed| {
+                    ed.replace_token_bytes_in(nid, tok, indented);
+                    Ok(())
+                });
+            }
+            let mut s = raw_str.into_bytes();
             if !s.is_empty() && !s.ends_with(b"\n") {
                 s.extend_from_slice(eol);
             }
+            let mut fence_updates = Vec::new();
+            if matches!(fence_char, b'`' | b'~') {
+                let max_close = max_closing_fence_run(&s, fence_char);
+                if max_close >= 3 {
+                    let parent_kids = tree.children_of(parent);
+                    let open_tok = parent_kids.first().and_then(|c| c.as_token());
+                    let close_tok = parent_kids
+                        .last()
+                        .and_then(|c| c.as_token())
+                        .filter(|&ct| Some(ct) != open_tok);
+                    let Some(ot) = open_tok else {
+                        return Err(EditError::UnspellableValue);
+                    };
+                    let (open_len, new_open) =
+                        replace_fence_run(tree.token_bytes(ot), fence_char, max_close + 1)
+                            .ok_or(EditError::UnspellableValue)?;
+                    if max_close >= open_len {
+                        fence_updates.push((ot, new_open));
+                        if let Some(ct) = close_tok {
+                            let (_, new_close) =
+                                replace_fence_run(tree.token_bytes(ct), fence_char, max_close + 1)
+                                    .ok_or(EditError::UnspellableValue)?;
+                            fence_updates.push((ct, new_close));
+                        }
+                    }
+                }
+            }
             let tok = tree.first_token(nid).ok_or(EditError::InvalidTarget)?;
             BatchEditor::run(tree, |ed| {
+                for (ft, nb) in fence_updates {
+                    ed.replace_token_bytes_in(parent, ft, nb);
+                }
                 ed.replace_token_bytes_in(nid, tok, s);
                 Ok(())
             })

@@ -427,6 +427,7 @@ impl<'a> AvroLowerer<'a> {
         }
         let mut branch_ids = Vec::with_capacity(items.len());
         let mut seen_keys = BTreeSet::new();
+        let mut first_is_shared = false;
         for (i, b_idx) in items.into_iter().enumerate() {
             if self.kind(b_idx) == Some(TapeKind::Array) {
                 return Err(SchemaError::invalid(
@@ -434,8 +435,11 @@ impl<'a> AvroLowerer<'a> {
                     "Avro union cannot directly contain another union",
                 ));
             }
-            let (bid, ukey, _) =
+            let (bid, ukey, shared) =
                 self.lower_node(b_idx, enclosing_ns, depth + 1, &format!("{ptr}/{i}"))?;
+            if i == 0 {
+                first_is_shared = shared;
+            }
             if !seen_keys.insert(ukey.clone()) {
                 return Err(SchemaError::invalid(
                     format!("{ptr}/{i}"),
@@ -445,7 +449,7 @@ impl<'a> AvroLowerer<'a> {
             branch_ids.push(bid);
         }
         if branch_ids.len() == 1 {
-            return Ok((branch_ids[0], String::from("union"), false));
+            return Ok((branch_ids[0], String::from("union"), first_is_shared));
         }
         self.doc.check_node_budget(self.opts.max_nodes)?;
         let node = self
@@ -951,5 +955,45 @@ mod tests {
         assert!(valid(&doc, br#"{"code":401,"message":"unauthorized"}"#));
         assert!(!valid(&doc, br#"{"code":"bad","message":"unauthorized"}"#));
         assert!(!valid(&doc, br#"{"code":401}"#));
+    }
+
+    #[test]
+    fn avro_single_element_union_preserves_shared_type_metadata() {
+        let avsc = r#"{
+            "type": "record",
+            "name": "Holder",
+            "fields": [
+                {
+                    "name": "orig",
+                    "type": {
+                        "type": "record",
+                        "name": "Shared",
+                        "doc": "shared-doc",
+                        "fields": [{"name": "x", "type": "int"}]
+                    }
+                },
+                {
+                    "name": "wrapped",
+                    "doc": "field-only-doc",
+                    "type": ["Shared"]
+                }
+            ]
+        }"#;
+        let doc = load(avsc);
+        let super::super::Constraint::Object(obj) = doc.constraint(doc.root) else {
+            panic!("expected Object");
+        };
+        let orig_id = obj.props[0].schema;
+        let wrapped_id = obj.props[1].schema;
+        assert_ne!(
+            orig_id, wrapped_id,
+            "field doc on 1-elem union must wrap shared ref"
+        );
+        let orig_desc = doc
+            .meta
+            .get(&orig_id)
+            .and_then(|m| m.description)
+            .and_then(|s| doc.sym(s));
+        assert_eq!(orig_desc, Some("shared-doc"));
     }
 }

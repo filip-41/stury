@@ -1686,8 +1686,14 @@ fn outlier_preservation_under_fail_fast_filter_and_project() {
     let proj = apply_project_arena(&b_div_out, &a, &[div_expr], EvalDialect::Jq2vl).unwrap();
     assert_eq!(proj.len(), 3);
     assert!(proj.is_outlier(0));
-    assert_eq!(proj.columns[0].slice_row_scalar(1), ScalarValue::Int64(5));
-    assert_eq!(proj.columns[0].slice_row_scalar(2), ScalarValue::Int64(2));
+    assert_eq!(
+        proj.columns[0].slice_row_scalar(1),
+        ScalarValue::Float64(5.0)
+    );
+    assert_eq!(
+        proj.columns[0].slice_row_scalar(2),
+        ScalarValue::Float64(2.0)
+    );
 
     let mut b_div_flt = b_div_out.clone();
     apply_filter_arena(
@@ -1935,7 +1941,7 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
     let ColumnData::Variant(tcvc) = &tc_col.data else {
         panic!("expected VariantColumn from TryCatch");
     };
-    assert!(matches!(tcvc.value_ref(0), Some(VariantRef::Int64(10))));
+    assert!(matches!(tcvc.value_ref(0), Some(VariantRef::Float64(v)) if (v - 10.0).abs() < 1e-12));
     let Some(VariantRef::Object(tc_obj)) = tcvc.value_ref(1) else {
         panic!("expected fallback object at row 1");
     };

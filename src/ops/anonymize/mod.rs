@@ -1268,8 +1268,71 @@ impl Anonymizer {
 
         // Collect edit ops against the projected tape provenance before mutating CST.
         let mut path_buf: Vec<String> = Vec::new();
-        let mut ops: Vec<(crate::model::cst::tree::ChildId, Option<ValueSpec>)> = Vec::new();
-        {
+        let mut edit_steps: Vec<OwnedEditStep> = Vec::new();
+        let mut ops: Vec<(AnonCstTarget, Option<ValueSpec>)> = Vec::new();
+        #[cfg(feature = "fmt-markdown")]
+        if fmt == FormatId::Markdown {
+            let (tape, _facts, _prov) = session
+                .project_tape_all_keys()
+                .map_err(|e| AnonymizeError::Edit(format!("{e:?}")))?;
+            if let Some((fm_lang, fm_body)) = extract_markdown_frontmatter_from_tape(&tape) {
+                path_buf.push(String::from("frontmatter"));
+                edit_steps.push(OwnedEditStep::Key(String::from("frontmatter")));
+                if let Some(rule) = self.match_rule(&path_buf).cloned() {
+                    let pstr = format_rule_path(&path_buf);
+                    match rule.class {
+                        AnonClass::Drop => {
+                            acc.record_drop(&pstr);
+                            ops.push((AnonCstTarget::Path(edit_steps.clone()), None));
+                        }
+                        AnonClass::Redact => {
+                            acc.record_transform(&pstr, rule.class.name(), false);
+                            ops.push((
+                                AnonCstTarget::Path(edit_steps.clone()),
+                                Some(ValueSpec::String(String::from("[REDACTED]"))),
+                            ));
+                        }
+                        AnonClass::Keep => {}
+                        _ => {}
+                    }
+                } else if !fm_body.is_empty()
+                    && let Some(inner_fmt) = markdown_frontmatter_format(&fm_lang)
+                {
+                    let inner_session = EditSession::parse(&fm_body, inner_fmt)
+                        .map_err(|e| AnonymizeError::Edit(format!("{e:?}")))?;
+                    let (inner_tape, _, inner_prov) = inner_session
+                        .project_tape_all_keys()
+                        .map_err(|e| AnonymizeError::Edit(format!("{e:?}")))?;
+                    if !inner_tape.nodes().is_empty() {
+                        let entity_val = self
+                            .opts
+                            .per_entity_shift
+                            .as_deref()
+                            .and_then(|ep| {
+                                ep.strip_prefix("frontmatter.")
+                                    .or_else(|| ep.strip_prefix("/frontmatter/"))
+                                    .or(Some(ep))
+                            })
+                            .and_then(|ep| find_entity_in_tape(&inner_tape, ep));
+                        let empty_counts = alloc::collections::BTreeMap::new();
+                        walk_tape_collect_cst(
+                            self,
+                            &inner_tape,
+                            &inner_prov,
+                            &empty_counts,
+                            FormatId::Markdown,
+                            0,
+                            dups_refuse,
+                            entity_val.as_deref(),
+                            &mut path_buf,
+                            &mut edit_steps,
+                            &mut ops,
+                            &mut acc,
+                        )?;
+                    }
+                }
+            }
+        } else {
             let (tape, _facts, prov) = session
                 .project_tape_all_keys()
                 .map_err(|e| AnonymizeError::Edit(format!("{e:?}")))?;
@@ -1278,6 +1341,20 @@ impl Anonymizer {
                     src.to_vec(),
                     acc.finish(self.mode, self.key_fp.clone(), &extra_warnings),
                 ));
+            }
+            let mut cid_counts: alloc::collections::BTreeMap<
+                crate::model::cst::tree::ChildId,
+                usize,
+            > = alloc::collections::BTreeMap::new();
+            for (i, p) in prov.iter().enumerate() {
+                if let TapeProvenance::Direct(cid) = *p
+                    && tape
+                        .nodes()
+                        .get(i)
+                        .is_some_and(|n| n.role() == Some(crate::model::NodeRole::Value))
+                {
+                    *cid_counts.entry(cid).or_insert(0) += 1;
+                }
             }
             let entity_val = self
                 .opts
@@ -1288,21 +1365,85 @@ impl Anonymizer {
                 self,
                 &tape,
                 &prov,
+                &cid_counts,
                 fmt,
                 0,
                 dups_refuse,
                 entity_val.as_deref(),
                 &mut path_buf,
+                &mut edit_steps,
+                &mut ops,
+                &mut acc,
+            )?;
+        }
+        #[cfg(not(feature = "fmt-markdown"))]
+        {
+            let (tape, _facts, prov) = session
+                .project_tape_all_keys()
+                .map_err(|e| AnonymizeError::Edit(format!("{e:?}")))?;
+            if tape.nodes().is_empty() {
+                return Ok((
+                    src.to_vec(),
+                    acc.finish(self.mode, self.key_fp.clone(), &extra_warnings),
+                ));
+            }
+            let mut cid_counts: alloc::collections::BTreeMap<
+                crate::model::cst::tree::ChildId,
+                usize,
+            > = alloc::collections::BTreeMap::new();
+            for (i, p) in prov.iter().enumerate() {
+                if let TapeProvenance::Direct(cid) = *p
+                    && tape
+                        .nodes()
+                        .get(i)
+                        .is_some_and(|n| n.role() == Some(crate::model::NodeRole::Value))
+                {
+                    *cid_counts.entry(cid).or_insert(0) += 1;
+                }
+            }
+            let entity_val = self
+                .opts
+                .per_entity_shift
+                .as_deref()
+                .and_then(|ep| find_entity_in_tape(&tape, ep));
+            walk_tape_collect_cst(
+                self,
+                &tape,
+                &prov,
+                &cid_counts,
+                fmt,
+                0,
+                dups_refuse,
+                entity_val.as_deref(),
+                &mut path_buf,
+                &mut edit_steps,
                 &mut ops,
                 &mut acc,
             )?;
         }
         // Apply deletions and replacements in reverse document order to keep node IDs stable.
         // Fail closed on any CST edit error so matched sensitive fields are never silently left intact.
-        for (cid, replacement) in ops.into_iter().rev() {
-            let res = match replacement {
-                Some(spec) => session.set(EditTarget::Node(cid), spec),
-                None => session.delete(EditTarget::Node(cid)),
+        for (target, replacement) in ops.into_iter().rev() {
+            let res = match target {
+                AnonCstTarget::Node(cid) => match replacement {
+                    Some(spec) => session.set(EditTarget::Node(cid), spec),
+                    None => session.delete(EditTarget::Node(cid)),
+                },
+                AnonCstTarget::Path(steps) => {
+                    let est: Vec<crate::model::cst::driver::EditStep<'_>> = steps
+                        .iter()
+                        .map(|s| match s {
+                            OwnedEditStep::Key(k) => crate::model::cst::driver::EditStep::Key(k),
+                            OwnedEditStep::Index(i) => {
+                                crate::model::cst::driver::EditStep::Index(*i)
+                            }
+                        })
+                        .collect();
+                    match replacement {
+                        Some(spec) => session.set(EditTarget::Path(&est), spec),
+                        None => session.delete(EditTarget::Path(&est)),
+                    }
+                }
             };
             res.map_err(|e| AnonymizeError::Edit(format!("{e:?}")))?;
         }
@@ -1868,17 +2009,111 @@ fn require_direct_prov(
     }
 }
 
+#[cfg(feature = "fmt-markdown")]
+fn markdown_frontmatter_format(lang: &str) -> Option<FormatId> {
+    match lang {
+        #[cfg(feature = "fmt-yaml")]
+        "yaml" => Some(FormatId::Yaml),
+        #[cfg(feature = "fmt-config")]
+        "toml" => Some(FormatId::Toml),
+        #[cfg(feature = "fmt-json")]
+        "json" => Some(FormatId::Json),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "fmt-markdown")]
+fn extract_markdown_frontmatter_from_tape(tape: &TreeTape<'_>) -> Option<(String, Vec<u8>)> {
+    let nodes = tape.nodes();
+    if nodes.first().and_then(|n| n.kind()) != Some(NodeKind::Document) {
+        return None;
+    }
+    let doc_end = tape.next_sibling(0);
+    let mut cur = 1usize;
+    while cur < doc_end {
+        if nodes[cur].kind() == Some(NodeKind::Element)
+            && nodes.get(cur + 1).and_then(|&tn| tape.raw_bytes(tn)) == Some(b"frontmatter")
+        {
+            let fm_end = tape.next_sibling(cur);
+            let mut lang = String::from("yaml");
+            let mut body = Vec::new();
+            let mut c = cur + 2;
+            while c < fm_end {
+                let cn = nodes[c];
+                if cn.kind() == Some(NodeKind::String)
+                    && cn.role() == Some(crate::model::NodeRole::Key)
+                    && nodes
+                        .get(c + 1)
+                        .is_some_and(|x| x.kind() == Some(NodeKind::Attr))
+                {
+                    if tape.raw_bytes(cn) == Some(b"lang")
+                        && let Some(l) = tape_str(tape, c + 1)
+                    {
+                        lang = l;
+                    }
+                    c += 2;
+                    continue;
+                }
+                if cn.kind() == Some(NodeKind::Text)
+                    && let Some(s) = tape_str(tape, c)
+                {
+                    body.extend_from_slice(s.as_bytes());
+                }
+                c = tape.next_sibling(c);
+            }
+            return Some((lang, body));
+        }
+        cur = tape.next_sibling(cur);
+    }
+    None
+}
+
+#[derive(Clone)]
+enum OwnedEditStep {
+    Key(String),
+    Index(usize),
+}
+
+enum AnonCstTarget {
+    Node(crate::model::cst::tree::ChildId),
+    Path(Vec<OwnedEditStep>),
+}
+
+fn resolve_cst_target(
+    fmt: FormatId,
+    prov: &[TapeProvenance],
+    cid_counts: &alloc::collections::BTreeMap<crate::model::cst::tree::ChildId, usize>,
+    idx: usize,
+    edit_steps: &[OwnedEditStep],
+    pstr: &str,
+) -> Result<AnonCstTarget, AnonymizeError> {
+    if fmt == FormatId::Markdown
+        && matches!(edit_steps.first(), Some(OwnedEditStep::Key(k)) if k == "frontmatter")
+    {
+        return Ok(AnonCstTarget::Path(edit_steps.to_vec()));
+    }
+    let cid = require_direct_prov(prov, idx, pstr)?;
+    if cid_counts.get(&cid).copied().unwrap_or(0) > 1 {
+        return Err(AnonymizeError::Edit(format!(
+            "cannot anonymize shared coarse CST node at '{pstr}' (fail-closed)"
+        )));
+    }
+    Ok(AnonCstTarget::Node(cid))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_tape_collect_cst(
     anon: &mut Anonymizer,
     tape: &TreeTape<'_>,
     prov: &[TapeProvenance],
+    cid_counts: &alloc::collections::BTreeMap<crate::model::cst::tree::ChildId, usize>,
     fmt: FormatId,
     idx: usize,
     dups_refuse: bool,
     entity_val: Option<&str>,
     path: &mut Vec<String>,
-    ops: &mut Vec<(crate::model::cst::tree::ChildId, Option<ValueSpec>)>,
+    edit_steps: &mut Vec<OwnedEditStep>,
+    ops: &mut Vec<(AnonCstTarget, Option<ValueSpec>)>,
     acc: &mut ReportAcc,
 ) -> Result<(), AnonymizeError> {
     let node = tape.nodes()[idx];
@@ -1890,18 +2125,18 @@ fn walk_tape_collect_cst(
                 if dups_refuse {
                     check_tape_dups(tape, idx, path)?;
                 }
-                let cid = require_direct_prov(prov, idx, &pstr)?;
+                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
                 acc.record_drop(&pstr);
-                ops.push((cid, None));
+                ops.push((tgt, None));
                 return Ok(());
             }
             AnonClass::Redact if !matches!(node.kind(), Some(NodeKind::String)) => {
                 if dups_refuse {
                     check_tape_dups(tape, idx, path)?;
                 }
-                let cid = require_direct_prov(prov, idx, &pstr)?;
+                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
                 acc.record_transform(&pstr, rule.class.name(), false);
-                ops.push((cid, Some(ValueSpec::String(String::from("[REDACTED]")))));
+                ops.push((tgt, Some(ValueSpec::String(String::from("[REDACTED]")))));
                 return Ok(());
             }
             AnonClass::Token if matches!(node.kind(), Some(NodeKind::Object | NodeKind::Array)) => {
@@ -1938,40 +2173,50 @@ fn walk_tape_collect_cst(
                     path.pop();
                     return Err(AnonymizeError::DuplicateKey(dup));
                 }
+                edit_steps.push(OwnedEditStep::Key(key.clone()));
                 path.push(key);
                 walk_tape_collect_cst(
                     anon,
                     tape,
                     prov,
+                    cid_counts,
                     fmt,
                     val_idx,
                     dups_refuse,
                     entity_val,
                     path,
+                    edit_steps,
                     ops,
                     acc,
                 )?;
                 path.pop();
+                edit_steps.pop();
                 cur = tape_subtree_end(tape, val_idx);
             }
         }
         Some(NodeKind::Array) => {
             let end = tape.next_sibling(idx);
             let mut cur = idx + 1;
+            let mut arr_idx = 0usize;
             path.push(String::from("*"));
             while cur < end {
+                edit_steps.push(OwnedEditStep::Index(arr_idx));
                 walk_tape_collect_cst(
                     anon,
                     tape,
                     prov,
+                    cid_counts,
                     fmt,
                     cur,
                     dups_refuse,
                     entity_val,
                     path,
+                    edit_steps,
                     ops,
                     acc,
                 )?;
+                edit_steps.pop();
+                arr_idx += 1;
                 cur = tape_subtree_end(tape, cur);
             }
             path.pop();
@@ -1979,7 +2224,7 @@ fn walk_tape_collect_cst(
         Some(NodeKind::String) => {
             if let Some(rule) = anon.match_rule(path).cloned() {
                 let pstr = format_rule_path(path);
-                let cid = require_direct_prov(prov, idx, &pstr)?;
+                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
                 if let Some(s) = tape_str(tape, idx) {
                     let (rep, na, cl, changed) =
                         anon.transform_str_with_status(&rule, path, &s, entity_val);
@@ -1990,7 +2235,7 @@ fn walk_tape_collect_cst(
                         && changed
                     {
                         acc.record_transform(&pstr, rule.class.name(), cl);
-                        ops.push((cid, Some(ValueSpec::String(v))));
+                        ops.push((tgt, Some(ValueSpec::String(v))));
                     }
                 }
             }
@@ -2000,7 +2245,7 @@ fn walk_tape_collect_cst(
                 && rule.class == AnonClass::Token
             {
                 let pstr = format_rule_path(path);
-                let cid = require_direct_prov(prov, idx, &pstr)?;
+                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
                 let lit = match node.kind() {
                     Some(NodeKind::True) => "true",
                     Some(NodeKind::False) => "false",
@@ -2008,7 +2253,7 @@ fn walk_tape_collect_cst(
                 };
                 acc.record_transform(&pstr, rule.class.name(), false);
                 ops.push((
-                    cid,
+                    tgt,
                     Some(ValueSpec::String(anon_token(
                         &anon.key,
                         &anon.scope_for(&rule, path),
@@ -2022,7 +2267,7 @@ fn walk_tape_collect_cst(
                 && let Some(raw_dt) = tape_temporal_str(tape, idx)
             {
                 let pstr = format_rule_path(path);
-                let cid = require_direct_prov(prov, idx, &pstr)?;
+                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
                 match rule.class {
                     AnonClass::DateShift { max_days } => {
                         let shift = anon.date_shift_for(&rule, path, max_days, entity_val);
@@ -2033,13 +2278,13 @@ fn walk_tape_collect_cst(
                             } else {
                                 ValueSpec::String(shifted)
                             };
-                            ops.push((cid, Some(spec)));
+                            ops.push((tgt, Some(spec)));
                         }
                     }
                     AnonClass::Token => {
                         let tok = anon_token(&anon.key, &anon.scope_for(&rule, path), &raw_dt);
                         acc.record_transform(&pstr, rule.class.name(), false);
-                        ops.push((cid, Some(ValueSpec::String(tok))));
+                        ops.push((tgt, Some(ValueSpec::String(tok))));
                     }
                     _ => {}
                 }
@@ -2048,7 +2293,7 @@ fn walk_tape_collect_cst(
         Some(NodeKind::Number | NodeKind::Int | NodeKind::Uint | NodeKind::Float) => {
             if let Some(rule) = anon.match_rule(path).cloned() {
                 let pstr = format_rule_path(path);
-                let cid = require_direct_prov(prov, idx, &pstr)?;
+                let tgt = resolve_cst_target(fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
                 if let Some(raw_num) = tape_number_str(tape, idx) {
                     let spec = match rule.class {
                         AnonClass::NumericBucket { width } => canonicalize_number(&raw_num)
@@ -2072,7 +2317,7 @@ fn walk_tape_collect_cst(
                     };
                     if let Some(s) = spec {
                         acc.record_transform(&pstr, rule.class.name(), false);
-                        ops.push((cid, Some(s)));
+                        ops.push((tgt, Some(s)));
                     }
                 }
             }
@@ -2442,5 +2687,55 @@ mod tests {
         let json = rep.to_json();
         assert!(!json.contains("alice@secretcorp.com"), "{json}");
         assert!(!json.contains("super-secret"), "{json}");
+    }
+
+    #[cfg(all(feature = "fmt-markdown", feature = "fmt-yaml"))]
+    #[test]
+    fn anonymize_cst_markdown_frontmatter_preserves_siblings_and_fails_closed_on_coarse_nodes() {
+        let md = concat!(
+            "---\n",
+            "# doc header\n",
+            "title: Public Title\n",
+            "email: alice@corp.com\n",
+            "secret: dropme\n",
+            "---\n\n",
+            "# Hello\n\nProse body.\n",
+        );
+        let opts = AnonymizeOptions {
+            rules: vec![
+                AnonRule::parse_cli("frontmatter.email=email").unwrap(),
+                AnonRule::parse_cli("frontmatter.secret=drop").unwrap(),
+            ],
+            ..Default::default()
+        };
+        let mut anon = Anonymizer::new(&derive_seed_key(42), AnonMode::SeededTest, opts).unwrap();
+        let (out, _rep) = anon
+            .anonymize_cst(md.as_bytes(), FormatId::Markdown, false)
+            .unwrap();
+        let s = core::str::from_utf8(&out).unwrap();
+        assert!(s.contains("# doc header"), "lost comment:\n{s}");
+        assert!(s.contains("title: Public Title"), "corrupted sibling:\n{s}");
+        assert!(s.contains(".invalid"), "email not anonymized:\n{s}");
+        assert!(!s.contains("alice@corp.com"), "raw email leaked:\n{s}");
+        assert!(!s.contains("secret:"), "secret not dropped:\n{s}");
+        assert!(s.contains("# Hello\n\nProse body.\n"), "lost prose:\n{s}");
+
+        // Shared coarse `ChildId` (multiple value nodes mapping to same ChildId) must fail closed.
+        let shared_cid = crate::model::cst::tree::ChildId(42);
+        let prov = vec![
+            TapeProvenance::Direct(shared_cid),
+            TapeProvenance::Direct(shared_cid),
+        ];
+        let mut counts = alloc::collections::BTreeMap::new();
+        counts.insert(shared_cid, 2usize);
+        let err = resolve_cst_target(
+            FormatId::Json,
+            &prov,
+            &counts,
+            0,
+            &[OwnedEditStep::Key(String::from("a"))],
+            "a",
+        );
+        assert!(matches!(err, Err(AnonymizeError::Edit(_))));
     }
 }

@@ -1820,60 +1820,305 @@ fn is_provenance_elem(kind: SK) -> bool {
     )
 }
 
+fn collect_direct_prov_children(
+    tree: &CstTree,
+    parent: NodeId,
+    include_sections: bool,
+) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack: Vec<NodeId> = Vec::new();
+    for c in tree.children_of(parent).iter().rev() {
+        if let Some(cn) = c.as_node() {
+            stack.push(cn);
+        }
+    }
+    while let Some(nid) = stack.pop() {
+        if let Some(k) = tree.kind_of(nid) {
+            if is_provenance_elem(k) && (include_sections || k != SK_SECTION) {
+                out.push(nid);
+                continue;
+            }
+            // Step through transparent structural wrappers (`SK_SECTION_BODY`, `SK_HEADING_TEXT`,
+            // and `SK_SECTION` when the tape is flat without `<section>` wrappers).
+            if matches!(k, SK_SECTION_BODY | SK_HEADING_TEXT)
+                || (!include_sections && k == SK_SECTION)
+            {
+                for c in tree.children_of(nid).iter().rev() {
+                    if let Some(cn) = c.as_node() {
+                        stack.push(cn);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn cst_node_src_span(tree: &CstTree, nid: NodeId) -> Option<(usize, usize)> {
+    let ft = tree.first_token(nid).and_then(|t| tree.token(t))?;
+    let lt = tree.last_token(nid).and_then(|t| tree.token(t))?;
+    if ft.span.is_synth() || lt.span.is_synth() {
+        return None;
+    }
+    Some((ft.span.offset() as usize, lt.span.end()))
+}
+
+fn tape_elem_src_span(
+    tape: &TreeTape<'_>,
+    elem_idx: usize,
+    elem_end: usize,
+) -> Option<(usize, usize)> {
+    use crate::model::{SPAN_OFFSET_MASK, node_flags};
+    let nodes = tape.nodes();
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
+    let end = elem_end.min(nodes.len());
+    for &n in &nodes[elem_idx + 1..end] {
+        if matches!(n.kind(), Some(NK::Text | NK::Attr))
+            && n.n() > 0
+            && (n.flags() & node_flags::IN_ARENA) == 0
+        {
+            let s = (n.lo() & SPAN_OFFSET_MASK) as usize;
+            let e = s.saturating_add(n.n() as usize);
+            lo = lo.min(s);
+            hi = hi.max(e);
+        }
+    }
+    (lo < hi).then_some((lo, hi))
+}
+
+fn tape_elem_attr<'a>(
+    tape: &'a TreeTape<'a>,
+    elem_idx: usize,
+    attr_name: &[u8],
+) -> Option<&'a [u8]> {
+    let nodes = tape.nodes();
+    let elem = *nodes.get(elem_idx)?;
+    let attr_count = (elem.lo() & 0xFFFF) as usize;
+    let mut cur = elem_idx + 2;
+    for _ in 0..attr_count {
+        let kn = *nodes.get(cur)?;
+        let vn = *nodes.get(cur + 1)?;
+        if tape.raw_bytes(kn) == Some(attr_name) {
+            return tape.raw_bytes(vn);
+        }
+        cur += 2;
+    }
+    None
+}
+
+fn cst_link_href_bytes(tree: &CstTree, link_nid: NodeId) -> Option<&[u8]> {
+    for &c in tree.children_of(link_nid) {
+        if let Some(cn) = c.as_node()
+            && tree.kind_of(cn) == Some(SK_LINK_HREF)
+            && let Some(tid) = tree.first_token(cn)
+        {
+            return Some(tree.token_bytes(tid));
+        }
+    }
+    None
+}
+
+fn list_item_has_leading_inline_text(tree: &CstTree, li_nid: NodeId) -> bool {
+    for &c in tree.children_of(li_nid) {
+        if let Some(cn) = c.as_node() {
+            if tree.kind_of(cn) == Some(SK_PARAGRAPH) {
+                return false;
+            }
+            if tree.kind_of(cn) == Some(SK_LINK) {
+                return true;
+            }
+        } else if let Some(tid) = c.as_token()
+            && tree.is_tok_kind(tid, TK::TEXT)
+            && tree
+                .token_bytes(tid)
+                .iter()
+                .any(|b| !b.is_ascii_whitespace())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn build_markdown_tape_provenance(
     tape: &TreeTape<'_>,
     tree: &CstTree,
 ) -> Vec<TapeProvenance> {
+    struct ProvFrame {
+        end: usize,
+        cst_nid: NodeId,
+        /// `true` for non-CST opaque block containers (`blockquote`, `pre > code`, etc.)
+        /// whose descendants must never steal CST nodes from enclosing containers.
+        opaque: bool,
+        /// `true` when this frame owns its own `children` cursor (matched a real CST node);
+        /// `false` for inline/loose-`<p>` pass-through wrappers that share the enclosing CST
+        /// container's `children` cursor.
+        owns_cursor: bool,
+        children: Vec<NodeId>,
+        cursor: usize,
+        /// For `SK_LIST_ITEM`, whether we have already seen the unwrapped first `<p>`.
+        seen_li_unwrapped_p: bool,
+    }
+
     let nodes = tape.nodes();
     let doc_id = doc_node(tree).unwrap_or_else(|| tree.root());
     let root_cid = ChildId::node(tree.root()).unwrap_or_else(|_| unreachable!());
+    let is_clean = tree.is_clean();
+    let tape_has_sections = nodes.iter().enumerate().any(|(i, n)| {
+        n.kind() == Some(NK::Element)
+            && nodes.get(i + 1).and_then(|&tn| tape.raw_bytes(tn)) == Some(b"section")
+    });
 
-    let mut cst_elems: Vec<NodeId> = Vec::new();
-    let mut stack = vec![doc_id];
-    while let Some(nid) = stack.pop() {
-        if let Some(k) = tree.kind_of(nid)
-            && is_provenance_elem(k)
-        {
-            cst_elems.push(nid);
-        }
-        for c in tree.children_of(nid).iter().rev() {
-            if let Some(cn) = c.as_node() {
-                stack.push(cn);
-            }
-        }
-    }
-
-    let mut cursor = 0usize;
     let mut prov = Vec::with_capacity(nodes.len());
-    let mut open_stack: Vec<(usize, NodeId)> = vec![(nodes.len(), doc_id)];
+    let mut open_stack: Vec<ProvFrame> = vec![ProvFrame {
+        end: nodes.len(),
+        cst_nid: doc_id,
+        opaque: false,
+        owns_cursor: true,
+        children: collect_direct_prov_children(tree, doc_id, tape_has_sections),
+        cursor: 0,
+        seen_li_unwrapped_p: false,
+    }];
+
     for (i, &node) in nodes.iter().enumerate() {
-        while open_stack.len() > 1 && open_stack.last().is_some_and(|&(end, _)| i >= end) {
+        while open_stack.len() > 1 && open_stack.last().is_some_and(|f| i >= f.end) {
             open_stack.pop();
         }
-        let parent_nid = open_stack.last().map_or(doc_id, |&(_, nid)| nid);
+        let parent_nid = open_stack.last().map_or(doc_id, |f| f.cst_nid);
         let mapped = match node.kind() {
             Some(NK::Document) => {
+                let end = i.saturating_add(node.n().max(1) as usize);
                 open_stack.clear();
-                open_stack.push((i.saturating_add(node.n().max(1) as usize), doc_id));
+                open_stack.push(ProvFrame {
+                    end,
+                    cst_nid: doc_id,
+                    opaque: false,
+                    owns_cursor: true,
+                    children: collect_direct_prov_children(tree, doc_id, tape_has_sections),
+                    cursor: 0,
+                    seen_li_unwrapped_p: false,
+                });
                 doc_id
             }
             Some(NK::Element) => {
+                let elem_end = i.saturating_add(node.n().max(1) as usize);
                 let tag = nodes
                     .get(i + 1)
                     .and_then(|&tn| tape.raw_bytes(tn))
                     .unwrap_or(b"");
-                let mut found = None;
-                let limit = cst_elems.len().min(cursor + 8);
-                for (off, &nid) in cst_elems[cursor..limit].iter().enumerate() {
-                    if cst_node_tag_matches(tree, nid, tag) {
-                        found = Some(nid);
-                        cursor += off + 1;
-                        break;
+                let parent_opaque = open_stack.last().is_some_and(|f| f.opaque);
+
+                // Find the nearest enclosing CST container frame that owns a child cursor.
+                let owner_idx = open_stack.iter().rposition(|f| f.owns_cursor);
+                let mut matched_nid = None;
+
+                if !parent_opaque && let Some(oidx) = owner_idx {
+                    let owner_nid = open_stack[oidx].cst_nid;
+                    let is_unwrapped_li_p = tag == b"p"
+                        && tree.kind_of(owner_nid) == Some(SK_LIST_ITEM)
+                        && !open_stack[oidx].seen_li_unwrapped_p
+                        && list_item_has_leading_inline_text(tree, owner_nid);
+                    if is_unwrapped_li_p {
+                        open_stack[oidx].seen_li_unwrapped_p = true;
+                    } else {
+                        let tape_span = is_clean
+                            .then(|| tape_elem_src_span(tape, i, elem_end))
+                            .flatten();
+                        let tape_href = (tag == b"a")
+                            .then(|| tape_elem_attr(tape, i, b"href"))
+                            .flatten();
+
+                        let owner = &mut open_stack[oidx];
+                        let mut scan = owner.cursor;
+                        while scan < owner.children.len() {
+                            let cand = owner.children[scan];
+                            let cand_span =
+                                is_clean.then(|| cst_node_src_span(tree, cand)).flatten();
+
+                            // Clean-tree byte-span containment: never match a CST node that starts
+                            // strictly after this tape element, and skip CST nodes that ended
+                            // strictly before this tape element (e.g. link-reference definitions).
+                            if let (Some((tlo, thi)), Some((clo, chi))) = (tape_span, cand_span) {
+                                if chi <= tlo {
+                                    scan += 1;
+                                    continue;
+                                }
+                                if clo >= thi {
+                                    break;
+                                }
+                                if tlo < clo || thi > chi {
+                                    break;
+                                }
+                            }
+
+                            if cst_node_tag_matches(tree, cand, tag) {
+                                if tag == b"a"
+                                    && let (Some(th), Some(ch)) =
+                                        (tape_href, cst_link_href_bytes(tree, cand))
+                                {
+                                    let href_ok =
+                                        th == ch || th.strip_prefix(b"mailto:") == Some(ch);
+                                    if !href_ok {
+                                        // Unmatched ref-link / GFM bare autolink must not steal
+                                        // a later inline `SK_LINK`.
+                                        break;
+                                    }
+                                }
+                                matched_nid = Some(cand);
+                                owner.cursor = scan + 1;
+                                break;
+                            }
+
+                            // Without a span showing `cand` lies strictly before `tape_span`, do
+                            // not leap over unrelated CST siblings (except skipping an earlier
+                            // link-ref-def paragraph only if we know `cand` is a paragraph and we
+                            // are looking for a non-paragraph block after it).
+                            if tape_span.is_none()
+                                && tree.kind_of(cand) == Some(SK_PARAGRAPH)
+                                && tag != b"p"
+                                && !matches!(
+                                    tag,
+                                    b"a" | b"em" | b"strong" | b"del" | b"code" | b"img" | b"br"
+                                )
+                            {
+                                scan += 1;
+                                continue;
+                            }
+                            break;
+                        }
                     }
                 }
-                let target = found.unwrap_or(parent_nid);
-                open_stack.push((i.saturating_add(node.n().max(1) as usize), target));
-                target
+
+                if let Some(nid) = matched_nid {
+                    let children = collect_direct_prov_children(tree, nid, tape_has_sections);
+                    open_stack.push(ProvFrame {
+                        end: elem_end,
+                        cst_nid: nid,
+                        opaque: false,
+                        owns_cursor: true,
+                        children,
+                        cursor: 0,
+                        seen_li_unwrapped_p: false,
+                    });
+                    nid
+                } else {
+                    // Block-level non-CST containers (like `blockquote`) are opaque so their
+                    // inner headings/paragraphs/links never steal CST nodes from outer containers.
+                    let becomes_opaque = parent_opaque
+                        || matches!(tag, b"blockquote" | b"hr" | b"html-block")
+                        || (tag == b"code" && tree.kind_of(parent_nid) == Some(SK_CODE_BLOCK));
+                    open_stack.push(ProvFrame {
+                        end: elem_end,
+                        cst_nid: parent_nid,
+                        opaque: becomes_opaque,
+                        owns_cursor: false,
+                        children: Vec::new(),
+                        cursor: 0,
+                        seen_li_unwrapped_p: false,
+                    });
+                    parent_nid
+                }
             }
             _ => parent_nid,
         };

@@ -430,6 +430,9 @@ struct XzState {
 /// `#![forbid(unsafe_code)]`).
 pub struct XzReader<R> {
     reader: R,
+    in_buf: [u8; 4096],
+    in_pos: usize,
+    in_len: usize,
     st: XzState,
 }
 
@@ -448,6 +451,9 @@ impl<R: ByteRead> XzReader<R> {
     pub fn new(reader: R) -> Self {
         Self {
             reader,
+            in_buf: [0u8; 4096],
+            in_pos: 0,
+            in_len: 0,
             st: XzState {
                 max_dict: DEFAULT_XZ_MAX_DICT_BYTES,
                 max_blocks: DEFAULT_XZ_MAX_BLOCKS,
@@ -487,15 +493,51 @@ impl<R: ByteRead> XzReader<R> {
         self.reader
     }
 
+    fn fill_in_buf(&mut self) -> Result<usize, IoError> {
+        if self.in_pos >= self.in_len {
+            self.in_pos = 0;
+            self.in_len = self.reader.read(&mut self.in_buf)?;
+        }
+        Ok(self.in_len - self.in_pos)
+    }
+
+    fn read_exact_buf(&mut self, mut dst: &mut [u8]) -> Result<(), IoError> {
+        while !dst.is_empty() {
+            let avail = self.in_len - self.in_pos;
+            if avail > 0 {
+                let n = avail.min(dst.len());
+                dst[..n].copy_from_slice(&self.in_buf[self.in_pos..self.in_pos + n]);
+                self.in_pos += n;
+                dst = &mut dst[n..];
+                continue;
+            }
+            if dst.len() >= self.in_buf.len() {
+                return read_exact_from(&mut self.reader, dst);
+            }
+            if self.fill_in_buf()? == 0 {
+                return Err(IoError::UnexpectedEof);
+            }
+        }
+        Ok(())
+    }
+
     fn read_u8(&mut self) -> Result<u8, IoError> {
-        let mut b = [0u8; 1];
-        read_exact_from(&mut self.reader, &mut b)?;
-        Ok(b[0])
+        if self.in_pos < self.in_len {
+            let b = self.in_buf[self.in_pos];
+            self.in_pos += 1;
+            return Ok(b);
+        }
+        if self.fill_in_buf()? == 0 {
+            return Err(IoError::UnexpectedEof);
+        }
+        let b = self.in_buf[self.in_pos];
+        self.in_pos += 1;
+        Ok(b)
     }
 
     fn read_u16_be(&mut self) -> Result<u16, IoError> {
         let mut b = [0u8; 2];
-        read_exact_from(&mut self.reader, &mut b)?;
+        self.read_exact_buf(&mut b)?;
         Ok(u16::from_be_bytes(b))
     }
 
@@ -503,7 +545,10 @@ impl<R: ByteRead> XzReader<R> {
         self.st.comp_buf.clear();
         reserve_io(&mut self.st.comp_buf, len)?;
         self.st.comp_buf.resize(len, 0);
-        read_exact_from(&mut self.reader, &mut self.st.comp_buf)
+        let mut buf = core::mem::take(&mut self.st.comp_buf);
+        let res = self.read_exact_buf(&mut buf);
+        self.st.comp_buf = buf;
+        res
     }
 
     fn check_budget(&self, add: u64) -> Result<u64, IoError> {
@@ -533,22 +578,32 @@ impl<R: ByteRead> XzReader<R> {
 
     fn start_stream(&mut self) -> Result<bool, IoError> {
         let mut pad = 0u8;
+        let saw_stream = (self.st.sflags & 2) != 0;
         let first = loop {
-            let mut b = [0u8; 1];
-            if self.reader.read(&mut b)? == 0 {
+            if self.fill_in_buf()? == 0 {
                 self.st.sflags |= 4;
-                return ((self.st.sflags & 2) != 0 && pad == 0)
+                return (saw_stream && pad == 0)
                     .then_some(false)
                     .ok_or(IoError::Corrupt);
             }
-            if b[0] == 0 && (self.st.sflags & 2) != 0 {
-                pad = (pad + 1) & 3;
+            if saw_stream {
+                let slice = &self.in_buf[self.in_pos..self.in_len];
+                if let Some(rel) = slice.iter().position(|&b| b != 0) {
+                    pad = (pad.wrapping_add((rel & 3) as u8)) & 3;
+                    let b = slice[rel];
+                    self.in_pos += rel + 1;
+                    break b;
+                }
+                pad = (pad.wrapping_add((slice.len() & 3) as u8)) & 3;
+                self.in_pos = self.in_len;
             } else {
-                break b[0];
+                let b = self.in_buf[self.in_pos];
+                self.in_pos += 1;
+                break b;
             }
         };
         let mut hdr = [first, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        read_exact_from(&mut self.reader, &mut hdr[1..])?;
+        self.read_exact_buf(&mut hdr[1..])?;
         ok_io(
             pad == 0
                 && hdr[..6] == XZ_MAGIC
@@ -574,7 +629,7 @@ impl<R: ByteRead> XzReader<R> {
         let mut hdr_buf = [0u8; 1024];
         let hdr = &mut hdr_buf[..hsz];
         hdr[0] = ind;
-        read_exact_from(&mut self.reader, &mut hdr[1..])?;
+        self.read_exact_buf(&mut hdr[1..])?;
         ok_io(le32(&hdr[hsz - 4..]) == crc32_ieee(&hdr[..hsz - 4]))?;
         let (body, mut pos) = (&hdr[1..hsz - 4], 1usize);
         let flags = body[0];
@@ -633,11 +688,11 @@ impl<R: ByteRead> XzReader<R> {
             ok_io((up, uc) == self.st.records[i])?;
         }
         let (pad_len, mut pad) = ((4 - (len % 4)) % 4, [0u8; 3]);
-        read_exact_from(&mut self.reader, &mut pad[..pad_len])?;
+        self.read_exact_buf(&mut pad[..pad_len])?;
         crc.update(&pad[..pad_len]);
         let (mut idx_crc, mut ftr) = ([0u8; 4], [0u8; 12]);
-        read_exact_from(&mut self.reader, &mut idx_crc)?;
-        read_exact_from(&mut self.reader, &mut ftr)?;
+        self.read_exact_buf(&mut idx_crc)?;
+        self.read_exact_buf(&mut ftr)?;
         let bsz = (u64::from(le32(&ftr[4..8])) + 1) * 4;
         ok_io(
             pad[..pad_len].iter().all(|&b| b == 0)
@@ -672,9 +727,9 @@ impl<R: ByteRead> XzReader<R> {
             let mut blk = self.st.block.take().ok_or(IoError::Corrupt)?;
             blk.comp_read = blk.comp_read.checked_add(1).ok_or(IoError::Corrupt)?;
             let (pad_len, mut pad) = (((4 - (blk.comp_read % 4)) % 4) as usize, [0u8; 3]);
-            read_exact_from(&mut self.reader, &mut pad[..pad_len])?;
+            self.read_exact_buf(&mut pad[..pad_len])?;
             let (csz, mut chk) = (CheckHasher::size(self.st.hdr_flags[1] & 0x0F), [0u8; 32]);
-            read_exact_from(&mut self.reader, &mut chk[..csz])?;
+            self.read_exact_buf(&mut chk[..csz])?;
             ok_io(
                 blk.exp_comp.is_none_or(|c| c == blk.comp_read)
                     && blk.exp_uncomp.is_none_or(|u| u == blk.uncomp_written)
@@ -1356,5 +1411,50 @@ mod tests {
             );
             assert!(out.len() <= 4096);
         }
+    }
+
+    #[test]
+    fn xz_reader_buffers_small_header_and_padding_reads() {
+        struct CountingSlice<'a> {
+            src: &'a [u8],
+            pos: usize,
+            reads: usize,
+        }
+        impl ByteRead for CountingSlice<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+                self.reads += 1;
+                let avail = self.src.len() - self.pos;
+                let n = avail.min(buf.len());
+                buf[..n].copy_from_slice(&self.src[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        // Concatenated XZ streams separated by 8 KiB of 4-byte-aligned zero padding.
+        let mut data = Vec::new();
+        data.extend_from_slice(XZ_HELLO_CRC64);
+        data.resize(data.len() + 8192, 0);
+        data.extend_from_slice(XZ_HELLO_CRC32);
+        let mut r = XzReader::new(CountingSlice {
+            src: &data,
+            pos: 0,
+            reads: 0,
+        });
+        let mut out = Vec::new();
+        let mut tmp = [0u8; 64];
+        loop {
+            let n = r.read(&mut tmp).unwrap();
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&tmp[..n]);
+        }
+        assert_eq!(out, b"hello, xz world!\nhello, crc32!");
+        let reads = r.into_inner().reads;
+        assert!(
+            reads <= 8,
+            "expected buffered reads across 8 KiB padding + headers, got {reads} reads"
+        );
     }
 }

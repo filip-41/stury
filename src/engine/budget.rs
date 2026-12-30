@@ -575,8 +575,11 @@ impl MemoryReservation {
     #[inline]
     #[must_use]
     pub fn into_raw(mut self) -> usize {
-        let bytes = core::mem::take(self.used.get_mut())
-            .saturating_add(core::mem::take(self.slack.get_mut()));
+        let slack = core::mem::take(self.slack.get_mut());
+        if slack > 0 {
+            self.pool.release_raw(slack, self.spillable);
+        }
+        let bytes = core::mem::take(self.used.get_mut());
         if self.spillable && bytes > 0 && !self.pool.is_unbounded() {
             // Reclassify spillable bytes into pinned since TrackedBuf releases from pinned.
             self.pool

@@ -33,7 +33,7 @@ use crate::host::{ByteWrite, CancelToken, Clock, Executor};
 use crate::lang::jq::{JqCompileOptions, compile_jq_with_options};
 use crate::lang::sql::TableSchema;
 use crate::model::columnar::{
-    ColumnVector, LogicalType, OwnedBatch, ScalarValue, VectorBatch, widen_logical_type,
+    BATCH_SIZE, ColumnVector, LogicalType, OwnedBatch, ScalarValue, VectorBatch, widen_logical_type,
 };
 use crate::model::format::FormatId;
 use crate::model::write::{FormatBatchWriter, WriteError, WriteOptions};
@@ -330,19 +330,9 @@ fn scan_source_into_table(
             })?;
         batches.push(b);
     }
-    // Reconcile declared schema with actual emitted column types if the source produced batches
-    // (e.g. dynamic sources whose first batch refines Unknown/Variant columns).
-    let final_schema = if let Some(first) = batches.first()
-        && first.columns.len() == names.len()
-    {
-        first
-            .columns
-            .iter()
-            .map(|c| c.logical_type.clone())
-            .collect()
-    } else {
-        schema
-    };
+    // Reconcile declared schema with actual emitted column types across ALL batches
+    // (preventing schema drift when later batches widen Null/Int64/etc. columns).
+    let final_schema = reconcile_batches_schema(&schema, &batches, names.len());
     Ok((
         PipelineTable {
             column_names: names,
@@ -351,6 +341,33 @@ fn scan_source_into_table(
         },
         res,
     ))
+}
+
+/// Widens column logical types across all `batches` (falling back to `fallback` if empty).
+fn reconcile_batches_schema(
+    fallback: &[LogicalType],
+    batches: &[OwnedBatch],
+    n_cols: usize,
+) -> Vec<LogicalType> {
+    let mut out: Option<Vec<LogicalType>> = None;
+    for b in batches {
+        if b.columns.len() != n_cols {
+            continue;
+        }
+        match &mut out {
+            None => {
+                out = Some(b.columns.iter().map(|c| c.logical_type.clone()).collect());
+            }
+            Some(acc) => {
+                for (dst, col) in acc.iter_mut().zip(b.columns.iter()) {
+                    if *dst != col.logical_type {
+                        *dst = widen_logical_type(dst, &col.logical_type);
+                    }
+                }
+            }
+        }
+    }
+    out.unwrap_or_else(|| fallback.to_vec())
 }
 
 /// Widens two [`LogicalType`]s for `jq` outputs via [`widen_logical_type`], widening mixed
@@ -376,15 +393,23 @@ fn widen_jq_logical_type(cur: &LogicalType, next: &LogicalType) -> LogicalType {
     widen_logical_type(a, b)
 }
 
-/// Converts emitted jq [`ScalarValue`] values into a columnar [`PipelineTable`] in
-/// O(N * C log C) time with zero per-cell scalar cloning.
-fn scalars_to_pipeline_table(values: Vec<ScalarValue>) -> Result<PipelineTable, PipelineError> {
+/// Converts emitted jq [`ScalarValue`] values into a chunked (`<= BATCH_SIZE`) columnar
+/// [`PipelineTable`] with incremental [`BudgetPool`] reservations.
+fn scalars_to_pipeline_table(
+    values: Vec<ScalarValue>,
+    budget: &Arc<BudgetPool>,
+    cancel: &dyn CancelToken,
+) -> Result<(PipelineTable, MemoryReservation), PipelineError> {
+    let res = budget.register_default_reservation();
     if values.is_empty() {
-        return Ok(PipelineTable {
-            column_names: vec![String::from("value")],
-            schema: vec![LogicalType::Null],
-            batches: Vec::new(),
-        });
+        return Ok((
+            PipelineTable {
+                column_names: vec![String::from("value")],
+                schema: vec![LogicalType::Null],
+                batches: Vec::new(),
+            },
+            res,
+        ));
     }
     let all_structs = values.iter().all(|v| matches!(v, ScalarValue::Struct(_)));
     if all_structs {
@@ -403,53 +428,104 @@ fn scalars_to_pipeline_table(values: Vec<ScalarValue>) -> Result<PipelineTable, 
             out
         };
         if !names.is_empty() {
-            let n_rows = values.len();
             let n_cols = names.len();
             let col_idx: BTreeMap<&str, usize> = names
                 .iter()
                 .enumerate()
                 .map(|(i, n)| (n.as_str(), i))
                 .collect();
-            let mut col_vecs: Vec<Vec<ScalarValue>> = (0..n_cols)
-                .map(|_| vec![ScalarValue::Null; n_rows])
-                .collect();
             let mut schema: Vec<LogicalType> = vec![LogicalType::Null; n_cols];
-            for (row_idx, v) in values.into_iter().enumerate() {
+            for v in &values {
                 if let ScalarValue::Struct(fs) = v {
                     for (k, val) in fs {
                         if let Some(&ci) = col_idx.get(k.as_ref()) {
                             let vty = val.logical_type();
                             schema[ci] = widen_jq_logical_type(&schema[ci], &vty);
-                            col_vecs[ci][row_idx] = val;
                         }
                     }
                 }
             }
-            let mut cols = Vec::with_capacity(n_cols);
-            for (ty, col_vals) in schema.iter().zip(col_vecs.iter()) {
-                let vec = ColumnVector::try_from_scalars(ty.clone(), col_vals)
-                    .ok_or_else(|| PipelineError::Stage(String::from("jq column build failed")))?;
-                cols.push(vec);
+            let n_rows = values.len();
+            let mut batches = Vec::with_capacity(n_rows.div_ceil(BATCH_SIZE));
+            let mut iter = values.into_iter();
+            let mut batch_seq = 0u64;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(PipelineError::Cancelled);
+                }
+                let mut chunk_rows = Vec::with_capacity(BATCH_SIZE.min(iter.len()));
+                for _ in 0..BATCH_SIZE {
+                    let Some(v) = iter.next() else { break };
+                    chunk_rows.push(v);
+                }
+                if chunk_rows.is_empty() {
+                    break;
+                }
+                let chunk_len = chunk_rows.len();
+                let mut col_vecs: Vec<Vec<ScalarValue>> = (0..n_cols)
+                    .map(|_| vec![ScalarValue::Null; chunk_len])
+                    .collect();
+                for (row_idx, v) in chunk_rows.into_iter().enumerate() {
+                    if let ScalarValue::Struct(fs) = v {
+                        for (k, val) in fs {
+                            if let Some(&ci) = col_idx.get(k.as_ref()) {
+                                col_vecs[ci][row_idx] = val;
+                            }
+                        }
+                    }
+                }
+                let mut cols = Vec::with_capacity(n_cols);
+                for (ty, col_vals) in schema.iter().zip(col_vecs.iter()) {
+                    let vec =
+                        ColumnVector::try_from_scalars(ty.clone(), col_vals).ok_or_else(|| {
+                            PipelineError::Stage(String::from("jq column build failed"))
+                        })?;
+                    cols.push(vec);
+                }
+                let batch = OwnedBatch::dense(cols, chunk_len, batch_seq);
+                res.try_reserve(estimate_batch_untracked_bytes(&batch))
+                    .map_err(|_| PipelineError::MemoryLimitExceeded {
+                        limit_bytes: budget.limit(),
+                    })?;
+                batches.push(batch);
+                batch_seq += 1;
             }
-            return Ok(PipelineTable {
-                column_names: names,
-                schema,
-                batches: vec![OwnedBatch::dense(cols, n_rows, 0)],
-            });
+            return Ok((
+                PipelineTable {
+                    column_names: names,
+                    schema,
+                    batches,
+                },
+                res,
+            ));
         }
     }
     let mut ty = LogicalType::Null;
     for v in &values {
         ty = widen_jq_logical_type(&ty, &v.logical_type());
     }
-    let col = ColumnVector::try_from_scalars(ty.clone(), &values)
-        .ok_or_else(|| PipelineError::Stage(String::from("jq scalar build failed")))?;
-    let n_rows = values.len();
-    Ok(PipelineTable {
-        column_names: vec![String::from("value")],
-        schema: vec![ty],
-        batches: vec![OwnedBatch::dense(vec![col], n_rows, 0)],
-    })
+    let mut batches = Vec::with_capacity(values.len().div_ceil(BATCH_SIZE));
+    for (seq, chunk) in values.chunks(BATCH_SIZE).enumerate() {
+        if cancel.is_cancelled() {
+            return Err(PipelineError::Cancelled);
+        }
+        let col = ColumnVector::try_from_scalars(ty.clone(), chunk)
+            .ok_or_else(|| PipelineError::Stage(String::from("jq scalar build failed")))?;
+        let batch = OwnedBatch::dense(vec![col], chunk.len(), seq as u64);
+        res.try_reserve(estimate_batch_untracked_bytes(&batch))
+            .map_err(|_| PipelineError::MemoryLimitExceeded {
+                limit_bytes: budget.limit(),
+            })?;
+        batches.push(batch);
+    }
+    Ok((
+        PipelineTable {
+            column_names: vec![String::from("value")],
+            schema: vec![ty],
+            batches,
+        },
+        res,
+    ))
 }
 
 /// Executes a declarative [`PipelineSpec`] completely in-process over shared `VectorBatch`es,
@@ -531,15 +607,23 @@ pub fn run_pipeline(
                     other => PipelineError::from(other),
                 };
 
-                let next_table = match q.lang {
+                let (next_table, pre_res) = match q.lang {
                     PipelineLang::Sql => {
                         let plan = eng.compile_sql(&q.expr).map_err(map_qerr)?;
                         let res = eng.execute(&plan, exec, cancel, clock).map_err(map_qerr)?;
-                        PipelineTable {
-                            column_names: res.column_names,
-                            schema: res.schema,
-                            batches: res.batches,
-                        }
+                        let schema = reconcile_batches_schema(
+                            &res.schema,
+                            &res.batches,
+                            res.column_names.len(),
+                        );
+                        (
+                            PipelineTable {
+                                column_names: res.column_names,
+                                schema,
+                                batches: res.batches,
+                            },
+                            None,
+                        )
                     }
                     PipelineLang::Sq => {
                         let mut collect =
@@ -554,11 +638,20 @@ pub fn run_pipeline(
                         let sres = eng
                             .query_sq_into_sink(&q.expr, &sq_opts, &mut collect)
                             .map_err(map_qerr)?;
-                        PipelineTable {
-                            column_names: sres.column_names,
-                            schema: sres.schema,
-                            batches: collect.into_batches(),
-                        }
+                        let batches = collect.into_batches();
+                        let schema = reconcile_batches_schema(
+                            &sres.schema,
+                            &batches,
+                            sres.column_names.len(),
+                        );
+                        (
+                            PipelineTable {
+                                column_names: sres.column_names,
+                                schema,
+                                batches,
+                            },
+                            None,
+                        )
                     }
                     PipelineLang::Jq => {
                         let compiled =
@@ -576,7 +669,9 @@ pub fn run_pipeline(
                         if let Some(err) = jres.error {
                             return Err(PipelineError::Stage(format!("jq runtime error: {err}")));
                         }
-                        scalars_to_pipeline_table(jres.values)?
+                        let (tbl, jq_res) =
+                            scalars_to_pipeline_table(jres.values, &budget, cancel)?;
+                        (tbl, Some(jq_res))
                     }
                 };
                 drop(eng);
@@ -586,7 +681,10 @@ pub fn run_pipeline(
                 if initial_rows_in.is_none() {
                     initial_rows_in = Some(rows_in);
                 }
-                let res = reserve_batches_budget(&budget, &next_table.batches)?;
+                let res = match pre_res {
+                    Some(r) => r,
+                    None => reserve_batches_budget(&budget, &next_table.batches)?,
+                };
                 drop(_old_res);
                 current_table = Some((next_table, res));
                 stage_reports.push(PipelineStageReport {
@@ -700,8 +798,16 @@ pub fn run_pipeline(
                                 .map_err(|_| PipelineError::MemoryLimitExceeded {
                                     limit_bytes: budget.limit(),
                                 })?;
-                            out_names = ns;
-                            out_schema = sch;
+                            if out_batches.is_empty() {
+                                out_names = ns;
+                                out_schema = sch;
+                            } else {
+                                for (dst, src_ty) in out_schema.iter_mut().zip(sch.iter()) {
+                                    if dst != src_ty {
+                                        *dst = widen_logical_type(dst, src_ty);
+                                    }
+                                }
+                            }
                             out_batches.push(ab);
                         }
                     }
@@ -774,6 +880,7 @@ pub fn run_pipeline(
                             &tbl.column_names,
                             &doc,
                             c.on_error,
+                            &budget,
                             &mut scratch,
                             cancel,
                         )?;
@@ -786,6 +893,7 @@ pub fn run_pipeline(
                         {
                             qs.push_batch(qb)?;
                         }
+                        drop(outcome.quarantine_res);
                         if let Some(gb) = outcome.good {
                             res.try_reserve(estimate_batch_untracked_bytes(&gb))
                                 .map_err(|_| PipelineError::MemoryLimitExceeded {
@@ -1356,5 +1464,265 @@ schema_inline = '{"type":"object","properties":{"id":{"type":"integer","minimum"
             report.peak_memory_bytes,
             budget_limit
         );
+    }
+
+    #[cfg(all(feature = "fmt-config", feature = "cst", feature = "fmt-json"))]
+    #[test]
+    fn pipeline_anonymize_variant_bucket_constant_containers_absent_redact_and_sliced_list() {
+        use crate::model::columnar::{ColumnData, ValidityBitmap};
+
+        // 1. Variant NumericBucket + Constant Struct/List + Absent Redact + Sliced List per_entity_shift
+        let var_col = ColumnVector::try_from_scalars(
+            LogicalType::Variant,
+            &[ScalarValue::Int64(27), ScalarValue::Float64(43.5)],
+        )
+        .unwrap();
+
+        let const_struct = ColumnVector::new(
+            LogicalType::Struct(Arc::from([
+                (Box::from("email"), LogicalType::Utf8),
+                (Box::from("ok"), LogicalType::Int64),
+            ])),
+            ColumnData::Constant {
+                value: ScalarValue::Struct(vec![
+                    (
+                        Box::from("email"),
+                        ScalarValue::Utf8(String::from("a@corp.com")),
+                    ),
+                    (Box::from("ok"), ScalarValue::Int64(1)),
+                ]),
+                len: 2,
+            },
+        );
+        let const_list = ColumnVector::new(
+            LogicalType::List(Box::new(LogicalType::Utf8)),
+            ColumnData::Constant {
+                value: ScalarValue::List(vec![ScalarValue::Utf8(String::from("b@corp.com"))]),
+                len: 2,
+            },
+        );
+
+        let mut red_valid = ValidityBitmap::all_valid(2);
+        red_valid.set_null(1);
+        let mut red_absent = ValidityBitmap::all_null(2);
+        red_absent.set_valid(1); // row 1 is Absent
+        let mut absent_col = ColumnVector::try_from_scalars(
+            LogicalType::Utf8,
+            &[ScalarValue::Utf8("sec".into()), ScalarValue::Null],
+        )
+        .unwrap();
+        absent_col.set_validity_and_absent(Some(red_valid), Some(Box::new(red_absent)));
+
+        // Sliced list: values has 5 elements, offsets starts at 2 (sliced prefix + trailing elem)
+        let list_vals = ColumnVector::try_from_scalars(
+            LogicalType::Utf8,
+            &[
+                ScalarValue::Utf8("2020-01-01".into()),
+                ScalarValue::Utf8("2020-01-02".into()),
+                ScalarValue::Utf8("2020-01-03".into()),
+                ScalarValue::Utf8("2020-01-04".into()),
+                ScalarValue::Utf8("2020-01-05".into()),
+            ],
+        )
+        .unwrap();
+        let sliced_list = ColumnVector::new(
+            LogicalType::List(Box::new(LogicalType::Utf8)),
+            ColumnData::List {
+                offsets: vec![2, 3, 4],
+                values: Box::new(list_vals),
+            },
+        );
+        let entity_col = ColumnVector::try_from_scalars(
+            LogicalType::Utf8,
+            &[
+                ScalarValue::Utf8("ent1".into()),
+                ScalarValue::Utf8("ent2".into()),
+            ],
+        )
+        .unwrap();
+
+        let schema = TableSchema::from_pairs([
+            ("vnum", LogicalType::Variant),
+            ("cstruct", const_struct.logical_type.clone()),
+            ("clist", const_list.logical_type.clone()),
+            ("sec", LogicalType::Utf8),
+            ("dates", LogicalType::List(Box::new(LogicalType::Utf8))),
+            ("ent", LogicalType::Utf8),
+        ]);
+        let batch = VectorBatch::dense(
+            vec![
+                var_col,
+                const_struct,
+                const_list,
+                absent_col,
+                sliced_list,
+                entity_col,
+            ],
+            2,
+            0,
+        );
+        let toml_spec = r#"
+[[stages]]
+kind = "anonymize"
+seed = 7
+per_entity_shift = "ent"
+rules = [
+  { path = "vnum", class = "numeric-bucket:10" },
+  { path = "cstruct.email", class = "email" },
+  { path = "clist.*", class = "email" },
+  { path = "sec", class = "redact" },
+  { path = "dates.*", class = "date-shift:30" },
+]
+"#;
+        let spec = parse_pipeline_spec(toml_spec.as_bytes(), Some(FormatId::Toml)).unwrap();
+        let resources =
+            PipelineResources::new(Arc::new(BatchTableSource::new(schema, vec![batch])));
+        let mut sink = CollectPipelineSink::new();
+        run_pipeline(
+            &spec,
+            resources,
+            None,
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+            &mut sink,
+        )
+        .unwrap();
+        let b = &sink.into_table().batches[0];
+        // Variant numbers bucketed cleanly (not nulled)
+        assert_eq!(
+            b.columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Float64(20.0)
+        );
+        assert_eq!(
+            b.columns[0].slice_row_typed_scalar(1),
+            ScalarValue::Float64(40.0)
+        );
+        // Constant struct & list anonymized
+        if let ScalarValue::Struct(fs) = b.columns[1].slice_row_typed_scalar(0) {
+            let ScalarValue::Utf8(ref em) = fs[0].1 else {
+                panic!("expected utf8")
+            };
+            assert!(em.ends_with(".invalid"), "{em}");
+        } else {
+            panic!("expected struct");
+        }
+        if let ScalarValue::List(xs) = b.columns[2].slice_row_typed_scalar(0) {
+            let ScalarValue::Utf8(ref em) = xs[0] else {
+                panic!("expected utf8")
+            };
+            assert!(em.ends_with(".invalid"), "{em}");
+        } else {
+            panic!("expected list");
+        }
+        // Row 0 redacted, row 1 remains Absent (not "[REDACTED]")
+        assert_eq!(
+            b.columns[3].slice_row_typed_scalar(0),
+            ScalarValue::Utf8(String::from("[REDACTED]"))
+        );
+        assert!(
+            b.columns[3].is_absent(1),
+            "Absent must be preserved on redact"
+        );
+        assert!(!b.columns[3].is_valid(1));
+    }
+
+    #[cfg(all(feature = "fmt-json", feature = "cst", feature = "schema-validate"))]
+    #[test]
+    fn pipeline_multi_batch_schema_drift_jq_chunking_root_quarantine_and_json5_spec() {
+        use crate::model::columnar::ColumnData;
+
+        // 1. JSONC and JSON5 specs parse cleanly
+        let jsonc = br#"{
+            // pipeline comment
+            "stages": [],
+        }"#;
+        assert!(parse_pipeline_spec(jsonc, Some(FormatId::Jsonc)).is_ok());
+        let json5 = br#"{
+            // unquoted keys & single quotes
+            stages: [{ kind: 'query', lang: 'jq', expr: '.' }],
+        }"#;
+        assert!(parse_pipeline_spec(json5, Some(FormatId::Json5)).is_ok());
+
+        // 2. Multi-batch schema drift reconciliation across scan + anonymize
+        let b0 = VectorBatch::dense(
+            vec![ColumnVector::new(
+                LogicalType::Null,
+                ColumnData::Constant {
+                    value: ScalarValue::Null,
+                    len: 1,
+                },
+            )],
+            1,
+            0,
+        );
+        let b1 = VectorBatch::dense(
+            vec![
+                ColumnVector::try_from_scalars(
+                    LogicalType::Utf8,
+                    &[ScalarValue::Utf8(String::from("hi"))],
+                )
+                .unwrap(),
+            ],
+            1,
+            1,
+        );
+        let ts = TableSchema::from_pairs([("x", LogicalType::Variant)]);
+        let resources = PipelineResources::new(Arc::new(BatchTableSource::new(ts, vec![b0, b1])));
+        let mut sink = CollectPipelineSink::new();
+        run_pipeline(
+            &PipelineSpec::default(),
+            resources,
+            None,
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+            &mut sink,
+        )
+        .unwrap();
+        let out = sink.into_table();
+        assert_eq!(out.schema, vec![LogicalType::Utf8]);
+
+        // 3. scalars_to_pipeline_table chunks into <= BATCH_SIZE batches under BudgetPool
+        let budget = Arc::new(BudgetPool::new(16 * 1024 * 1024, None));
+        let vals: Vec<ScalarValue> = (0..(BATCH_SIZE + 50))
+            .map(|i| ScalarValue::Int64(i as i64))
+            .collect();
+        let (tbl, _res) = scalars_to_pipeline_table(vals, &budget, &NeverCancel).unwrap();
+        assert_eq!(tbl.batches.len(), 2);
+        assert_eq!(tbl.batches[0].len(), BATCH_SIZE);
+        assert_eq!(tbl.batches[1].len(), 50);
+
+        // 4. Root-level schema failure must quarantine ALL rows even when a row-level error also fires
+        let schema_doc = compile_inline_schema(
+            r#"{"type":"array","minItems":10,"items":{"type":"object","properties":{"v":{"type":"integer","minimum":0}}}}"#,
+            None,
+        )
+        .unwrap();
+        let q_batch = VectorBatch::dense(
+            vec![ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vec![-1, 5, 10]),
+            )],
+            3,
+            0,
+        );
+        let mut scratch = ValidateScratch::default();
+        let outcome = check::check_batch_in_process(
+            0,
+            q_batch,
+            &[String::from("v")],
+            &schema_doc,
+            CheckOnError::Quarantine,
+            &budget,
+            &mut scratch,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.rows_valid, 0,
+            "root-level error must quarantine all rows"
+        );
+        assert_eq!(outcome.rows_failed, 3);
     }
 }

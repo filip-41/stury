@@ -922,7 +922,12 @@ fn write_const_json(
         EK::Num(NumLit::Float(_)) => out.push_str("null"),
         EK::Neg(inner) => match &inner.kind {
             EK::Num(NumLit::Int(n)) => drop(write!(out, "{}", -i128::from(*n))),
-            EK::Num(NumLit::Float(f)) => drop(write!(out, "{}", -*f)),
+            EK::Num(NumLit::BigInt(s)) => {
+                out.push('-');
+                out.push_str(s);
+            }
+            EK::Num(NumLit::Float(f)) if f.is_finite() => drop(write!(out, "{}", -*f)),
+            EK::Num(NumLit::Float(_)) => out.push_str("null"),
             _ => return Err(nc("Module metadata must be constant")),
         },
         EK::Str(s) => write_json_escaped(s, out),

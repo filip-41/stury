@@ -1372,4 +1372,53 @@ mod tests {
         let batch = wide_plan.new_batch();
         assert_eq!(batch.columns.len(), wide_cols);
     }
+
+    #[test]
+    fn csv_comment_lines_skipped_during_decode_including_odd_quotes() {
+        let csv = concat!(
+            "# leading comment with unmatched \" quote\n",
+            "id,name\n",
+            "1,alice\n",
+            "# mid-file comment with \" unmatched quote\n",
+            "2,\"bob\n# not a comment inside quotes\"\n",
+            "# trailing comment\n",
+            "3,carol\n",
+        )
+        .as_bytes();
+        let opts = CsvOptions {
+            comment: Some(b'#'),
+            chunk_size: 64,
+            ..CsvOptions::default()
+        };
+        let (schema, batches) = read_csv_batches(
+            csv,
+            opts.clone(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(schema.columns.len(), 2);
+        let rows = collect_rows(&batches);
+        assert_eq!(
+            rows,
+            vec![
+                vec![ScalarValue::Int64(1), ScalarValue::Utf8("alice".into())],
+                vec![
+                    ScalarValue::Int64(2),
+                    ScalarValue::Utf8("bob\n# not a comment inside quotes".into())
+                ],
+                vec![ScalarValue::Int64(3), ScalarValue::Utf8("carol".into())],
+            ]
+        );
+
+        // Also verify non-slice ReadAt StreamingSingle respects comment lines with odd quotes.
+        let rd: alloc::sync::Arc<dyn crate::host::ReadAt> =
+            alloc::sync::Arc::new(crate::host::OwnedReadAt::from_vec(csv.to_vec()));
+        let (_, ra_batches) =
+            read_csv_read_at_batches(rd, opts, None, Vec::new(), &InlineExecutor, &NeverCancel)
+                .unwrap();
+        assert_eq!(collect_rows(&ra_batches), rows);
+    }
 }

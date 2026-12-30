@@ -20,7 +20,7 @@ use crate::model::write::{format_date32, format_timestamp64};
 
 use super::exec::unbox_primitive;
 use super::jq::{
-    EvalLimits, array_elements, cmp_jq_checked, handle_to_scalar, jq_equal, type_name_of,
+    EvalLimits, array_elements, cmp_jq_checked, handle_to_scalar, type_name_of,
     write_handle_json_with_work,
 };
 use super::jq_exec::JqRuntimeHooks;
@@ -362,11 +362,6 @@ pub(super) fn find_entry(entries: &[(String, VH)], k: &str) -> Option<VH> {
 #[inline]
 pub(super) fn vh_obj_get(h: VH, key: &str, st: &mut VmStore<'_>) -> Option<VH> {
     find_entry(&vh_to_obj(h, st).ok()?, key)
-}
-pub(super) fn push_unique(out: &mut Vec<VH>, val: VH, st: &mut VmStore<'_>) {
-    if !out.iter().any(|&x| jq_equal(x, val, st)) {
-        out.push(val);
-    }
 }
 
 #[inline]

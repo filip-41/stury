@@ -696,6 +696,7 @@ pub struct TranscodingReader<R> {
     out_buf: Vec<u8>,
     out_pos: usize,
     eof: bool,
+    err: Option<IoError>,
 }
 
 impl<R: ByteRead> TranscodingReader<R> {
@@ -717,6 +718,7 @@ impl<R: ByteRead> TranscodingReader<R> {
             out_buf: Vec::with_capacity(sz.saturating_mul(2).min(16 * 1024)),
             out_pos: 0,
             eof: false,
+            err: None,
         }
     }
 
@@ -762,6 +764,9 @@ impl<R: ByteRead> TranscodingReader<R> {
 
 impl<R: ByteRead> ByteRead for TranscodingReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        if let Some(e) = self.err {
+            return Err(e);
+        }
         if buf.is_empty() {
             return Ok(0);
         }
@@ -782,7 +787,13 @@ impl<R: ByteRead> ByteRead for TranscodingReader<R> {
             }
             self.out_buf.clear();
             self.out_pos = 0;
-            let n = self.inner.read(&mut self.in_buf)?;
+            let n = match self.inner.read(&mut self.in_buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    self.err = Some(e);
+                    return Err(e);
+                }
+            };
             let res = if n == 0 {
                 self.eof = true;
                 self.transcoder.finish(&mut self.out_buf)
@@ -793,6 +804,7 @@ impl<R: ByteRead> ByteRead for TranscodingReader<R> {
             if res.is_err() {
                 self.out_buf.clear();
                 self.out_pos = 0;
+                self.err = Some(IoError::Corrupt);
                 return Err(IoError::Corrupt);
             }
         }
@@ -1115,5 +1127,33 @@ mod tests {
             got.extend_from_slice(&tmp[..n]);
         }
         assert_eq!(core::str::from_utf8(&got).unwrap(), "ok\u{FFFD}!");
+    }
+
+    #[test]
+    fn transcoding_reader_latches_errors() {
+        // 1. Corrupt sequence latches IoError::Corrupt on subsequent reads.
+        let mut r = TranscodingReader::new(&b"\xFFvalid"[..], TextEncoding::Utf8);
+        let mut buf = [0u8; 16];
+        assert_eq!(r.read(&mut buf), Err(IoError::Corrupt));
+        assert_eq!(r.read(&mut buf), Err(IoError::Corrupt));
+
+        // 2. Inner I/O error latches and is returned on subsequent reads without re-reading inner.
+        struct FailOnce {
+            calls: usize,
+        }
+        impl ByteRead for FailOnce {
+            fn read(&mut self, _buf: &mut [u8]) -> Result<usize, IoError> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    Err(IoError::Other)
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+        let mut r2 = TranscodingReader::new(FailOnce { calls: 0 }, TextEncoding::Utf8);
+        assert_eq!(r2.read(&mut buf), Err(IoError::Other));
+        assert_eq!(r2.read(&mut buf), Err(IoError::Other));
+        assert_eq!(r2.into_inner().calls, 1);
     }
 }

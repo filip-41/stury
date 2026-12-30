@@ -4,6 +4,7 @@
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ir::{
@@ -32,14 +33,16 @@ pub(crate) fn run_relational_passes(
     if has(plan, |o| {
         matches!(o, PlanOp::Filter { .. } | PlanOp::HashJoin { .. })
     }) {
-        root = pushdown_predicates_and_transfer(plan, root, stats)?;
+        let refs = count_plan_refs(plan, root);
+        root = pushdown_predicates_and_transfer(plan, root, &refs, stats)?;
     }
     let prev_elim = stats.top_n_windows_eliminated;
     if has(plan, |o| matches!(o, PlanOp::Window { .. })) {
         root = eliminate_top_n_windows(plan, root, None, stats)?;
     }
     if stats.top_n_windows_eliminated > prev_elim {
-        root = pushdown_predicates_and_transfer(plan, root, stats)?;
+        let refs = count_plan_refs(plan, root);
+        root = pushdown_predicates_and_transfer(plan, root, &refs, stats)?;
     }
     let has_limit = has(plan, |o| matches!(o, PlanOp::Limit { .. }));
     if has_limit {
@@ -869,9 +872,27 @@ fn extract_rn_limit(arena: &ExprArena, pred: ExprId, rn_col: usize) -> Option<(u
 // Predicate pushdown & Union-Find equi-join transfer
 // ---------------------------------------------------------------------------
 
+fn count_plan_refs(plan: &PlanArena, root: PlanId) -> Vec<u32> {
+    fn walk(plan: &PlanArena, id: PlanId, counts: &mut [u32]) {
+        if let Some(c) = counts.get_mut(id.0 as usize) {
+            *c = c.saturating_add(1);
+            if *c > 1 {
+                return;
+            }
+        }
+        if let Some(n) = plan.node(id) {
+            n.op.for_each_child(|ch| walk(plan, ch, counts));
+        }
+    }
+    let mut refs = vec![0u32; plan.len()];
+    walk(plan, root, &mut refs);
+    refs
+}
+
 fn pushdown_predicates_and_transfer(
     plan: &mut PlanArena,
     id: PlanId,
+    refs: &[u32],
     stats: &mut OptStats,
 ) -> Result<PlanId, EngineError> {
     let Some(node) = plan.node(id).cloned() else {
@@ -881,13 +902,13 @@ fn pushdown_predicates_and_transfer(
         PlanOp::Filter { input, predicate } => {
             let mut conjs = Vec::new();
             plan.exprs().split_and(predicate, &mut conjs);
-            push_conjuncts_into(plan, input, &conjs, node.dialect, stats)
+            push_conjuncts_into(plan, input, &conjs, node.dialect, refs, stats)
         }
         PlanOp::HashJoin { left, right, spec } => {
-            let nl = pushdown_predicates_and_transfer(plan, left, stats)?;
-            let nr = pushdown_predicates_and_transfer(plan, right, stats)?;
+            let nl = pushdown_predicates_and_transfer(plan, left, refs, stats)?;
+            let nr = pushdown_predicates_and_transfer(plan, right, refs, stats)?;
             if matches!(spec.kind, JoinKind::Inner | JoinKind::Semi) {
-                transfer_scan_key_preds(plan, nl, nr, &spec, stats);
+                transfer_scan_key_preds(plan, nl, nr, &spec, refs, stats);
             }
             if (nl != left || nr != right)
                 && let Some(n) = plan.node_mut(id)
@@ -901,17 +922,19 @@ fn pushdown_predicates_and_transfer(
             Ok(id)
         }
         other => map_node_children(plan, id, other, |p, c| {
-            pushdown_predicates_and_transfer(p, c, stats)
+            pushdown_predicates_and_transfer(p, c, refs, stats)
         }),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_mapped_unary(
     plan: &mut PlanArena,
     target: PlanId,
     input: PlanId,
     conjuncts: &[ExprId],
     dialect: EvalDialect,
+    refs: &[u32],
     stats: &mut OptStats,
     map_col: impl Fn(usize) -> Option<usize>,
 ) -> Result<PlanId, EngineError> {
@@ -928,7 +951,7 @@ fn push_mapped_unary(
             stay.push(c);
         }
     }
-    let ni = push_conjuncts_into(plan, input, &push, dialect, stats)?;
+    let ni = push_conjuncts_into(plan, input, &push, dialect, refs, stats)?;
     set_unary_input(plan, target, input, ni);
     wrap_filter(plan, target, &stay, dialect)
 }
@@ -938,14 +961,20 @@ fn push_conjuncts_into(
     target: PlanId,
     conjuncts: &[ExprId],
     dialect: EvalDialect,
+    refs: &[u32],
     stats: &mut OptStats,
 ) -> Result<PlanId, EngineError> {
     if conjuncts.is_empty() {
-        return pushdown_predicates_and_transfer(plan, target, stats);
+        return pushdown_predicates_and_transfer(plan, target, refs, stats);
     }
     let Some(t_node) = plan.node(target).cloned() else {
         return Ok(target);
     };
+    let is_unique = refs.get(target.0 as usize).copied().unwrap_or(1) <= 1;
+    if !is_unique {
+        let nt = pushdown_predicates_and_transfer(plan, target, refs, stats)?;
+        return wrap_filter(plan, nt, conjuncts, dialect);
+    }
     match t_node.op {
         PlanOp::Scan {
             source,
@@ -979,40 +1008,66 @@ fn push_conjuncts_into(
             }
             wrap_filter(plan, target, &residual, dialect)
         }
-        PlanOp::Filter { input, predicate } => {
+        PlanOp::Filter { input, predicate } if t_node.dialect == dialect => {
             let mut combined = Vec::new();
             plan.exprs().split_and(predicate, &mut combined);
             combined.extend_from_slice(conjuncts);
-            push_conjuncts_into(plan, input, &combined, dialect, stats)
+            push_conjuncts_into(plan, input, &combined, dialect, refs, stats)
         }
         PlanOp::HashJoin { .. } => {
-            push_join_conjuncts(plan, target, t_node, conjuncts, dialect, stats)
+            push_join_conjuncts(plan, target, t_node, conjuncts, dialect, refs, stats)
         }
         PlanOp::HashAggregate { input, ref spec } if spec.grouping_sets.is_empty() => {
-            push_mapped_unary(plan, target, input, conjuncts, dialect, stats, |col| {
-                spec.group_by.get(col).copied()
-            })
+            push_mapped_unary(
+                plan,
+                target,
+                input,
+                conjuncts,
+                dialect,
+                refs,
+                stats,
+                |col| spec.group_by.get(col).copied(),
+            )
         }
         PlanOp::Project { input, ref exprs } => {
             let map: Vec<Option<usize>> = exprs.iter().map(|&e| col_ref(plan.exprs(), e)).collect();
-            push_mapped_unary(plan, target, input, conjuncts, dialect, stats, |col| {
-                map.get(col).copied().flatten()
-            })
+            push_mapped_unary(
+                plan,
+                target,
+                input,
+                conjuncts,
+                dialect,
+                refs,
+                stats,
+                |col| map.get(col).copied().flatten(),
+            )
         }
-        PlanOp::Distinct { input, ref on_cols } => {
-            push_mapped_unary(plan, target, input, conjuncts, dialect, stats, |col| {
-                (on_cols.is_empty() || on_cols.contains(&col)).then_some(col)
-            })
-        }
+        PlanOp::Distinct { input, ref on_cols } => push_mapped_unary(
+            plan,
+            target,
+            input,
+            conjuncts,
+            dialect,
+            refs,
+            stats,
+            |col| (on_cols.is_empty() || on_cols.contains(&col)).then_some(col),
+        ),
         PlanOp::Window { input, ref spec } => {
             // Only `partition_by`-only conjuncts are partition-invariant under SQL3VL.
-            push_mapped_unary(plan, target, input, conjuncts, dialect, stats, |col| {
-                spec.partition_by.contains(&col).then_some(col)
-            })
+            push_mapped_unary(
+                plan,
+                target,
+                input,
+                conjuncts,
+                dialect,
+                refs,
+                stats,
+                |col| spec.partition_by.contains(&col).then_some(col),
+            )
         }
         PlanOp::Sort { input, .. } => {
             stats.predicates_pushed += conjuncts.len();
-            let ni = push_conjuncts_into(plan, input, conjuncts, dialect, stats)?;
+            let ni = push_conjuncts_into(plan, input, conjuncts, dialect, refs, stats)?;
             set_unary_input(plan, target, input, ni);
             Ok(target)
         }
@@ -1043,12 +1098,12 @@ fn push_conjuncts_into(
                 }
             }
             let (nl, nr) = if left == right {
-                let nl = push_conjuncts_into(plan, left, &lc, dialect, stats)?;
+                let nl = push_conjuncts_into(plan, left, &lc, dialect, refs, stats)?;
                 (nl, nl)
             } else {
                 (
-                    push_conjuncts_into(plan, left, &lc, dialect, stats)?,
-                    push_conjuncts_into(plan, right, &rc, dialect, stats)?,
+                    push_conjuncts_into(plan, left, &lc, dialect, refs, stats)?,
+                    push_conjuncts_into(plan, right, &rc, dialect, refs, stats)?,
                 )
             };
             if (nl != left || nr != right)
@@ -1064,10 +1119,21 @@ fn push_conjuncts_into(
             wrap_filter(plan, target, &stay, dialect)
         }
         _ => {
-            let nt = pushdown_predicates_and_transfer(plan, target, stats)?;
+            let nt = pushdown_predicates_and_transfer(plan, target, refs, stats)?;
             wrap_filter(plan, nt, conjuncts, dialect)
         }
     }
+}
+
+fn join_key_types_compatible(lt: Option<&LogicalType>, rt: Option<&LogicalType>) -> bool {
+    let (Some(lt), Some(rt)) = (lt, rt) else {
+        return false;
+    };
+    let (lt, rt) = (
+        crate::engine::unwrap_dict_type(lt),
+        crate::engine::unwrap_dict_type(rt),
+    );
+    lt == rt && !matches!(lt, LogicalType::Variant | LogicalType::Null)
 }
 
 fn push_join_conjuncts(
@@ -1076,6 +1142,7 @@ fn push_join_conjuncts(
     t_node: crate::ir::PlanNode,
     conjuncts: &[ExprId],
     dialect: EvalDialect,
+    refs: &[u32],
     stats: &mut OptStats,
 ) -> Result<PlanId, EngineError> {
     let PlanOp::HashJoin {
@@ -1163,24 +1230,43 @@ fn push_join_conjuncts(
                 stats.predicates_pushed += 1;
             }
         } else if spec.kind == JoinKind::Inner
+            && matches!(dialect, EvalDialect::Sql3vl | EvalDialect::Jq2vl)
             && let Some(ExprNode::Binary(BinaryOp::Eq, el, er)) = plan.exprs().node(c)
             && let (Some(a), Some(b)) = (col_ref(plan.exprs(), el), col_ref(plan.exprs(), er))
             && (a < l_len) != (b < l_len)
+            && {
+                let (lk, rk) = if a < l_len {
+                    (a, b - l_len)
+                } else {
+                    (b, a - l_len)
+                };
+                join_key_types_compatible(left_schema.get(lk), right_schema.get(rk))
+            }
         {
             let (lk, rk) = if a < l_len {
                 (a, b - l_len)
             } else {
                 (b, a - l_len)
             };
+            let prev_len = spec.left_keys.len();
             spec.left_keys.push(lk);
             spec.right_keys.push(rk);
+            if dialect == EvalDialect::Jq2vl {
+                if spec.null_eq.len() < prev_len {
+                    spec.null_eq.resize(prev_len, false);
+                }
+                spec.null_eq.push(true);
+            } else if !spec.null_eq.is_empty() {
+                spec.null_eq.resize(prev_len, false);
+                spec.null_eq.push(false);
+            }
             stats.predicates_pushed += 1;
         } else {
             stay.push(c);
         }
     }
-    let nl = push_conjuncts_into(plan, left, &lc, dialect, stats)?;
-    let nr = push_conjuncts_into(plan, right, &rc, dialect, stats)?;
+    let nl = push_conjuncts_into(plan, left, &lc, dialect, refs, stats)?;
+    let nr = push_conjuncts_into(plan, right, &rc, dialect, refs, stats)?;
     if let Some(n) = plan.node_mut(target) {
         n.op = PlanOp::HashJoin {
             left: nl,
@@ -1240,6 +1326,7 @@ fn transfer_scan_key_preds(
     left: PlanId,
     right: PlanId,
     spec: &JoinSpec,
+    refs: &[u32],
     stats: &mut OptStats,
 ) {
     let scan_info = |id: PlanId| {
@@ -1260,6 +1347,9 @@ fn transfer_scan_key_preds(
                               src_preds: &[crate::model::columnar::ScanPredicate],
                               src_k: usize,
                               dst_k: usize| {
+        if refs.get(dst.0 as usize).copied().unwrap_or(2) > 1 {
+            return;
+        }
         let Some(n) = plan.node_mut(dst) else { return };
         let PlanOp::Scan {
             pushed_predicates,
@@ -4579,5 +4669,114 @@ mod tests {
             p4.node(PlanId(0)).unwrap().op,
             PlanOp::Scan { limit: Some(5), .. }
         ));
+    }
+
+    #[test]
+    fn pushdown_respects_filter_dialect_shared_scan_and_join_key_types() {
+        // 1. Filter dialect mismatch (`Sql3vl` over `Jq2vl`) must NOT be merged into one Filter.
+        let mut p1 = PlanArena::new();
+        let sc = p1.add_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: crate::ir::ScanSourceId::Named("t".into()),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64],
+        );
+        let c0 = p1.exprs_mut().col(ColId(0));
+        let l1 = p1.exprs_mut().lit_expr(ScalarValue::Int64(1));
+        let p_jq = p1.exprs_mut().binary(BinaryOp::Eq, c0, l1);
+        let f_jq = p1.add_node(
+            EvalDialect::Jq2vl,
+            PlanOp::Filter {
+                input: sc,
+                predicate: p_jq,
+            },
+            vec![LogicalType::Int64],
+        );
+        let l2 = p1.exprs_mut().lit_expr(ScalarValue::Int64(2));
+        let p_sql = p1.exprs_mut().binary(BinaryOp::Lt, c0, l2);
+        let f_sql = p1.add_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Filter {
+                input: f_jq,
+                predicate: p_sql,
+            },
+            vec![LogicalType::Int64],
+        );
+        p1.set_root(f_sql);
+        let mut st = OptStats::default();
+        let refs = count_plan_refs(&p1, f_sql);
+        let r = pushdown_predicates_and_transfer(&mut p1, f_sql, &refs, &mut st).unwrap();
+        let n = p1.node(r).unwrap();
+        assert_eq!(n.dialect, EvalDialect::Sql3vl);
+        assert!(matches!(n.op, PlanOp::Filter { .. }));
+
+        // 2. Shared `Scan` (`refs > 1`) must NOT be mutated in-place by one branch's filter.
+        let mut p2 = PlanArena::new();
+        let sc2 = p2.add_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: crate::ir::ScanSourceId::Named("shared".into()),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64],
+        );
+        let c0 = p2.exprs_mut().col(ColId(0));
+        let l5 = p2.exprs_mut().lit_expr(ScalarValue::Int64(5));
+        let pred = p2.exprs_mut().binary(BinaryOp::Eq, c0, l5);
+        let f_branch = p2.add_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Filter {
+                input: sc2,
+                predicate: pred,
+            },
+            vec![LogicalType::Int64],
+        );
+        let u = p2.add_node(
+            EvalDialect::Sql3vl,
+            PlanOp::SetOp {
+                kind: SetOpKind::Union,
+                left: f_branch,
+                right: sc2,
+                all: true,
+            },
+            vec![LogicalType::Int64],
+        );
+        p2.set_root(u);
+        let refs2 = count_plan_refs(&p2, u);
+        let _ = pushdown_predicates_and_transfer(&mut p2, u, &refs2, &mut st).unwrap();
+        let PlanOp::Scan {
+            pushed_predicates, ..
+        } = &p2.node(sc2).unwrap().op
+        else {
+            panic!("expected Scan");
+        };
+        assert!(
+            pushed_predicates.is_empty(),
+            "shared Scan must not be mutated in-place"
+        );
+
+        // 3. `push_join_conjuncts` declines incompatible key types (`Int64 = Utf8`).
+        let (mut p3, _, _) = make_join_plan(LogicalType::Int64, LogicalType::Utf8, |e| {
+            let l = e.col(ColId(0));
+            let r = e.col(ColId(1));
+            e.binary(BinaryOp::Eq, l, r)
+        });
+        let root3 = p3.root().unwrap();
+        let refs3 = count_plan_refs(&p3, root3);
+        let _ = pushdown_predicates_and_transfer(&mut p3, root3, &refs3, &mut st).unwrap();
+        let PlanOp::HashJoin { spec, .. } = &p3.node(PlanId(2)).unwrap().op else {
+            panic!("expected HashJoin");
+        };
+        assert_eq!(
+            spec.left_keys.len(),
+            1,
+            "incompatible Int64 = Utf8 must not be added to join keys"
+        );
     }
 }

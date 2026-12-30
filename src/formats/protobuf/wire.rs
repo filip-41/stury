@@ -306,11 +306,8 @@ fn try_decode_heuristic_msg<'a>(
     base_off: usize,
     arena: &mut Vec<RawEntry<'a>>,
 ) -> Result<Option<(u32, u32)>, ProtobufError> {
-    if b.is_empty() {
+    if b.is_empty() || depth > opts.max_depth {
         return Ok(None);
-    }
-    if depth > opts.max_depth {
-        return Err(ProtobufError::DepthExceeded(base_off as u64));
     }
     let saved_nodes = *nodes;
     let saved_len = arena.len();

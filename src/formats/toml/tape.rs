@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 
@@ -22,6 +24,7 @@ use super::{TomlLimits, TomlParseOptions, TomlSpec};
 
 pub(crate) const NIL: u32 = u32::MAX;
 const INDEXED_AFTER: u8 = 16;
+const MAX_PROBE: usize = 64;
 
 pub(crate) const MODE_MASK: u8 = 0x03;
 pub(crate) const MODE_IMPLICIT: u8 = 0;
@@ -96,7 +99,7 @@ pub fn parse_toml_tape_with_options_and_seed<'a>(
     parse_toml_tape_with_options_and_seed_offset(src, opts, seed).map_err(|(e, _)| e)
 }
 
-fn parse_toml_tape_with_options_and_seed_offset<'a>(
+pub(crate) fn parse_toml_tape_with_options_and_seed_offset<'a>(
     src: &'a [u8],
     opts: &TomlParseOptions,
     seed: u64,
@@ -131,7 +134,7 @@ pub(crate) fn validate_with_options_offset(
     validate_with_options_and_seed_offset(src, opts, default_seed(src.len()))
 }
 
-fn validate_with_options_and_seed_offset(
+pub(crate) fn validate_with_options_and_seed_offset(
     src: &[u8],
     opts: &TomlParseOptions,
     seed: u64,
@@ -217,13 +220,19 @@ fn hash_key(bytes: &[u8], seed: u64) -> u64 {
 }
 
 #[inline(always)]
-fn place_slot(index: &mut [u64], sh: u64, cid: u32) {
+fn place_slot(index: &mut [u64], sh: u64, cid: u32) -> bool {
     let mask = index.len() - 1;
     let mut i = (sh as usize) & mask;
+    let mut probes = 0usize;
     while index[i] != 0 {
+        probes += 1;
+        if probes > MAX_PROBE {
+            return false;
+        }
         i = (i + 1) & mask;
     }
     index[i] = (sh & 0xFFFF_FFFF_0000_0000) | u64::from(cid + 1);
+    true
 }
 
 /// Validates and scans a `# ...` TOML comment starting at `src[start] == b'#'`, returning
@@ -332,10 +341,13 @@ struct ValFrame {
     depth: usize,
 }
 
+type FallbackChildIndex = BTreeMap<u32, BTreeMap<Box<[u8]>, u32>>;
+
 pub(crate) struct DomArena {
     pub(crate) nodes: Vec<DomNode>,
     pub(crate) str_buf: Vec<u8>,
     index: Vec<u64>,
+    fallback: Option<FallbackChildIndex>,
     indexed: usize,
     hash_seed: u64,
     pub(crate) limits: TomlLimits,
@@ -353,6 +365,7 @@ impl DomArena {
             nodes,
             str_buf: Vec::new(),
             index: Vec::new(),
+            fallback: None,
             indexed: 0,
             hash_seed,
             limits,
@@ -398,25 +411,76 @@ impl DomArena {
         })
     }
 
+    #[cold]
+    fn promote_to_fallback(&mut self, src: &[u8]) {
+        let mut map: BTreeMap<u32, BTreeMap<Box<[u8]>, u32>> = BTreeMap::new();
+        for &slot in &self.index {
+            if slot != 0 {
+                let id = (slot as u32) - 1;
+                let parent = self.nodes[id as usize].parent;
+                let kb: Box<[u8]> = self.key_bytes(src, id).into();
+                map.entry(parent).or_default().insert(kb, id);
+            }
+        }
+        self.index = Vec::new();
+        self.fallback = Some(map);
+    }
+
     #[inline]
     fn insert_index(&mut self, src: &[u8], parent: u32, cid: u32, kh: u64) {
+        if self.fallback.is_some() {
+            let kb: Box<[u8]> = self.key_bytes(src, cid).into();
+            if let Some(map) = &mut self.fallback {
+                map.entry(parent).or_default().insert(kb, cid);
+            }
+            self.indexed += 1;
+            return;
+        }
         if (self.indexed + 1) * 10 >= self.index.len() * 7 {
             let new_len = if self.index.is_empty() {
                 (src.len() / 64).next_power_of_two().clamp(64, 1 << 18)
             } else {
                 self.index.len() * 2
             };
-            let old = core::mem::replace(&mut self.index, alloc::vec![0u64; new_len]);
-            for slot in old.into_iter().filter(|&s| s != 0) {
-                let id = (slot as u32) - 1;
-                let sh = slot_hash(
-                    self.nodes[id as usize].parent,
-                    hash_key(self.key_bytes(src, id), self.hash_seed),
-                );
-                place_slot(&mut self.index, sh, id);
+            let mut new_index = alloc::vec![0u64; new_len];
+            let mut overflowed = false;
+            for &slot in &self.index {
+                if slot != 0 {
+                    let id = (slot as u32) - 1;
+                    let sh = slot_hash(
+                        self.nodes[id as usize].parent,
+                        hash_key(self.key_bytes(src, id), self.hash_seed),
+                    );
+                    if !place_slot(&mut new_index, sh, id) {
+                        overflowed = true;
+                        break;
+                    }
+                }
             }
+            if overflowed {
+                self.promote_to_fallback(src);
+                let kb: Box<[u8]> = self.key_bytes(src, cid).into();
+                self.fallback
+                    .as_mut()
+                    .unwrap()
+                    .entry(parent)
+                    .or_default()
+                    .insert(kb, cid);
+                self.indexed += 1;
+                return;
+            }
+            self.index = new_index;
         }
-        place_slot(&mut self.index, slot_hash(parent, kh), cid);
+        if !place_slot(&mut self.index, slot_hash(parent, kh), cid) {
+            self.promote_to_fallback(src);
+            let kb: Box<[u8]> = self.key_bytes(src, cid).into();
+            self.fallback
+                .as_mut()
+                .unwrap()
+                .entry(parent)
+                .or_default()
+                .insert(kb, cid);
+        }
         self.indexed += 1;
     }
 
@@ -437,7 +501,7 @@ impl DomArena {
     }
 
     #[inline]
-    fn find_child_with_hash(&self, src: &[u8], parent: u32, key: KeyRef) -> (Option<u32>, u64) {
+    fn find_child_with_hash(&mut self, src: &[u8], parent: u32, key: KeyRef) -> (Option<u32>, u64) {
         let p = &self.nodes[parent as usize];
         let kb = self.slice(src, key.lo, key.len, key.owned);
         if p.count <= INDEXED_AFTER {
@@ -453,11 +517,16 @@ impl DomArena {
             }
             return (None, 0);
         }
+        if let Some(map) = &self.fallback {
+            let found = map.get(&parent).and_then(|inner| inner.get(kb).copied());
+            return (found, 0);
+        }
         let kh = hash_key(kb, self.hash_seed);
         let sh = slot_hash(parent, kh);
         let hi = sh & 0xFFFF_FFFF_0000_0000;
         let mask = self.index.len() - 1;
         let mut i = (sh as usize) & mask;
+        let mut probes = 0usize;
         loop {
             let slot = self.index[i];
             if slot == 0 {
@@ -468,6 +537,18 @@ impl DomArena {
                 if self.nodes[cid as usize].parent == parent && self.key_bytes(src, cid) == kb {
                     return (Some(cid), kh);
                 }
+            }
+            probes += 1;
+            if probes > MAX_PROBE {
+                self.promote_to_fallback(src);
+                let kb2 = self.slice(src, key.lo, key.len, key.owned);
+                let found = self
+                    .fallback
+                    .as_ref()
+                    .unwrap()
+                    .get(&parent)
+                    .and_then(|inner| inner.get(kb2).copied());
+                return (found, 0);
             }
             i = (i + 1) & mask;
         }

@@ -58,11 +58,14 @@ fn strip_dot_slash(mut s: &str) -> &str {
     s
 }
 
+const MAX_TOTAL_MODULE_LOADS: usize = 512;
+
 struct Linker<'a> {
     opts: &'a JqCompileOptions<'a>,
     max_depth: usize,
     active_stack: BTreeSet<String>,
     ns_counter: u32,
+    total_loads: usize,
     out: LinkedModules,
 }
 
@@ -82,6 +85,7 @@ pub(crate) fn link_modules(
         max_depth,
         active_stack: BTreeSet::new(),
         ns_counter: 0,
+        total_loads: 0,
         out: LinkedModules::default(),
     };
     let _ = linker.link_list(
@@ -114,6 +118,16 @@ impl<'a> Linker<'a> {
                     imp.offset,
                     JqErrorKind::Depth,
                     "module import recursion depth limit exceeded",
+                ));
+            }
+            self.total_loads += 1;
+            if self.total_loads > MAX_TOTAL_MODULE_LOADS {
+                return Err(JqError::at(
+                    src,
+                    file,
+                    imp.offset,
+                    JqErrorKind::Depth,
+                    "module import load budget exceeded",
                 ));
             }
             validate_module_path(&imp.path, src, file, imp.offset)?;

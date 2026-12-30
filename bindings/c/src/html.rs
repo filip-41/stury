@@ -27,6 +27,10 @@ const STOP: &str = "__stury_c_stop__";
 struct CallbackSink(SturyEmitFn, *mut c_void);
 // SAFETY: `SturyHtmlRewriter` requires serialized access per C ABI handle contract.
 unsafe impl Send for CallbackSink {}
+
+struct SendCtx(*mut c_void);
+// SAFETY: `SturyHtmlRewriter` requires serialized access per C ABI handle contract.
+unsafe impl Send for SendCtx {}
 impl ByteWrite for CallbackSink {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
         // SAFETY: Caller supplies a valid `stury_emit_fn` and context for rewriter lifetime.
@@ -116,10 +120,11 @@ rw_fns! {
         // SAFETY: Caller guarantees `sel_p[..sel_l]` is readable.
         let sel = unsafe { req_str(sel_p, sel_l, "selector")? };
         let inner = r.inner.as_mut().ok_or_else(|| FfiError::invalid_arg("rewriter ended"))?;
-        let addr = ctx as usize;
+        let ctx = SendCtx(ctx);
         inner.on_element(sel, move |el: &mut RewriterElement| {
+            let ctx = &ctx;
             // SAFETY: `SturyHtmlEl` is `#[repr(transparent)]` over `RewriterElement`.
-            if unsafe { cb(addr as *mut c_void, (el as *mut RewriterElement).cast()) } { Ok(()) }
+            if unsafe { cb(ctx.0, (el as *mut RewriterElement).cast()) } { Ok(()) }
             else { Err(RewriterError::Handler(STOP.into())) }
         }).map_err(map_err)?;
         Ok(())

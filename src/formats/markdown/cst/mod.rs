@@ -1303,4 +1303,177 @@ mod tests {
             "valid trailing link after 100 KiB unmatched `[` must still be indexed"
         );
     }
+
+    #[test]
+    fn provenance_does_not_steal_later_cst_nodes_across_blockquote_loose_list_or_reflink() {
+        use crate::model::NodeKind as NK;
+        use crate::model::cst::editor::TapeProvenance;
+
+        // 1. Heading inside blockquote must NOT steal the real top-level SK_HEADING.
+        let md_bq = "> # Quoted\n\n# Real\n";
+        let tree_bq = parse_tree(md_bq);
+        let (tape_bq, _, prov_bq) = parse::project_markdown_tape(&tree_bq).unwrap();
+        let mut h1_mapped = Vec::new();
+        for (i, n) in tape_bq.nodes().iter().enumerate() {
+            if n.kind() == Some(NK::Element)
+                && tape_bq
+                    .nodes()
+                    .get(i + 1)
+                    .and_then(|&t| tape_bq.raw_bytes(t))
+                    == Some(b"h1")
+                && let TapeProvenance::Direct(cid) = prov_bq[i]
+                && let Some(nid) = cid.as_node()
+            {
+                h1_mapped.push((tree_bq.kind_of(nid), node_text_string(&tree_bq, nid)));
+            }
+        }
+        assert_eq!(h1_mapped.len(), 2);
+        assert_ne!(
+            h1_mapped[0].0,
+            Some(SK_HEADING),
+            "blockquote heading must not steal real SK_HEADING"
+        );
+        assert_eq!(h1_mapped[1].0, Some(SK_HEADING));
+        assert!(h1_mapped[1].1.contains("Real"));
+
+        // 2. `<p>` inside loose list items must NOT steal a later top-level SK_PARAGRAPH.
+        let md_list = "- one\n\n- two\n\nAfter list.\n";
+        let tree_list = parse_tree(md_list);
+        let (tape_list, _, prov_list) = parse::project_markdown_tape(&tree_list).unwrap();
+        let mut p_mapped = Vec::new();
+        for (i, n) in tape_list.nodes().iter().enumerate() {
+            if n.kind() == Some(NK::Element)
+                && tape_list
+                    .nodes()
+                    .get(i + 1)
+                    .and_then(|&t| tape_list.raw_bytes(t))
+                    == Some(b"p")
+                && let TapeProvenance::Direct(cid) = prov_list[i]
+                && let Some(nid) = cid.as_node()
+            {
+                p_mapped.push((tree_list.kind_of(nid), node_text_string(&tree_list, nid)));
+            }
+        }
+        assert_eq!(p_mapped.len(), 3);
+        assert_eq!(p_mapped[0].0, Some(SK_LIST_ITEM));
+        assert_eq!(p_mapped[1].0, Some(SK_LIST_ITEM));
+        assert_eq!(p_mapped[2].0, Some(SK_PARAGRAPH));
+        assert!(p_mapped[2].1.contains("After list."));
+
+        // 3. Reference link before inline link must NOT steal the inline SK_LINK.
+        let md_ref = "See [r][ref] and [i](https://i.test).\n\n[ref]: https://r.test\n";
+        let tree_ref = parse_tree(md_ref);
+        let (tape_ref, _, prov_ref) = parse::project_markdown_tape(&tree_ref).unwrap();
+        let mut a_mapped = Vec::new();
+        for (i, n) in tape_ref.nodes().iter().enumerate() {
+            if n.kind() == Some(NK::Element)
+                && tape_ref
+                    .nodes()
+                    .get(i + 1)
+                    .and_then(|&t| tape_ref.raw_bytes(t))
+                    == Some(b"a")
+                && let TapeProvenance::Direct(cid) = prov_ref[i]
+                && let Some(nid) = cid.as_node()
+            {
+                a_mapped.push((tree_ref.kind_of(nid), node_text_string(&tree_ref, nid)));
+            }
+        }
+        assert_eq!(a_mapped.len(), 2);
+        assert_ne!(
+            a_mapped[0].0,
+            Some(SK_LINK),
+            "ref-link must not steal inline SK_LINK"
+        );
+        assert_eq!(a_mapped[1].0, Some(SK_LINK));
+        assert!(a_mapped[1].1.contains("https://i.test"));
+    }
+
+    #[test]
+    fn code_lang_code_body_and_link_text_breakout_guards() {
+        // 1. Backtick in SK_CODE_LANG rejected on backtick fences, allowed on tilde fences.
+        let mut bt = parse_tree("```rust\nlet x = 1;\n```\n");
+        let lang_bt = resolve_md_path(&bt, &[EditStep::Key("pre"), EditStep::Key("lang")]).unwrap();
+        assert_eq!(
+            apply_md_set(&mut bt, lang_bt, ValueSpec::String(String::from("rs`bad"))),
+            Err(EditError::UnspellableValue)
+        );
+        let mut tilde = parse_tree("~~~rust\nlet x = 1;\n~~~\n");
+        let lang_t =
+            resolve_md_path(&tilde, &[EditStep::Key("pre"), EditStep::Key("lang")]).unwrap();
+        apply_md_set(&mut tilde, lang_t, ValueSpec::String(String::from("rs`ok"))).unwrap();
+        assert!(
+            String::from_utf8(tilde.render())
+                .unwrap()
+                .starts_with("~~~rs`ok\n")
+        );
+
+        // 2. SK_CODE_BODY on fenced block widens fences when body contains closing fence run.
+        let body_bt = resolve_md_path(&bt, &[EditStep::Key("pre"), EditStep::Key("body")]).unwrap();
+        apply_md_set(
+            &mut bt,
+            body_bt,
+            ValueSpec::String(String::from("before\n```\nafter")),
+        )
+        .unwrap();
+        let rendered_bt = String::from_utf8(bt.render()).unwrap();
+        assert!(rendered_bt.starts_with("````rust\n"), "{rendered_bt}");
+        assert!(rendered_bt.ends_with("\n````\n"), "{rendered_bt}");
+
+        // 3. SK_CODE_BODY on indented code block indents every line by 4 spaces.
+        let mut ind = parse_tree("    old()\n");
+        let body_ind =
+            resolve_md_path(&ind, &[EditStep::Key("pre"), EditStep::Key("body")]).unwrap();
+        apply_md_set(
+            &mut ind,
+            body_ind,
+            ValueSpec::String(String::from("line1\nline2")),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(ind.render()).unwrap(),
+            "    line1\n    line2\n"
+        );
+
+        // 4. SK_LINK_TEXT escapes `\`, `[`, `]`, trailing `\` and rejects `\n\n`.
+        let mut lnk = parse_tree("[old](https://example.com)\n");
+        let txt_tgt = resolve_md_path(
+            &lnk,
+            &[
+                EditStep::Key("links"),
+                EditStep::Index(0),
+                EditStep::Key("text"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            apply_md_set(&mut lnk, txt_tgt, ValueSpec::String(String::from("a\n\nb")),),
+            Err(EditError::UnspellableValue)
+        );
+        apply_md_set(
+            &mut lnk,
+            txt_tgt,
+            ValueSpec::String(String::from(r"a[b]c\]d\")),
+        )
+        .unwrap();
+        let out_lnk = String::from_utf8(lnk.render()).unwrap();
+        assert_eq!(
+            out_lnk,
+            r"[a\[b\]c\\\]d\\](https://example.com)".to_owned() + "\n"
+        );
+        // Verify re-parsing preserves a single valid link whose text matches the literal string.
+        let (reparsed, _) = super::super::parse_markdown(out_lnk.as_bytes()).unwrap();
+        let mut saw_a = 0usize;
+        for (i, n) in reparsed.nodes().iter().enumerate() {
+            if n.kind() == Some(crate::model::NodeKind::Element)
+                && reparsed
+                    .nodes()
+                    .get(i + 1)
+                    .and_then(|&t| reparsed.raw_bytes(t))
+                    == Some(b"a")
+            {
+                saw_a += 1;
+            }
+        }
+        assert_eq!(saw_a, 1);
+    }
 }

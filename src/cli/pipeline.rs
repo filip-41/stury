@@ -434,9 +434,11 @@ pub(crate) fn run_pipeline(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
                         .map_err(|e| E::usage(format!("stury: {}: {e}", spath.display())))?;
                     let dialect =
                         parse_pipeline_schema_dialect(&spath, &bytes, c.dialect.as_deref(), o)?;
-                    let opts = SchemaLoadOptions {
-                        dialect: Some(dialect),
-                        ..SchemaLoadOptions::default()
+                    #[allow(clippy::field_reassign_with_default)]
+                    let opts = {
+                        let mut opts = SchemaLoadOptions::default();
+                        opts.dialect = Some(dialect);
+                        opts
                     };
                     let doc = load_schema_bytes(&bytes, dialect, &opts, &EmptyResolver)
                         .map_err(|e| E::usage(format!("stury: schema {}: {e}", spath.display())))?;

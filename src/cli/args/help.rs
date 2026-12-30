@@ -126,13 +126,13 @@ EDIT & MERGE:
   diff | merge      Semantic/keyed diff and guarded 3-way CST merge
 VALIDATE & SCHEMA:
   validate | check  Validate syntax, --schema, or declarative --sq assertions
-  schema            Infer, impact, migrate, or codegen schemas
+  schema            Infer, impact, migrate, codegen, or convert schemas
 LOCAL DB & SERVERS:
   db                Manage .dbsty/ DBs (init, import, export, search, get, delete, drop, ...)
   repl              Interactive cancellable query REPL (also: stury --repl)
   serve|mcp|lsp     JSON-RPC daemon (--stdio/--socket), MCP (--mcp), and stdio LSP
 TOOLING:
-  anonymize|synth   Keyed pseudonymization and deterministic synthetic data generation
+  anonymize|synth|pipeline  Keyed pseudonymization, synthetic data, and declarative pipelines
   config            Inspect, validate, or emit JSON Schema for stury.toml
   completions|help  Generate shell completions or show focused help for any topic
 
@@ -155,7 +155,7 @@ COMMON OPTIONS:
 
 MORE HELP: Run 'stury <subcommand> --help' (or 'stury help <db|schema> <subcmd>').
   Subcommands: validate|check fmt edit patch rewrite diff merge inspect outline anonymize synth
-               schema config db repl serve mcp lsp completions
+               pipeline schema config db repl serve mcp lsp completions
   Languages:   languages jq sq sql jsonpath xpath css peg
   Topics:      formats follow ci streaming joins exit-codes all
 ";
@@ -168,7 +168,7 @@ USAGE:
   stury validate|check [OPTIONS] [FILE...]
   stury check --schema SCHEMA [OPTIONS] [FILE...]
   stury check --sq [OPTIONS] FILTER [FILE...]
-  stury schema <infer|impact|migrate|codegen> [OPTIONS] ...
+  stury schema <infer|impact|migrate|codegen|convert> [OPTIONS] ...
   stury fmt [OPTIONS] [FILE...]
   stury edit [OPTIONS] [FILTER] [FILE...]
   stury patch [OPTIONS] PATCH [FILE...]
@@ -445,6 +445,7 @@ pub(crate) const HELP_TOPICS: &[&str] = &[
     "outline",
     "anonymize",
     "synth",
+    "pipeline",
     "config",
     "db",
     "schema",

@@ -400,7 +400,17 @@ impl PlanLowerer<'_> {
         }
 
         match &fb.terminal {
-            ForTerminal::Group(gb) => self.lower_group_over_input(gb, cur, &scope),
+            ForTerminal::Group(gb) => {
+                cur = self.lower_order_limit_offset(
+                    cur,
+                    &scope,
+                    &fb.order_by,
+                    fb.limit.as_ref(),
+                    fb.offset.as_ref(),
+                    |s, e| lower_expr_into(s.plan.exprs_mut(), e, &scope, &s.const_lets, None),
+                )?;
+                self.lower_group_over_input(gb, cur, &scope)
+            }
             ForTerminal::For(inner) => {
                 cur = self.lower_order_limit_offset(
                     cur,
@@ -593,12 +603,8 @@ impl PlanLowerer<'_> {
 
         let mut cur = self.add(PlanOp::HashAggregate { input, spec }, &post);
         let lower_post = |s: &mut Self, sc: &RelScope, e: &Expr| -> Option<ExprId> {
-            if let Some(sig) = recognize_group_agg_sig(e, &gb.into_name, nested_alias, scope)
-                && let Some(&col) = sc.direct_cols.get(&sig)
-            {
-                return Some(s.plan.exprs_mut().col(ColId(col as u32)));
-            }
-            lower_expr_into(s.plan.exprs_mut(), e, sc, &s.const_lets, None)
+            let rewritten = rewrite_group_aggs(e, &gb.into_name, nested_alias, scope, sc);
+            lower_expr_into(s.plan.exprs_mut(), &rewritten, sc, &s.const_lets, None)
         };
         if let Some(cond) = &gb.header_where {
             let predicate = lower_post(self, &post, cond)?;
@@ -1107,7 +1113,7 @@ fn lower_expr_into(
                 let lit = arena.lit_expr(ScalarValue::Utf8(spec));
                 return Some(arena.binary(BinaryOp::RegexMatch, subj, lit));
             }
-            let bid = BuiltinId::from_name(fname)?;
+            let bid = sq_plan_builtin(fname, args.len())?;
             let ids: Vec<_> = args
                 .iter()
                 .map(|a| lower_expr_into(arena, a, scope, const_lets, wmap))
@@ -1116,6 +1122,47 @@ fn lower_expr_into(
         }
         _ => None,
     }
+}
+
+/// Explicit `sq`-dialect scalar builtin mapping into [`BuiltinId`] so `PlanArena` lowering stays
+/// 100% semantically aligned with `JqVm` (e.g., `log(x)` is natural log `Ln`, `reverse` supports
+/// arrays in VM so it stays on VM, and 4-arg `replace` declines to VM).
+fn sq_plan_builtin(fname: &str, arity: usize) -> Option<BuiltinId> {
+    Some(match (fname, arity) {
+        ("lower", 1) => BuiltinId::Lower,
+        ("upper", 1) => BuiltinId::Upper,
+        ("trim", 1 | 2) => BuiltinId::Trim,
+        ("ltrim", 1 | 2) => BuiltinId::LTrim,
+        ("rtrim", 1 | 2) => BuiltinId::RTrim,
+        ("replace", 3) => BuiltinId::Replace,
+        ("split", 2) => BuiltinId::StringSplit,
+        ("abs", 1) => BuiltinId::Abs,
+        ("starts_with", 2) => BuiltinId::StartsWith,
+        ("ends_with", 2) => BuiltinId::EndsWith,
+        ("contains", 2) => BuiltinId::Contains,
+        ("byte_length", 1) => BuiltinId::OctetLen,
+        ("sqrt", 1) => BuiltinId::Sqrt,
+        ("sin", 1) => BuiltinId::Sin,
+        ("cos", 1) => BuiltinId::Cos,
+        ("tan", 1) => BuiltinId::Tan,
+        ("exp", 1) => BuiltinId::Exp,
+        ("log", 1) => BuiltinId::Ln,
+        ("log2", 1) => BuiltinId::Log2,
+        ("log10", 1) => BuiltinId::Log10,
+        ("pow", 2) => BuiltinId::Pow,
+        ("round", 1 | 2) => BuiltinId::Round,
+        ("coalesce", n) if n >= 1 => BuiltinId::Coalesce,
+        ("base64_encode", 1) => BuiltinId::Base64Encode,
+        ("base64url_encode", 1) => BuiltinId::Base64UrlEncode,
+        ("hex_encode", 1) => BuiltinId::ToHex,
+        ("codepoint_length" | "grapheme_length", 1) => BuiltinId::StrLen,
+        ("uri_encode" | "url_encode", 1) => BuiltinId::UrlEncode,
+        ("uri_decode" | "url_decode", 1) => BuiltinId::UrlDecode,
+        ("html_escape", 1) => BuiltinId::HtmlEscape,
+        ("md5", 1) => BuiltinId::Md5,
+        ("sha256", 1) => BuiltinId::Sha256,
+        _ => return None,
+    })
 }
 
 fn extract_equi_keys(
@@ -1191,6 +1238,54 @@ fn split_and<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
     }
 }
 
+fn rewrite_group_aggs(
+    e: &Expr,
+    rows_name: &str,
+    nested_alias: Option<&str>,
+    pre_scope: &RelScope,
+    post_scope: &RelScope,
+) -> Expr {
+    if let Some(sig) = recognize_group_agg_sig(e, rows_name, nested_alias, pre_scope)
+        && post_scope.direct_cols.contains_key(&sig)
+    {
+        return Expr::new(ExprKind::Ident(sig), e.span);
+    }
+    let rw = |sub: &Expr| rewrite_group_aggs(sub, rows_name, nested_alias, pre_scope, post_scope);
+    let kind = match &e.kind {
+        ExprKind::Unary { op, expr } => ExprKind::Unary {
+            op: *op,
+            expr: alloc::boxed::Box::new(rw(expr)),
+        },
+        ExprKind::Binary { op, lhs, rhs } => ExprKind::Binary {
+            op: *op,
+            lhs: alloc::boxed::Box::new(rw(lhs)),
+            rhs: alloc::boxed::Box::new(rw(rhs)),
+        },
+        ExprKind::Call { callee, args } => ExprKind::Call {
+            callee: callee.clone(),
+            args: args.iter().map(rw).collect(),
+        },
+        ExprKind::If { branches, else_br } => ExprKind::If {
+            branches: branches.iter().map(|(c, b)| (rw(c), rw(b))).collect(),
+            else_br: else_br.as_deref().map(|eb| alloc::boxed::Box::new(rw(eb))),
+        },
+        ExprKind::Object(items) => ExprKind::Object(
+            items
+                .iter()
+                .map(|it| match it {
+                    ObjectItem::KeyVal { key, value } => ObjectItem::KeyVal {
+                        key: key.clone(),
+                        value: rw(value),
+                    },
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        _ => return e.clone(),
+    };
+    Expr::new(kind, e.span)
+}
+
 fn recognize_group_agg_sig(
     e: &Expr,
     rows_name: &str,
@@ -1219,6 +1314,8 @@ fn parse_group_agg_op(
         ExprKind::ProjectAll(inner) => matches!(&inner.kind, ExprKind::Ident(n) if n == rows_name),
         _ => false,
     };
+    let is_multi_var_nested = nested_alias.is_none()
+        && (pre_scope.bindings.len() > 1 || !pre_scope.direct_cols.is_empty());
     let col_of = |arg: &Expr| -> Option<usize> {
         let ExprKind::Field {
             base,
@@ -1229,11 +1326,14 @@ fn parse_group_agg_op(
             return None;
         };
         // Qualified joined-table form: `rows.alias.col` or `rows[*].alias.col`
-        if let ExprKind::Field {
-            base: inner_base,
-            name: alias,
-            optional: false,
-        } = &base.kind
+        // (only when grouping multi-variable joined rows; single-var `for r` binds `rows` directly
+        // to `r`, matching `JqVm`).
+        if is_multi_var_nested
+            && let ExprKind::Field {
+                base: inner_base,
+                name: alias,
+                optional: false,
+            } = &base.kind
             && is_rows_base(inner_base)
         {
             return pre_scope.resolve_field(alias, name);
@@ -1359,6 +1459,16 @@ impl AggCollector<'_> {
                 self.collect(rhs)
             }
             ExprKind::Unary { expr: inner, .. } => self.collect(inner),
+            ExprKind::If { branches, else_br } => {
+                for (c, b) in branches {
+                    self.collect(c)?;
+                    self.collect(b)?;
+                }
+                if let Some(eb) = else_br {
+                    self.collect(eb)?;
+                }
+                Some(())
+            }
             _ => Some(()),
         }
     }

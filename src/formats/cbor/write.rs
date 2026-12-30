@@ -364,6 +364,14 @@ impl BinaryCodec for CborCodec {
                 return Ok(None);
             }
         }
+        if inner == Some(37)
+            && kind == Some(NodeKind::String)
+            && let Some(uuid) = parse_tape_uuid16(tape, idx)
+        {
+            write_head(2, 16, out);
+            out.extend_from_slice(&uuid);
+            return Ok(None);
+        }
         Ok(Some(inner == Some(1)))
     }
     #[cfg(feature = "__columnar")]
@@ -377,4 +385,35 @@ impl BinaryCodec for CborCodec {
     ) -> Result<(), Self::Err> {
         write_tag4_decimal(value, scale, opts, out, sc)
     }
+}
+
+fn parse_uuid16_bytes(s: &[u8]) -> Option<[u8; 16]> {
+    if s.len() != 36 || s[8] != b'-' || s[13] != b'-' || s[18] != b'-' || s[23] != b'-' {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    let mut si = 0usize;
+    for (i, dst) in out.iter_mut().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            si += 1;
+        }
+        let hi = crate::model::hex_nibble(s[si]);
+        let lo = crate::model::hex_nibble(s[si + 1]);
+        if (hi | lo) >= 16 {
+            return None;
+        }
+        *dst = (hi << 4) | lo;
+        si += 2;
+    }
+    Some(out)
+}
+
+fn parse_tape_uuid16(tape: &TreeTape<'_>, idx: usize) -> Option<[u8; 16]> {
+    let n = tape.nodes()[idx];
+    if (n.flags() & crate::model::node_flags::NEEDS_DECODE) == 0 {
+        return parse_uuid16_bytes(tape.raw_bytes(n)?);
+    }
+    let mut buf = Vec::with_capacity(36);
+    tape.decode_string(n, &mut buf)?.ok()?;
+    parse_uuid16_bytes(&buf)
 }

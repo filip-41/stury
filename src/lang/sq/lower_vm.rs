@@ -158,8 +158,7 @@ fn builtin_arg_is_seq(seq_mask: u32, i: usize) -> bool {
 }
 
 struct Frame {
-    locals: Vec<BTreeMap<String, u16>>,
-    seq_locals: Vec<String>,
+    locals: Vec<BTreeMap<String, (u16, bool)>>,
     next_local: u16,
     next_acc: u16,
 }
@@ -168,7 +167,6 @@ impl Frame {
     fn new(n: u16) -> Self {
         Self {
             locals: vec![BTreeMap::new()],
-            seq_locals: Vec::new(),
             next_local: n,
             next_acc: 0,
         }
@@ -256,7 +254,7 @@ impl<'a> VmCompiler<'a> {
             .locals
             .last_mut()
             .unwrap()
-            .insert(name, slot);
+            .insert(name, (slot, false));
     }
 
     fn cur_block_slot(&mut self, name: &str) -> u16 {
@@ -267,22 +265,36 @@ impl<'a> VmCompiler<'a> {
             .last()
             .unwrap()
             .get(name)
-            .copied()
+            .map(|&(s, _)| s)
             .unwrap_or_else(|| self.alloc_local(String::from(name)))
     }
 
     fn mark_seq_local(&mut self, name: String) {
-        let sl = &mut self.frames.last_mut().unwrap().seq_locals;
-        if !sl.contains(&name) {
-            sl.push(name);
+        if let Some(entry) = self
+            .frames
+            .last_mut()
+            .unwrap()
+            .locals
+            .last_mut()
+            .unwrap()
+            .get_mut(&name)
+        {
+            entry.1 = true;
+            return;
         }
+        let s = self.alloc_temp();
+        self.frames
+            .last_mut()
+            .unwrap()
+            .locals
+            .last_mut()
+            .unwrap()
+            .insert(name, (s, true));
     }
 
     fn is_seq_local(&self, name: &str) -> bool {
-        self.frames
-            .iter()
-            .rev()
-            .any(|f| f.seq_locals.iter().any(|s| s == name))
+        self.lookup_local_info(name)
+            .is_some_and(|(_, _, is_seq)| is_seq)
     }
 
     fn alloc_local(&mut self, name: String) -> u16 {
@@ -298,14 +310,18 @@ impl<'a> VmCompiler<'a> {
         s
     }
 
-    fn lookup_local(&self, name: &str) -> Option<(usize, u16)> {
+    fn lookup_local_info(&self, name: &str) -> Option<(usize, u16, bool)> {
         self.frames.iter().rev().enumerate().find_map(|(h, f)| {
             f.locals
                 .iter()
                 .rev()
                 .find_map(|s| s.get(name).copied())
-                .map(|s| (h, s))
+                .map(|(s, is_seq)| (h, s, is_seq))
         })
+    }
+
+    fn lookup_local(&self, name: &str) -> Option<(usize, u16)> {
+        self.lookup_local_info(name).map(|(h, s, _)| (h, s))
     }
 
     fn emit(&mut self, i: Instr) -> usize {
@@ -488,10 +504,10 @@ impl<'a> VmCompiler<'a> {
             self.validate_ty(t, "let validation failed");
         }
         if let PatternKind::Bind(name) = &pat.kind {
+            self.store_local(name.clone());
             if is_seq {
                 self.mark_seq_local(name.clone());
             }
-            self.store_local(name.clone());
             return;
         }
         let subj = self.store_temp();
@@ -759,9 +775,9 @@ impl<'a> VmCompiler<'a> {
                     self.builtin("__sq_inputs", 0);
                 } else if name == "args" || name == "sources" {
                     self.load_global(name);
-                } else if let Some((h, s)) = self.lookup_local(name) {
+                } else if let Some((h, s, is_seq)) = self.lookup_local_info(name) {
                     self.load_var(h, s);
-                    if self.is_seq_local(name) {
+                    if is_seq {
                         self.iter_arr();
                     }
                 } else if let Some(&fid) = self.def_ids.get(name) {
@@ -1322,7 +1338,8 @@ impl<'a> VmCompiler<'a> {
         }
         if let Some(Some(rn)) = rest {
             self.load_index(arr_s, len as i64);
-            self.store_local(rn.clone());
+            let rs = self.cur_block_slot(rn);
+            self.store(rs);
         }
     }
 
@@ -1339,14 +1356,24 @@ impl<'a> VmCompiler<'a> {
     }
 
     fn compile_for(&mut self, fb: &ForBlock) {
-        let mut wins = Vec::new();
+        let mut clause_has_wins = false;
+        for cl in &fb.clauses {
+            let mut cw = Vec::new();
+            collect_clause_windows(cl, &mut cw);
+            clause_has_wins |= !cw.is_empty();
+        }
+        let mut post_wins = Vec::new();
+        for ok in &fb.order_by {
+            collect_window_exprs(&ok.expr, &mut post_wins);
+        }
         if let ForTerminal::Yield(y) = &fb.terminal {
-            collect_window_exprs(y, &mut wins);
+            collect_window_exprs(y, &mut post_wins);
         }
         let needs_mat = !fb.order_by.is_empty()
             || fb.limit.is_some()
             || fb.offset.is_some()
-            || !wins.is_empty()
+            || clause_has_wins
+            || !post_wins.is_empty()
             || matches!(fb.terminal, ForTerminal::Group(_))
             || fb.clauses.iter().any(|c| {
                 matches!(
@@ -1381,28 +1408,50 @@ impl<'a> VmCompiler<'a> {
         for cl in &fb.clauses {
             self.compile_materialized_clause(cl, rows, &mut vars);
         }
-        if let ForTerminal::Group(gb) = &fb.terminal {
-            self.compile_group(gb, Some((rows, vars)));
-            return;
-        }
-        self.finalize_rows(rows, &vars, &fb.order_by, off_s, lim_s);
-
-        let wcols: Vec<_> = wins
-            .iter()
-            .map(|(sp, w)| (*sp, self.compile_window_col(rows, &vars, w)))
-            .collect();
-        let idx_acc = (!wcols.is_empty()).then(|| self.acc_init(ScalarValue::Int64(0)));
-        self.in_block(|c| {
-            c.iter_rows(rows, &vars);
-            let saved = idx_acc.map(|ia| {
-                let i_slot = c.inc_acc(ia);
-                let s = core::mem::take(&mut c.win_slots);
-                for (sp, warr) in wcols {
-                    c.load(warr);
+        let user_vars = vars.clone();
+        // Evaluate `order_by` / `yield` window columns BEFORE `finalize_rows` and attach them to
+        // each row object so sorting and `limit`/`offset` preserve exact per-row window alignment.
+        let mut win_fields: Vec<(usize, String)> = Vec::new();
+        if !post_wins.is_empty() {
+            let mut wcols = Vec::with_capacity(post_wins.len());
+            for (sp, w) in &post_wins {
+                if !win_fields.iter().any(|(s, _)| s == sp) {
+                    let warr = self.compile_window_col(rows, &vars, w);
+                    let wname = alloc::format!("__win_{sp}");
+                    win_fields.push((*sp, wname.clone()));
+                    wcols.push((wname, warr));
+                }
+            }
+            for (wname, _) in &wcols {
+                vars.push(wname.clone());
+            }
+            let idx_acc = self.acc_init(ScalarValue::Int64(0));
+            self.collect_fork_into(rows, |c| {
+                c.iter_rows(rows, &user_vars);
+                let i_slot = c.inc_acc(idx_acc);
+                for (wname, warr) in &wcols {
+                    c.load(*warr);
                     c.load(i_slot);
                     c.op(Op::Index);
-                    let ws = c.store_temp();
-                    c.win_slots.insert(sp, ws);
+                    c.store_local(wname.clone());
+                }
+                c.pack_row_obj(&vars);
+            });
+        }
+        self.finalize_rows_with_wins(rows, &vars, &win_fields, &fb.order_by, off_s, lim_s);
+
+        if let ForTerminal::Group(gb) = &fb.terminal {
+            self.compile_group(gb, Some((rows, user_vars)));
+            return;
+        }
+        self.in_block(|c| {
+            c.iter_rows(rows, &vars);
+            let saved = (!win_fields.is_empty()).then(|| {
+                let s = core::mem::take(&mut c.win_slots);
+                for (sp, wname) in &win_fields {
+                    if let Some((_, slot)) = c.lookup_local(wname) {
+                        c.win_slots.insert(*sp, slot);
+                    }
                 }
                 s
             });
@@ -1421,9 +1470,33 @@ impl<'a> VmCompiler<'a> {
         off: Option<u16>,
         lim: Option<u16>,
     ) {
+        self.finalize_rows_with_wins(rows, vars, &[], order_by, off, lim);
+    }
+
+    fn finalize_rows_with_wins(
+        &mut self,
+        rows: u16,
+        vars: &[String],
+        win_fields: &[(usize, String)],
+        order_by: &[OrderKey],
+        off: Option<u16>,
+        lim: Option<u16>,
+    ) {
         if !order_by.is_empty() {
             let keys_s = self.eval_row_array(rows, vars, |c| {
+                let saved = (!win_fields.is_empty()).then(|| {
+                    let s = core::mem::take(&mut c.win_slots);
+                    for (sp, wname) in win_fields {
+                        if let Some((_, slot)) = c.lookup_local(wname) {
+                            c.win_slots.insert(*sp, slot);
+                        }
+                    }
+                    s
+                });
                 c.emit_pack_exprs(order_by.iter().map(|ok| &ok.expr));
+                if let Some(s) = saved {
+                    c.win_slots = s;
+                }
             });
             let sid = intern(&mut self.sq_specs.sort_dirs, lower_sort_dirs(order_by));
             self.load(rows);
@@ -1510,22 +1583,41 @@ impl<'a> VmCompiler<'a> {
             self.compile_collect_array(source);
             let r_arr = self.store_temp();
             let lvars = vars.clone();
+            let mut rnames = Vec::new();
+            collect_pat_names(pat, &mut rnames);
             collect_pat_names(pat, vars);
-            let p1 = ForClause::Join {
-                kind: if *kind == JoinKind::Full {
-                    JoinKind::Left
-                } else {
-                    JoinKind::Inner
-                },
-                pat: pat.clone(),
-                source: source.clone(),
-                on: on.clone(),
-                span: pat.span,
-            };
+            let is_full = *kind == JoinKind::Full;
+            // Iterate the already-materialized `r_arr` rather than re-evaluating `source` N+1 times.
             self.fork_push(acc, |c| {
                 c.in_block(|c| {
                     c.iter_rows(rows, &lvars);
-                    c.compile_streaming_clause(&p1);
+                    if is_full {
+                        let matched = c.acc_init(ScalarValue::Bool(false));
+                        let slots: Vec<u16> =
+                            rnames.iter().map(|n| c.alloc_local(n.clone())).collect();
+                        let j_unm = c.begin_fork();
+                        c.load(r_arr);
+                        c.iter_arr();
+                        let ri = c.store_temp();
+                        c.pat_or_empty(pat, ri);
+                        c.select_expr(on);
+                        c.k(ScalarValue::Bool(true));
+                        c.op_r(Op::AccStep, matched);
+                        let j_done = c.op(Op::Jump);
+                        c.end_fork(j_unm);
+                        c.select_acc_flag(matched, true);
+                        for s in slots {
+                            c.k(ScalarValue::Absent);
+                            c.store(s);
+                        }
+                        c.patch_here(j_done);
+                    } else {
+                        c.load(r_arr);
+                        c.iter_arr();
+                        let ri = c.store_temp();
+                        c.pat_or_empty(pat, ri);
+                        c.select_expr(on);
+                    }
                     c.pack_row_obj(vars);
                 });
             });
@@ -1551,9 +1643,31 @@ impl<'a> VmCompiler<'a> {
             self.store(rows);
             return;
         }
+        let mut cl_wins = Vec::new();
+        collect_clause_windows(cl, &mut cl_wins);
+        let wcols: Vec<(usize, u16)> = cl_wins
+            .iter()
+            .map(|(sp, w)| (*sp, self.compile_window_col(rows, vars, w)))
+            .collect();
+        let idx_acc = (!wcols.is_empty()).then(|| self.acc_init(ScalarValue::Int64(0)));
         self.collect_fork_into(rows, |c| {
             c.iter_rows(rows, vars);
+            let saved = idx_acc.map(|ia| {
+                let i_slot = c.inc_acc(ia);
+                let s = core::mem::take(&mut c.win_slots);
+                for &(sp, warr) in &wcols {
+                    c.load(warr);
+                    c.load(i_slot);
+                    c.op(Op::Index);
+                    let ws = c.store_temp();
+                    c.win_slots.insert(sp, ws);
+                }
+                s
+            });
             c.compile_streaming_clause(cl);
+            if let Some(s) = saved {
+                c.win_slots = s;
+            }
             match cl {
                 ForClause::Let { pat, .. }
                 | ForClause::Join {
@@ -1631,6 +1745,13 @@ impl<'a> VmCompiler<'a> {
                 let rs = c.iter_rows(rows_slot, outer_vars);
                 match &gb.nested_item {
                     Some(ne) => c.compile_expr(ne),
+                    None if outer_vars.len() == 1 => {
+                        if let Some((h, s)) = c.lookup_local(&outer_vars[0]) {
+                            c.load_var(h, s);
+                        } else {
+                            c.load(rs);
+                        }
+                    }
                     None => c.load(rs),
                 }
                 c.store_temp()
@@ -1674,10 +1795,10 @@ impl<'a> VmCompiler<'a> {
             ] {
                 c.load(bs);
                 c.field(f, true);
+                c.store_local(String::from(ln));
                 if is_seq {
                     c.mark_seq_local(String::from(ln));
                 }
-                c.store_local(String::from(ln));
             }
             if let Some(ref hw) = gb.header_where {
                 c.select_expr(hw);
@@ -2046,8 +2167,13 @@ fn lower_struct_pat(pat: &Pattern, pool: &mut Vec<SqStructPat>) -> u32 {
             Literal::Bool(b) => b.to_string(),
             Literal::Int(i) => i.to_string(),
             Literal::BigInt(s) => s.clone(),
-            Literal::Float(f) => f.to_string(),
-            Literal::Str(s) => alloc::format!("\"{s}\""),
+            Literal::Float(f) if f.is_finite() => f.to_string(),
+            Literal::Float(_) => String::from("null"),
+            Literal::Str(s) => {
+                let mut out = String::with_capacity(s.len() + 2);
+                crate::lang::jq::write_json_escaped(s, &mut out);
+                out
+            }
             Literal::Absent => unreachable!(),
         }),
         PatternKind::PatLit(PatternLit::Glob(g)) => SqStructPat::Glob(g.clone()),
@@ -2055,13 +2181,21 @@ fn lower_struct_pat(pat: &Pattern, pool: &mut Vec<SqStructPat>) -> u32 {
             source: source.clone(),
             flags: flags.clone(),
         },
+        PatternKind::PatLit(PatternLit::Struct(inner)) => return lower_struct_pat(inner, pool),
+        PatternKind::PatLit(PatternLit::Peg { .. }) => SqStructPat::Any,
         PatternKind::Object { fields, .. } => SqStructPat::Object(
             fields
                 .iter()
                 .map(|(k, p)| (k.clone(), lower_struct_pat(p, pool)))
                 .collect(),
         ),
-        _ => SqStructPat::Any,
+        PatternKind::Array { items, rest } => SqStructPat::Array {
+            items: items.iter().map(|p| lower_struct_pat(p, pool)).collect(),
+            open: rest.is_some(),
+        },
+        PatternKind::Or(alts) => {
+            SqStructPat::Or(alts.iter().map(|p| lower_struct_pat(p, pool)).collect())
+        }
     };
     intern(pool, node)
 }
@@ -2171,6 +2305,14 @@ fn lower_group_spec(by: &GroupByMode) -> (&[GroupKey], SqGroupSpec) {
         })
         .collect();
     (keys, (key_names, sets))
+}
+
+fn collect_clause_windows<'e>(cl: &'e ForClause, out: &mut Vec<(usize, &'e WindowExpr)>) {
+    match cl {
+        ForClause::Let { value, .. } => collect_window_exprs(value, out),
+        ForClause::Where { cond, .. } => collect_window_exprs(cond, out),
+        ForClause::Join { on, .. } => collect_window_exprs(on, out),
+    }
 }
 
 pub(super) fn collect_window_exprs<'e>(e: &'e Expr, out: &mut Vec<(usize, &'e WindowExpr)>) {

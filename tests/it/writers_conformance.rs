@@ -2144,12 +2144,11 @@ fn chunk_transcoder_utf8_maximal_subpart_and_builder_state() {
     assert_eq!(tx.push_chunk(b"more", &mut out), Ok(0));
     assert_eq!(out, b"hi");
 
-    // `TranscodingReader::read` clears partial bytes on `push_chunk` error.
+    // `TranscodingReader::read` latches the error and must not return stale bytes or Ok(0).
     let mut reader = TranscodingReader::new(&b"ok\xFF"[..], TextEncoding::Utf8);
     let mut buf = [0u8; 8];
     assert!(reader.read(&mut buf).is_err());
-    // Subsequent read must not return the stale `"ok"` prefix left behind by the errored chunk.
-    assert_eq!(reader.read(&mut buf).unwrap(), 0);
+    assert_eq!(reader.read(&mut buf), Err(stury::host::IoError::Corrupt));
 }
 
 #[test]

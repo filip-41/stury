@@ -426,7 +426,7 @@ pub(crate) fn eval_sq_builtin_id(
             .as_tree_node()
             .map_or(VH::NULL, |(_, i)| VH::from_i64(i64::from(i)))),
 
-        Op::SQ_BI_COUNT..=Op::SQ_BI_SUMMARY => agg::eval_agg_builtin(id, &mut c),
+        Op::SQ_BI_COUNT..=Op::SQ_BI_SUMMARY => agg::eval_agg_builtin(id, &mut c, hooks, limits),
 
         Op::SQ_BI_PRESENT => one(VH::from_bool(args[0].tag() != VT::Absent)),
         Op::SQ_BI_TYPE => {

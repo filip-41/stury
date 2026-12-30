@@ -546,9 +546,11 @@ impl<'a> Walker<'a> {
             return false;
         }
         if self.in_place
-            && [".gz", ".gzip", ".zst", ".zstd", ".lz4"]
-                .iter()
-                .any(|s| name.to_ascii_lowercase().ends_with(s))
+            && [
+                ".gz", ".gzip", ".zst", ".zstd", ".lz4", ".bz2", ".bzip2", ".xz", ".lzma2",
+            ]
+            .iter()
+            .any(|s| name.to_ascii_lowercase().ends_with(s))
         {
             return false;
         }
@@ -637,10 +639,11 @@ pub(crate) fn resolve_input_files(
     if named.is_empty() || (!has_dir && o.files_from.is_none()) {
         return Ok(());
     }
-    if o.in_place && has_dir && !o.recursive {
-        return Err(E::usage(
-            "stury: --in-place on a directory requires -r/--recursive",
-        ));
+    if o.writes_in_place() && has_dir && !o.recursive {
+        let flag = if o.in_place { "--in-place" } else { "--atomic" };
+        return Err(E::usage(format!(
+            "stury: {flag} on a directory requires -r/--recursive"
+        )));
     }
     let globs: Vec<_> = o
         .globs
@@ -656,7 +659,7 @@ pub(crate) fn resolve_input_files(
         from: o.from,
         use_ignore: !o.no_ignore,
         hidden: o.hidden,
-        in_place: o.in_place,
+        in_place: o.writes_in_place(),
         cfg,
         root: RootCtx::default(),
         out: Vec::with_capacity(named.len()),
@@ -721,5 +724,74 @@ mod tests {
         assert!(dir.matches("build", true));
         assert!(!dir.matches("build", false));
         assert!(dir.matches_file_or_ancestor("build/out.json"));
+    }
+
+    #[test]
+    fn atomic_enforces_in_place_dir_and_compressed_extension_guards() {
+        use stury::host::os_seed;
+
+        let dir = std::env::temp_dir().join(format!("stury-walk-atomic-{:016x}", os_seed()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ok.json"), b"{}").unwrap();
+        for ext in [
+            "a.json.gz",
+            "b.json.bz2",
+            "c.json.bzip2",
+            "d.json.xz",
+            "e.json.lzma2",
+        ] {
+            std::fs::write(dir.join(ext), b"{}").unwrap();
+        }
+
+        // `--atomic` on a directory without `-r` must fail just like `--in-place`.
+        let mut o = CliOptions {
+            subcommand: Subcommand::Edit,
+            atomic: true,
+            files: vec![dir.to_string_lossy().into_owned()],
+            ..CliOptions::default()
+        };
+        let err = resolve_input_files(&mut o, None).expect_err("atomic dir without -r must fail");
+        assert!(err.message.contains("-r/--recursive"), "{}", err.message);
+
+        // `--atomic -r` skips compressed extensions including .bz2/.bzip2/.xz/.lzma2.
+        o.recursive = true;
+        resolve_input_files(&mut o, None).expect("atomic -r should succeed");
+        assert_eq!(o.files.len(), 1, "expected only ok.json, got {:?}", o.files);
+        assert!(o.files[0].ends_with("ok.json"), "{:?}", o.files);
+
+        // `--atomic --diff` does not write in place, so directory without -r is allowed.
+        let mut o_diff = CliOptions {
+            subcommand: Subcommand::Edit,
+            atomic: true,
+            diff_preview: true,
+            ..CliOptions::default()
+        };
+        assert!(!o_diff.writes_in_place());
+        o_diff.files = vec![dir.to_string_lossy().into_owned()];
+        resolve_input_files(&mut o_diff, None).expect("atomic --diff should not require -r");
+
+        // `refuse_compressed_in_place` rejects `--atomic` on compressed files.
+        let gz_path = dir.join("real.json.gz");
+        {
+            let mut cw = stury::io::compress::CompressWriter::new(
+                std::fs::File::create(&gz_path).unwrap(),
+                stury::io::compress::OutputCodec::Gzip,
+                None,
+            )
+            .unwrap();
+            std::io::Write::write_all(&mut cw, b"{\"k\":1}\n").unwrap();
+            cw.finish().unwrap();
+        }
+        let o_atom = CliOptions {
+            atomic: true,
+            ..CliOptions::default()
+        };
+        let gz_src =
+            crate::cli::io::open_input_cli(Some(&gz_path.to_string_lossy()), &o_atom).unwrap();
+        let cerr = crate::cli::io::refuse_compressed_in_place(&gz_src, &o_atom)
+            .expect_err("atomic on gzip input must fail");
+        assert!(cerr.message.contains("--atomic"), "{}", cerr.message);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

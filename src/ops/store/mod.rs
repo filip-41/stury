@@ -522,6 +522,7 @@ pub fn decode_key_scalar(
 
 /// Configuration options for opening or bootstrapping a `.dbsty/` database.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DbOptions {
     /// Create a fresh database if the store directory is empty.
     pub create_if_missing: bool,

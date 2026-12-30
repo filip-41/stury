@@ -46,6 +46,8 @@ pub struct CborOptions {
     pub max_empty_chunks: usize,
     /// Maximum decoded payload byte cap guarding against allocation bombs (default `256 MiB`).
     pub max_bytes: usize,
+    /// Maximum decoded tree nodes per document (`0` = unlimited, default `0`).
+    pub max_nodes: usize,
     /// Enforce strict RFC 3629 UTF-8 on every Major Type 3 text string and chunk (default `true`).
     pub strict_utf8: bool,
     /// Validate well-known semantic tag payloads (tags `0`, `1`, `2`, `3`, `4`, `24`; default `true`).
@@ -60,6 +62,7 @@ impl Default for CborOptions {
             max_tag_chain: DEFAULT_MAX_TAG_CHAIN,
             max_empty_chunks: DEFAULT_MAX_EMPTY_CHUNKS,
             max_bytes: DEFAULT_MAX_BYTES,
+            max_nodes: 0,
             strict_utf8: true,
             validate_tags: true,
         }

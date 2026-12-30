@@ -485,7 +485,13 @@ impl ScopedAegraph {
                 Add => a.checked_add(*b).map(ScalarValue::Int64),
                 Sub => a.checked_sub(*b).map(ScalarValue::Int64),
                 Mul => a.checked_mul(*b).map(ScalarValue::Int64),
-                Div if *b != 0 => a.checked_div(*b).map(ScalarValue::Int64),
+                Div if *b != 0 => {
+                    if self.dialect == EvalDialect::Jq2vl {
+                        Some(ScalarValue::Float64(*a as f64 / *b as f64))
+                    } else {
+                        a.checked_div(*b).map(ScalarValue::Int64)
+                    }
+                }
                 Mod if *b != 0 => a.checked_rem(*b).map(ScalarValue::Int64),
                 _ => fold_cmp!(a, b),
             },
@@ -521,10 +527,10 @@ impl ScopedAegraph {
         };
         match op {
             BinaryOp::And => {
-                if lit_bool(lhs) == Some(true) {
+                if lit_bool(lhs) == Some(true) && expr_is_known_bool(arena, rhs) {
                     Some(rhs)
-                } else if lit_bool(rhs) == Some(true)
-                    || (lhs == rhs && expr_is_known_bool(arena, lhs))
+                } else if (lit_bool(rhs) == Some(true) || lhs == rhs)
+                    && expr_is_known_bool(arena, lhs)
                 {
                     Some(lhs)
                 } else {
@@ -532,10 +538,10 @@ impl ScopedAegraph {
                 }
             }
             BinaryOp::Or => {
-                if lit_bool(lhs) == Some(false) {
+                if lit_bool(lhs) == Some(false) && expr_is_known_bool(arena, rhs) {
                     Some(rhs)
-                } else if lit_bool(rhs) == Some(false)
-                    || (lhs == rhs && expr_is_known_bool(arena, lhs))
+                } else if (lit_bool(rhs) == Some(false) || lhs == rhs)
+                    && expr_is_known_bool(arena, lhs)
                 {
                     Some(lhs)
                 } else {
@@ -563,13 +569,27 @@ fn expr_may_error(arena: &ExprArena, id: ExprId) -> bool {
         if matches!(
             node,
             ExprNode::Binary(
-                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod
+                    | BinaryOp::RegexMatch
+                    | BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge,
                 _,
                 _,
             ) | ExprNode::Unary(UnaryOp::Neg, _)
                 | ExprNode::Cast(..)
                 | ExprNode::Call(..)
                 | ExprNode::PathGet(..)
+                | ExprNode::Between(..)
+                | ExprNode::InList(..)
+                | ExprNode::Case(..)
                 | ExprNode::Subquery(_)
                 | ExprNode::OuterCol(..)
         ) {
@@ -588,4 +608,58 @@ fn expr_is_known_bool(arena: &ExprArena, id: ExprId) -> bool {
         .ty
         .unwrap_dict()
         == &LogicalType::Bool
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::ColId;
+
+    #[test]
+    fn aegraph_soundness_may_error_known_bool_and_jq2vl_div() {
+        let mut arena = ExprArena::new();
+        let c0 = arena.col(ColId(0));
+        let l1 = arena.lit_expr(ScalarValue::Int64(1));
+        let l2 = arena.lit_expr(ScalarValue::Int64(2));
+        let ltrue = arena.lit_expr(ScalarValue::Bool(true));
+        let lfalse = arena.lit_expr(ScalarValue::Bool(false));
+
+        // 1. `expr_may_error` covers RegexMatch, comparisons, Between, InList, Case.
+        let re = arena.binary(BinaryOp::RegexMatch, c0, l1);
+        let cmp = arena.binary(BinaryOp::Lt, c0, l1);
+        let btw = arena.between(c0, l1, l2, false, false);
+        let inl = arena.in_list(c0, &[l1, l2]);
+        let cas = arena.case_expr(&[(ltrue, l1)], Some(l2));
+        assert!(expr_may_error(&arena, re));
+        assert!(expr_may_error(&arena, cmp));
+        assert!(expr_may_error(&arena, btw));
+        assert!(expr_may_error(&arena, inl));
+        assert!(expr_may_error(&arena, cas));
+
+        // 2. `TRUE AND non_bool_col` and `FALSE OR non_bool_col` must NOT simplify when type is not Bool.
+        arena.set_expr_type(
+            c0,
+            crate::ir::ExprTypeInfo::new(LogicalType::Int64, true, false),
+        );
+        let and_e = arena.binary(BinaryOp::And, ltrue, c0);
+        let or_e = arena.binary(BinaryOp::Or, lfalse, c0);
+        let mut gvn = ScopedAegraph::new(EvalDialect::Sql3vl);
+        assert_ne!(gvn.optimize_expr(&mut arena, and_e), c0);
+        assert_ne!(gvn.optimize_expr(&mut arena, or_e), c0);
+
+        // 3. `Int(1) / Int(2)` folds to `Float64(0.5)` under `Jq2vl`, `Int64(0)` under `Sql3vl`.
+        let div = arena.binary(BinaryOp::Div, l1, l2);
+        let mut gvn_jq = ScopedAegraph::new(EvalDialect::Jq2vl);
+        let folded_jq = gvn_jq.optimize_expr(&mut arena, div);
+        fn lit_val(a: &ExprArena, id: ExprId) -> Option<&ScalarValue> {
+            match a.node(id) {
+                Some(ExprNode::Lit(li)) => a.lit(li),
+                _ => None,
+            }
+        }
+        assert_eq!(lit_val(&arena, folded_jq), Some(&ScalarValue::Float64(0.5)));
+        let mut gvn_sql = ScopedAegraph::new(EvalDialect::Sql3vl);
+        let folded_sql = gvn_sql.optimize_expr(&mut arena, div);
+        assert_eq!(lit_val(&arena, folded_sql), Some(&ScalarValue::Int64(0)));
+    }
 }

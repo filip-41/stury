@@ -1170,14 +1170,19 @@ impl Drop for TempSpillFile {
 }
 
 #[cfg(feature = "std")]
-impl SpillIo for TempSpillIo {
-    fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError> {
+impl TempSpillIo {
+    fn create_temp_file(&self) -> Result<TempSpillFile, IoError> {
         let id = self.seq.fetch_add(1, Ordering::Relaxed);
         let path = self
             .dir
             .join(alloc::format!("stury-spill-{:016x}-{id}.tmp", self.seed));
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
@@ -1188,14 +1193,21 @@ impl SpillIo for TempSpillIo {
         let file = opts.open(&path)?;
         #[cfg(unix)]
         let _ = std::fs::remove_file(&path);
-        Ok(Box::new(TempSpillFile {
+        Ok(TempSpillFile {
             #[cfg(not(any(unix, windows)))]
             path,
             file: Some(PosFile::new(file)),
             grow_lock: SyncLock::new(()),
             len: AtomicU64::new(0),
             budget: Arc::clone(&self.budget),
-        }))
+        })
+    }
+}
+
+#[cfg(feature = "std")]
+impl SpillIo for TempSpillIo {
+    fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError> {
+        Ok(Box::new(self.create_temp_file()?))
     }
 
     #[inline]
@@ -1390,7 +1402,7 @@ pub(crate) fn acquire_store_lock_with_timeout(
 #[inline]
 #[must_use]
 pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
+    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let b = stem.as_bytes();
     match b.len() {
         3 => {
@@ -2272,6 +2284,26 @@ mod tests {
         drop(f_ext);
         assert_eq!(ext_spill.spill_bytes(), 0);
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let perm_spill = TempSpillIo::new(spill_dir.clone(), 4096, seed ^ 3);
+            let tf = perm_spill.create_temp_file().unwrap();
+            let mode = tf.file.as_ref().unwrap().0.metadata().unwrap().mode() & 0o777;
+            assert_eq!(mode, 0o600, "unix spill file must be owner-only 0o600");
+        }
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn windows_reserved_name_trims_trailing_spaces_before_dot() {
+        assert!(is_windows_reserved_name("CON"));
+        assert!(is_windows_reserved_name("CON .txt"));
+        assert!(is_windows_reserved_name("nul   .json"));
+        assert!(is_windows_reserved_name("com1 .csv"));
+        assert!(is_windows_reserved_name("LPT9  "));
+        assert!(!is_windows_reserved_name("CON1.txt"));
+        assert!(!is_windows_reserved_name("config .txt"));
     }
 }

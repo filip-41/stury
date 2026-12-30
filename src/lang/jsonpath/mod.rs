@@ -403,11 +403,12 @@ impl<'a> Parser<'a> {
         is_and: bool,
     ) -> Result<(NavPred, ExprType), CompileError> {
         self.with_depth(|p| {
-            let (mut lhs, mut ty) = if is_and {
+            let (first, mut ty) = if is_and {
                 p.parse_basic(allow_bare)?
             } else {
                 p.parse_logic(allow_bare, true)?
             };
+            let mut terms = alloc::vec![first];
             let tok = if is_and { b"&&" } else { b"||" };
             loop {
                 let saved = p.pos;
@@ -429,14 +430,28 @@ impl<'a> Parser<'a> {
                 if rty == ExprType::Value {
                     return Err(p.sem("ValueType operand in logical operator"));
                 }
-                lhs = if is_and {
-                    NavPred::And(Box::new(lhs), Box::new(rhs))
-                } else {
-                    NavPred::Or(Box::new(lhs), Box::new(rhs))
-                };
+                terms.push(rhs);
                 ty = ExprType::Logical;
             }
-            Ok((lhs, ty))
+            // Balanced-fold flat `&&`/`||` chains so tree depth stays O(log N) while preserving
+            // exact left-to-right short-circuit evaluation order.
+            while terms.len() > 1 {
+                let mut next = Vec::with_capacity(terms.len().div_ceil(2));
+                let mut it = terms.into_iter();
+                while let Some(a) = it.next() {
+                    if let Some(b) = it.next() {
+                        next.push(if is_and {
+                            NavPred::And(Box::new(a), Box::new(b))
+                        } else {
+                            NavPred::Or(Box::new(a), Box::new(b))
+                        });
+                    } else {
+                        next.push(a);
+                    }
+                }
+                terms = next;
+            }
+            Ok((terms.pop().unwrap(), ty))
         })
     }
 
@@ -792,5 +807,15 @@ mod tests {
         assert!(compile_with_depth("$.a.b", 8).is_ok());
         let err = compile_with_depth("$[?(((@.a == 1)))]", 2).unwrap_err();
         assert_eq!(err.kind, CompileErrorKind::Depth);
+    }
+
+    #[test]
+    fn jsonpath_flat_logical_chain_balanced_fold_avoids_stack_overflow() {
+        let mut q = String::from("$[?@.a == 1");
+        for _ in 0..4000 {
+            q.push_str(" && @.a == 1");
+        }
+        q.push(']');
+        assert!(compile(&q).is_ok());
     }
 }

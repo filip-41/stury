@@ -809,6 +809,7 @@ struct UnnestOp {
     standalone: bool,
     out_schema: Vec<LogicalType>,
     cur_batch: Option<OwnedBatch>,
+    cur_items: Option<Vec<ScalarValue>>,
     cur_row: usize,
     cur_item: usize,
     next_sub_seq: u32,
@@ -827,7 +828,7 @@ impl UnnestOp {
     fn advance(&mut self, len: usize, take: usize) {
         self.cur_item += take;
         if self.cur_item >= len {
-            (self.cur_row, self.cur_item) = (self.cur_row + 1, 0);
+            (self.cur_row, self.cur_item, self.cur_items) = (self.cur_row + 1, 0, None);
         }
     }
 
@@ -973,15 +974,17 @@ impl UnnestOp {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         while self.cur_row < in_len && out_items.len() < BATCH_SIZE {
             let phys = sel.map_or(self.cur_row, |s| s[self.cur_row] as usize);
-            let items = match batch
-                .columns
-                .get(self.col)
-                .map(|c| c.slice_row_typed_scalar(phys))
-            {
-                Some(ScalarValue::List(xs)) => xs,
-                Some(ScalarValue::Variant(bytes)) => decode_variant_array_scalars(&bytes),
-                _ => Vec::new(),
-            };
+            let items = self.cur_items.get_or_insert_with(|| {
+                match batch
+                    .columns
+                    .get(self.col)
+                    .map(|c| c.slice_row_typed_scalar(phys))
+                {
+                    Some(ScalarValue::List(xs)) => xs,
+                    Some(ScalarValue::Variant(bytes)) => decode_variant_array_scalars(&bytes),
+                    _ => Vec::new(),
+                }
+            });
             if items.is_empty() {
                 if self.outer {
                     if !self.standalone {
@@ -1003,7 +1006,12 @@ impl UnnestOp {
                 if self.with_ordinality {
                     ord_vals.extend((0..take).map(|k| (self.cur_item + k + 1) as i64));
                 }
-                out_items.extend(items.into_iter().skip(self.cur_item).take(take));
+                let start = self.cur_item;
+                out_items.extend(
+                    items[start..start + take]
+                        .iter_mut()
+                        .map(|slot| core::mem::replace(slot, ScalarValue::Null)),
+                );
                 self.advance(len, take);
             }
         }
@@ -1048,10 +1056,11 @@ impl PushOperator for UnnestOp {
         if let Some(batch) = input {
             (
                 self.cur_batch,
+                self.cur_items,
                 self.cur_row,
                 self.cur_item,
                 self.next_sub_seq,
-            ) = (Some(batch), 0, 0, 0);
+            ) = (Some(batch), None, 0, 0, 0);
         }
         let Some(batch) = self.cur_batch.take() else {
             return Ok(OpStatus::NeedMoreInput);
@@ -3468,6 +3477,7 @@ impl ExecState<'_> {
                         standalone,
                         out_schema: os.clone(),
                         cur_batch: None,
+                        cur_items: None,
                         cur_row: 0,
                         cur_item: 0,
                         next_sub_seq: 0,
@@ -3647,9 +3657,9 @@ impl ExecState<'_> {
                     )?
                     .0
                 };
-                self.delim_tables.insert(*delim_id, (d_schema, d_batches));
+                let prev_delim = self.delim_tables.insert(*delim_id, (d_schema, d_batches));
                 let r_res = self.eval_node(plan, *right);
-                self.delim_tables.remove(delim_id);
+                restore_map(&mut self.delim_tables, *delim_id, prev_delim);
                 let (_, r_schema, r_batches) = r_res?;
                 let (mut out, spilled) = self
                     .exec_hash_join_any_keys(&l_batches, &l_schema, &r_batches, &r_schema, spec)?;

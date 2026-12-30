@@ -329,9 +329,15 @@ pub(super) fn apply_validated_intents(
             Ok,
         )
     };
+    let is_md_frontmatter = |path: &[UpdatePathStep]| {
+        format == FormatId::Markdown
+            && matches!(path.first(), Some(UpdatePathStep::Key(k)) if k == "frontmatter")
+    };
     macro_rules! on_tgt {
         ($s:expr, $nidx:expr, $path:expr, |$t:ident| $body:expr) => {{
-            let cid = $nidx.and_then(|n| rcid(n, $s));
+            let cid = (!is_md_frontmatter($path))
+                .then(|| $nidx.and_then(|n| rcid(n, $s)))
+                .flatten();
             let steps = as_edit_steps($path);
             let $t = cid.map_or(EditTarget::Path(&steps), EditTarget::Node);
             $body.map_err(me)?;
@@ -347,7 +353,10 @@ pub(super) fn apply_validated_intents(
                     autovivify,
                 } => {
                     let v = ValueSpec::from_scalar(value);
-                    match node_idx.and_then(|n| rcid(n, s)) {
+                    let cid = (!is_md_frontmatter(path))
+                        .then(|| node_idx.and_then(|n| rcid(n, s)))
+                        .flatten();
+                    match cid {
                         Some(cid) => s.set(EditTarget::Node(cid), v).map_err(me)?,
                         None => s
                             .set_path(&as_edit_steps(path), v, *autovivify)

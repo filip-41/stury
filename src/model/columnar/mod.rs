@@ -99,7 +99,7 @@ pub use predicate::{
 #[allow(unused_imports)]
 pub(crate) use predicate::{
     apply_scan_predicates, cmp_decimal_vs_f64, cmp_decimal128_exact, eval_stats_may_match,
-    eval_stats_op_may_match,
+    eval_stats_may_match_opt, eval_stats_op_may_match, eval_stats_op_may_match_opt,
 };
 #[cfg(feature = "__columnar")]
 #[doc(hidden)]
@@ -398,9 +398,16 @@ fn coerce_column_for_stream(
                     "batch too large to encode into pinned 16-bit dictionary schema",
                 ));
             }
-            DictKeys::U16((0..raw_len as u16).collect())
+            DictKeys::U16((0..raw_len).map(|i| i as u16).collect())
         } else {
-            DictKeys::U32((0..raw_len as u32).collect())
+            if u32::try_from(raw_len.saturating_sub(1)).is_err() {
+                return Err(SourceError::new(
+                    "stream",
+                    SourceErrorKind::TypeMismatch,
+                    "batch too large to encode into pinned 32-bit dictionary schema",
+                ));
+            }
+            DictKeys::U32((0..raw_len).map(|i| i as u32).collect())
         };
         return Ok(ColumnVector::with_validity_and_absent(
             target.clone(),
@@ -434,17 +441,17 @@ fn coerce_column_for_stream(
             ))
         };
     }
-    match (target, &col.data) {
-        (LogicalType::Int64, ColumnData::FlatI32(v)) => {
+    match (target, &col.logical_type, &col.data) {
+        (LogicalType::Int64, LogicalType::Int32, ColumnData::FlatI32(v)) => {
             widen_flat!(LogicalType::Int64, FlatI64, v, |&x| i64::from(x));
         }
-        (LogicalType::Float64, ColumnData::FlatI32(v)) => {
+        (LogicalType::Float64, LogicalType::Int32, ColumnData::FlatI32(v)) => {
             widen_flat!(LogicalType::Float64, FlatF64, v, |&x| f64::from(x));
         }
-        (LogicalType::Float64, ColumnData::FlatI64(v)) => {
+        (LogicalType::Float64, LogicalType::Int64, ColumnData::FlatI64(v)) => {
             widen_flat!(LogicalType::Float64, FlatF64, v, |&x| x as f64);
         }
-        (LogicalType::Float64, ColumnData::FlatU64(v)) => {
+        (LogicalType::Float64, LogicalType::UInt64, ColumnData::FlatU64(v)) => {
             widen_flat!(LogicalType::Float64, FlatF64, v, |&x| x as f64);
         }
         _ => {}
@@ -874,5 +881,61 @@ mod tests {
         let strict_ok =
             align_batch_to_schema(exact, &plan, StreamSchemaPolicy::StrictError).unwrap();
         assert_eq!(strict_ok.columns[0].logical_type, LogicalType::Int64);
+    }
+
+    #[test]
+    fn coerce_decimal_to_float64_preserves_scale() {
+        let dec9 = ColumnVector::new(
+            LogicalType::Decimal {
+                precision: 9,
+                scale: 2,
+            },
+            ColumnData::FlatI32(alloc::vec![12_345, -500]),
+        );
+        let f1 = coerce_column_for_stream(dec9, &LogicalType::Float64, 2).unwrap();
+        assert_eq!(f1.slice_row_typed_scalar(0), ScalarValue::Float64(123.45));
+        assert_eq!(f1.slice_row_typed_scalar(1), ScalarValue::Float64(-5.0));
+
+        let dec18 = ColumnVector::new(
+            LogicalType::Decimal {
+                precision: 18,
+                scale: 3,
+            },
+            ColumnData::FlatI64(alloc::vec![987_654, -1_000]),
+        );
+        let f2 = coerce_column_for_stream(dec18, &LogicalType::Float64, 2).unwrap();
+        assert_eq!(f2.slice_row_typed_scalar(0), ScalarValue::Float64(987.654));
+        assert_eq!(f2.slice_row_typed_scalar(1), ScalarValue::Float64(-1.0));
+    }
+
+    #[test]
+    fn coerce_65536_row_batch_to_dict16_does_not_wrap_to_zero() {
+        let n = usize::from(u16::MAX) + 1;
+        let col = ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64((0..n as i64).collect()),
+        );
+        let target = LogicalType::Dict {
+            key_bits: 16,
+            value_type: alloc::boxed::Box::new(LogicalType::Int64),
+        };
+        let out = coerce_column_for_stream(col, &target, n).unwrap();
+        assert_eq!(out.len(), n);
+        match &out.data {
+            ColumnData::Dictionary {
+                keys: DictKeys::U16(ks),
+                ..
+            } => {
+                assert_eq!(ks.len(), n);
+                assert_eq!(ks[0], 0);
+                assert_eq!(ks[n - 1], u16::MAX);
+            }
+            other => panic!("expected DictKeys::U16, got {other:?}"),
+        }
+        assert_eq!(out.slice_row_typed_scalar(0), ScalarValue::Int64(0));
+        assert_eq!(
+            out.slice_row_typed_scalar(n - 1),
+            ScalarValue::Int64((n - 1) as i64)
+        );
     }
 }

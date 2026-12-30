@@ -499,6 +499,36 @@ fn match_struct_pat(
             }
             Ok(Some(make_obj(caps, st)))
         }
+        SqStructPat::Array { items, open } => {
+            let Ok(elems) = vh_to_arr(subj, st) else {
+                return Ok(None);
+            };
+            if (*open && elems.len() < items.len()) || (!*open && elems.len() != items.len()) {
+                return Ok(None);
+            }
+            let mut caps = Vec::new();
+            for (el, sub) in elems.iter().zip(items) {
+                let Some(sc) =
+                    match_struct_pat(*el, *sub, sq_specs, st, hooks, work, limits, depth + 1)?
+                else {
+                    return Ok(None);
+                };
+                if let Ok(sce) = vh_to_obj(sc, st) {
+                    caps.extend(sce);
+                }
+            }
+            Ok(Some(make_obj(caps, st)))
+        }
+        SqStructPat::Or(alts) => {
+            for sub in alts {
+                if let Some(sc) =
+                    match_struct_pat(subj, *sub, sq_specs, st, hooks, work, limits, depth + 1)?
+                {
+                    return Ok(Some(sc));
+                }
+            }
+            Ok(None)
+        }
     }
 }
 
@@ -1156,6 +1186,80 @@ mod tests {
             host.seen_rules
                 .iter()
                 .all(|r| r.as_deref() == Some("entry"))
+        );
+    }
+
+    #[test]
+    fn match_struct_pat_handles_escaped_lit_array_and_or() {
+        let mut st = VmStore::new(&[]);
+        let mut hooks = JqRuntimeHooks::default();
+        let mut specs = SqSpecs::default();
+        // 0: escaped string `"a\"b\nc"`
+        specs
+            .struct_pats
+            .push(SqStructPat::LitJson(String::from(r#""a\"b\nc""#)));
+        // 1: `1`
+        specs
+            .struct_pats
+            .push(SqStructPat::LitJson(String::from("1")));
+        // 2: `2`
+        specs
+            .struct_pats
+            .push(SqStructPat::LitJson(String::from("2")));
+        // 3: `1 | 2`
+        specs.struct_pats.push(SqStructPat::Or(vec![1, 2]));
+        // 4: `["a\"b\nc", 1 | 2]`
+        specs.struct_pats.push(SqStructPat::Array {
+            items: vec![0, 3],
+            open: false,
+        });
+
+        let s_ok = st.alloc_owned_str(b"a\"b\nc");
+        let arr_ok = st.alloc_array(vec![s_ok, VH::from_i64(2)]);
+        let arr_bad = st.alloc_array(vec![s_ok, VH::from_i64(3)]);
+        let arr_long = st.alloc_array(vec![s_ok, VH::from_i64(2), VH::from_i64(9)]);
+        let mut work = 0;
+        assert!(
+            match_struct_pat(
+                arr_ok,
+                4,
+                &specs,
+                &mut st,
+                &mut hooks,
+                &mut work,
+                default_limits(),
+                0
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(
+            match_struct_pat(
+                arr_bad,
+                4,
+                &specs,
+                &mut st,
+                &mut hooks,
+                &mut work,
+                default_limits(),
+                0
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            match_struct_pat(
+                arr_long,
+                4,
+                &specs,
+                &mut st,
+                &mut hooks,
+                &mut work,
+                default_limits(),
+                0
+            )
+            .unwrap()
+            .is_none()
         );
     }
 }

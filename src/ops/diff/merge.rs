@@ -264,11 +264,19 @@ pub fn merge_cst(
     format: FormatId,
     opts: &MergeOptions<'_>,
 ) -> Result<MergeResult, MergeError> {
-    if ours == theirs || base == theirs {
-        return Ok(MergeResult::Clean(ours.to_vec()));
-    }
-    if base == ours {
-        return Ok(MergeResult::Clean(theirs.to_vec()));
+    let fast_path_ok = opts
+        .edit_options
+        .target_format
+        .is_none_or(|tf| tf == format)
+        && !opts.edit_options.reflow
+        && !opts.guard_duplicate_keys;
+    if fast_path_ok {
+        if ours == theirs || base == theirs {
+            return Ok(MergeResult::Clean(ours.to_vec()));
+        }
+        if base == ours {
+            return Ok(MergeResult::Clean(theirs.to_vec()));
+        }
     }
     let driver = driver_for_format(format)?;
     let mut base_s = EditSession::parse_encoded(base, None, format)?;
@@ -1191,7 +1199,7 @@ fn render_conflict_markers(
             .map(|(s, e)| bytes[s..e].to_vec())
             .unwrap_or_default()
     };
-    let (mut repls, mut unplaced) = (Vec::new(), Vec::new());
+    let (mut placed_items, mut unplaced) = (Vec::new(), Vec::new());
     for c in conflicts {
         let placed = if cross_spec {
             None
@@ -1219,22 +1227,31 @@ fn render_conflict_markers(
             theirs_sl.clear();
         }
         match placed {
-            Some((s, e)) => repls.push((
-                s,
-                e,
-                format_marker_block(c, &base_sl, &src[s..e], &theirs_sl, effective_fmt, opts),
-            )),
+            Some((s, e)) => placed_items.push((s, e, c, base_sl, theirs_sl)),
             None => unplaced.push((c, base_sl, theirs_sl)),
         }
     }
-    repls.sort_unstable_by_key(|&(s, e, _)| (s, e));
+    placed_items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     let (mut out, mut cursor) = (Vec::with_capacity(src.len() + conflicts.len() * 96), 0usize);
-    for (s, e, block) in repls {
-        if s >= cursor {
-            out.extend_from_slice(&src[cursor..s]);
+    let mut prev_emitted_empty: Option<usize> = None;
+    for (s, e, c, base_sl, theirs_sl) in placed_items {
+        if s < cursor || (s == e && prev_emitted_empty == Some(s)) {
+            unplaced.push((c, Vec::new(), Vec::new()));
+            continue;
         }
-        out.extend_from_slice(&block);
-        cursor = cursor.max(e);
+        out.extend_from_slice(&src[cursor..s]);
+        out.extend_from_slice(&format_marker_block(
+            c,
+            &base_sl,
+            &src[s..e],
+            &theirs_sl,
+            effective_fmt,
+            opts,
+        ));
+        cursor = e;
+        if s == e {
+            prev_emitted_empty = Some(s);
+        }
     }
     out.extend_from_slice(&src[cursor..]);
     if !unplaced.is_empty() && !out.is_empty() && !out.ends_with(b"\n") {
@@ -1402,10 +1419,67 @@ mod tests {
     #[test]
     fn merge_cst_short_circuits_byte_equal_before_parsing() {
         let raw = b"not valid json at all";
+        let no_dup_guard = MergeOptions {
+            guard_duplicate_keys: false,
+            ..MergeOptions::default()
+        };
         assert_eq!(
-            merge_cst(raw, raw, raw, FormatId::Json, &MergeOptions::default()).unwrap(),
+            merge_cst(raw, raw, raw, FormatId::Json, &no_dup_guard).unwrap(),
             MergeResult::Clean(raw.to_vec())
         );
+
+        // With `guard_duplicate_keys: true` (default), byte-equal duplicate-key inputs must not bypass validation.
+        let dup = br#"{"a":1,"a":2}"#;
+        assert!(matches!(
+            merge_cst(dup, dup, dup, FormatId::Json, &MergeOptions::default()),
+            Err(MergeError::DuplicateKey { .. })
+        ));
+
+        // With `reflow: true`, byte-equal inputs must still be reflowed instead of returned verbatim.
+        let compact = br#"{"a":1,"b":2}"#;
+        let reflow_opts = MergeOptions {
+            guard_duplicate_keys: false,
+            edit_options: EditOptions {
+                reflow: true,
+                indent: Some(2),
+                ..EditOptions::default()
+            },
+            ..MergeOptions::default()
+        };
+        let MergeResult::Clean(reflowed) =
+            merge_cst(compact, compact, compact, FormatId::Json, &reflow_opts).unwrap()
+        else {
+            panic!("expected clean reflow merge");
+        };
+        assert_ne!(reflowed, compact);
+        assert!(
+            core::str::from_utf8(&reflowed)
+                .unwrap()
+                .contains("\n  \"a\": 1")
+        );
+
+        // With cross-format `target_format`, byte-equal inputs must still convert formats.
+        #[cfg(feature = "fmt-yaml")]
+        {
+            let conv_opts = MergeOptions {
+                guard_duplicate_keys: false,
+                edit_options: EditOptions {
+                    target_format: Some(FormatId::Yaml),
+                    ..EditOptions::default()
+                },
+                ..MergeOptions::default()
+            };
+            let MergeResult::Clean(yaml_out) =
+                merge_cst(compact, compact, compact, FormatId::Json, &conv_opts).unwrap()
+            else {
+                panic!("expected clean target_format merge");
+            };
+            let yaml_str = core::str::from_utf8(&yaml_out).unwrap();
+            assert!(
+                yaml_str.contains("a: 1") && !yaml_str.trim_start().starts_with('{'),
+                "{yaml_str}"
+            );
+        }
     }
 
     #[test]
@@ -2467,5 +2541,31 @@ mod tests {
                 .collect();
             assert_eq!(remap_token_span(lo, hi, &edits), want, "{name}");
         }
+    }
+
+    #[test]
+    fn overlapping_same_line_conflicts_do_not_duplicate_source_line() {
+        let base = br#"{"a":1,"b":1}"#;
+        let ours = br#"{"a":2,"b":20}"#;
+        let theirs = br#"{"a":3,"b":30}"#;
+        let opts = MergeOptions {
+            strategy: ConflictStrategy::Markers,
+            ..MergeOptions::default()
+        };
+        let MergeResult::Conflicts {
+            output: rendered,
+            conflicts,
+        } = merge_cst(base, ours, theirs, FormatId::Json, &opts).unwrap()
+        else {
+            panic!("expected conflict");
+        };
+        assert_eq!(conflicts.len(), 2);
+        let text = core::str::from_utf8(&rendered).unwrap();
+        assert_eq!(
+            text.matches(r#"{"a":2,"b":20}"#).count(),
+            1,
+            "overlapping same-line conflict must not duplicate source line:\n{text}"
+        );
+        assert_eq!(text.matches("<<<<<<< ours").count(), 2, "{text}");
     }
 }

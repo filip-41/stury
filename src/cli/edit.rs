@@ -1222,7 +1222,10 @@ fn try_fast_edit(
     match fmt {
         F::Json => EditSession::try_fast_json_commit(raw, &bops, eo),
         F::Hcl => EditSession::try_fast_hcl_commit(raw, &bops, eo),
-        F::Html => EditSession::try_fast_html_commit(raw, &bops, eo),
+        F::Html => match EditSession::try_fast_html_commit(raw, &bops, eo) {
+            Err(EditError::NotFound | EditError::InvalidTarget) => Ok(None),
+            other => other,
+        },
         _ => Ok(None),
     }
 }
@@ -1586,7 +1589,7 @@ pub(crate) fn run_edit_cst_ops(o: &CliOptions, script: &str, cfg: Option<&Projec
             }
         };
         if !o.create
-            && matches!(fmt, F::Json | F::Hcl)
+            && matches!(fmt, F::Json | F::Hcl | F::Html)
             && let Some(c) = try_fast_edit(fmt, raw, &ops, eo).map_err(ee)?
         {
             return Ok(Ok(c));

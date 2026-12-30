@@ -758,6 +758,79 @@ mod tests {
         );
         assert_eq!(csv_out, b"id,name\n1,a\n2,b\n");
 
+        // Chunk-2+ drift checks on bounded-RAM streaming NDJSON -> CSV.
+        // 1) `null` in an `Int64` column across later chunks is permitted.
+        let mut null_ok = Vec::new();
+        for i in 0..8 {
+            null_ok.extend_from_slice(alloc::format!("{{\"id\":{i}}}\n").as_bytes());
+        }
+        null_ok.extend_from_slice(b"{\"id\":null}\n");
+        let mut null_csv = Vec::new();
+        let null_res = try_convert_stream(
+            &mut null_ok.as_slice(),
+            F::Ndjson,
+            &mut null_csv,
+            F::Csv,
+            &ReadOptions::default(),
+            &WriteOptions::default(),
+            64,
+            &InlineExecutor,
+            &NeverCancel,
+        );
+        assert!(
+            matches!(null_res, Ok(StreamConvertOutcome::Done)),
+            "null in later chunk should succeed"
+        );
+        // 2) New column, incompatible type change, and non-object record must error explicitly.
+        for bad_tail in [
+            b"{\"id\":99,\"extra\":1}\n".as_slice(),
+            b"{\"id\":\"not-an-int\"}\n".as_slice(),
+            b"[1,2,3]\n".as_slice(),
+        ] {
+            let mut input = Vec::new();
+            for i in 0..8 {
+                input.extend_from_slice(alloc::format!("{{\"id\":{i}}}\n").as_bytes());
+            }
+            input.extend_from_slice(bad_tail);
+            let mut bad_csv = Vec::new();
+            let bad_res = try_convert_stream(
+                &mut input.as_slice(),
+                F::Ndjson,
+                &mut bad_csv,
+                F::Csv,
+                &ReadOptions::default(),
+                &WriteOptions::default(),
+                64,
+                &InlineExecutor,
+                &NeverCancel,
+            );
+            assert!(
+                matches!(
+                    bad_res,
+                    Err(StreamConvertError::Source(ref e)) if e.kind == K::TypeMismatch
+                ),
+                "expected TypeMismatch for chunk-2+ drift {bad_tail:?}"
+            );
+        }
+
+        // Multi-doc tree targets (e.g. Rfc7464->Ndjson) still stream directly.
+        let mut nd_out = Vec::new();
+        let nd_outcome = try_convert_stream(
+            &mut rs.as_slice(),
+            F::Rfc7464,
+            &mut nd_out,
+            F::Ndjson,
+            &ReadOptions::default(),
+            &WriteOptions::default(),
+            usize::MAX,
+            &InlineExecutor,
+            &NeverCancel,
+        );
+        assert!(
+            matches!(nd_outcome, Ok(StreamConvertOutcome::Done)),
+            "expected streaming Rfc7464->Ndjson conversion"
+        );
+
         // parse_json_stream_tape decodes escaped strings cleanly (clears NEEDS_DECODE).
         for (sfmt, input) in [
             (
@@ -895,5 +968,93 @@ mod tests {
             err.offset > Some(0),
             "textproto CST error should keep byte offset: {err:?}"
         );
+    }
+
+    #[test]
+    fn dispatch_sheet_header_cbor_msgpack_max_nodes_and_protobuf_depth_leaf() {
+        use crate::host::AtomicCancelToken;
+
+        // 1. `opts.csv_header = Some(false)` propagates to `read_table_batches` for XLSX.
+        let mut wb =
+            crate::formats::sheet::WorkbookData::new(crate::formats::sheet::SheetFormat::Xlsx);
+        let mut sh = crate::formats::sheet::SheetData::new("S1");
+        sh.set(
+            0,
+            0,
+            crate::formats::sheet::CellData::value(crate::formats::sheet::CellValue::Int(1)),
+        );
+        sh.set(
+            1,
+            0,
+            crate::formats::sheet::CellData::value(crate::formats::sheet::CellValue::Int(2)),
+        );
+        wb.sheets.push(sh);
+        let xlsx = crate::formats::sheet::write_xlsx_workbook(&wb).unwrap();
+        let no_hdr = ReadOptions {
+            csv_header: Some(false),
+            ..ReadOptions::default()
+        };
+        let tbl =
+            read_table_batches(&xlsx, F::Xlsx, &no_hdr, &InlineExecutor, &NeverCancel).unwrap();
+        assert_eq!(tbl.batches.iter().map(|b| b.len()).sum::<usize>(), 2);
+
+        // 2. `opts.max_nodes` enforced inside CBOR & MsgPack validators without tape allocation.
+        let cap = ReadOptions {
+            max_nodes: Some(3),
+            ..ReadOptions::default()
+        };
+        let cbor_arr = [0x84u8, 1, 2, 3, 4]; // 5 nodes
+        assert_eq!(
+            validate_bytes(&cbor_arr, F::Cbor, &cap, &InlineExecutor, &NeverCancel)
+                .unwrap_err()
+                .kind,
+            K::OutOfMemory
+        );
+        let mp_arr = [0x94u8, 1, 2, 3, 4]; // 5 nodes
+        assert_eq!(
+            validate_bytes(&mp_arr, F::MsgPack, &cap, &InlineExecutor, &NeverCancel)
+                .unwrap_err()
+                .kind,
+            K::OutOfMemory
+        );
+
+        // 3. Protobuf binary leaf `bytes` at `depth == max_depth` decodes cleanly as bytes.
+        // Outer field 1 (len-delimited msg at depth 1) wrapping field 2 (binary bytes `\x00\xFF`,
+        // whose heuristic probe runs at depth 2 > max_depth = 1).
+        let inner = [0x12u8, 0x02, 0x00, 0xFF];
+        let mut outer = vec![0x0Au8, inner.len() as u8];
+        outer.extend_from_slice(&inner);
+        let po = crate::formats::protobuf::ProtobufOptions {
+            max_depth: 1,
+            ..Default::default()
+        };
+        let pb_tape = crate::formats::protobuf::parse_wire_with_options(&outer, po)
+            .expect("protobuf binary leaf at depth == max_depth must not fail with DepthExceeded");
+        assert!(
+            pb_tape
+                .nodes()
+                .iter()
+                .any(|n| n.kind() == Some(crate::model::NodeKind::Bytes))
+        );
+
+        // 4. `try_stream_json_records` checks cancellation per chunk.
+        let cancelled = AtomicCancelToken::new();
+        cancelled.cancel();
+        let mut out = Vec::new();
+        let res = try_convert_stream(
+            &mut b"{\"a\":1}\n".as_slice(),
+            F::Ndjson,
+            &mut out,
+            F::Json,
+            &ReadOptions::default(),
+            &WriteOptions::default(),
+            usize::MAX,
+            &InlineExecutor,
+            &cancelled,
+        );
+        assert!(matches!(
+            res,
+            Err(StreamConvertError::Source(ref e)) if e.kind == K::Cancelled
+        ));
     }
 }

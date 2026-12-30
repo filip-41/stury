@@ -146,16 +146,30 @@ impl<'a> Binder<'a> {
                 self.resolve_col_ref(None, name, *quoted, expr.offset, scope, plan)
             }
             ExprKind::CompoundIdent(parts) => {
-                if parts.len() == 2 {
-                    match self.resolve_col_ref(
-                        Some(&parts[0].0),
-                        &parts[1].0,
-                        parts[1].1,
-                        expr.offset,
-                        scope,
-                        plan,
-                    ) {
-                        Ok(found) => return Ok(found),
+                if parts.len() >= 2 {
+                    match self.with_suppress_null_missing(|this| {
+                        this.resolve_col_ref(
+                            Some(&parts[0].0),
+                            &parts[1].0,
+                            parts[1].1,
+                            expr.offset,
+                            scope,
+                            plan,
+                        )
+                    }) {
+                        Ok(found) => {
+                            if parts.len() == 2 {
+                                return Ok(found);
+                            }
+                            let syms: Vec<_> = parts[2..]
+                                .iter()
+                                .map(|(s, _)| plan.exprs_mut().intern_sym(s))
+                                .collect();
+                            return Ok((
+                                plan.exprs_mut().path_get(found.0, &syms),
+                                LogicalType::Variant,
+                            ));
+                        }
                         Err(e) if e.message.starts_with("ambiguous") => return Err(e),
                         Err(_) => {}
                     }
@@ -682,7 +696,10 @@ fn eval_const_list_items(items: &[SqlExpr]) -> Result<(Vec<ScalarValue>, Logical
         let v = match &it.kind {
             ExprKind::Lit(v) => v.clone(),
             ExprKind::Unary(UnaryOp::Neg, arg) => match arg.kind {
-                ExprKind::Lit(ScalarValue::Int64(n)) => ScalarValue::Int64(n.wrapping_neg()),
+                ExprKind::Lit(ScalarValue::Int64(n)) => ScalarValue::Int64(
+                    n.checked_neg()
+                        .ok_or_else(|| sem(it.offset, "integer literal overflow"))?,
+                ),
                 ExprKind::Lit(ScalarValue::Float64(f)) => ScalarValue::Float64(-f),
                 _ => {
                     return Err(sem(

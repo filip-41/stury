@@ -730,6 +730,10 @@ impl EditSession {
         kind: MutationKind,
         op: impl FnOnce(&dyn CstEditDriver, &mut CstTree, ChildId) -> Result<R, EditError>,
     ) -> Result<R, EditError> {
+        #[cfg(feature = "fmt-markdown")]
+        if self.format == FormatId::Markdown && self.inner_fm.is_some() {
+            md_flush_inner_fm(self, self.comment_policy, self.edit_anchors)?;
+        }
         self.with_unshare_rollback(|s| {
             let driver = s.driver.ok_or(EditError::InvalidTarget)?;
             let cid = s.resolve_and_prepare(target, kind)?;
@@ -990,6 +994,10 @@ impl EditSession {
         #[cfg(feature = "fmt-html")]
         if self.html.is_some() {
             return Err(EditError::LayoutConflict);
+        }
+        #[cfg(feature = "fmt-markdown")]
+        if self.format == FormatId::Markdown && self.inner_fm.is_some() {
+            md_flush_inner_fm(self, self.comment_policy, self.edit_anchors)?;
         }
         let pol = self.comment_policy;
         let outcome = self.with_unshare_rollback(|s| {
@@ -2696,34 +2704,40 @@ mod markdown_bridge {
         {
             let info = frontmatter_info(&session.tree).ok_or(EditError::NotFound)?;
             if inner_fm_format(info.lang).is_some() {
-                let mut rest_members = Vec::new();
-                for (k, v) in members {
-                    if k == "#text" {
-                        session.inner_fm = None;
-                        let target = resolve_md_path(
-                            &session.tree,
-                            &[EditStep::Key("frontmatter"), EditStep::Key("#text")],
-                        )?;
-                        apply_md_set(&mut session.tree, target, v)?;
-                    } else if k == "@lang" {
-                        md_flush_inner_fm(session, session.comment_policy, session.edit_anchors)?;
-                        let ValueSpec::String(s) = v else {
-                            return Err(EditError::UnspellableValue);
-                        };
-                        set_frontmatter_lang(&mut session.tree, info.fm_node, &s)?;
-                    } else if !k.starts_with('@') {
-                        rest_members.push((k, v));
-                    }
-                }
-                if !rest_members.is_empty() {
-                    run_inner_fm(session, true, true, |s| {
-                        for (k, v) in rest_members {
-                            s.set_path(&[EditStep::Key(&k)], v, false)?;
+                return session.transaction(|session| {
+                    let mut rest_members = Vec::new();
+                    for (k, v) in members {
+                        if k == "#text" {
+                            session.inner_fm = None;
+                            let target = resolve_md_path(
+                                &session.tree,
+                                &[EditStep::Key("frontmatter"), EditStep::Key("#text")],
+                            )?;
+                            apply_md_set(&mut session.tree, target, v)?;
+                        } else if k == "@lang" {
+                            md_flush_inner_fm(
+                                session,
+                                session.comment_policy,
+                                session.edit_anchors,
+                            )?;
+                            let ValueSpec::String(s) = v else {
+                                return Err(EditError::UnspellableValue);
+                            };
+                            set_frontmatter_lang(&mut session.tree, info.fm_node, &s)?;
+                        } else if !k.starts_with('@') {
+                            rest_members.push((k, v));
                         }
-                        Ok(())
-                    })?;
-                }
-                return Ok(());
+                    }
+                    if !rest_members.is_empty() {
+                        run_inner_fm(session, true, true, |s| {
+                            for (k, v) in rest_members {
+                                s.set_path(&[EditStep::Key(&k)], v, false)?;
+                            }
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
+                });
             }
             let target = resolve_md_path(&session.tree, steps)?;
             return apply_md_set(&mut session.tree, target, ValueSpec::Object(members));
@@ -2774,19 +2788,23 @@ mod markdown_bridge {
             else {
                 unreachable!()
             };
-            let fm_nid = insert_new_frontmatter(&mut session.tree, "yaml", Vec::new())?;
-            if !members.is_empty() {
-                run_inner_fm(session, true, true, |s| {
-                    for (mk, mv) in members {
-                        let _ = s.insert(
-                            EditTarget::Path(&[]),
-                            Position::Last,
-                            InsertSpec::Member { key: mk, value: mv },
-                        )?;
-                    }
-                    Ok(())
-                })?;
-            }
+            let mut fm_nid = NodeId::NONE;
+            session.transaction(|session| {
+                fm_nid = insert_new_frontmatter(&mut session.tree, "yaml", Vec::new())?;
+                if !members.is_empty() {
+                    run_inner_fm(session, true, true, |s| {
+                        for (mk, mv) in members {
+                            let _ = s.insert(
+                                EditTarget::Path(&[]),
+                                Position::Last,
+                                InsertSpec::Member { key: mk, value: mv },
+                            )?;
+                        }
+                        Ok(())
+                    })?;
+                }
+                Ok::<(), EditError>(())
+            })?;
             return Ok(fm_nid);
         }
 

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -193,6 +194,7 @@ pub(super) struct StreamingSelectorList {
     selectors: Vec<ComplexSelector>,
     tag_filter: TagFilter,
     needs_ancestor_attrs: bool,
+    ancestor_attr_names: BTreeSet<Box<str>>,
 }
 
 /// Read-only view over either zero-allocation parsed start-tag spans or owned ancestor attributes.
@@ -289,9 +291,18 @@ pub(super) fn compile_streaming_selector(
         .collect::<Result<Vec<_>, _>>()?;
     let mut tag_filter = TagFilter::default();
     let mut needs_ancestor_attrs = false;
+    let mut ancestor_attr_names = BTreeSet::new();
     for sel in &selectors {
         let last = sel.0.len() - 1;
         tag_filter.insert_node_test(&sel.0[last].1.elem);
+        for (_, c) in &sel.0[..last] {
+            for pred in &c.preds {
+                collect_pred_attrs(pred, &mut ancestor_attr_names);
+            }
+        }
+        for pred in &sel.0[last].1.preds {
+            collect_ancestor_pred_attrs(pred, &mut ancestor_attr_names);
+        }
         if !needs_ancestor_attrs {
             needs_ancestor_attrs = sel.0[..last]
                 .iter()
@@ -303,7 +314,64 @@ pub(super) fn compile_streaming_selector(
         selectors,
         tag_filter,
         needs_ancestor_attrs,
+        ancestor_attr_names,
     })
+}
+
+fn collect_pred_attrs(pred: &CompiledPred, out: &mut BTreeSet<Box<str>>) {
+    match pred {
+        CompiledPred::Class(_) => {
+            out.insert(Box::from("class"));
+        }
+        CompiledPred::Id(_) => {
+            out.insert(Box::from("id"));
+        }
+        CompiledPred::AttrMatch { local, .. } => {
+            out.insert(local.to_ascii_lowercase().into_boxed_str());
+        }
+        CompiledPred::Pseudo(CompiledPseudo::Checked) => {
+            out.insert(Box::from("checked"));
+            out.insert(Box::from("selected"));
+            out.insert(Box::from("type"));
+        }
+        CompiledPred::Pseudo(CompiledPseudo::Disabled | CompiledPseudo::Enabled) => {
+            out.insert(Box::from("disabled"));
+        }
+        CompiledPred::Ancestors(parts) => {
+            for (_, c) in parts {
+                for p in &c.preds {
+                    collect_pred_attrs(p, out);
+                }
+            }
+        }
+        CompiledPred::Not(inner) => collect_pred_attrs(inner, out),
+        CompiledPred::And(a, b) | CompiledPred::Or(a, b) => {
+            collect_pred_attrs(a, out);
+            collect_pred_attrs(b, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_ancestor_pred_attrs(pred: &CompiledPred, out: &mut BTreeSet<Box<str>>) {
+    match pred {
+        CompiledPred::Pseudo(CompiledPseudo::Disabled | CompiledPseudo::Enabled) => {
+            out.insert(Box::from("disabled"));
+        }
+        CompiledPred::Ancestors(parts) => {
+            for (_, c) in parts {
+                for p in &c.preds {
+                    collect_pred_attrs(p, out);
+                }
+            }
+        }
+        CompiledPred::Not(inner) => collect_ancestor_pred_attrs(inner, out),
+        CompiledPred::And(a, b) | CompiledPred::Or(a, b) => {
+            collect_ancestor_pred_attrs(a, out);
+            collect_ancestor_pred_attrs(b, out);
+        }
+        _ => {}
+    }
 }
 
 fn pred_needs_any_attr(pred: &CompiledPred) -> bool {
@@ -742,6 +810,11 @@ impl StreamingSelectorList {
     #[inline(always)]
     pub(super) const fn needs_ancestor_attrs(&self) -> bool {
         self.needs_ancestor_attrs
+    }
+
+    #[inline]
+    pub(super) fn ancestor_attr_names(&self) -> &BTreeSet<Box<str>> {
+        &self.ancestor_attr_names
     }
 
     #[inline]

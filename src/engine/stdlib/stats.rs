@@ -226,9 +226,13 @@ pub(crate) struct HistBin {
     pub count: u64,
 }
 
-/// Computes a fixed-bin histogram over `vals` with `bins >= 1`.
+/// Hard upper bound on fixed-width histogram bin count to prevent pathological OOM allocations.
+pub(crate) const MAX_HISTOGRAM_BINS: usize = 65_536;
+
+/// Computes a fixed-bin histogram over `vals` with `bins >= 1` (capped at [`MAX_HISTOGRAM_BINS`]).
 #[must_use]
 pub(crate) fn histogram(vals: &[f64], bins: usize) -> Vec<HistBin> {
+    let bins = bins.min(MAX_HISTOGRAM_BINS);
     let Some((lo, hi)) = (bins > 0).then(|| minmax(vals)).flatten() else {
         return Vec::new();
     };

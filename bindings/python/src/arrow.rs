@@ -44,7 +44,29 @@ const ARROW_STREAM_NAME: &CStr = c"arrow_array_stream";
 
 pub(crate) trait ArrowCapsuleItem: Sized {
     const NAME: &'static CStr;
+    /// Whether `release()` may block/join a producer thread or invoke foreign callbacks
+    /// that require the GIL, and therefore must detach the GIL before running.
+    const RELEASE_DETACH_GIL: bool = false;
     fn release(&mut self);
+}
+
+/// Panic-safe RAII guard around `PyEval_SaveThread`/`PyEval_RestoreThread` for C destructors.
+struct GilDetachGuard(*mut ffi::PyThreadState);
+
+impl GilDetachGuard {
+    /// # Safety
+    /// Caller must currently hold an attached Python thread state (the GIL on GIL builds).
+    unsafe fn new() -> Self {
+        // SAFETY: Caller guarantees an attached Python thread state.
+        Self(unsafe { ffi::PyEval_SaveThread() })
+    }
+}
+
+impl Drop for GilDetachGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was returned by `PyEval_SaveThread` on this thread.
+        unsafe { ffi::PyEval_RestoreThread(self.0) };
+    }
 }
 
 impl ArrowCapsuleItem for ArrowSchema {
@@ -63,6 +85,7 @@ impl ArrowCapsuleItem for ArrowArray {
 
 impl ArrowCapsuleItem for ArrowArrayStream {
     const NAME: &'static CStr = ARROW_STREAM_NAME;
+    const RELEASE_DETACH_GIL: bool = true;
     fn release(&mut self) {
         self.release_in_place();
     }
@@ -91,7 +114,13 @@ unsafe extern "C" fn capsule_destructor<T: ArrowCapsuleItem>(capsule: *mut ffi::
     } else {
         // SAFETY: `ptr` came from `Box::into_raw(Box::new(val))` in `into_capsule`.
         let mut boxed = unsafe { Box::from_raw(ptr.cast::<T>()) };
-        boxed.release();
+        if T::RELEASE_DETACH_GIL {
+            // SAFETY: CPython invokes capsule destructors with the thread attached (GIL held).
+            let _detach = unsafe { GilDetachGuard::new() };
+            boxed.release();
+        } else {
+            boxed.release();
+        }
     }
     if !ptype.is_null() || !pvalue.is_null() || !ptb.is_null() {
         // SAFETY: Restoring the exact exception fetched above preserves it across `tp_dealloc`.
@@ -113,7 +142,13 @@ fn into_capsule<T: ArrowCapsuleItem>(py: Python<'_>, val: T) -> PyResult<Py<PyAn
     if cap_ptr.is_null() {
         // SAFETY: `PyCapsule_New` failed, so ownership of `raw` remains with us.
         let mut boxed = unsafe { Box::from_raw(raw) };
-        boxed.release();
+        if T::RELEASE_DETACH_GIL {
+            // SAFETY: `py` token proves the current thread is attached to Python.
+            let _detach = unsafe { GilDetachGuard::new() };
+            boxed.release();
+        } else {
+            boxed.release();
+        }
         return Err(PyErr::fetch(py));
     }
     // SAFETY: `cap_ptr` is a newly created owned `PyCapsule` reference.
@@ -1353,6 +1388,36 @@ enum PullStep {
 #[pyclass(frozen, module = "stury")]
 pub struct RecordBatchStream {
     inner: Mutex<StreamInner>,
+}
+
+impl Drop for RecordBatchStream {
+    fn drop(&mut self) {
+        let inner = match self.inner.get_mut() {
+            Ok(inner) => inner,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let cancel = inner.cancel.take();
+        let old_stream = inner.stream.take();
+        let old_schema = inner.cached_schema.take();
+        if old_stream.is_none() && old_schema.is_none() {
+            return;
+        }
+        let release = move || {
+            if let Some(c) = cancel {
+                c.cancel();
+            }
+            drop(old_stream);
+            drop(old_schema);
+        };
+        // Detach the GIL before releasing/joining `ArrowArrayStream` (`StreamState`), preventing
+        // deadlock if the producer thread or a foreign release callback needs the GIL.
+        // SAFETY: `Py_IsInitialized` is safe to query from any thread.
+        if unsafe { ffi::Py_IsInitialized() } != 0 {
+            Python::attach(|py| py.detach(release));
+        } else {
+            release();
+        }
+    }
 }
 
 impl RecordBatchStream {

@@ -68,3 +68,35 @@ const HCL_DRIVER: HclCstAdapter = HclCstAdapter::new(HclAlignmentPolicy::Minimal
 pub(crate) fn hcl_driver() -> &'static dyn CstEditDriver {
     &HCL_DRIVER
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+
+    #[test]
+    fn hcl2_quoted_template_does_not_leak_depth_and_requires_heredoc_eol() {
+        // Sequential quoted literals inside `${...}` must pop depth on each closing `"`.
+        let mut src = String::from("x = \"${join(\",\", [");
+        for i in 0..32 {
+            if i > 0 {
+                src.push_str(", ");
+            }
+            src.push_str("\"v\"");
+        }
+        src.push_str("])}\"\n");
+        let tight = HclLimits {
+            max_depth: 8,
+            max_nodes: 0,
+        };
+        validate_with_limits_offset(src.as_bytes(), tight)
+            .expect("sequential quoted strings in template must not leak depth");
+
+        // Heredoc closing marker requires a trailing newline per existing HCL conformance contract.
+        assert!(
+            validate_with_limits_offset(b"msg = <<EOF\nhello\nEOF", HclLimits::default()).is_err()
+        );
+        validate_with_limits_offset(b"msg = <<EOF\nhello\nEOF\n", HclLimits::default())
+            .expect("heredoc closing marker with trailing newline must be valid");
+    }
+}

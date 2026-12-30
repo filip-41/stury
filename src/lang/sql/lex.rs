@@ -97,15 +97,20 @@ fn syn(offset: usize, msg: impl Into<String>) -> SqlError {
 
 #[cfg(feature = "query-core")]
 pub(super) fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
-    tokenize_inner(src, false)
+    tokenize_with_depth(src, DEFAULT_MAX_QUERY_DEPTH)
+}
+
+#[cfg(feature = "query-core")]
+pub(super) fn tokenize_with_depth(src: &str, max_depth: usize) -> Result<Vec<Token>, SqlError> {
+    tokenize_inner(src, false, max_depth)
 }
 
 #[allow(dead_code)]
 pub(crate) fn tokenize_ddl(src: &str) -> Result<Vec<Token>, SqlError> {
-    tokenize_inner(src, true)
+    tokenize_inner(src, true, 0)
 }
 
-fn tokenize_inner(src: &str, ddl: bool) -> Result<Vec<Token>, SqlError> {
+fn tokenize_inner(src: &str, ddl: bool, _max_depth: usize) -> Result<Vec<Token>, SqlError> {
     let (bytes, n, mut i, mut out) = (src.as_bytes(), src.len(), 0usize, Vec::new());
     while i < n {
         let (b, next) = (bytes[i], bytes.get(i + 1).copied().unwrap_or(0));
@@ -162,7 +167,7 @@ fn tokenize_inner(src: &str, ddl: bool) -> Result<Vec<Token>, SqlError> {
         } else {
             #[cfg(feature = "query-core")]
             if !ddl && b == b'~' {
-                let sc = scan_embed(src, start, DEFAULT_MAX_QUERY_DEPTH).map_err(|e| {
+                let sc = scan_embed(src, start, _max_depth).map_err(|e| {
                     let k = e.kind.map(
                         CompileErrorKind::Syntax,
                         CompileErrorKind::Semantic,

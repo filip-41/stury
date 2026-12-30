@@ -20,11 +20,9 @@ fuzz_target!(|data: &[u8]| {
     let split = (usize::from(selector) * body.len()) / 256;
     let (left, right) = body.split_at(split);
 
-    let load_opts = SchemaLoadOptions {
-        max_depth: 32,
-        max_nodes: 2_048,
-        ..SchemaLoadOptions::default()
-    };
+    let mut load_opts = SchemaLoadOptions::default();
+    load_opts.max_depth = 32;
+    load_opts.max_nodes = 2_048;
 
     let mut val_opts = ValidateOptions::default();
     val_opts.max_errors = 8;

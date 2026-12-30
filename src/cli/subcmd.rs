@@ -706,7 +706,7 @@ fn parse_multi_dv(b: &[u8], fmt: F, nm: &str, ro: &ReadOptions) -> Result<Vec<Di
     Ok(docs)
 }
 
-fn diff_ops_to_json(ops: &[DiffOp], left: &LeftLookup) -> String {
+fn diff_ops_to_json(ops: &[DiffOp], left: &LeftLookup, redact: &[String]) -> String {
     let items: Vec<ScalarValue> = ops
         .iter()
         .enumerate()
@@ -722,7 +722,12 @@ fn diff_ops_to_json(ops: &[DiffOp], left: &LeftLookup) -> String {
                     (Box::from("path"), ScalarValue::Utf8(path.clone())),
                 ];
                 if let Some(old) = left.get(i, path) {
-                    fs.push((Box::from("old_value"), old.to_scalar()));
+                    let old_val = if any_pointer_matches(path, redact) {
+                        ScalarValue::Utf8(REDACTED.to_owned())
+                    } else {
+                        old.to_scalar()
+                    };
+                    fs.push((Box::from("old_value"), old_val));
                 }
                 ScalarValue::Struct(fs)
             }
@@ -1130,7 +1135,7 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
     let text = if o.emit_patch {
         format!("{}\n", diff_to_json_patch(&ops).map_err(E::rt)?)
     } else if matches!(o.to, Some(OutputFormat::Format(F::Json))) {
-        diff_ops_to_json(&ops, &left)
+        diff_ops_to_json(&ops, &left, &o.redact)
     } else {
         let (mut added, mut removed, mut modified) = (0usize, 0usize, 0usize);
         let mut out_s = String::new();
@@ -1391,4 +1396,38 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         "stury: merge does not support format '{}'",
         fmt.name()
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_ops_to_json_redacts_removed_old_value() {
+        let ops = vec![
+            DiffOp::Remove {
+                path: "/auth/token".into(),
+            },
+            DiffOp::Remove {
+                path: "/public".into(),
+            },
+        ];
+        let left = LeftLookup::Removed(vec![
+            Some(DiffValue::String("super-secret-token".into())),
+            Some(DiffValue::String("visible-value".into())),
+        ]);
+        let json = diff_ops_to_json(&ops, &left, &["/auth".into()]);
+        assert!(
+            !json.contains("super-secret-token"),
+            "removed secret leaked: {json}"
+        );
+        assert!(
+            json.contains(REDACTED),
+            "expected redacted placeholder in: {json}"
+        );
+        assert!(
+            json.contains("visible-value"),
+            "non-matching path should remain intact: {json}"
+        );
+    }
 }

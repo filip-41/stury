@@ -381,7 +381,8 @@ impl<'a> Lexer<'a> {
 
     fn lex_regex_or_glob(&mut self, kind: u8, start: usize) -> Result<TokKind, SqError> {
         self.i += 3;
-        let (mut body, mut in_class, mut closed) = (String::new(), false, false);
+        let (mut body, mut in_class, mut class_start, mut closed) =
+            (String::new(), false, None::<usize>, false);
         while let Some(b) = self.peek(0) {
             if b == b'\\' && self.peek(1).is_some() {
                 if self.peek(1) == Some(b'/') {
@@ -401,8 +402,20 @@ impl<'a> Lexer<'a> {
                 closed = true;
                 break;
             }
-            if kind == b'r' && matches!(b, b'[' | b']') {
-                in_class = b == b'[';
+            if kind == b'r' {
+                if !in_class && b == b'[' {
+                    in_class = true;
+                    class_start = Some(body.len());
+                } else if in_class && b == b']' {
+                    let is_literal_first = class_start.is_some_and(|cs| {
+                        body.len() == cs + 1
+                            || (body.len() == cs + 2 && body.as_bytes().get(cs + 1) == Some(&b'^'))
+                    });
+                    if !is_literal_first {
+                        in_class = false;
+                        class_start = None;
+                    }
+                }
             }
             push_utf8_char(self.src, &mut self.i, &mut body);
         }

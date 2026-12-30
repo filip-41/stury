@@ -20,6 +20,7 @@ const MAX_LOWER_DEPTH: usize = 128;
 type Res<T> = Result<T, SchemaError>;
 /// Target language or schema serialization format produced by [`emit`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum CodegenTarget {
     /// Rust structs, enums, and type aliases (`no_std + alloc` and optional `serde`).
     Rust,
@@ -38,6 +39,7 @@ pub enum CodegenTarget {
 }
 /// Container style emitted for Python object declarations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum PythonStyle {
     /// Emit `@dataclass` classes with required fields ordered before defaulted optional fields.
     #[default]
@@ -2584,22 +2586,10 @@ fn collect_named_refs(ty: &CodegenType, out: &mut Vec<String>) {
 
 fn order_proto_decls<'a>(ir: &'a CodegenIr) -> Vec<&'a CodegenDecl> {
     let by_name: BTreeMap<&str, &'a CodegenDecl> = ir.decls.iter().map(|d| (d.name(), d)).collect();
-    let root_name = match &ir.root {
-        T::Named { name, .. } => Some(name.as_str()),
-        T::Nullable(inner) => match inner.as_ref() {
-            T::Named { name, .. } => Some(name.as_str()),
-            _ => None,
-        },
-        _ => ir.decls.last().map(CodegenDecl::name),
-    };
     let mut ordered = Vec::with_capacity(ir.decls.len());
     let mut seen = BTreeSet::new();
     let mut queue = Vec::new();
-    if let Some(rn) = root_name
-        && by_name.contains_key(rn)
-    {
-        queue.push(String::from(rn));
-    }
+    collect_named_refs(&ir.root, &mut queue);
     let mut qi = 0;
     while qi < queue.len() {
         let cur = queue[qi].clone();
@@ -2643,18 +2633,30 @@ fn emit_proto(ir: &CodegenIr, opts: &CodegenOptions) -> String {
     let ind = &opts.indent;
     let mut out = String::from("syntax = \"proto3\";\n");
     let ordered = order_proto_decls(ir);
-    if ordered.is_empty() {
-        let rname = sanitize_type_name(&opts.root_name);
-        let rname = if rname.is_empty() {
+    let direct_root_name = match &ir.root {
+        T::Named { name, .. } => Some(name.as_str()),
+        T::Nullable(inner) => match inner.as_ref() {
+            T::Named { name, .. } => Some(name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let root_is_named_decl =
+        direct_root_name.is_some_and(|rn| ordered.iter().any(|d| d.name() == rn));
+    if !root_is_named_decl {
+        let mut used_names: BTreeSet<String> =
+            ordered.iter().map(|d| String::from(d.name())).collect();
+        let base_rname = sanitize_type_name(&opts.root_name);
+        let base_rname = if base_rname.is_empty() {
             String::from("Root")
         } else {
-            rname
+            base_rname
         };
+        let rname = unique_name(&base_rname, &mut used_names);
         let _ = writeln!(out, "\nmessage {rname} {{");
         let mut tag = 1u32;
         emit_proto_field_line(&mut out, ind, "value", &ir.root, true, &mut tag);
         out.push_str("}\n");
-        return out;
     }
     let mut used_enum_vals = BTreeSet::new();
     for decl in ordered {
@@ -3980,5 +3982,56 @@ mod tests {
             .expect("empty and colliding sibling enums must parse cleanly");
             assert!(reloaded.compiled);
         }
+
+        // Non-Named roots (Array & Tuple) synthesize root wrapper message ahead of all reachable sibling decls.
+        let tuple_ir = CodegenIr {
+            root: T::Tuple(vec![
+                T::Named {
+                    name: String::from("Alpha"),
+                    boxed: false,
+                },
+                T::Named {
+                    name: String::from("Beta"),
+                    boxed: false,
+                },
+            ]),
+            decls: vec![
+                D::Struct {
+                    name: String::from("Alpha"),
+                    description: None,
+                    fields: vec![CodegenField {
+                        wire_name: String::from("a"),
+                        ty: T::Bool,
+                        required: true,
+                        description: None,
+                    }],
+                    additional: None,
+                },
+                D::Struct {
+                    name: String::from("Beta"),
+                    description: None,
+                    fields: vec![CodegenField {
+                        wire_name: String::from("b"),
+                        ty: T::String {
+                            format: None,
+                            min_len: None,
+                            max_len: None,
+                        },
+                        required: true,
+                        description: None,
+                    }],
+                    additional: None,
+                },
+            ],
+        };
+        let popts = CodegenOptions {
+            root_name: String::from("PairRoot"),
+            ..CodegenOptions::default()
+        };
+        let proto_tuple = emit_proto(&tuple_ir, &popts);
+        let p_root = proto_tuple.find("message PairRoot {").expect(&proto_tuple);
+        let p_alpha = proto_tuple.find("message Alpha {").expect(&proto_tuple);
+        let p_beta = proto_tuple.find("message Beta {").expect(&proto_tuple);
+        assert!(p_root < p_alpha && p_root < p_beta, "{proto_tuple}");
     }
 }

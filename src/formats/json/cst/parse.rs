@@ -264,6 +264,10 @@ fn scan_trivia(
     out: &mut Vec<TriviaPiece>,
 ) -> Result<usize, EE> {
     out.clear();
+    if i == 0 && dialect == JsonDialect::Jsonc && b.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        out.push(TriviaPiece::new(TrK::Space, false, 0, 3)?);
+        i = 3;
+    }
     while i < b.len() {
         match b[i] {
             b' ' | b'\t' => {

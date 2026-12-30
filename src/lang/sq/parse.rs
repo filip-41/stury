@@ -606,18 +606,83 @@ impl<'a> Parser<'a> {
 
     fn parse_prec(&mut self, min_prec: u8) -> Result<Expr, SqError> {
         let mut lhs = if min_prec <= 3 && self.at_kw("not") {
-            let start = self.advance().span.start;
-            let expr = Box::new(self.parse_prec(3)?);
-            self.ex(start, mk!(ExprKind::Unary, op: UnaryOp::Not, expr))
+            let mut nots = Vec::new();
+            while self.at_kw("not") {
+                nots.push(self.advance().span.start);
+                if self.depth + nots.len() > self.max_depth {
+                    return Err(SqError::at(
+                        self.src,
+                        self.file,
+                        self.peek().span.start,
+                        SqErrorKind::Depth,
+                        "expression nesting depth limit exceeded",
+                    ));
+                }
+            }
+            self.depth += nots.len();
+            let inner = self.parse_prec(4);
+            self.depth -= nots.len();
+            let mut acc = inner?;
+            for start in nots.into_iter().rev() {
+                let sp = Span::new(start, acc.span.end);
+                acc = Expr::new(
+                    mk!(ExprKind::Unary, op: UnaryOp::Not, expr: Box::new(acc)),
+                    sp,
+                );
+            }
+            acc
         } else if self.eat(&TokKind::Minus) {
-            let start = self.tokens[self.pos - 1].span.start;
-            let expr = Box::new(self.parse_prec(9)?);
-            self.ex(start, mk!(ExprKind::Unary, op: UnaryOp::Neg, expr))
+            let mut negs = vec![self.tokens[self.pos - 1].span.start];
+            if self.depth + negs.len() > self.max_depth {
+                return Err(SqError::at(
+                    self.src,
+                    self.file,
+                    self.peek().span.start,
+                    SqErrorKind::Depth,
+                    "expression nesting depth limit exceeded",
+                ));
+            }
+            while self.eat(&TokKind::Minus) {
+                negs.push(self.tokens[self.pos - 1].span.start);
+                if self.depth + negs.len() > self.max_depth {
+                    return Err(SqError::at(
+                        self.src,
+                        self.file,
+                        self.peek().span.start,
+                        SqErrorKind::Depth,
+                        "expression nesting depth limit exceeded",
+                    ));
+                }
+            }
+            self.depth += negs.len();
+            let inner = self.parse_postfix_expr();
+            self.depth -= negs.len();
+            let mut acc = inner?;
+            for start in negs.into_iter().rev() {
+                let sp = Span::new(start, acc.span.end);
+                acc = Expr::new(
+                    mk!(ExprKind::Unary, op: UnaryOp::Neg, expr: Box::new(acc)),
+                    sp,
+                );
+            }
+            acc
         } else {
             self.parse_postfix_expr()?
         };
+        let max_chain = self.max_depth.saturating_mul(8).max(512);
+        let mut chain = 0usize;
         loop {
             if min_prec <= 5 && self.eat_kw("with") {
+                chain += 1;
+                if chain > max_chain {
+                    return Err(SqError::at(
+                        self.src,
+                        self.file,
+                        self.peek().span.start,
+                        SqErrorKind::Depth,
+                        "expression nesting depth limit exceeded",
+                    ));
+                }
                 lhs = self.parse_with_tail(lhs)?;
                 continue;
             }
@@ -625,6 +690,16 @@ impl<'a> Parser<'a> {
             else {
                 break;
             };
+            chain += 1;
+            if chain > max_chain {
+                return Err(SqError::at(
+                    self.src,
+                    self.file,
+                    self.peek().span.start,
+                    SqErrorKind::Depth,
+                    "expression nesting depth limit exceeded",
+                ));
+            }
             for _ in 0..ntok {
                 self.advance();
             }
@@ -673,6 +748,8 @@ impl<'a> Parser<'a> {
         use ExprKind as EK;
         use TokKind as T;
         let (mut expr, bx) = (self.parse_primary_expr()?, Box::new);
+        let max_chain = self.max_depth.saturating_mul(8).max(512);
+        let mut chain = 0usize;
         loop {
             if self.peek().newline_before
                 && matches!(self.peek().kind, T::LBracket | T::LParen | T::LBrace)
@@ -680,6 +757,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             let start = expr.span.start;
+            let mut stepped = true;
             match self.peek().kind {
                 T::Dot | T::QDot => {
                     let optional = self.advance().kind == T::QDot;
@@ -701,22 +779,22 @@ impl<'a> Parser<'a> {
                     {
                         self.pos += 2;
                         expr = self.ex(start, EK::ProjectAll(bx(expr)));
-                        continue;
-                    }
-                    let lo = (self.peek().kind != T::Colon)
-                        .then(|| self.parse_expr())
-                        .transpose()?;
-                    let kind = if self.eat(&T::Colon) {
-                        let hi = (self.peek().kind != T::RBracket)
-                            .then(|| self.parse_expr().map(bx))
-                            .transpose()?;
-                        self.need(T::RBracket)?;
-                        mk!(EK::Slice, base: bx(expr); lo: lo.map(bx); hi; optional)
                     } else {
-                        self.need(T::RBracket)?;
-                        mk!(EK::Index, base: bx(expr); index: bx(lo.unwrap()); optional)
-                    };
-                    expr = self.ex(start, kind);
+                        let lo = (self.peek().kind != T::Colon)
+                            .then(|| self.parse_expr())
+                            .transpose()?;
+                        let kind = if self.eat(&T::Colon) {
+                            let hi = (self.peek().kind != T::RBracket)
+                                .then(|| self.parse_expr().map(bx))
+                                .transpose()?;
+                            self.need(T::RBracket)?;
+                            mk!(EK::Slice, base: bx(expr); lo: lo.map(bx); hi; optional)
+                        } else {
+                            self.need(T::RBracket)?;
+                            mk!(EK::Index, base: bx(expr); index: bx(lo.unwrap()); optional)
+                        };
+                        expr = self.ex(start, kind);
+                    }
                 }
                 T::LParen => {
                     self.advance();
@@ -730,26 +808,40 @@ impl<'a> Parser<'a> {
                         None
                     };
                     if self.at_kw("over") && self.peek_at(1).kind == T::LParen {
-                        let EK::Ident(func) = expr.kind else {
+                        let EK::Ident(ref func) = expr.kind else {
                             return Err(self.err("'over (...)' requires a window function name"));
                         };
+                        let func = func.clone();
                         self.advance();
                         let w = self.parse_window_over(func, args, ign.unwrap_or(false), start)?;
                         expr = self.ex(start, EK::Window(Box::new(w)));
-                        continue;
+                    } else {
+                        self.fail_if(
+                            ign.is_some(),
+                            "expected 'over (...)' after ignore/respect nulls",
+                        )?;
+                        expr = self.ex(start, mk!(EK::Call, callee: bx(expr); args));
                     }
-                    self.fail_if(
-                        ign.is_some(),
-                        "expected 'over (...)' after ignore/respect nulls",
-                    )?;
-                    expr = self.ex(start, mk!(EK::Call, callee: bx(expr); args));
                 }
                 _ if self.at_kw("update") && self.peek_at(1).kind == T::LBrace => {
                     self.advance();
                     let items = self.parse_stmt_block(true, Self::parse_update_item)?;
                     expr = self.ex(start, mk!(EK::DocUpdate, target: bx(expr), items));
                 }
-                _ => break,
+                _ => stepped = false,
+            }
+            if !stepped {
+                break;
+            }
+            chain += 1;
+            if chain > max_chain {
+                return Err(SqError::at(
+                    self.src,
+                    self.file,
+                    self.peek().span.start,
+                    SqErrorKind::Depth,
+                    "expression nesting depth limit exceeded",
+                ));
             }
         }
         Ok(expr)
@@ -827,18 +919,25 @@ impl<'a> Parser<'a> {
                 body,
             } => {
                 self.advance();
-                let target = target
-                    .filter(|s| !s.is_empty())
-                    .map(|s| self.sub_expr(&s, target_offset).map(Box::new))
-                    .transpose()?;
+                let target = match target {
+                    Some(s) if s.trim().is_empty() => {
+                        return Err(self.serr(
+                            target_offset,
+                            "empty embed target expression in '~lang(){...}'",
+                        ));
+                    }
+                    Some(s) => Some(Box::new(self.sub_expr(&s, target_offset)?)),
+                    None => None,
+                };
                 let emb = mk!(EmbedExpr, lang, target, mode, raw, body, span: tok.span);
                 Ok(Expr::new(EK::Embed(emb), tok.span))
             }
             T::LParen => {
                 self.advance();
-                let inner = self.parse_expr()?;
+                let mut inner = self.parse_expr()?;
                 self.need(T::RParen)?;
-                Ok(self.ex(start, inner.kind))
+                inner.span = self.sp(start);
+                Ok(inner)
             }
             T::LBracket => {
                 self.advance();
@@ -1286,7 +1385,17 @@ impl<'a> Parser<'a> {
             T::Minus => {
                 self.advance();
                 let lit = match self.advance().kind {
-                    T::Int(v) => Literal::Int(v.wrapping_neg()),
+                    T::Int(v) => v.checked_neg().map_or_else(
+                        || Literal::BigInt(format!("-{}", v.unsigned_abs())),
+                        Literal::Int,
+                    ),
+                    T::BigInt(s) => {
+                        if s == "9223372036854775808" {
+                            Literal::Int(i64::MIN)
+                        } else {
+                            Literal::BigInt(format!("-{s}"))
+                        }
+                    }
                     T::Float(f) => Literal::Float(-f),
                     _ => return Err(self.err("expected numeric literal after '-' in pattern")),
                 };

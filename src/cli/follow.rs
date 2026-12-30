@@ -283,6 +283,7 @@ fn emit_follow_value(
     o: &CliOptions,
     out_fmt: F,
     wo: &stury::model::write::WriteOptions,
+    header_emitted: &mut bool,
     out: &mut OutWriter,
 ) -> Result<Option<RunExit>, E> {
     if o.raw_output || matches!(o.to, Some(OutputFormat::Raw)) {
@@ -302,10 +303,27 @@ fn emit_follow_value(
             Err(e) => map_write_err(WriteError::Io(e)).map(Some),
         };
     }
-    let mut buf = match write_scalars_to_format(std::slice::from_ref(v), out_fmt, wo.clone()) {
-        Ok(b) => b,
-        Err(e) => return map_write_err(e).map(Some),
+    let mut eff_wo = wo.clone();
+    if matches!(out_fmt, F::Csv | F::Tsv) && *header_emitted {
+        eff_wo.write_header = false;
+    }
+    let mut buf = if matches!(out_fmt, F::Csv | F::Tsv) {
+        let mut b = Vec::new();
+        if let Err(e) =
+            super::render::write_scalars_as_table(out_fmt, eff_wo, vec![v.clone()], o, &mut b)
+        {
+            return map_write_err(e).map(Some);
+        }
+        b
+    } else {
+        match write_scalars_to_format(std::slice::from_ref(v), out_fmt, eff_wo) {
+            Ok(b) => b,
+            Err(e) => return map_write_err(e).map(Some),
+        }
     };
+    if matches!(out_fmt, F::Csv | F::Tsv) && wo.write_header && !buf.is_empty() {
+        *header_emitted = true;
+    }
     if !buf.is_empty() && !buf.ends_with(b"\n") {
         buf.push(b'\n');
     }
@@ -342,11 +360,12 @@ pub(crate) fn run_follow(o: &CliOptions) -> Res {
     if matches!(out_fmt, F::Json) && o.explicit_indent.is_none() && !o.tab {
         wo.compact = true;
     }
-    let (mut out, eng, clock, mut events_emitted) = (
+    let (mut out, eng, clock, mut events_emitted, mut header_emitted) = (
         OutWriter::for_options(o)?,
         QueryEngine::new(),
         MonotonicClock::new(),
         0u64,
+        false,
     );
 
     loop {
@@ -386,7 +405,9 @@ pub(crate) fn run_follow(o: &CliOptions) -> Res {
                     }
                 };
                 for v in &vals {
-                    if let Some(exit) = emit_follow_value(v, o, out_fmt, &wo, &mut out)? {
+                    if let Some(exit) =
+                        emit_follow_value(v, o, out_fmt, &wo, &mut header_emitted, &mut out)?
+                    {
                         return Ok(exit);
                     }
                     events_emitted += 1;
@@ -407,5 +428,44 @@ pub(crate) fn run_follow(o: &CliOptions) -> Res {
             cancel::check_cancelled()?;
             std::thread::sleep(Duration::from_millis(poll_ms));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stury::host::os_seed;
+
+    #[test]
+    fn emit_follow_value_emits_csv_header_once() {
+        let dir = std::env::temp_dir().join(format!("stury-follow-csv-{:016x}", os_seed()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("out.csv");
+        let o = CliOptions {
+            to: Some(OutputFormat::Format(F::Csv)),
+            output_file: Some(out_path.to_string_lossy().into_owned()),
+            ..CliOptions::default()
+        };
+        let (out_fmt, wo) = build_write_options(&o);
+        let mut out = OutWriter::for_options(&o).unwrap();
+        let mut header_emitted = false;
+
+        let ev1 = ScalarValue::Struct(vec![
+            (Box::from("a"), ScalarValue::Int64(1)),
+            (Box::from("b"), ScalarValue::Utf8("x".into())),
+        ]);
+        let ev2 = ScalarValue::Struct(vec![
+            (Box::from("a"), ScalarValue::Int64(2)),
+            (Box::from("b"), ScalarValue::Utf8("y".into())),
+        ]);
+        emit_follow_value(&ev1, &o, out_fmt, &wo, &mut header_emitted, &mut out).unwrap();
+        emit_follow_value(&ev2, &o, out_fmt, &wo, &mut header_emitted, &mut out).unwrap();
+        out.flush_final().unwrap();
+
+        let csv = std::fs::read_to_string(&out_path).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines, vec!["a,b", "1,x", "2,y"], "csv={csv:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

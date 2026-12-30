@@ -124,6 +124,9 @@ impl BinaryDecodeDriver for MsgPackDriver {
         role: NodeRole,
         err: &mut Option<Self::Err>,
     ) -> usize {
+        if opts.max_nodes > 0 && (dec.node_count as usize) >= opts.max_nodes {
+            return fail_binary(err, MsgPackError::LimitExceeded(pos as u64));
+        }
         match b {
             0x00..=0x7F | 0xE0..=0xFF => {
                 if !dec.emit_typed_ok(i64::from(b as i8) as u64, 0, NodeKind::Int, role) {

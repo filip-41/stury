@@ -826,11 +826,12 @@ fn group_or_unique_with_keys(
         return Ok(store.alloc_array(Vec::new()));
     }
     if keys.iter().all(|k| k.tag() == VT::Int) {
+        let seed = store.arena.hash_seed();
         return Ok(bucket_emit(
             elems,
             is_group,
             store,
-            |i, _| mix64(keys[i].as_i64().unwrap() as u64),
+            |i, _| mix64((keys[i].as_i64().unwrap() as u64) ^ seed),
             |a, b, _| keys[a].as_i64() == keys[b].as_i64(),
             |a, b, _| keys[a].as_i64().unwrap().cmp(&keys[b].as_i64().unwrap()),
         ));
@@ -1079,7 +1080,7 @@ fn try_eval_tape_field_order(
                     } else if int_key(n0).is_some() {
                         tape_bucket_field(tv, tid, first, end, kb, is_group, cancel, |n| {
                             let v = int_key(n)?;
-                            Some((v, mix64(v as u64)))
+                            Some((v, mix64((v as u64) ^ seed)))
                         })?
                     } else {
                         return None;
@@ -1681,4 +1682,25 @@ pub(super) fn eval_split_handles(
         out.push(store.alloc_owned_str(part.as_bytes()));
     }
     Ok(store.alloc_array(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_and_unique_with_keys_preserve_jq_nan_inequality() {
+        let mut store = VmStore::new(&[]);
+        let n1 = VH::from_f64(f64::NAN);
+        let n2 = VH::from_f64(f64::from_bits(0x7ff8_0000_0000_0002));
+        let one = VH::from_f64(1.0);
+        let elems = [n1, one, n2];
+        let uniq = group_or_unique_with_keys(&elems, &elems, false, &mut store, None).unwrap();
+        let uelems = array_elements(uniq, &store).unwrap();
+        assert_eq!(uelems.len(), 3, "jq 1.8.2 treats NaN != NaN in unique");
+
+        let grp = group_or_unique_with_keys(&elems, &elems, true, &mut store, None).unwrap();
+        let groups = array_elements(grp, &store).unwrap();
+        assert_eq!(groups.len(), 3, "jq 1.8.2 treats NaN != NaN in group_by");
+    }
 }

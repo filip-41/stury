@@ -240,10 +240,12 @@ impl<'a> TomlEmitCtx<'a> {
                     }
                     Some(NK::Array) if self.is_aot(vi) => subs.push((k, ki, vi, true)),
                     _ => {
-                        self.emit_comments(ki, d, false);
-                        let v_end = self.tape.next_sibling(vi).min(ns.len());
-                        for ci in (vi + 1)..v_end {
-                            self.emit_comments(ci, d, false);
+                        if self.facts.is_some() {
+                            self.emit_comments(ki, d, false);
+                            let v_end = self.tape.next_sibling(vi).min(ns.len());
+                            for ci in (vi + 1)..v_end {
+                                self.emit_comments(ci, d, false);
+                            }
                         }
                         self.push_indent(d);
                         emit_key_raw(&k, self.opts.ascii, self.out);

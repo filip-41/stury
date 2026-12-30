@@ -30,14 +30,23 @@ HEADER_PROBE_C = r"""
 STURY_API const stury_err_t *stury_abi_probe_err(const stury_err_t *p) { return p; }
 STURY_API const stury_bytes_t *stury_abi_probe_bytes(const stury_bytes_t *p) { return p; }
 STURY_API const stury_format_t *stury_abi_probe_format(const stury_format_t *p) { return p; }
+STURY_API const stury_caps_t *stury_abi_probe_caps(const stury_caps_t *p) { return p; }
+STURY_API const stury_facts_t *stury_abi_probe_facts(const stury_facts_t *p) { return p; }
 STURY_API const stury_node_kind_t *stury_abi_probe_node_kind(const stury_node_kind_t *p) { return p; }
 STURY_API const stury_lang_t *stury_abi_probe_lang(const stury_lang_t *p) { return p; }
 STURY_API const stury_schema_dialect_t *stury_abi_probe_schema_dialect(const stury_schema_dialect_t *p) { return p; }
+STURY_API const stury_compat_mode_t *stury_abi_probe_compat_mode(const stury_compat_mode_t *p) { return p; }
+STURY_API const stury_db_index_kind_t *stury_abi_probe_db_index_kind(const stury_db_index_kind_t *p) { return p; }
+STURY_API stury_emit_fn stury_abi_probe_emit_fn(stury_emit_fn p) { return p; }
+STURY_API stury_html_el_fn stury_abi_probe_html_el_fn(stury_html_el_fn p) { return p; }
+STURY_API const stury_html_pos_t *stury_abi_probe_html_pos(const stury_html_pos_t *p) { return p; }
+STURY_API const stury_codec_t *stury_abi_probe_codec(const stury_codec_t *p) { return p; }
 STURY_API const struct ArrowSchema *stury_abi_probe_arrow_schema(const struct ArrowSchema *p) { return p; }
 STURY_API const struct ArrowArray *stury_abi_probe_arrow_array(const struct ArrowArray *p) { return p; }
 STURY_API const struct ArrowArrayStream *stury_abi_probe_arrow_stream(const struct ArrowArrayStream *p) { return p; }
 STURY_API const stury_doc_t *stury_abi_probe_doc(const stury_doc_t *p) { return p; }
 STURY_API const StuCursorV1 *stury_abi_probe_cursor(const StuCursorV1 *p) { return p; }
+STURY_API const stury_cursor_t *stury_abi_probe_cursor_alias(const stury_cursor_t *p) { return p; }
 STURY_API const stury_edit_t *stury_abi_probe_edit(const stury_edit_t *p) { return p; }
 STURY_API const stury_schema_t *stury_abi_probe_schema(const stury_schema_t *p) { return p; }
 STURY_API const stury_query_t *stury_abi_probe_query(const stury_query_t *p) { return p; }

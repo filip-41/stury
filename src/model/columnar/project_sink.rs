@@ -1479,7 +1479,12 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
                     return StringView::new_outline(r, bidx, off);
                 }
                 if let Some(bbase) = s.borrowed_base {
-                    let bs = &bbase[start..start + len as usize];
+                    let end = start.saturating_add(len as usize);
+                    if end <= bbase.len().min(MAX_BUFFER_CHUNK_BYTES) {
+                        let bidx = ensure_col_buf(buffers, &BufferBacking::Borrowed(bbase));
+                        return StringView::new_outline(&bbase[start..end], bidx, start as u32);
+                    }
+                    let bs = &bbase[start..end];
                     let bidx = buffers.push(BufferBacking::Borrowed(bs));
                     return StringView::new_outline(bs, bidx, 0);
                 }
@@ -1582,8 +1587,8 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
                 (ColSpec::Date32, NodeKind::Date32) => {
                     DecodedScalar::FixedInt(i128::from(payload as i32))
                 }
-                (ColSpec::Timestamp64 { unit, .. }, NodeKind::Timestamp64)
-                    if ((meta >> 16) & 0x3) == unit as u32 =>
+                (ColSpec::Timestamp64 { unit, tz_id }, NodeKind::Timestamp64)
+                    if ((meta >> 16) & 0x3) == unit as u32 && (meta as u16) == tz_id =>
                 {
                     DecodedScalar::FixedInt(i128::from(payload as i64))
                 }
@@ -2049,5 +2054,94 @@ mod tests {
         assert_eq!(drive(&strict_first), SinkAction::SkipRestOfContainer);
         assert_eq!(drive(&relaxed_first), SinkAction::Stop);
         assert_eq!(drive(&relaxed_last), SinkAction::Continue);
+    }
+
+    #[test]
+    fn project_sink_checks_timestamp_tz_id_and_dedups_borrowed_base() {
+        let paths = [
+            (
+                &["ts"][..],
+                ColSpec::Timestamp64 {
+                    unit: TimeUnit::Second,
+                    tz_id: 1,
+                },
+            ),
+            (&["s"][..], ColSpec::Utf8),
+        ];
+        let plan = ProjectionPlan::compile_with_seed(
+            &paths,
+            Duplicates::Last,
+            NumericDriftMode::Sql3vl,
+            1,
+        )
+        .unwrap();
+        let mut state = ColumnarProjectState::new(&plan);
+        let mut batch = empty_batch(&plan, 2);
+        let src = b"{\"s\":\"long_borrowed_string_one\"}\n{\"s\":\"long_borrowed_string_two\"}\n";
+        let s1_off = src
+            .windows(24)
+            .position(|w| w == b"long_borrowed_string_one")
+            .unwrap();
+        let s2_off = src
+            .windows(24)
+            .position(|w| w == b"long_borrowed_string_two")
+            .unwrap();
+
+        for (tz_id, soff) in [(1u16, s1_off), (0u16, s2_off)] {
+            let mut sink =
+                ColumnarProjectSink::new(&plan, &mut batch, &mut state, src, Some(src), None, 0);
+            let mut regs = sink.init_regs();
+            (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
+            (regs, _) = sink.on_scalar_bytes(regs, b"ts", NodeKind::String, NodeRole::Key, 0);
+            (regs, _) = sink.on_typed_scalar(
+                regs,
+                1000,
+                u32::from(tz_id),
+                NodeKind::Timestamp64,
+                NodeRole::Value,
+                0,
+            );
+            (regs, _) = sink.on_scalar_bytes(regs, b"s", NodeKind::String, NodeRole::Key, 0);
+            (regs, _) = sink.on_scalar(
+                regs,
+                soff as u64,
+                24,
+                NodeKind::String,
+                NodeRole::Value,
+                node_flags::PURE_ASCII,
+            );
+            (regs, _) = sink.on_close(regs, 0, NodeKind::Object);
+            sink.finish_regs(regs);
+        }
+        state.finish_batch(&mut batch, None).unwrap();
+
+        // Row 0 matched tz_id=1; row 1 had tz_id=0 and must be treated as outlier (null in column).
+        assert_eq!(
+            batch.columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Timestamp64 {
+                ticks: 1000,
+                unit: TimeUnit::Second,
+                tz_id: 1,
+            }
+        );
+        assert_eq!(
+            batch.columns[0].slice_row_typed_scalar(1),
+            ScalarValue::Absent
+        );
+        assert!(batch.outlier_mask.as_ref().is_some_and(|bm| bm.is_valid(1)));
+
+        // Both >12B borrowed strings must share a single registered BufferBacking.
+        let ColumnData::StringView { buffers, .. } = &batch.columns[1].data else {
+            panic!("expected StringView");
+        };
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(
+            batch.columns[1].slice_row_typed_scalar(0),
+            ScalarValue::Utf8("long_borrowed_string_one".into())
+        );
+        assert_eq!(
+            batch.columns[1].slice_row_typed_scalar(1),
+            ScalarValue::Utf8("long_borrowed_string_two".into())
+        );
     }
 }

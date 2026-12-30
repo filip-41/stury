@@ -210,7 +210,12 @@ jobs:
         if: env.DRY_RUN == 'true'
         run: |
           set -euo pipefail
-          npm publish --dry-run --registry https://registry.npmjs.org --access public "${{ steps.tarball.outputs.tgz }}"
+          ver="${{ steps.tarball.outputs.ver }}"
+          publish_args=(--dry-run --registry https://registry.npmjs.org --access public)
+          if [[ "${ver}" == *-* ]]; then
+            publish_args+=(--tag next)
+          fi
+          npm publish "${publish_args[@]}" "${{ steps.tarball.outputs.tgz }}"
       - name: Publish @stury/wasm to npm (OIDC trusted publishing with token fallback)
         if: env.DRY_RUN != 'true'
         env:
@@ -236,7 +241,11 @@ jobs:
             unset NODE_AUTH_TOKEN
             npm i -g npm@11.6.2
           fi
-          npm publish "${tgz}" --registry "${registry}" --access public --provenance
+          publish_args=(--registry "${registry}" --access public --provenance)
+          if [[ "${ver}" == *-* ]]; then
+            publish_args+=(--tag next)
+          fi
+          npm publish "${tgz}" "${publish_args[@]}"
 
   docker:
     if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
@@ -258,6 +267,7 @@ jobs:
           set -euo pipefail
           ver="${TAG#v}"
           echo "ver=${ver}" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           gh release download "$TAG" -p 'stury-*-linux-*-musl.tar.gz*' -D dist
           for pair in "x86_64:amd64" "aarch64:arm64"; do
             rust_arch="${pair%%:*}"
@@ -280,7 +290,7 @@ jobs:
           tags: stury:smoke
           build-args: |
             VERSION=${{ steps.stage.outputs.ver }}
-            REVISION=${{ github.sha }}
+            REVISION=${{ steps.stage.outputs.revision }}
             BINARY_DIR=dist-docker
       - name: Verify container runtime
         run: |
@@ -316,7 +326,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=${{ steps.stage.outputs.ver }}
-            REVISION=${{ github.sha }}
+            REVISION=${{ steps.stage.outputs.revision }}
             BINARY_DIR=dist-docker
 
   manifests:
@@ -358,7 +368,9 @@ jobs:
   # TAP_TOKEN may write filip-41/homebrew-tap and nothing else.
   tap:
     needs: manifests
-    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease && !contains(github.event.release.tag_name, '-')) ||
+      (!inputs.dry_run && inputs.tag != '' && !contains(inputs.tag, '-'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -384,7 +396,9 @@ jobs:
 
   brew:
     needs: tap
-    if: github.event_name == 'release' || (!inputs.dry_run && inputs.tag != '')
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease && !contains(github.event.release.tag_name, '-')) ||
+      (!inputs.dry_run && inputs.tag != '' && !contains(inputs.tag, '-'))
     strategy:
       matrix:
         os: [macos-15, ubuntu-24.04]

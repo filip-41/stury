@@ -194,22 +194,36 @@ fn resolve_window_clause(
     named: &[NamedWindow],
     offset: usize,
 ) -> Result<WindowClause, SqlError> {
-    let Some(base_name) = &clause.base_name else {
-        return Ok(clause.clone());
-    };
-    let base = named
-        .iter()
-        .find(|w| w.name.eq_ignore_ascii_case(base_name))
-        .ok_or_else(|| sem(offset, format!("named window '{base_name}' not found")))?;
-    let mut merged = base.spec.clone();
-    if !clause.partition_by.is_empty() {
-        merged.partition_by = clause.partition_by.clone();
+    let mut chain: Vec<&WindowClause> = vec![clause];
+    let mut seen: Vec<&str> = Vec::new();
+    let mut cur = clause;
+    while let Some(base_name) = &cur.base_name {
+        if seen.iter().any(|s| s.eq_ignore_ascii_case(base_name)) {
+            return Err(sem(
+                offset,
+                format!("cyclic named window reference '{base_name}'"),
+            ));
+        }
+        seen.push(base_name.as_str());
+        let base = named
+            .iter()
+            .find(|w| w.name.eq_ignore_ascii_case(base_name))
+            .ok_or_else(|| sem(offset, format!("named window '{base_name}' not found")))?;
+        chain.push(&base.spec);
+        cur = &base.spec;
     }
-    if !clause.order_by.is_empty() {
-        merged.order_by = clause.order_by.clone();
-    }
-    if clause.frame.is_some() {
-        merged.frame = clause.frame;
+    let mut merged = chain.pop().unwrap().clone();
+    merged.base_name = None;
+    for child in chain.into_iter().rev() {
+        if !child.partition_by.is_empty() {
+            merged.partition_by = child.partition_by.clone();
+        }
+        if !child.order_by.is_empty() {
+            merged.order_by = child.order_by.clone();
+        }
+        if child.frame.is_some() {
+            merged.frame = child.frame;
+        }
     }
     Ok(merged)
 }
@@ -638,22 +652,46 @@ impl<'a> Binder<'a> {
                 Ok((AggOp::ApproxCountDistinct(pi), LogicalType::Int64))
             }
             ("approx_quantile" | "approx_percentile", false) => {
-                let q = args.get(1).and_then(extract_const_f64).ok_or_else(|| {
-                    sem(
-                        offset,
-                        "APPROX_QUANTILE requires a numeric quantile in [0, 1]",
-                    )
-                })?;
+                let q = args
+                    .get(1)
+                    .and_then(extract_const_f64)
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                    .ok_or_else(|| {
+                        sem(
+                            offset,
+                            "APPROX_QUANTILE requires a numeric quantile in [0, 1]",
+                        )
+                    })?;
                 Ok((AggOp::ApproxQuantile { col: pi, q }, LogicalType::Float64))
             }
-            ("approx_quantile_rel", false) => Ok((
-                AggOp::ApproxQuantileRel {
-                    col: pi,
-                    q: args.get(1).and_then(extract_const_f64).unwrap_or(0.5),
-                    alpha: args.get(2).and_then(extract_const_f64).unwrap_or(0.01),
-                },
-                LogicalType::Float64,
-            )),
+            ("approx_quantile_rel", false) => {
+                let q = match args.get(1) {
+                    Some(arg) => extract_const_f64(arg)
+                        .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                        .ok_or_else(|| {
+                            sem(
+                                offset,
+                                "APPROX_QUANTILE_REL requires a numeric quantile in [0, 1]",
+                            )
+                        })?,
+                    None => 0.5,
+                };
+                let alpha = match args.get(2) {
+                    Some(arg) => extract_const_f64(arg)
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .ok_or_else(|| {
+                            sem(
+                                offset,
+                                "APPROX_QUANTILE_REL requires a finite positive alpha > 0",
+                            )
+                        })?,
+                    None => 0.01,
+                };
+                Ok((
+                    AggOp::ApproxQuantileRel { col: pi, q, alpha },
+                    LogicalType::Float64,
+                ))
+            }
             (_, true) => Err(sem(
                 offset,
                 format!("DISTINCT is not supported for aggregate '{name}'"),
@@ -951,16 +989,19 @@ impl<'a> Binder<'a> {
                     "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
                 ));
             }
-            let hcol = self
-                .bind_expr(&rewrite_win_expr(&oi.expr, &sel.windows, &win_map), &scope)
-                .ok()
-                .map(|(eid, ty)| {
-                    let idx = proj_exprs.len();
-                    proj_exprs.push(eid);
-                    out_cols.push(BoundCol::bare(format!("_ord_{idx}"), ty));
-                    has_hidden = true;
-                    idx
-                });
+            let rewritten = rewrite_win_expr(&oi.expr, &sel.windows, &win_map);
+            let hcol =
+                match self.with_suppress_null_missing(|this| this.bind_expr(&rewritten, &scope)) {
+                    Ok((eid, ty)) => {
+                        let idx = proj_exprs.len();
+                        proj_exprs.push(eid);
+                        out_cols.push(BoundCol::bare(format!("_ord_{idx}"), ty));
+                        has_hidden = true;
+                        Some(idx)
+                    }
+                    Err(e) if e.message.contains("not found") => None,
+                    Err(e) => return Err(e),
+                };
             hidden_order_cols.push(hcol);
         }
 

@@ -1136,9 +1136,9 @@ impl<'a> Binder<'a> {
         } else {
             for ge in &piv.group_by {
                 let (eid, _) = self.bind_expr(ge, &in_scope)?;
-                if let Some(ExprNode::Col(ColId(c))) = self.plan.exprs().node(eid) {
-                    group_by.push(c as usize);
-                }
+                let c =
+                    self.expect_col_ref(eid, ge.offset, "PIVOT GROUP BY must reference a column")?;
+                group_by.push(c);
             }
         }
         let mut out_cols: Vec<BoundCol> = group_by

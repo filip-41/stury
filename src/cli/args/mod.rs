@@ -620,6 +620,15 @@ pub(crate) struct CliOptions {
     pub(crate) cli_set: CliFlagsSet,
 }
 
+impl CliOptions {
+    /// Returns `true` when this invocation will overwrite input files in place
+    /// (via `-i`/`--in-place`, or via `--atomic` without `--diff`).
+    #[inline]
+    pub(crate) const fn writes_in_place(&self) -> bool {
+        self.in_place || (self.atomic && !self.diff_preview)
+    }
+}
+
 // `KNOWN_FLAGS` is generated from `flags_def::for_each_cli_flag!` and re-exported above.
 
 pub(crate) const KNOWN_FORMATS: &[&str] = &[

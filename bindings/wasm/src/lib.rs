@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use stury::host::{InlineExecutor, NeverCancel, NoopClock};
+use stury::host::{InlineExecutor, NeverCancel, NoopClock, OwnedReadAt};
 use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
 use stury::lang::sq::CompiledSq;
 use stury::model::columnar::ScalarValue;
@@ -24,7 +24,14 @@ use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::{WriteOptions, format_scalar_json, write_json_escaped_str};
 use stury::ops::diff::{ConflictStrategy, MergeOptions, MergeResult, merge_cst};
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_bytes};
-use stury::ops::query::{NdjsonTableSource, QueryEngine, SqRunOptions};
+#[cfg(feature = "all")]
+use stury::ops::query::{
+    ArrowTableSource, AvroTableSource, OrcTableSource, ParquetTableSource, SheetTableSource,
+    SqliteTableSource, StyTableSource,
+};
+use stury::ops::query::{
+    CsvTableSource, LogfmtTableSource, NdjsonTableSource, QueryEngine, SqRunOptions, TableSource,
+};
 use stury::ops::schema::codegen::{CodegenOptions, CodegenTarget, emit as codegen_emit};
 use stury::ops::schema::{
     CompatMode, EmptyResolver, InferOptions, SchemaDoc, SchemaInferrer, SchemaLoadOptions,
@@ -220,6 +227,92 @@ fn encode_scalars(
     Ok(encoded)
 }
 
+fn sql_table_source(
+    input: &[u8],
+    from_fmt: FormatId,
+    max_depth: usize,
+) -> Result<Arc<dyn TableSource>, JsValue> {
+    let parse_err = |e: &dyn core::fmt::Display| err_json("parse", &e.to_string());
+    match from_fmt {
+        FormatId::Ndjson => Ok(Arc::new(
+            NdjsonTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
+        )),
+        FormatId::Rfc7464 => Ok(Arc::new(
+            NdjsonTableSource::from_bytes_with_framing(
+                input.to_vec(),
+                stury::formats::json::Framing::Rfc7464,
+            )
+            .map_err(|e| parse_err(&e))?,
+        )),
+        FormatId::Csv | FormatId::Tsv => {
+            let mut opts = stury::formats::csv::CsvOptions::default();
+            if from_fmt == FormatId::Tsv {
+                opts.delimiter = Some(b'\t');
+            }
+            let r = Arc::new(OwnedReadAt::from_vec(input.to_vec()));
+            Ok(Arc::new(
+                CsvTableSource::from_read_at_with_options(r, opts).map_err(|e| parse_err(&e))?,
+            ))
+        }
+        FormatId::Logfmt => Ok(Arc::new(
+            LogfmtTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
+        )),
+        #[cfg(feature = "all")]
+        FormatId::Parquet => Ok(Arc::new(
+            ParquetTableSource::from_read_at(Arc::new(OwnedReadAt::from_vec(input.to_vec())))
+                .map_err(|e| parse_err(&e))?,
+        )),
+        #[cfg(feature = "all")]
+        FormatId::Orc => Ok(Arc::new(
+            OrcTableSource::from_read_at(Arc::new(OwnedReadAt::from_vec(input.to_vec())))
+                .map_err(|e| parse_err(&e))?,
+        )),
+        #[cfg(feature = "all")]
+        FormatId::ArrowIpc => Ok(Arc::new(
+            ArrowTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
+        )),
+        #[cfg(feature = "all")]
+        FormatId::Avro => Ok(Arc::new(
+            AvroTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
+        )),
+        #[cfg(feature = "all")]
+        FormatId::Sty => Ok(Arc::new(
+            StyTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
+        )),
+        #[cfg(feature = "all")]
+        FormatId::Sqlite => Ok(Arc::new(
+            SqliteTableSource::from_bytes(input.to_vec()).map_err(|e| parse_err(&e))?,
+        )),
+        #[cfg(feature = "all")]
+        FormatId::Xlsx | FormatId::Ods => Ok(Arc::new(
+            SheetTableSource::from_bytes(input, Some(from_fmt), true).map_err(|e| parse_err(&e))?,
+        )),
+        _ => {
+            let sc = decode_to_scalar(input, from_fmt, max_depth)?;
+            let mut buf = Vec::new();
+            match sc {
+                ScalarValue::List(xs) => {
+                    for x in &xs {
+                        let mut s = String::new();
+                        format_scalar_json(x, &mut s);
+                        buf.extend_from_slice(s.as_bytes());
+                        buf.push(b'\n');
+                    }
+                }
+                other => {
+                    let mut s = String::new();
+                    format_scalar_json(&other, &mut s);
+                    buf.extend_from_slice(s.as_bytes());
+                    buf.push(b'\n');
+                }
+            }
+            Ok(Arc::new(
+                NdjsonTableSource::from_bytes(buf).map_err(|e| parse_err(&e))?,
+            ))
+        }
+    }
+}
+
 enum CompiledQueryInner {
     Jq(Arc<CompiledJq>),
     Sq(Arc<CompiledSq>),
@@ -319,32 +412,8 @@ impl CompiledQuery {
                     .map_err(|e| err_json("runtime", &e.to_string()))?
             }
             CompiledQueryInner::Sql(sql) => {
-                let nd = if from_fmt == FormatId::Ndjson {
-                    input.to_vec()
-                } else {
-                    let sc = decode_to_scalar(input, from_fmt, max_depth)?;
-                    let mut buf = Vec::new();
-                    match sc {
-                        ScalarValue::List(xs) => {
-                            for x in &xs {
-                                let mut s = String::new();
-                                format_scalar_json(x, &mut s);
-                                buf.extend_from_slice(s.as_bytes());
-                                buf.push(b'\n');
-                            }
-                        }
-                        other => {
-                            let mut s = String::new();
-                            format_scalar_json(&other, &mut s);
-                            buf.extend_from_slice(s.as_bytes());
-                            buf.push(b'\n');
-                        }
-                    }
-                    buf
-                };
-                let src = NdjsonTableSource::from_bytes(nd)
-                    .map_err(|e| err_json("parse", &e.to_string()))?;
-                let se = eng.with_primary(Arc::new(src));
+                let src = sql_table_source(input, from_fmt, max_depth)?;
+                let se = eng.with_primary(src);
                 let plan = se
                     .compile_sql(sql)
                     .map_err(|e| err_json("compile", &e.to_string()))?;

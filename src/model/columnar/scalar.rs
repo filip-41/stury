@@ -486,6 +486,9 @@ pub fn widen_logical_type(cur: &LogicalType, next: &LogicalType) -> LogicalType 
 pub fn coerce_scalar_to_type(ty: &LogicalType, val: ScalarValue) -> ScalarValue {
     use LogicalType as L;
     use ScalarValue as S;
+    if let (L::Float64, S::Decimal128 { value, scale, .. }) = (ty, &val) {
+        return S::Float64(crate::model::decimal::decimal_to_f64(*value, *scale));
+    }
     let iv = match val {
         S::Int32(n) => Some(i128::from(n)),
         S::Int64(n) => Some(i128::from(n)),
@@ -497,7 +500,7 @@ pub fn coerce_scalar_to_type(ty: &LogicalType, val: ScalarValue) -> ScalarValue 
     };
     match (ty, iv) {
         (L::Int64, Some(n)) if matches!(val, S::Int32(_)) => S::Int64(n as i64),
-        (L::Float64, Some(n)) if !matches!(val, S::Decimal128 { .. }) => S::Float64(n as f64),
+        (L::Float64, Some(n)) => S::Float64(n as f64),
         (
             &L::Decimal {
                 precision,
@@ -538,5 +541,31 @@ mod tests {
         assert_eq!(tzs.resolve(99), None);
         assert_eq!(tzs.resolve_or_utc(99), Some("UTC"));
         assert_eq!(tzs.resolve_or_utc(0), None);
+    }
+
+    #[test]
+    fn coerce_scalar_decimal128_to_float64_applies_scale() {
+        assert_eq!(
+            coerce_scalar_to_type(
+                &LogicalType::Float64,
+                ScalarValue::Decimal128 {
+                    value: 12_345,
+                    precision: 9,
+                    scale: 2,
+                },
+            ),
+            ScalarValue::Float64(123.45)
+        );
+        assert_eq!(
+            coerce_scalar_to_type(
+                &LogicalType::Float64,
+                ScalarValue::Decimal128 {
+                    value: 5,
+                    precision: 9,
+                    scale: -2,
+                },
+            ),
+            ScalarValue::Float64(500.0)
+        );
     }
 }

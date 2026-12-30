@@ -265,10 +265,12 @@ impl OutWriter {
             }
         };
         let dest = match o.compress.filter(|&c| c != OutputCodec::None) {
-            Some(codec) if !o.in_place && !o.check && !o.diff_preview => OutDest::Compressed(
-                CompressWriter::new(sink, codec, o.compress_level)
-                    .map_err(|e| CliError::usage(format!("stury: --compress: {e}")))?,
-            ),
+            Some(codec) if !o.writes_in_place() && !o.check && !o.diff_preview => {
+                OutDest::Compressed(
+                    CompressWriter::new(sink, codec, o.compress_level)
+                        .map_err(|e| CliError::usage(format!("stury: --compress: {e}")))?,
+                )
+            }
             _ => OutDest::Plain(sink),
         };
         Ok(Self {

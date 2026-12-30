@@ -38,6 +38,8 @@ pub struct MsgPackOptions {
     pub max_depth: usize,
     /// Maximum decoded payload byte cap (default `256 MiB`).
     pub max_bytes: usize,
+    /// Maximum decoded tree nodes per document (`0` = unlimited, default `0`).
+    pub max_nodes: usize,
     /// Enforce strict RFC 3629 UTF-8 on `fixstr`/`str8`/`str16`/`str32` (default `true`).
     pub strict_utf8: bool,
     /// Validate MessagePack timestamp extension (`ext -1`, 32/64/96-bit; default `true`).
@@ -50,6 +52,7 @@ impl Default for MsgPackOptions {
         Self {
             max_depth: DEFAULT_MAX_DEPTH,
             max_bytes: DEFAULT_MAX_BYTES,
+            max_nodes: 0,
             strict_utf8: true,
             validate_timestamps: true,
         }

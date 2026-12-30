@@ -246,10 +246,16 @@ fn parse_output_format(s: &str) -> Result<OutputFormat, String> {
         "raw" => Ok(OutputFormat::Raw),
         "table" => Ok(OutputFormat::Table),
         "markdown" | "md" => Ok(OutputFormat::Markdown),
-        other => F::from_name(other)
-            .filter(|f| f.caps().flags.intersects(C::WRITE_TREE | C::WRITE_BATCH))
-            .map(OutputFormat::Format)
-            .ok_or_else(|| format!("unknown or non-writable output format '{s}'")),
+        other => match F::from_name(other) {
+            Some(f) if super::out::is_batch_only(f) || super::io::is_binary_format(f) => {
+                Err(format!(
+                    "binary or batch-only output format '{}' is not supported in REPL",
+                    f.name()
+                ))
+            }
+            Some(f) if f.caps().flags.contains(C::WRITE_TREE) => Ok(OutputFormat::Format(f)),
+            _ => Err(format!("unknown or non-writable output format '{s}'")),
+        },
     }
 }
 
@@ -485,6 +491,16 @@ impl ReplState<'_> {
 }
 
 pub(crate) fn run_repl(o: &CliOptions) -> Res {
+    if let Some(OutputFormat::Format(f)) = o.to
+        && (super::out::is_batch_only(f)
+            || super::io::is_binary_format(f)
+            || !f.caps().flags.contains(C::WRITE_TREE))
+    {
+        return Err(E::usage(format!(
+            "stury: repl does not support binary or batch-only output format '{}'",
+            f.name()
+        )));
+    }
     let _guard = ReplModeGuard::enter();
     let is_tty = io::stdin().is_terminal();
     let lang = if o.lang != QueryLang::Peg {
@@ -669,5 +685,24 @@ mod tests {
         assert!(!has_odd_trailing_backslashes(r"foo\\"));
         assert!(has_odd_trailing_backslashes(r"foo\"));
         assert!(has_odd_trailing_backslashes(r"foo\\\"));
+    }
+
+    #[test]
+    fn repl_to_rejects_batch_only_and_binary_formats() {
+        for bad in [
+            "parquet", "arrow", "orc", "avro", "sty", "xlsx", "ods", "sqlite", "csv", "tsv",
+            "cbor", "msgpack", "protobuf",
+        ] {
+            assert!(
+                parse_output_format(bad).is_err(),
+                "REPL :to must reject binary/batch-only format '{bad}'"
+            );
+        }
+        for ok in ["json", "ndjson", "yaml", "toml", "raw", "table", "markdown"] {
+            assert!(
+                parse_output_format(ok).is_ok(),
+                "REPL :to should accept text format '{ok}'"
+            );
+        }
     }
 }

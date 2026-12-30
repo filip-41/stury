@@ -276,15 +276,39 @@ fn pass2_3(s: &Sets, it: &UpdateIntent) -> Result<(), String> {
             chk(m, p, "target '{}' both dropped and mutated")?;
             chk_anc(p, &[&s.drop, &s.repl], "mutated/dropped")
         }
-        U::Rename { .. } => {
+        U::Rename { new_key: nk, .. } => {
             tgt(p)?;
+            if let Some((Step::Key(old), par)) = p.split_last()
+                && old != nk
+            {
+                let mut dest = par.to_vec();
+                dest.push(Step::Key(nk.clone()));
+                chk(
+                    s.val.contains(&dest),
+                    &dest,
+                    "rename destination '{}' collides with another edit",
+                )?;
+            }
             no_desc(p, "renamed '{}' is an ancestor of '{}'")
         }
-        U::Insert { anchor_path: a, .. } => {
+        U::Insert {
+            key,
+            anchor_path: a,
+            ..
+        } => {
             let m1 = "cannot insert relative to dropped anchor '{}'";
             let m2 = "cannot insert relative to moved anchor '{}'";
             chk(s.drop.contains(a), a, m1)?;
             chk(s.moved.contains(a), a, m2)?;
+            if let Some(k) = key {
+                let mut dest = p.to_vec();
+                dest.push(Step::Key(k.clone()));
+                chk(
+                    s.val.contains(&dest),
+                    &dest,
+                    "inserted key '{}' collides with another edit",
+                )?;
+            }
             tgt(p)
         }
         U::Move {
@@ -318,7 +342,7 @@ fn chk(bad: bool, p: &[Step], tmpl: &str) -> Result<(), String> {
 }
 
 fn chk_anc(p: &[Step], sets: &[&PathSet], lbl: &str) -> Result<(), String> {
-    for len in 1..p.len() {
+    for len in 0..p.len() {
         if sets.iter().any(|s| s.contains(&p[..len])) {
             let (a, b) = (fp(p), fp(&p[..len]));
             let m = format!("target '{a}' is inside {lbl} ancestor '{b}'");
@@ -377,4 +401,50 @@ fn fp(path: &[Step]) -> String {
         };
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::columnar::ScalarValue;
+
+    #[test]
+    fn update_validator_rejects_root_merge_child_conflict_and_insert_rename_val_collision() {
+        let ex = BTreeMap::new();
+        // 1. Root `merge` conflicts with child `set input.b = 2`.
+        let root_merge_conflict = vec![
+            UpdateIntent::Merge {
+                path: vec![],
+                entries: vec![(String::from("a"), ScalarValue::Int64(1))],
+                node_idx: None,
+            },
+            UpdateIntent::SetValue {
+                path: vec![Step::Key(String::from("b"))],
+                value: ScalarValue::Int64(2),
+                node_idx: None,
+                autovivify: false,
+            },
+        ];
+        assert!(validate_and_order_intents(root_merge_conflict, &ex).is_err());
+
+        // 2. `insert` key collides with `set` on the same `(parent, key)` path.
+        let insert_conflict = vec![
+            UpdateIntent::SetValue {
+                path: vec![Step::Key(String::from("x"))],
+                value: ScalarValue::Int64(1),
+                node_idx: None,
+                autovivify: false,
+            },
+            UpdateIntent::Insert {
+                container_path: vec![],
+                anchor_path: vec![Step::Key(String::from("a"))],
+                anchor_node_idx: 0,
+                pos: RelPos::After,
+                key: Some(String::from("x")),
+                value: ScalarValue::Int64(2),
+                order: 0,
+            },
+        ];
+        assert!(validate_and_order_intents(insert_conflict, &ex).is_err());
+    }
 }

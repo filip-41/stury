@@ -8,6 +8,7 @@ mod compile;
 mod lex;
 mod modules;
 mod parse;
+pub(crate) use parse::write_json_escaped;
 mod prelude;
 mod split;
 
@@ -168,7 +169,7 @@ pub fn compile_jq_with_options(
         match (opts.enable_hybrid_split, linked.imports.is_empty()) {
             (false, _) => (None, Some("hybrid-disabled")),
             (true, false) => (None, Some("module-imports")),
-            (true, true) => match split::try_split_jq_prefix(&parsed.body, src, opts)? {
+            (true, true) => match split::try_split_jq_prefix(&parsed.body, src, opts, max_depth)? {
                 Ok(h) => (Some(h), None),
                 Err(why) => (None, Some(why)),
             },

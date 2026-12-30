@@ -564,4 +564,196 @@ mod tests {
                 .any(|n| matches!(n.op, PlanOp::Unnest { .. }))
         );
     }
+
+    #[test]
+    fn sq_audit_regressions_plan_builtins_order_group_modules_parser_and_update() {
+        use crate::ir::{BuiltinId, ExprNode, PlanOp};
+        use crate::lang::ModuleLoader;
+        use crate::model::columnar::LogicalType;
+
+        let mut schemas = alloc::collections::BTreeMap::new();
+        schemas.insert(
+            String::from("inputs"),
+            SqTableSchema::from_pairs([
+                ("k", LogicalType::Utf8),
+                ("v", LogicalType::Float64),
+                ("s", LogicalType::Utf8),
+            ]),
+        );
+        let opts = SqCompileOptions {
+            table_schemas: schemas,
+            ..Default::default()
+        };
+
+        // 1. `log(x)` lowers to `BuiltinId::Ln` (NOT `Log10`), `reverse` & 4-arg `replace` decline.
+        let c_log = compile_sq_with_options("for r in inputs { yield log(r.v) }", &opts).unwrap();
+        let p_log = c_log.plan.as_ref().expect("log(r.v) should lower");
+        assert!(
+            p_log
+                .exprs()
+                .nodes()
+                .iter()
+                .any(|n| matches!(n, ExprNode::Call(BuiltinId::Ln, _, _))),
+            "sq log(x) must lower to BuiltinId::Ln"
+        );
+        let c_rev =
+            compile_sq_with_options("for r in inputs { yield reverse(r.s) }", &opts).unwrap();
+        assert!(c_rev.plan.is_none(), "sq reverse() must stay on JqVm");
+        let c_rep4 = compile_sq_with_options(
+            r#"for r in inputs { yield replace(r.s, "a", "b", 1) }"#,
+            &opts,
+        )
+        .unwrap();
+        assert!(c_rep4.plan.is_none(), "4-arg replace() must stay on JqVm");
+        let c_rep3 =
+            compile_sq_with_options(r#"for r in inputs { yield replace(r.s, "a", "b") }"#, &opts)
+                .unwrap();
+        assert!(c_rep3.plan.is_some(), "3-arg replace() should lower");
+
+        // 2. `for ... order by ... limit 2 { group ... }` applies Limit before HashAggregate.
+        let c_og = compile_sq_with_options(
+            "for r in inputs { order by r.v desc; limit 2; group by r.k into g { where sum(g.v) > 10; yield { k: k, s: if count(g) > 0 then sum(g.v) else 0 } } }",
+            &opts,
+        )
+        .unwrap();
+        let p_og = c_og
+            .plan
+            .as_ref()
+            .expect("ordered group + compound HAVING/If should lower");
+        assert!(
+            p_og.nodes()
+                .iter()
+                .any(|n| matches!(n.op, PlanOp::TopK { limit: 2, .. } | PlanOp::Limit { .. }))
+        );
+        assert!(
+            p_og.nodes()
+                .iter()
+                .any(|n| matches!(n.op, PlanOp::HashAggregate { .. }))
+        );
+
+        // 3. `lower_struct_pat` JSON-escapes strings and lowers `Array`/`Or` instead of `Any`.
+        let c_pat = compile_sq(r#"matches(input, ~p{ ["a\"b\nc", 1] or [2] })"#).unwrap();
+        let spats = &c_pat
+            .bytecode
+            .as_ref()
+            .unwrap()
+            .sq_specs
+            .as_ref()
+            .unwrap()
+            .struct_pats;
+        assert!(
+            spats
+                .iter()
+                .any(|p| matches!(p, crate::ir::SqStructPat::Array { .. }))
+        );
+        assert!(
+            spats
+                .iter()
+                .any(|p| matches!(p, crate::ir::SqStructPat::Or(_)))
+        );
+        assert!(
+            spats
+                .iter()
+                .any(|p| matches!(p, crate::ir::SqStructPat::LitJson(s) if s == r#""a\"b\nc""#))
+        );
+
+        // 4. Unary prefix depth limit enforced iteratively, empty `~jq(){.}`, `[^]/]` regex,
+        //    and `-9223372036854775808` pattern literal.
+        let deep_not = format!("{}true", "not ".repeat(300));
+        let err = compile_sq(&deep_not).unwrap_err();
+        assert_eq!(err.kind, SqErrorKind::Depth);
+        let empty_emb = compile_sq("~jq(){.}").unwrap_err();
+        assert_eq!(empty_emb.kind, SqErrorKind::Syntax);
+        assert!(compile_sq(r#"matches(input, ~r/[^]/]+/)"#).is_ok());
+        assert!(compile_sq("match input { -9223372036854775808 -> 1, _ -> 0 }").is_ok());
+
+        // 5. Module-local import aliases + scoped `std_aliases` + destructuring `let` + forward `def` `returns_seq`.
+        struct MapLoader(alloc::collections::BTreeMap<&'static str, &'static str>);
+        impl ModuleLoader for MapLoader {
+            fn load(&self, path: &str) -> Option<String> {
+                self.0.get(path).map(|s| String::from(*s))
+            }
+        }
+        let mut mods = alloc::collections::BTreeMap::new();
+        mods.insert(
+            "b.sq",
+            "let { scale: scale } = { scale: 2 }\ndef twice(x) = x * scale",
+        );
+        mods.insert(
+            "a.sq",
+            "import \"b\" as sub\nimport \"std/stats\" as m\ndef compute(x) = sub.twice(m.mean([x, x]))",
+        );
+        let loader = MapLoader(mods);
+        let mopts = SqCompileOptions {
+            loader: Some(&loader),
+            ..Default::default()
+        };
+        compile_sq_with_options(
+            "import \"a\" as a\ndef wrap() = gen()\ndef gen() = for x in [1, 2] { yield x }\n[a.compute(9), ...wrap()]",
+            &mopts,
+        )
+        .unwrap();
+        // Scoped `std_aliases`: `m` imported inside `a.sq` must NOT leak into top-level scope.
+        assert!(
+            compile_sq_with_options("import \"a\" as a\nm.mean([1, 2])", &mopts).is_err(),
+            "module-local std alias must not leak to importer"
+        );
+
+        // 6. Windows in `let`/`where`/`order by` + `limit`: `__sq_eval_window` runs BEFORE sort/slice.
+        let c_win = compile_sq(
+            "for x in input { let rn = row_number() over (order by x.v); where rn <= 3; order by rank() over (order by x.v desc); limit 2; yield { v: x.v, r: row_number() over (order by x.v) } }",
+        )
+        .unwrap();
+        let code = &c_win.bytecode.as_ref().unwrap().code;
+        let last_win_pc = code
+            .iter()
+            .rposition(|i| {
+                *i == crate::ir::Instr::call_builtin_id(5, crate::ir::Op::SQ_BI_EVAL_WINDOW)
+            })
+            .expect("expected __sq_eval_window");
+        let sort_pc = code
+            .iter()
+            .position(|i| {
+                *i == crate::ir::Instr::call_builtin_id(3, crate::ir::Op::SQ_BI_SORT_BY_KEYS)
+            })
+            .expect("expected __sq_sort_by_keys");
+        assert!(
+            last_win_pc < sort_pc,
+            "order_by/yield window columns must evaluate before sort/limit"
+        );
+
+        // 7. Scalar shadowing a `seq` local and `...rest` inside `or` patterns compile cleanly.
+        assert!(
+            compile_sq("let xs = [1, 2][*]\nfor y in [10] { let xs = 42; yield xs + y }").is_ok()
+        );
+        assert!(compile_sq("match input { [9, ...r] or [1, ...r] -> r, _ -> [] }").is_ok());
+
+        // 8. Diamond module import DoS hits cumulative `MAX_TOTAL_MODULE_LOADS` (512).
+        struct DiamondLoader;
+        impl ModuleLoader for DiamondLoader {
+            fn load(&self, path: &str) -> Option<String> {
+                let n: usize = path
+                    .trim_end_matches(".sq")
+                    .strip_prefix("m")?
+                    .parse()
+                    .ok()?;
+                if n >= 12 {
+                    Some(String::from("def f() = 1"))
+                } else {
+                    Some(alloc::format!(
+                        "import \"m{}\" as a\nimport \"m{}\" as b\ndef f() = a.f() + b.f()",
+                        n + 1,
+                        n + 1
+                    ))
+                }
+            }
+        }
+        let dloader = DiamondLoader;
+        let dopts = SqCompileOptions {
+            loader: Some(&dloader),
+            ..Default::default()
+        };
+        let derr = compile_sq_with_options("import \"m0\" as root\nroot.f()", &dopts).unwrap_err();
+        assert_eq!(derr.kind, SqErrorKind::Depth);
+    }
 }

@@ -16,7 +16,7 @@ use super::super::encoding::{
     DeltaBinaryPackedDecoder, DeltaLengthByteArrayState, PlainDecoder, RleDecoder, RleStreamState,
     decode_byte_stream_split_range,
 };
-use super::super::prune::ColumnMeta;
+use super::super::prune::{ColumnMeta, format_uuid_rfc4122, is_uuid_col};
 use super::super::thrift::{
     CompactReader, CompressionCodec, DataPageHeaderV2, Encoding, PageHeader, PageType, PhysicalType,
 };
@@ -377,28 +377,6 @@ const RLE_STREAM_CHUNK: usize = 2048;
 /// Hard upper bound on rows declared in a single Parquet data page (`4 Mi` rows) preventing tiny
 /// RLE / `RLE_DICTIONARY` / `DELTA_*` pages from amplifying into hundreds of millions of rows.
 pub(super) const MAX_ROWS_PER_PAGE: usize = 4 * 1024 * 1024;
-
-#[inline]
-pub(super) fn is_uuid_col(meta: &ColumnMeta) -> bool {
-    meta.physical_type == PhysicalType::FixedLenByteArray
-        && meta.logical_type == LogicalType::Utf8
-        && meta.type_length == Some(16)
-}
-
-#[inline]
-pub(super) fn format_uuid_rfc4122(raw: &[u8; 16], out: &mut [u8; 36]) {
-    const H: &[u8; 16] = b"0123456789abcdef";
-    let mut o = 0usize;
-    for (i, &b) in raw.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            out[o] = b'-';
-            o += 1;
-        }
-        out[o] = H[(b >> 4) as usize];
-        out[o + 1] = H[(b & 0xF) as usize];
-        o += 2;
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct SavedRleState {

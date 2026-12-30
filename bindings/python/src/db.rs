@@ -418,14 +418,18 @@ fn validate_search_args(
         }
         _ => Vec::new(),
     };
-    Ok(SearchOptions {
-        limit: Some(limit),
-        require_all_terms,
-        k1,
-        b,
-        field_weights,
-        field_b: Vec::new(),
-    })
+    #[allow(clippy::field_reassign_with_default)]
+    let opts = {
+        let mut opts = SearchOptions::default();
+        opts.limit = Some(limit);
+        opts.require_all_terms = require_all_terms;
+        opts.k1 = k1;
+        opts.b = b;
+        opts.field_weights = field_weights;
+        opts.field_b = Vec::new();
+        opts
+    };
+    Ok(opts)
 }
 
 /// Embedded `.dbsty/` ACID/MVCC database handle (`Send + Sync`, thread-safe).

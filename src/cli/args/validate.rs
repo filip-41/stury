@@ -315,8 +315,8 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             => "--canonical-jcs requires JSON output (--to json or --to json:jcs)";
         o.all_sheets && o.sheet.is_some() => "--all-sheets and --sheet cannot be combined";
         o.compress_level.is_some() && o.compress.is_none() => "--compress-level requires --compress";
-        o.compress.is_some() && (o.in_place || o.check || o.diff_preview)
-            => "--compress cannot be combined with --in-place, --check, or --diff";
+        o.compress.is_some() && (o.writes_in_place() || o.check || o.diff_preview)
+            => "--compress cannot be combined with --in-place, --atomic, --check, or --diff";
         o.schema_dtd && o.subcommand != Subcommand::Validate
             => "--dtd is only supported with 'check'/'validate'";
         o.schema_draft.is_some() && !matches!(o.subcommand, Subcommand::Validate | Subcommand::Schema(Some(_)))
@@ -335,6 +335,21 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             && o.with_tables.is_empty()
             => "--sheet/--all-sheets with --md-view requires '--md-view tables'";
     }
+
+    let is_non_streamable_container = |f: FormatId| {
+        matches!(
+            f,
+            FormatId::Parquet
+                | FormatId::Orc
+                | FormatId::ArrowIpc
+                | FormatId::Avro
+                | FormatId::Sty
+                | FormatId::Xlsx
+                | FormatId::Ods
+                | FormatId::Sqlite
+                | FormatId::Protobuf
+        )
+    };
 
     if let Some(every_ns) = o.every_ns {
         deny! {
@@ -357,18 +372,7 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             }
         }
         if let Some(OutputFormat::Format(f)) = o.to
-            && matches!(
-                f,
-                FormatId::Parquet
-                    | FormatId::Orc
-                    | FormatId::ArrowIpc
-                    | FormatId::Avro
-                    | FormatId::Sty
-                    | FormatId::Xlsx
-                    | FormatId::Ods
-                    | FormatId::Sqlite
-                    | FormatId::Protobuf
-            )
+            && is_non_streamable_container(f)
         {
             return Err(uerr(format!(
                 "--every does not support non-streamable/container binary output format '{}'",
@@ -400,6 +404,14 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             o.subcommand != Subcommand::Query => "--follow cannot be combined with subcommands";
             o.slurp || o.null_input || o.stream || o.in_place || o.check || o.diff_preview
                 => "--follow cannot be combined with --slurp, --null-input, --stream, --in-place, --check, or --diff";
+        }
+        if let Some(OutputFormat::Format(f)) = o.to
+            && is_non_streamable_container(f)
+        {
+            return Err(uerr(format!(
+                "--follow does not support non-streamable/container binary output format '{}'",
+                f.name()
+            )));
         }
         if o.files.is_empty()
             && o.filter_file.is_none()
@@ -476,8 +488,15 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
     }
     deny! {
         o.xinclude_base.is_some() && !o.xinclude => "--xinclude-base requires --xinclude";
-        o.xinclude && matches!(o.subcommand, Subcommand::Edit | Subcommand::Patch | Subcommand::Inspect | Subcommand::Config(_))
-            => "--xinclude is not supported with 'edit', 'patch', 'inspect', or 'config'";
+        o.xinclude && matches!(
+            o.subcommand,
+            Subcommand::Edit
+                | Subcommand::Patch
+                | Subcommand::Diff
+                | Subcommand::Merge
+                | Subcommand::Inspect
+                | Subcommand::Config(_)
+        ) => "--xinclude is not supported with 'edit', 'patch', 'diff', 'merge', 'inspect', or 'config'";
         o.emit_merge_patch && o.subcommand != Subcommand::Diff => "--emit-merge-patch is only supported with 'diff'";
     }
 
@@ -558,4 +577,45 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
         o.to.get_or_insert(OutputFormat::Format(FormatId::Rfc7464));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::args::OutputCodec;
+
+    #[test]
+    fn validate_rejects_atomic_compress_follow_container_and_xinclude_diff_merge() {
+        // --atomic + --compress must be rejected.
+        let mut o = CliOptions {
+            subcommand: Subcommand::Edit,
+            atomic: true,
+            compress: Some(OutputCodec::Gzip),
+            ..CliOptions::default()
+        };
+        let e = validate_option_matrix(&mut o).expect_err("--atomic + --compress must fail");
+        assert!(e.message.contains("--compress"), "{}", e.message);
+
+        // --follow + container format (--to parquet) must be rejected.
+        let mut f = CliOptions {
+            follow: true,
+            to: Some(OutputFormat::Format(FormatId::Parquet)),
+            files: vec!["events.ndjson".into()],
+            ..CliOptions::default()
+        };
+        let ef = validate_option_matrix(&mut f).expect_err("--follow --to parquet must fail");
+        assert!(ef.message.contains("--follow"), "{}", ef.message);
+
+        // --xinclude on diff and merge must be rejected.
+        for sub in [Subcommand::Diff, Subcommand::Merge] {
+            let mut x = CliOptions {
+                subcommand: sub,
+                xinclude: true,
+                ..CliOptions::default()
+            };
+            let ex =
+                validate_option_matrix(&mut x).expect_err("--xinclude must fail on diff/merge");
+            assert!(ex.message.contains("--xinclude"), "{}", ex.message);
+        }
+    }
 }

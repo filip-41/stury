@@ -1354,3 +1354,147 @@ fn tx_table_def_tracks_create_drop_and_rollback() {
         ])
     );
 }
+
+#[test]
+fn close_with_active_external_ro_reader_keeps_verify_passing() {
+    let vfs = Arc::new(MemStoreVfs::new());
+    let rw = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, test_opts()).unwrap();
+    let mut w = rw.begin_write().unwrap();
+    w.create_table("u", user_cols(), vec![0]).unwrap();
+    w.put(
+        "u",
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8(String::from("a")),
+            ScalarValue::Float64(1.0),
+        ],
+    )
+    .unwrap();
+    w.commit().unwrap();
+    rw.flush_and_checkpoint().unwrap();
+
+    // External RO handle holds GC read lock so subsequent flush defers old WAL unlinking.
+    let mut ro_opts = test_opts();
+    ro_opts.read_only = true;
+    ro_opts.create_if_missing = false;
+    let ro = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ro_opts).unwrap();
+
+    let mut w2 = rw.begin_write().unwrap();
+    w2.put(
+        "u",
+        vec![
+            ScalarValue::Int64(2),
+            ScalarValue::Utf8(String::from("b")),
+            ScalarValue::Float64(2.0),
+        ],
+    )
+    .unwrap();
+    w2.commit().unwrap();
+    rw.flush_and_checkpoint().unwrap();
+    rw.close().unwrap();
+
+    // Verify must succeed while deferred retired WALs exist from active external RO reader.
+    let rep = ro.verify().unwrap();
+    assert_eq!(rep.live_tables, 1);
+    drop(ro);
+}
+
+#[test]
+fn intra_tx_vlog_overwrite_updates_vdead_and_live_rows_and_persists_stats() {
+    let vfs = Arc::new(MemStoreVfs::new());
+    let mut opts = test_opts();
+    opts.vlog_threshold_bytes = 64;
+    let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+    let mut w = db.begin_write().unwrap();
+    w.create_table("t", user_cols(), vec![0]).unwrap();
+    w.put(
+        "t",
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("x".repeat(200)),
+            ScalarValue::Float64(1.0),
+        ],
+    )
+    .unwrap();
+    // Intra-tx overwrite of same PK must mark displaced VLog frame dead and not double-count live_rows.
+    w.put(
+        "t",
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("y".repeat(200)),
+            ScalarValue::Float64(2.0),
+        ],
+    )
+    .unwrap();
+    w.commit().unwrap();
+    assert_eq!(db.writer.with(|ws| ws.live_rows), 1);
+    db.flush_and_checkpoint().unwrap();
+    let dead_before = db
+        .writer
+        .with(|ws| ws.catalog.vlogs.values().map(|m| m.dead_bytes).sum::<u64>());
+    assert!(dead_before > 0, "displaced VLog frame must count as dead");
+    db.close().unwrap();
+
+    let mut reopen_opts = opts;
+    reopen_opts.create_if_missing = false;
+    let db2 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, reopen_opts).unwrap();
+    let dead_after = db2
+        .writer
+        .with(|ws| ws.catalog.vlogs.values().map(|m| m.dead_bytes).sum::<u64>());
+    assert_eq!(
+        dead_after, dead_before,
+        "VLog dead_bytes must persist across flush and reopen"
+    );
+    db2.close().unwrap();
+}
+
+#[test]
+fn read_tx_get_projected_validates_pk_scalar_types() {
+    let vfs = Arc::new(MemStoreVfs::new());
+    let db = DbEngine::open(vfs, test_opts()).unwrap();
+    let mut w = db.begin_write().unwrap();
+    w.create_table(
+        "str_pk",
+        vec![
+            ColumnSpec {
+                name: String::from("k"),
+                logical_type: LogicalType::Utf8,
+                nullable: false,
+            },
+            ColumnSpec {
+                name: String::from("v"),
+                logical_type: LogicalType::Int64,
+                nullable: false,
+            },
+        ],
+        vec![0],
+    )
+    .unwrap();
+    w.create_table("int_pk", user_cols(), vec![0]).unwrap();
+    w.put(
+        "str_pk",
+        vec![ScalarValue::Utf8(String::from("a")), ScalarValue::Int64(7)],
+    )
+    .unwrap();
+    w.commit().unwrap();
+
+    let r = db.begin_read().unwrap();
+    // Passing Int64 to Utf8 PK must NOT take the Int64 fast path silently; must return SchemaMismatch.
+    assert!(matches!(
+        r.get_projected("str_pk", &[ScalarValue::Int64(1)], None),
+        Err(DbError::SchemaMismatch(_))
+    ));
+    // Passing Utf8 to Int64 PK must also return SchemaMismatch.
+    assert!(matches!(
+        r.get_projected("int_pk", &[ScalarValue::Utf8(String::from("a"))], None),
+        Err(DbError::SchemaMismatch(_))
+    ));
+    assert_eq!(
+        r.get_projected("str_pk", &[ScalarValue::Utf8(String::from("a"))], None)
+            .unwrap(),
+        Some(vec![
+            ScalarValue::Utf8(String::from("a")),
+            ScalarValue::Int64(7)
+        ])
+    );
+}

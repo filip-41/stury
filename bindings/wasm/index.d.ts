@@ -29,18 +29,25 @@ export type TextFormat =
   | "hcl"
   | "xml"
   | "html"
+  | "markdown"
   | "ini"
   | "dotenv"
   | "properties"
-  | "lua";
+  | "lua"
+  | "logfmt"
+  | "textproto";
 
 export type BinaryFormat =
   | "cbor"
   | "msgpack"
   | "parquet"
+  | "orc"
   | "arrow"
   | "arrow:file"
   | "arrow:stream"
+  | "avro"
+  | "sqlite"
+  | "protobuf"
   | "sty"
   | "xlsx"
   | "xlsm"

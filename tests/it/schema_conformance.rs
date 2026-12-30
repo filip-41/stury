@@ -1980,10 +1980,12 @@ fn json_schema_test_suite_conformance() {
                     continue;
                 };
                 let schema_bytes = slice_subnode_json(&raw, &tape, s_idx);
-                let load_opts = SchemaLoadOptions {
-                    dialect: Some(dialect),
-                    assert_format: if is_fmt { Some(true) } else { None },
-                    ..SchemaLoadOptions::default()
+                #[allow(clippy::field_reassign_with_default)]
+                let load_opts = {
+                    let mut opts = SchemaLoadOptions::default();
+                    opts.dialect = Some(dialect);
+                    opts.assert_format = if is_fmt { Some(true) } else { None };
+                    opts
                 };
                 let loaded = load_json_schema(schema_bytes, &load_opts, &resolver);
 

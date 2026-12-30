@@ -291,19 +291,26 @@ fn optimize_embed(
             PlanOp::Project { exprs, .. } if pmap.is_none() => exprs,
             _ => break,
         };
+        let unpacked = en.output_schema.len() > 1;
         if pmap.is_none() {
             for &e in es {
-                walk_expr(a, e, &mut |c, s| match (c, s) {
-                    (0, [k, ..]) => _ = keys.insert(k.clone()),
-                    (_, []) => match en
-                        .output_names
-                        .get(c)
-                        .filter(|n| !n.is_empty() && *n != "value")
+                walk_expr(a, e, &mut |c, s| {
+                    if unpacked {
+                        match en
+                            .output_names
+                            .get(c)
+                            .filter(|n| !n.is_empty() && *n != "value")
+                        {
+                            Some(nm) => _ = keys.insert(nm.clone()),
+                            None => whole = true,
+                        }
+                    } else if c == 0
+                        && let [k, ..] = s
                     {
-                        Some(nm) => _ = keys.insert(nm.clone()),
-                        None => whole = true,
-                    },
-                    _ => whole = true,
+                        _ = keys.insert(k.clone());
+                    } else {
+                        whole = true;
+                    }
                 });
             }
         }
@@ -338,22 +345,37 @@ fn optimize_embed(
     whole |= pmap.is_none();
     let tag = format!("~{lang}{{{}}}", body.trim());
 
+    let unpacked = en.output_schema.len() > 1;
     for (ec, ep, op) in preds {
         let mut full = match &ek {
+            Embed::Id if unpacked => {
+                let Some(k) = en.output_names.get(ec).filter(|n| !n.is_empty()) else {
+                    continue;
+                };
+                let mut v = Vec::with_capacity(1 + ep.len());
+                v.push(k.clone());
+                v.extend(ep);
+                v
+            }
             Embed::Id if !ep.is_empty() => ep,
-            Embed::Id => match en.output_names.get(ec).filter(|n| !n.is_empty()) {
-                Some(k) => vec![k.clone()],
-                None => continue,
-            },
             Embed::Field(p) if ec == 0 => [p.as_slice(), &ep].concat(),
-            Embed::Obj(fs) => {
-                let Some(k) = ep.first().or_else(|| en.output_names.get(ec)) else {
+            Embed::Obj(fs) if unpacked => {
+                let Some(k) = en.output_names.get(ec).filter(|n| !n.is_empty()) else {
                     continue;
                 };
                 let Some((_, src)) = fs.iter().find(|(a, _)| a == k) else {
                     continue;
                 };
-                [src.as_slice(), ep.get(1..).unwrap_or(&[])].concat()
+                [src.as_slice(), ep.as_slice()].concat()
+            }
+            Embed::Obj(fs) if ec == 0 => {
+                let Some(k) = ep.first() else {
+                    continue;
+                };
+                let Some((_, src)) = fs.iter().find(|(a, _)| a == k) else {
+                    continue;
+                };
+                [src.as_slice(), &ep[1..]].concat()
             }
             _ => continue,
         };
@@ -1248,5 +1270,104 @@ mod tests {
             vec!["value".into()],
         );
         assert_eq!(p2.optimize_cross_boundary().embed_predicates_pushed, 0);
+
+        // 3. Single-column `Embed::Id` with custom output name `"doc"` must NOT treat `"doc"` as
+        //    an unpacked field name when filtering on bare col 0.
+        let mut p3 = PlanArena::new();
+        let sc3 = p3.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named("docs".into()),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64, LogicalType::Int64],
+            vec!["doc".into(), "other".into()],
+        );
+        let emb3 = p3.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Embed {
+                input: Some(sc3),
+                lang: "jq".into(),
+                body: ".".into(),
+            },
+            vec![LogicalType::Variant],
+            vec!["doc".into()],
+        );
+        let (c0, l7) = (
+            p3.exprs_mut().col(ColId(0)),
+            p3.exprs_mut().lit_expr(ScalarValue::Int64(7)),
+        );
+        let pred3 = p3.exprs_mut().binary(BinaryOp::Eq, c0, l7);
+        p3.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Filter {
+                input: emb3,
+                predicate: pred3,
+            },
+            vec![LogicalType::Variant],
+            vec!["doc".into()],
+        );
+        assert_eq!(
+            p3.optimize_cross_boundary().embed_predicates_pushed,
+            0,
+            "single-column Embed::Id must not interpret output_names[0] as unpacked key"
+        );
+
+        // 4. Multi-column `Embed::Obj` resolves `en.output_names[ec]` BEFORE `ep` (`u.id = 5` ->
+        //    `user.id = 5`, NOT looking up `"id"` in `{u: .user, x: .x}`).
+        let mut p4 = PlanArena::new();
+        let sc4 = p4.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named("events".into()),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Variant, LogicalType::Int64],
+            vec!["user".into(), "x".into()],
+        );
+        let emb4 = p4.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Embed {
+                input: Some(sc4),
+                lang: "jq".into(),
+                body: "{u: .user, x: .x}".into(),
+            },
+            vec![LogicalType::Variant, LogicalType::Int64],
+            vec!["u".into(), "x".into()],
+        );
+        let (c0, sym_id, l5) = {
+            let e = p4.exprs_mut();
+            (
+                e.col(ColId(0)),
+                e.intern_sym("id"),
+                e.lit_expr(ScalarValue::Int64(5)),
+            )
+        };
+        let u_id = p4.exprs_mut().path_get(c0, &[sym_id]);
+        let pred4 = p4.exprs_mut().binary(BinaryOp::Eq, u_id, l5);
+        p4.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Filter {
+                input: emb4,
+                predicate: pred4,
+            },
+            vec![LogicalType::Variant, LogicalType::Int64],
+            vec!["u".into(), "x".into()],
+        );
+        let st4 = p4.optimize_cross_boundary();
+        assert_eq!(st4.embed_predicates_pushed, 1);
+        let hints = p4.scan_path_hints(sc4).expect("hints on scan");
+        assert!(
+            hints
+                .path_predicates
+                .iter()
+                .any(|pp| pp.col == 0 && pp.path == vec![String::from("id")]),
+            "expected path predicate on user.id, got {:?}",
+            hints.path_predicates
+        );
     }
 }

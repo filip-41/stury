@@ -409,6 +409,7 @@ pub(crate) fn try_split_jq_prefix(
     root: &Expr,
     src: &str,
     opts: &JqCompileOptions<'_>,
+    max_depth: usize,
 ) -> Result<Result<HybridSplit, &'static str>, JqError> {
     let mut stages = Vec::new();
     root.flatten_pipe(&mut stages);
@@ -503,7 +504,7 @@ pub(crate) fn try_split_jq_prefix(
                 src,
                 opts.file_name,
                 opts,
-                opts.max_depth,
+                max_depth,
             )?
             .0,
         )

@@ -701,8 +701,38 @@ impl<'a> Binder<'a> {
             };
             (None, Some(iv), out_ty)
         } else {
+            let is_num = |v: &ScalarValue| {
+                matches!(
+                    v,
+                    ScalarValue::Null
+                        | ScalarValue::Int32(_)
+                        | ScalarValue::Int64(_)
+                        | ScalarValue::UInt64(_)
+                        | ScalarValue::Float64(_)
+                )
+            };
+            if !is_num(&start) {
+                return Err(sem(
+                    args[0].offset,
+                    "generate_series start must be numeric or temporal",
+                ));
+            }
+            if !is_num(&stop) {
+                return Err(sem(
+                    args[1].offset,
+                    "generate_series stop must be numeric or temporal",
+                ));
+            }
             let st_val = match a2 {
-                Some(GsArg::Val(v)) => Some(v),
+                Some(GsArg::Val(v)) => {
+                    if !is_num(&v) {
+                        return Err(sem(
+                            args[2].offset,
+                            "numeric generate_series step must be numeric",
+                        ));
+                    }
+                    Some(v)
+                }
                 None => None,
                 Some(GsArg::Interval(_)) => {
                     return Err(sem(

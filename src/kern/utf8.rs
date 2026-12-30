@@ -758,14 +758,9 @@ mod wasm_impl {
     }
 }
 
-/// Returns `true` iff `bytes` is valid UTF-8, dispatching to the given [`IsaTier`] (clamped to
-/// CPU capabilities).
 #[inline]
 #[must_use]
-pub fn validate_utf8_with_tier(bytes: &[u8], tier: IsaTier) -> bool {
-    if bytes.len() < 64 {
-        return is_ascii_short(bytes) || validate_utf8_portable(bytes);
-    }
+fn validate_utf8_clamped(bytes: &[u8], tier: IsaTier) -> bool {
     #[cfg(all(
         target_arch = "wasm32",
         target_feature = "simd128",
@@ -783,20 +778,19 @@ pub fn validate_utf8_with_tier(bytes: &[u8], tier: IsaTier) -> bool {
         not(miri)
     )))]
     {
-        let tier = tier.clamp_supported();
         #[cfg(target_arch = "aarch64")]
         if tier == IsaTier::Arm64Neon {
-            // SAFETY: `tier` was clamped to CPU-supported capabilities above.
+            // SAFETY: Caller guarantees `tier` is supported by the current CPU.
             return unsafe { neon_impl::validate_utf8_neon(bytes) };
         }
         #[cfg(target_arch = "x86_64")]
         match tier {
             IsaTier::X86V4 | IsaTier::X86V3 => {
-                // SAFETY: `tier` was clamped to CPU-supported capabilities above (`X86V4` implies `X86V3`).
+                // SAFETY: Caller guarantees `tier` is supported by the current CPU (`X86V4` implies `X86V3`).
                 return unsafe { x86_impl::validate_utf8_avx2(bytes) };
             }
             IsaTier::X86V2 => {
-                // SAFETY: `tier` was clamped to CPU-supported capabilities above.
+                // SAFETY: Caller guarantees `tier` is supported by the current CPU.
                 return unsafe { x86_impl::validate_utf8_sse(bytes) };
             }
             _ => {}
@@ -810,6 +804,17 @@ pub fn validate_utf8_with_tier(bytes: &[u8], tier: IsaTier) -> bool {
     }
 }
 
+/// Returns `true` iff `bytes` is valid UTF-8, dispatching to the given [`IsaTier`] (clamped to
+/// CPU capabilities).
+#[inline]
+#[must_use]
+pub fn validate_utf8_with_tier(bytes: &[u8], tier: IsaTier) -> bool {
+    if bytes.len() < 64 {
+        return is_ascii_short(bytes) || validate_utf8_portable(bytes);
+    }
+    validate_utf8_clamped(bytes, tier.clamp_supported())
+}
+
 /// Returns `true` iff `bytes` is valid UTF-8 using the highest CPU-supported [`IsaTier`].
 #[inline]
 #[must_use]
@@ -817,7 +822,7 @@ pub fn validate_utf8(bytes: &[u8]) -> bool {
     if bytes.len() < 64 {
         return is_ascii_short(bytes) || validate_utf8_portable(bytes);
     }
-    validate_utf8_with_tier(bytes, detect_tier())
+    validate_utf8_clamped(bytes, detect_tier())
 }
 
 /// Returns `true` iff every byte in `bytes` is pure ASCII (`< 0x80`), using SIMD acceleration
@@ -941,29 +946,25 @@ pub fn is_all_ascii(bytes: &[u8]) -> bool {
 #[allow(dead_code)]
 #[inline]
 #[must_use]
-fn scan_ascii_shufti_with_tier(
+fn scan_ascii_shufti_clamped(
     src: &[u8],
     lo_lut: &[u8; 16],
     hi_lut: &[u8; 16],
     tier: IsaTier,
 ) -> usize {
-    if src.len() < 16 {
-        return scan_ascii_shufti_scalar(src, lo_lut, hi_lut);
-    }
-    let tier = tier.clamp_supported();
     #[cfg(target_arch = "aarch64")]
     if tier == IsaTier::Arm64Neon {
-        // SAFETY: `tier` was clamped to CPU-supported capabilities above.
+        // SAFETY: Caller guarantees `tier` is supported by the current CPU.
         return unsafe { neon_impl::scan_ascii_shufti_neon(src, lo_lut, hi_lut) };
     }
     #[cfg(target_arch = "x86_64")]
     match tier {
         IsaTier::X86V4 | IsaTier::X86V3 => {
-            // SAFETY: `tier` was clamped to CPU-supported capabilities above (`X86V4` implies `X86V3`).
+            // SAFETY: Caller guarantees `tier` is supported by the current CPU (`X86V4` implies `X86V3`).
             return unsafe { x86_impl::scan_ascii_shufti_avx2(src, lo_lut, hi_lut) };
         }
         IsaTier::X86V2 => {
-            // SAFETY: `tier` was clamped to CPU-supported capabilities above.
+            // SAFETY: Caller guarantees `tier` is supported by the current CPU.
             return unsafe { x86_impl::scan_ascii_shufti_sse(src, lo_lut, hi_lut) };
         }
         _ => {}
@@ -974,6 +975,21 @@ fn scan_ascii_shufti_with_tier(
     }
     let _ = tier;
     scan_ascii_shufti_scalar(src, lo_lut, hi_lut)
+}
+
+#[allow(dead_code)]
+#[inline]
+#[must_use]
+fn scan_ascii_shufti_with_tier(
+    src: &[u8],
+    lo_lut: &[u8; 16],
+    hi_lut: &[u8; 16],
+    tier: IsaTier,
+) -> usize {
+    if src.len() < 16 {
+        return scan_ascii_shufti_scalar(src, lo_lut, hi_lut);
+    }
+    scan_ascii_shufti_clamped(src, lo_lut, hi_lut, tier.clamp_supported())
 }
 
 /// Scans the leading prefix of `src` matching the Shufti nibble LUTs `(lo_lut, hi_lut)` using the
@@ -1009,7 +1025,7 @@ pub(crate) fn scan_ascii_shufti(src: &[u8], lo_lut: &[u8; 16], hi_lut: &[u8; 16]
         )
     )))]
     {
-        scan_ascii_shufti_with_tier(src, lo_lut, hi_lut, detect_tier())
+        scan_ascii_shufti_clamped(src, lo_lut, hi_lut, detect_tier())
     }
 }
 

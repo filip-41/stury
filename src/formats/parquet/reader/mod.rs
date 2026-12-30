@@ -17,8 +17,7 @@ use crate::host::{CancelToken, Executor, ReadAt, SyncLock};
 use crate::io::compress::BlockDecompressor;
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnPredicate, DynamicFilter, DynamicFilterSlot, LogicalType,
-    OwnedBatch, ScalarValue, ScanPredicate, SelectivityGate, ValidityBitmap, VectorBatch,
-    eval_column_predicate,
+    OwnedBatch, ScanPredicate, SelectivityGate, ValidityBitmap, VectorBatch, eval_column_predicate,
 };
 
 use super::DEFAULT_MAX_PAGE_BYTES;
@@ -35,7 +34,7 @@ use metadata::{
     load_offset_index, load_page_indexes, pos_u64, read_footer,
 };
 use nested::NestedColState;
-use page::{PageReadCtx, format_uuid_rfc4122, is_uuid_col};
+use page::PageReadCtx;
 use schema::{SchemaTree, build_schema_tree};
 
 const SUB_MORSEL_ROWS_SMALL: u64 = 65_536;
@@ -140,19 +139,7 @@ fn extract_col_stats(
     col: &ColumnMeta,
     row_count: u64,
 ) -> RowGroupColumnStats {
-    let (min, max) = if is_uuid_col(col) {
-        let fmt = |b: &Option<Vec<u8>>| -> Option<ScalarValue> {
-            let arr: [u8; 16] = b.as_deref()?.try_into().ok()?;
-            let mut buf = [0u8; 36];
-            format_uuid_rfc4122(&arr, &mut buf);
-            core::str::from_utf8(&buf)
-                .ok()
-                .map(|s| ScalarValue::Utf8(String::from(s)))
-        };
-        (fmt(&stats.min_value), fmt(&stats.max_value))
-    } else {
-        extract_min_max(stats, col)
-    };
+    let (min, max) = extract_min_max(stats, col);
     let null_count = stats.null_count.and_then(|c| u64::try_from(c).ok());
     RowGroupColumnStats {
         min,
@@ -164,15 +151,12 @@ fn extract_col_stats(
 
 fn filter_stat_prunable_preds(
     predicates: &[ScanPredicate],
-    projected_schema: &[ColumnMeta],
+    _projected_schema: &[ColumnMeta],
     is_flat_proj: &[bool],
 ) -> Vec<ScanPredicate> {
     predicates
         .iter()
-        .filter(|p| {
-            is_flat_proj.get(p.col).copied().unwrap_or(false)
-                && !projected_schema.get(p.col).is_some_and(is_uuid_col)
-        })
+        .filter(|p| is_flat_proj.get(p.col).copied().unwrap_or(false))
         .cloned()
         .collect()
 }
@@ -1603,7 +1587,7 @@ fn prune_rg_page_indexes(
 ) -> Result<(), ParquetError> {
     let rg_rows = rg.num_rows as u64;
     for (p_col, col_preds) in preds_per_col.iter().enumerate() {
-        if col_preds.is_empty() || is_uuid_col(&projected_schema[p_col]) {
+        if col_preds.is_empty() {
             continue;
         }
         if let Some((ci, oi)) = load_page_indexes(reader, &rg.columns[projection[p_col]])? {
@@ -1645,7 +1629,18 @@ pub fn read_parquet_batches(
             ..Default::default()
         },
     )?;
+    read_parquet_source_batches(&source, exec, cancel)
+}
 
+/// Drains an already-opened [`ParquetSource`] in parallel without re-parsing the Parquet footer.
+pub fn read_parquet_source_batches(
+    source: &ParquetSource,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<Vec<OwnedBatch>, ParquetError> {
+    if cancel.is_cancelled() {
+        return Err(ParquetError::Cancelled);
+    }
     let schema = source.logical_schema();
     <dyn crate::model::columnar::DynMorselSource<'static>>::drain_parallel(
         &schema,
@@ -1663,7 +1658,7 @@ pub fn read_parquet_batches(
 mod tests {
     use super::*;
     use crate::host::{NeverCancel, OwnedReadAt};
-    use crate::model::columnar::ColumnData;
+    use crate::model::columnar::{ColumnData, ScalarValue};
 
     fn varint(out: &mut Vec<u8>, mut v: u64) {
         while v >= 0x80 {

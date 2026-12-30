@@ -304,7 +304,9 @@ impl CommentEditor {
         if (prefer_block || style.line_prefix.is_none())
             && let Some((open, close)) = style.block_delims
         {
-            if style.block_forbidden.is_some_and(|f| text.contains(f)) {
+            if style.block_forbidden.is_some_and(|f| text.contains(f))
+                || (open == "<!--" && text.ends_with('-'))
+            {
                 return Err(if open == "<!--" {
                     EditError::BadXmlComment
                 } else {
@@ -320,10 +322,14 @@ impl CommentEditor {
             return Ok(ed.make_synth_trivia(TriviaKind::BlockComment, formatted.as_bytes())?);
         }
         let pfx = style.line_prefix.ok_or(EditError::UnspellableValue)?;
+        if has_any_line_break(text) {
+            return Err(EditError::UnspellableValue);
+        }
         Ok(ed.make_synth_trivia(TriviaKind::LineComment, format!("{pfx}{text}").as_bytes())?)
     }
 
-    /// Appends one or more indented line comments (splitting `text` on `\n`) with trailing newlines.
+    /// Appends one or more indented line comments (splitting `text` on `\r\n`, `\n`, or `\r`)
+    /// with trailing newlines.
     pub(crate) fn push_comment_lines(
         ed: &mut BatchEditor<'_>,
         style: CommentStyle,
@@ -333,8 +339,21 @@ impl CommentEditor {
         nl: &[u8],
         out: &mut Vec<TriviaPiece>,
     ) -> Result<(), EditError> {
-        for line in text.split('\n') {
-            let clean = line.strip_suffix('\r').unwrap_or(line);
+        let mut rest = text;
+        loop {
+            let (clean, next) = match rest.find(['\n', '\r']) {
+                Some(i) => {
+                    let skip = if rest.as_bytes()[i] == b'\r'
+                        && rest.as_bytes().get(i + 1) == Some(&b'\n')
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                    (&rest[..i], Some(&rest[i + skip..]))
+                }
+                None => (rest, None),
+            };
             if !indent.is_empty() {
                 if use_indent_kind {
                     out.push(ed.make_synth_trivia(TriviaKind::Indent, indent)?);
@@ -344,6 +363,10 @@ impl CommentEditor {
             }
             out.push(Self::make_piece(ed, style, clean, false)?);
             out.push(ed.nl(nl)?);
+            match next {
+                Some(r) => rest = r,
+                None => break,
+            }
         }
         Ok(())
     }
@@ -378,9 +401,13 @@ impl CommentEditor {
             if let Some(text) = body {
                 let blk = style.block_delims.is_some()
                     && (style.line_prefix.is_none() || has_any_line_break(text));
-                push_indent_trivia(ed, indent, &mut lead)?;
-                lead.push(Self::make_piece(ed, style, text, blk)?);
-                lead.push(ed.nl(nl)?);
+                if !blk && text.contains(['\n', '\r']) {
+                    Self::push_comment_lines(ed, style, text, indent, false, nl, &mut lead)?;
+                } else {
+                    push_indent_trivia(ed, indent, &mut lead)?;
+                    lead.push(Self::make_piece(ed, style, text, blk)?);
+                    lead.push(ed.nl(nl)?);
+                }
             }
             push_indent_trivia(ed, indent, &mut lead)?;
             ed.set_lead(owner, tok, lead);
@@ -441,15 +468,20 @@ impl CommentEditor {
             if let Some(text) = body {
                 let use_block =
                     (!multiline || has_any_line_break(text)) && style.block_delims.is_some();
-                if use_block && style.line_prefix.is_some() {
-                    lead.push(ed.sp()?);
-                } else {
-                    push_indent_trivia(ed, child_indent, &mut lead)?;
-                }
-                lead.push(Self::make_piece(ed, style, text, use_block)?);
-                if !use_block || multiline {
-                    lead.push(ed.nl(nl)?);
+                if !use_block && text.contains(['\n', '\r']) {
+                    Self::push_comment_lines(ed, style, text, child_indent, false, nl, &mut lead)?;
                     push_indent_trivia(ed, outer_indent, &mut lead)?;
+                } else {
+                    if use_block && style.line_prefix.is_some() {
+                        lead.push(ed.sp()?);
+                    } else {
+                        push_indent_trivia(ed, child_indent, &mut lead)?;
+                    }
+                    lead.push(Self::make_piece(ed, style, text, use_block)?);
+                    if !use_block || multiline {
+                        lead.push(ed.nl(nl)?);
+                        push_indent_trivia(ed, outer_indent, &mut lead)?;
+                    }
                 }
             } else if multiline {
                 push_indent_trivia(ed, outer_indent, &mut lead)?;
@@ -711,5 +743,95 @@ mod tests {
         let st_tree = st.finish().unwrap();
         assert!(is_multiline_interior(&st_tree, sc));
         assert_eq!(detect_newline_style(&st_tree, sc), b"\r\n");
+    }
+
+    #[test]
+    fn comment_editor_blocks_line_injection_and_xml_trailing_hyphen() {
+        let mk_tree = || {
+            let src = SourceBuf::from_utf8(b"a: 1\n".to_vec()).unwrap();
+            let mut b = CstBuilder::new(FormatId::Yaml, src);
+            let root = b.start_node(SyntaxKind::ROOT, 0, 0).unwrap();
+            let tok = b
+                .push_token(
+                    TokenKind::SCALAR,
+                    0,
+                    SpanRef::source(0, 4).unwrap(),
+                    &[],
+                    &[TriviaPiece::new(TriviaKind::Newline, false, 4, 1).unwrap()],
+                )
+                .unwrap();
+            b.finish_node().unwrap();
+            (b.finish().unwrap(), root, tok)
+        };
+
+        // 1. Line-only comment piece rejects `\n` and `\r`.
+        let (mut tree, root, tok) = mk_tree();
+        let err_nl = BatchEditor::run(&mut tree, |ed| {
+            CommentEditor::make_piece(ed, CommentStyle::HASH_LINE, "ok\ninjected: true", false)
+                .map(|_| ())
+        });
+        assert_eq!(err_nl, Err(EditError::UnspellableValue));
+        let err_cr = BatchEditor::run(&mut tree, |ed| {
+            CommentEditor::make_piece(ed, CommentStyle::HASH_LINE, "ok\rinjected: true", false)
+                .map(|_| ())
+        });
+        assert_eq!(err_cr, Err(EditError::UnspellableValue));
+
+        // 2. XML comment rejects trailing `-` (including when leading space skips padding).
+        let err_xml1 = BatchEditor::run(&mut tree, |ed| {
+            CommentEditor::make_piece(ed, CommentStyle::XML_BLOCK, "foo-", true).map(|_| ())
+        });
+        assert_eq!(err_xml1, Err(EditError::BadXmlComment));
+        let err_xml2 = BatchEditor::run(&mut tree, |ed| {
+            CommentEditor::make_piece(ed, CommentStyle::XML_BLOCK, " foo-", true).map(|_| ())
+        });
+        assert_eq!(err_xml2, Err(EditError::BadXmlComment));
+
+        // 3. Inline comment on line-only style rejects newlines.
+        assert_eq!(
+            CommentEditor::mutate_inline(
+                &mut tree,
+                root,
+                tok,
+                CommentStyle::HASH_LINE,
+                Some("a\nb")
+            ),
+            Err(EditError::UnspellableValue)
+        );
+
+        // 4. Multi-line head and footer comments on line-only styles emit prefixed lines safely.
+        CommentEditor::mutate_head(
+            &mut tree,
+            root,
+            tok,
+            CommentStyle::HASH_LINE,
+            b"  ",
+            b"\n",
+            false,
+            Some("l1\nl2\r\nl3\rl4"),
+        )
+        .unwrap();
+        let rendered = tree.render();
+        let s = core::str::from_utf8(&rendered).unwrap();
+        assert_eq!(s, "  # l1\n  # l2\n  # l3\n  # l4\n  a: 1\n");
+
+        let (mut tree2, root2, tok2) = mk_tree();
+        CommentEditor::mutate_footer(
+            &mut tree2,
+            root2,
+            tok2,
+            CommentStyle::HASH_LINE,
+            true,
+            b"\n",
+            b"  ",
+            b"",
+            Some("f1\nf2"),
+        )
+        .unwrap();
+        let rendered2 = tree2.render();
+        assert_eq!(
+            core::str::from_utf8(&rendered2).unwrap(),
+            "  # f1\n  # f2\na: 1\n"
+        );
     }
 }

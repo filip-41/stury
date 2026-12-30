@@ -93,7 +93,7 @@ pub(crate) type TriviaPiece = ();
 pub use format::convert_yaml_to_json;
 #[cfg(feature = "cst")]
 pub(crate) use parse::parse_yaml_cst_with_depth_offset;
-pub(crate) use parse::validate_yaml_with_depth_schema_dups_offset;
+pub(crate) use parse::validate_yaml_with_depth_schema_dups_and_seed_offset;
 #[cfg(feature = "cst")]
 pub use parse::{parse_yaml_cst, parse_yaml_cst_with_depth};
 pub use parse::{
@@ -108,7 +108,8 @@ pub use project::{
     parse_yaml_to_tape_with_limits_and_seed, parse_yaml_to_tape_with_schema,
 };
 pub(crate) use project::{
-    YamlErrorInfo, for_each_yaml_doc_tape_with_schema_offset, parse_yaml_to_tape_with_schema_offset,
+    YamlErrorInfo, for_each_yaml_doc_tape_with_schema_and_seed_offset,
+    parse_yaml_to_tape_with_schema_and_seed_offset,
 };
 #[cfg(feature = "cst")]
 pub use project::{

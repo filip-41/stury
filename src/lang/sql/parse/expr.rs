@@ -278,11 +278,17 @@ impl<'a> Parser<'a> {
                             e.offset = e.offset.saturating_add(toff);
                             e
                         };
-                        let toks = super::super::lex::tokenize(&expr_src).map_err(shift)?;
                         let rem = self.max_depth.saturating_sub(self.depth);
-                        super::parse_single_expr(&toks, rem)
-                            .map(Box::new)
-                            .map_err(shift)
+                        let toks = super::super::lex::tokenize_with_depth(&expr_src, rem)
+                            .map_err(shift)?;
+                        super::parse_single_expr_with_depths(
+                            &toks,
+                            self.depth,
+                            self.stmt_depth,
+                            self.max_depth,
+                        )
+                        .map(Box::new)
+                        .map_err(shift)
                     })
                     .transpose()?;
                 Ok(expr(off, ExprKind::Embed(lang, body, target_expr)))
@@ -518,7 +524,7 @@ impl<'a> Parser<'a> {
                 let _ = self.eat_kw("varying");
                 if self.eat(Tok::LParen) {
                     let _ = self.bump();
-                    let _ = self.eat(Tok::RParen);
+                    self.expect(Tok::RParen, "')'")?;
                 }
                 LogicalType::Utf8
             }
@@ -536,15 +542,42 @@ impl<'a> Parser<'a> {
             "decimal" | "numeric" => {
                 let (mut precision, mut scale) = (18u8, 0i8);
                 if self.eat(Tok::LParen) {
-                    if let Tok::Int(pv) = self.cur().kind {
-                        precision = pv.clamp(1, 38) as u8;
-                        self.pos += 1;
+                    let pv = match self.cur().kind {
+                        Tok::Int(v) => {
+                            self.pos += 1;
+                            v
+                        }
+                        _ => {
+                            return Err(
+                                self.err_here("DECIMAL precision must be an integer in 1..=38")
+                            );
+                        }
+                    };
+                    if !(1..=38).contains(&pv) {
+                        return Err(self.err_here(format!(
+                            "DECIMAL precision {pv} out of range (expected 1..=38)"
+                        )));
                     }
-                    if self.eat(Tok::Comma)
-                        && let Tok::Int(sv) = self.cur().kind
-                    {
-                        scale = sv.clamp(-38, 38) as i8;
-                        self.pos += 1;
+                    precision = pv as u8;
+                    if self.eat(Tok::Comma) {
+                        let neg = self.eat(Tok::Minus);
+                        let sv = match self.cur().kind {
+                            Tok::Int(v) => {
+                                self.pos += 1;
+                                if neg { -i128::from(v) } else { i128::from(v) }
+                            }
+                            _ => {
+                                return Err(self.err_here(
+                                    "DECIMAL scale must be an integer in -38..=precision",
+                                ));
+                            }
+                        };
+                        if sv < -38 || sv > i128::from(precision) {
+                            return Err(self.err_here(format!(
+                                "DECIMAL scale {sv} out of range (expected -38..={precision})"
+                            )));
+                        }
+                        scale = sv as i8;
                     }
                     self.expect(Tok::RParen, "')'")?;
                 }

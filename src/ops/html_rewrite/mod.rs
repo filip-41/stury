@@ -183,9 +183,33 @@ fn push_bytes_maybe_lower(dst: &mut String, src: &[u8], preserve_case: bool, has
     }
 }
 
+const MAX_ATTR_POOL_LEN: usize = 32;
+const MAX_ATTR_POOL_STR_CAP: usize = 256;
+
+#[inline]
+fn frame_attr_bytes(attrs: &[(String, String)]) -> usize {
+    attrs.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len()).saturating_add(v.len())
+    })
+}
+
 impl RewriterElement {
+    fn recycle_attr_pair(&mut self, mut pair: (String, String)) {
+        if self.attr_pool.len() < MAX_ATTR_POOL_LEN
+            && pair.0.capacity() <= MAX_ATTR_POOL_STR_CAP
+            && pair.1.capacity() <= MAX_ATTR_POOL_STR_CAP
+        {
+            pair.0.clear();
+            pair.1.clear();
+            self.attr_pool.push(pair);
+        }
+    }
+
     fn reset_for_reuse(&mut self, is_void: bool, self_closing: bool, in_foreign: bool) {
-        self.attr_pool.append(&mut self.attrs);
+        let attrs = core::mem::take(&mut self.attrs);
+        for pair in attrs {
+            self.recycle_attr_pair(pair);
+        }
         self.tag_name.clear();
         self.emit_tag_name.clear();
         self.orig_attr_count = 0;
@@ -278,7 +302,7 @@ impl RewriterElement {
         while i < self.attrs.len() {
             if self.attrs[i].0.eq_ignore_ascii_case(name) {
                 let pair = self.attrs.remove(i);
-                self.attr_pool.push(pair);
+                self.recycle_attr_pair(pair);
                 removed = true;
             } else {
                 i += 1;
@@ -513,6 +537,8 @@ pub struct HtmlRewriter<'h, W: ByteWrite> {
     handlers: Vec<RegisteredHandler<'h>>,
     global_tag_filter: TagFilter,
     needs_ancestor_attrs: bool,
+    ancestor_attr_names: alloc::collections::BTreeSet<Box<str>>,
+    ancestor_attr_bytes: usize,
     carry: Vec<u8>,
     pending: PendingScan,
     stack: Vec<OpenFrame>,
@@ -546,6 +572,8 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             handlers: Vec::new(),
             global_tag_filter: TagFilter::default(),
             needs_ancestor_attrs: false,
+            ancestor_attr_names: alloc::collections::BTreeSet::new(),
+            ancestor_attr_bytes: 0,
             carry: Vec::new(),
             pending: PendingScan::None,
             stack: Vec::with_capacity(32),
@@ -594,6 +622,9 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         let tag_filter = compiled.tag_filter();
         self.global_tag_filter.merge(tag_filter);
         self.needs_ancestor_attrs |= compiled.needs_ancestor_attrs();
+        for name in compiled.ancestor_attr_names() {
+            self.ancestor_attr_names.insert(name.clone());
+        }
         self.handlers.push(RegisteredHandler {
             tag_filter,
             selector: compiled,
@@ -936,6 +967,9 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
     #[inline]
     fn pop_frame(&mut self) -> Option<OpenFrame> {
         let frame = self.stack.pop()?;
+        self.ancestor_attr_bytes = self
+            .ancestor_attr_bytes
+            .saturating_sub(frame_attr_bytes(&frame.attrs));
         if frame.ns == Namespace::Html {
             if let Some(slot) = auto_close_slot(frame.atom) {
                 self.open_autoclose[slot] -= 1;
@@ -951,6 +985,12 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         if self.stack.len() >= self.config.max_depth {
             return Err(RewriterError::DepthExceeded);
         }
+        let added_attr_bytes = frame_attr_bytes(&frame.attrs);
+        if self.ancestor_attr_bytes.saturating_add(added_attr_bytes) > self.config.max_buffer_bytes
+        {
+            return Err(RewriterError::BufferExceeded);
+        }
+        self.ancestor_attr_bytes += added_attr_bytes;
         let (atom, is_html) = (frame.atom, frame.ns == Namespace::Html);
         if frame.suppress_inner {
             self.suppress_depth += 1;
@@ -1442,7 +1482,7 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
                     Box::<str>::from(core::str::from_utf8(cur_tag_bytes).expect("utf8 tag"))
                 });
                 let owned_attrs = if self.needs_ancestor_attrs {
-                    self.materialize_owned_attrs(raw, preserve_case)
+                    self.materialize_owned_attrs(raw, preserve_case)?
                 } else {
                     Vec::new()
                 };
@@ -1545,7 +1585,16 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             let custom_tag = (atom == TagAtom::Other)
                 .then(|| Box::<str>::from(core::str::from_utf8(cur_tag_bytes).expect("utf8 tag")));
             let frame_attrs = if self.needs_ancestor_attrs {
-                core::mem::take(&mut el.attrs)
+                let all_attrs = core::mem::take(&mut el.attrs);
+                let mut kept = Vec::new();
+                for pair in all_attrs {
+                    if self.wants_ancestor_attr_name(pair.0.as_bytes()) {
+                        kept.push(pair);
+                    } else {
+                        el.recycle_attr_pair(pair);
+                    }
+                }
+                kept
             } else {
                 Vec::new()
             };
@@ -1602,23 +1651,63 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         }
     }
 
-    fn materialize_owned_attrs(&self, raw: &[u8], preserve_case: bool) -> Vec<(String, String)> {
-        let mut out = Vec::with_capacity(self.attr_spans.len());
+    fn wants_ancestor_attr_name(&self, raw_name: &[u8]) -> bool {
+        if self.ancestor_attr_names.is_empty() {
+            return false;
+        }
+        let check = |slice: &[u8]| {
+            if slice.iter().any(u8::is_ascii_uppercase) {
+                if slice.len() <= 64 {
+                    let mut buf = [0u8; 64];
+                    for (dst, &b) in buf.iter_mut().zip(slice) {
+                        *dst = b.to_ascii_lowercase();
+                    }
+                    core::str::from_utf8(&buf[..slice.len()])
+                        .is_ok_and(|s| self.ancestor_attr_names.contains(s))
+                } else {
+                    let low = slice.to_ascii_lowercase();
+                    core::str::from_utf8(&low).is_ok_and(|s| self.ancestor_attr_names.contains(s))
+                }
+            } else {
+                core::str::from_utf8(slice).is_ok_and(|s| self.ancestor_attr_names.contains(s))
+            }
+        };
+        if check(raw_name) {
+            return true;
+        }
+        if let Some(colon) = raw_name.iter().position(|&b| b == b':') {
+            return check(&raw_name[colon + 1..]);
+        }
+        false
+    }
+
+    fn materialize_owned_attrs(
+        &self,
+        raw: &[u8],
+        preserve_case: bool,
+    ) -> Result<Vec<(String, String)>, RewriterError> {
+        let mut out = Vec::new();
+        let mut added = 0usize;
         for s in &self.attr_spans {
+            let name_bytes = s.name_bytes(raw, &self.attr_dec);
+            if !self.wants_ancestor_attr_name(name_bytes) {
+                continue;
+            }
+            let val_bytes = s.val_bytes(raw, &self.attr_dec);
+            added = added
+                .saturating_add(name_bytes.len())
+                .saturating_add(val_bytes.len());
+            if self.ancestor_attr_bytes.saturating_add(added) > self.config.max_buffer_bytes {
+                return Err(RewriterError::BufferExceeded);
+            }
             let mut k = String::new();
-            push_bytes_maybe_lower(
-                &mut k,
-                s.name_bytes(raw, &self.attr_dec),
-                preserve_case,
-                s.has_upper_name,
-            );
+            push_bytes_maybe_lower(&mut k, name_bytes, preserve_case, s.has_upper_name);
             let v = String::from(
-                core::str::from_utf8(s.val_bytes(raw, &self.attr_dec))
-                    .expect("pre-validated utf8 attr value"),
+                core::str::from_utf8(val_bytes).expect("pre-validated utf8 attr value"),
             );
             out.push((k, v));
         }
-        out
+        Ok(out)
     }
 
     fn find_end_tag_target(&self, atom: TagAtom, custom_lower: &[u8]) -> Option<usize> {
@@ -3264,5 +3353,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(String::from_utf8(renamed_rm).unwrap(), "<b>keep</b>");
+    }
+
+    #[test]
+    fn ancestor_attr_ram_bounded_by_max_buffer_bytes_and_attr_pool_capped() {
+        // Unreferenced large ancestor attributes are not retained on the stack.
+        let mut unref_html = String::new();
+        for _ in 0..8 {
+            unref_html.push_str("<div data-unused=\"");
+            unref_html.push_str(&"x".repeat(200));
+            unref_html.push_str("\">");
+        }
+        unref_html.push_str("<span class=\"hit\">ok</span>");
+        for _ in 0..8 {
+            unref_html.push_str("</div>");
+        }
+        let cfg = RewriterConfig {
+            max_buffer_bytes: 512,
+            ..RewriterConfig::default()
+        };
+        let out = rewrite_html(unref_html.as_bytes(), cfg, |rw| {
+            rw.on_element(".parent span", |el| {
+                el.set_attribute("data-seen", "1");
+                Ok(())
+            })?;
+            Ok(())
+        })
+        .expect("unreferenced ancestor attrs must not blow max_buffer_bytes");
+        assert!(out.len() == unref_html.len());
+
+        // Selector-referenced ancestor attributes exceeding cumulative `max_buffer_bytes` fail closed.
+        let mut ref_html = String::new();
+        for _ in 0..6 {
+            ref_html.push_str("<div class=\"");
+            ref_html.push_str(&"c".repeat(120));
+            ref_html.push_str("\">");
+        }
+        ref_html.push_str("<span>x</span>");
+        let err = rewrite_html(ref_html.as_bytes(), cfg, |rw| {
+            rw.on_element(".parent span", |_| Ok(()))?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(matches!(err, RewriterError::BufferExceeded), "{err:?}");
+
+        // `attr_pool` stays capped <= MAX_ATTR_POOL_LEN and drops oversized strings.
+        let mut el = super::RewriterElement::default();
+        for i in 0..64 {
+            el.attrs.push((format!("a{i}"), String::from("v")));
+        }
+        el.attrs.push((String::from("big"), "z".repeat(1024)));
+        el.reset_for_reuse(false, false, false);
+        assert!(el.attr_pool.len() <= super::MAX_ATTR_POOL_LEN);
+        assert!(el.attr_pool.iter().all(|(k, v)| {
+            k.capacity() <= super::MAX_ATTR_POOL_STR_CAP
+                && v.capacity() <= super::MAX_ATTR_POOL_STR_CAP
+        }));
     }
 }

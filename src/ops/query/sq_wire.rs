@@ -940,6 +940,7 @@ impl QueryEngine {
 
         let mut session = EditSession::parse_encoded(bytes, None, format)
             .map_err(|e| sq_rt_err("document parse error", e))?;
+        session.set_comment_policy(edit_opts.comment_policy);
         session.set_edit_anchors(edit_opts.edit_anchors);
         let (ordered, prov) = {
             let src_utf8 = session.tree().source().as_bytes();
@@ -1730,6 +1731,51 @@ mod tests {
         assert_eq!(
             super::super::exec::batches_to_rows(&vm_sink.into_batches()),
             vec![vec![ScalarValue::Int64(2)]]
+        );
+    }
+
+    #[cfg(all(feature = "cst", feature = "fmt-markdown", feature = "fmt-yaml"))]
+    #[test]
+    fn sq_update_markdown_frontmatter_preserves_siblings_and_prose() {
+        let md = concat!(
+            "---\n",
+            "# keep comment\n",
+            "title: Original\n",
+            "author: Ada\n",
+            "draft: true\n",
+            "---\n\n",
+            "# Heading\n\nBody paragraph.\n",
+        );
+        let eng = QueryEngine::new();
+        let compiled = eng
+            .compile_sq_with_options(
+                "update { set input.frontmatter.title = 'Updated'; drop input.frontmatter.draft }",
+                &SqCompileOptions::default(),
+            )
+            .unwrap();
+        let committed = eng
+            .update_compiled_doc_sq(
+                &compiled,
+                md.as_bytes(),
+                FormatId::Markdown,
+                crate::ops::edit::EditOptions::default(),
+                &SqRunOptions::default(),
+            )
+            .unwrap();
+        let out = core::str::from_utf8(&committed.bytes).unwrap();
+        assert!(out.contains("# keep comment"), "lost YAML comment:\n{out}");
+        assert!(
+            out.contains("title: Updated"),
+            "missing updated title:\n{out}"
+        );
+        assert!(
+            out.contains("author: Ada"),
+            "corrupted sibling frontmatter key:\n{out}"
+        );
+        assert!(!out.contains("draft:"), "draft was not dropped:\n{out}");
+        assert!(
+            out.contains("# Heading\n\nBody paragraph.\n"),
+            "lost prose:\n{out}"
         );
     }
 }

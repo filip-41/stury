@@ -13,7 +13,7 @@ install_path="${ASDF_INSTALL_PATH:?ASDF_INSTALL_PATH is required}"
 if [ -f "${download_path}/.archive" ]; then
   archive="$(cat "${download_path}/.archive")"
 else
-  archive="$(find "$download_path" -maxdepth 1 -type f -name 'stury-*.tar.gz' | head -n 1)"
+  archive="$(find "$download_path" -maxdepth 1 -type f -name 'stury-*.tar.gz' -print -quit)"
   archive="$(basename "$archive")"
 fi
 
@@ -26,7 +26,7 @@ tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
 tar -xzf "${download_path}/${archive}" -C "$tmp_dir"
-bin_src="$(find "$tmp_dir" -maxdepth 3 -type f -name 'stury' | head -n 1)"
+bin_src="$(find "$tmp_dir" -maxdepth 3 -type f -name 'stury' -print -quit)"
 if [ -z "$bin_src" ]; then
   printf 'stury asdf plugin: binary not found in %s\n' "$archive" >&2
   exit 1
@@ -36,14 +36,14 @@ mkdir -p "${install_path}/bin"
 cp "$bin_src" "${install_path}/bin/stury"
 chmod 755 "${install_path}/bin/stury"
 
-man_src="$(find "$tmp_dir" -maxdepth 4 -type f -name 'stury.1' | head -n 1 || true)"
+man_src="$(find "$tmp_dir" -maxdepth 4 -type f -name 'stury.1' -print -quit)"
 if [ -n "$man_src" ]; then
   mkdir -p "${install_path}/share/man/man1"
   cp "$man_src" "${install_path}/share/man/man1/stury.1"
 fi
 
 for notice in LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_NOTICES; do
-  notice_src="$(find "$tmp_dir" -maxdepth 3 -type f -name "$notice" | head -n 1 || true)"
+  notice_src="$(find "$tmp_dir" -maxdepth 3 -type f -name "$notice" -print -quit)"
   if [ -n "$notice_src" ]; then
     mkdir -p "${install_path}/share/licenses/stury"
     cp "$notice_src" "${install_path}/share/licenses/stury/${notice}"

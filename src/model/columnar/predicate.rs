@@ -149,14 +149,13 @@ impl PruningStats {
     }
 
     /// Sound 3VL zone-map pruning test using [`Self::column`] (`min`/`max`/`null_count`),
-    /// returning `true` conservatively whenever bounds are absent or `nan_count > 0` may affect
-    /// floating-point comparisons.
+    /// returning `true` conservatively whenever bounds are absent, `null_count` is unknown, or
+    /// `nan_count > 0` may affect floating-point comparisons.
     #[must_use]
     pub fn may_match(&self, pred: &ScanPredicate, row_count: u64) -> bool {
         if row_count == 0 {
             return false;
         }
-        let null_count = self.column.null_count.unwrap_or(0);
         if self.nan_count.is_some_and(|n| n > 0)
             && matches!(pred.op, PredicateOp::Cmp(CmpOp::Ne, _))
         {
@@ -164,7 +163,7 @@ impl PruningStats {
         }
         let min = self.column.min.as_ref().unwrap_or(&ScalarValue::Null);
         let max = self.column.max.as_ref().unwrap_or(&ScalarValue::Null);
-        eval_stats_may_match(pred, min, max, null_count, row_count)
+        eval_stats_may_match_opt(pred, min, max, self.column.null_count, row_count)
     }
 }
 
@@ -453,7 +452,22 @@ pub(crate) fn eval_stats_may_match(
     null_count: u64,
     row_count: u64,
 ) -> bool {
-    eval_stats_op_may_match(&pred.op, min, max, null_count, row_count)
+    eval_stats_may_match_opt(pred, min, max, Some(null_count), row_count)
+}
+
+/// Sound SQL 3VL zone-map pruning test accepting an optional `null_count` (`None` is treated
+/// conservatively so `IS NULL` / `IS NOT NULL` never falsely prune and all-null shortcuts are
+/// skipped).
+#[must_use]
+#[allow(dead_code)]
+pub(crate) fn eval_stats_may_match_opt(
+    pred: &ScanPredicate,
+    min: &ScalarValue,
+    max: &ScalarValue,
+    null_count: Option<u64>,
+    row_count: u64,
+) -> bool {
+    eval_stats_op_may_match_opt(&pred.op, min, max, null_count, row_count)
 }
 
 #[allow(dead_code)]
@@ -464,9 +478,21 @@ pub(crate) fn eval_stats_op_may_match(
     null_count: u64,
     row_count: u64,
 ) -> bool {
+    eval_stats_op_may_match_opt(op, min, max, Some(null_count), row_count)
+}
+
+#[allow(dead_code)]
+pub(crate) fn eval_stats_op_may_match_opt(
+    op: &PredicateOp,
+    min: &ScalarValue,
+    max: &ScalarValue,
+    null_count: Option<u64>,
+    row_count: u64,
+) -> bool {
     if row_count == 0 {
         return false;
     }
+    let all_null = null_count.is_some_and(|nc| nc >= row_count);
     let (min_v, max_v) = (min.as_view(), max.as_view());
     let min_max_ok = !min_v.is_null_or_absent() && !max_v.is_null_or_absent();
     let in_range = |item: ValueView<'_>| {
@@ -479,11 +505,11 @@ pub(crate) fn eval_stats_op_may_match(
         }
     };
     match op {
-        PredicateOp::IsNull => null_count > 0,
-        PredicateOp::IsNotNull => null_count < row_count,
+        PredicateOp::IsNull => null_count.is_none_or(|nc| nc > 0),
+        PredicateOp::IsNotNull => null_count.is_none_or(|nc| nc < row_count),
         PredicateOp::Cmp(op, target) => {
             let tv = target.as_view();
-            if null_count >= row_count || tv.is_null_or_absent() {
+            if all_null || tv.is_null_or_absent() {
                 return false;
             }
             if !min_max_ok {
@@ -516,7 +542,7 @@ pub(crate) fn eval_stats_op_may_match(
             hi_inclusive,
         } => {
             let (lo_v, hi_v) = (lo.as_view(), hi.as_view());
-            if null_count >= row_count || lo_v.is_null_or_absent() || hi_v.is_null_or_absent() {
+            if all_null || lo_v.is_null_or_absent() || hi_v.is_null_or_absent() {
                 return false;
             }
             if let Some(o) = lo_v.cmp_stats(hi_v)
@@ -539,7 +565,7 @@ pub(crate) fn eval_stats_op_may_match(
             lo_op.matches(max_lo) && hi_op.matches(min_hi)
         }
         PredicateOp::InList(list) => {
-            if null_count >= row_count || list.is_empty() {
+            if all_null || list.is_empty() {
                 return false;
             }
             list.iter()
@@ -548,7 +574,7 @@ pub(crate) fn eval_stats_op_may_match(
                 .any(|item| !min_max_ok || in_range(item))
         }
         PredicateOp::Prefix(prefix) => {
-            if null_count >= row_count {
+            if all_null {
                 return false;
             }
             if !min_max_ok {
@@ -562,7 +588,7 @@ pub(crate) fn eval_stats_op_may_match(
         }
         PredicateOp::Or(ops) => ops
             .iter()
-            .any(|sub| eval_stats_op_may_match(sub, min, max, null_count, row_count)),
+            .any(|sub| eval_stats_op_may_match_opt(sub, min, max, null_count, row_count)),
     }
 }
 
@@ -2045,5 +2071,50 @@ mod tests {
             ),
             vec![1, 2, 3, 4]
         );
+    }
+
+    #[test]
+    fn pruning_stats_none_null_count_is_conservative() {
+        let stats = PruningStats {
+            column: ColumnStats {
+                ndv: Some(10),
+                null_count: None,
+                min: Some(ScalarValue::Int64(1)),
+                max: Some(ScalarValue::Int64(100)),
+            },
+            ..PruningStats::default()
+        };
+        let p = |op| ScanPredicate { col: 0, op };
+        // Unknown null_count MUST NOT prune IS NULL or IS NOT NULL.
+        assert!(stats.may_match(&p(PredicateOp::IsNull), 50));
+        assert!(stats.may_match(&p(PredicateOp::IsNotNull), 50));
+        // Comparison in range still matches, out of range still prunes via min/max.
+        assert!(stats.may_match(&p(PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42))), 50));
+        assert!(!stats.may_match(&p(PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(999))), 50));
+        // Empty row_count always prunes.
+        assert!(!stats.may_match(&p(PredicateOp::IsNull), 0));
+
+        // Known null_count == 0 still prunes IS NULL.
+        let no_nulls = PruningStats {
+            column: ColumnStats {
+                null_count: Some(0),
+                ..stats.column.clone()
+            },
+            ..stats.clone()
+        };
+        assert!(!no_nulls.may_match(&p(PredicateOp::IsNull), 50));
+        assert!(no_nulls.may_match(&p(PredicateOp::IsNotNull), 50));
+
+        // Known all-null still prunes IS NOT NULL and Cmp.
+        let all_nulls = PruningStats {
+            column: ColumnStats {
+                null_count: Some(50),
+                ..stats.column
+            },
+            ..stats
+        };
+        assert!(all_nulls.may_match(&p(PredicateOp::IsNull), 50));
+        assert!(!all_nulls.may_match(&p(PredicateOp::IsNotNull), 50));
+        assert!(!all_nulls.may_match(&p(PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42))), 50));
     }
 }

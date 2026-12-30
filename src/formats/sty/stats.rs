@@ -494,7 +494,9 @@ impl ZoneMapAccum {
             }
             ColumnData::Dictionary { keys, values } => {
                 let vlen = values.len();
-                let dedup = vlen <= SMALL_INT_DOMAIN_MAX
+                let vals_all_valid = values.is_fast_all_valid();
+                let dedup = vals_all_valid
+                    && vlen <= SMALL_INT_DOMAIN_MAX
                     && !matches!(values.logical_type.unwrap_dict(), LogicalType::Float64);
                 let mut seen = [0u64; SMALL_INT_DOMAIN_MAX / 64];
                 if dedup {
@@ -519,15 +521,17 @@ impl ZoneMapAccum {
                                     $s.null_count += 1;
                                 } else {
                                     let $k = keys.get(r);
-                                    $body;
+                                    if !vals_all_valid && ($k >= vlen || !values.is_valid($k)) {
+                                        $s.null_count += 1;
+                                    } else {
+                                        $body;
+                                    }
                                 }
                             }
                         }
                     };
                 }
-                if values.is_fast_all_valid()
-                    && let ColumnData::StringView { views, buffers } = &values.data
-                {
+                if vals_all_valid && let ColumnData::StringView { views, buffers } = &values.data {
                     let bufs = buffers.as_slice();
                     self.observe_bytes_slice(is_utf8, |s, lo, hi| {
                         visit_keys!(s, |k| {

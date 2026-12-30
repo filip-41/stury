@@ -1110,16 +1110,18 @@ impl XsdCompiler<'_> {
                 .or_else(|| cc.xsd_child("restriction"))
             {
                 let mut base_particle = None;
+                let mut base_attrs = Vec::new();
+                let mut base_wildcard = None;
                 if let Some(bqn) = body.attr("base") {
                     let bid = self.resolve_elem_type(body, bqn, true, depth)?;
-                    if body.is_xsd("extension") {
-                        if let super::Constraint::XsdComplex(bcx) = self.doc.constraint(bid) {
-                            spec.attrs.extend(bcx.attrs.iter().copied());
+                    if let super::Constraint::XsdComplex(bcx) = self.doc.constraint(bid) {
+                        base_attrs = bcx.attrs.clone();
+                        base_wildcard = bcx.attr_wildcard.clone();
+                        if body.is_xsd("extension") {
                             spec.is_mixed |= bcx.is_mixed;
-                            if spec.attr_wildcard.is_none() {
-                                spec.attr_wildcard = bcx.attr_wildcard.clone();
-                            }
                         }
+                    }
+                    if body.is_xsd("extension") {
                         base_particle = self.complex_particles.get(&bid).cloned();
                     }
                 }
@@ -1131,6 +1133,21 @@ impl XsdCompiler<'_> {
                     &mut spec,
                     depth + 1,
                 )?;
+                if !base_attrs.is_empty() {
+                    let own_attrs = core::mem::take(&mut spec.attrs);
+                    let mut merged = base_attrs;
+                    for au in own_attrs {
+                        if let Some(existing) = merged.iter_mut().find(|e| e.qname == au.qname) {
+                            *existing = au;
+                        } else {
+                            merged.push(au);
+                        }
+                    }
+                    spec.attrs = merged;
+                }
+                if spec.attr_wildcard.is_none() {
+                    spec.attr_wildcard = base_wildcard;
+                }
             }
         } else {
             combined_particle =
@@ -2189,5 +2206,48 @@ mod tests {
             parse_xsd_schema(bad_attr, &SchemaLoadOptions::default(), &EmptyResolver),
             Err(SchemaError::UnresolvedRef { .. })
         ));
+    }
+
+    #[test]
+    fn xsd_complex_content_restriction_inherits_attrs_overrides_and_wildcard() {
+        use crate::ops::schema::{ValidateOptions, ValidateScratch, validate_xml_bytes};
+        let xsd = br###"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+            <xs:complexType name="Base">
+                <xs:sequence>
+                    <xs:element name="a" type="xs:string" minOccurs="0"/>
+                </xs:sequence>
+                <xs:attribute name="keep" type="xs:string" use="optional"/>
+                <xs:attribute name="ban" type="xs:string" use="optional"/>
+                <xs:anyAttribute namespace="##any" processContents="lax"/>
+            </xs:complexType>
+            <xs:complexType name="Sub">
+                <xs:complexContent>
+                    <xs:restriction base="Base">
+                        <xs:sequence>
+                            <xs:element name="a" type="xs:string" minOccurs="1"/>
+                        </xs:sequence>
+                        <xs:attribute name="ban" use="prohibited"/>
+                    </xs:restriction>
+                </xs:complexContent>
+            </xs:complexType>
+            <xs:element name="root" type="Sub"/>
+        </xs:schema>"###;
+        let doc = parse_xsd_schema(xsd, &SchemaLoadOptions::default(), &EmptyResolver).unwrap();
+        let mut sc = ValidateScratch::default();
+        let opts = ValidateOptions::default();
+        // Inherited `keep` and wildcard `extra` are accepted.
+        assert!(
+            validate_xml_bytes(
+                &doc,
+                br#"<root keep="ok" extra="1"><a>x</a></root>"#,
+                &opts,
+                &mut sc
+            )
+            .valid
+        );
+        // Prohibited `ban` is rejected.
+        assert!(
+            !validate_xml_bytes(&doc, br#"<root ban="nope"><a>x</a></root>"#, &opts, &mut sc).valid
+        );
     }
 }

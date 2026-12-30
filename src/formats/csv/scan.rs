@@ -436,11 +436,12 @@ pub(super) fn plan_slice_chunks(
         return SlicePlan::Empty;
     }
     let req_chunk = opts.chunk_size.max(64);
-    let use_single_morsel = if req_chunk >= PAR_CSV_MIN_BYTES {
-        data_len < PAR_CSV_MIN_BYTES || exec.parallelism() <= 1
-    } else {
-        data_len <= req_chunk
-    };
+    let use_single_morsel = opts.comment.is_some()
+        || if req_chunk >= PAR_CSV_MIN_BYTES {
+            data_len < PAR_CSV_MIN_BYTES || exec.parallelism() <= 1
+        } else {
+            data_len <= req_chunk
+        };
 
     if use_single_morsel {
         // Single-pass 1T: skip Pass-1 full-file quote-parity DRAM scan. Probe the first 4 KiB
@@ -781,6 +782,96 @@ impl CsvScanPlan {
         }
         *cursor = end;
         Ok((row, batch_start, end))
+    }
+
+    /// Comment-aware RFC 4180 batch scanner used only when `opts.comment.is_some()`, keeping the
+    /// default `comment == None` SIMD hot paths completely branch-free.
+    #[inline(never)]
+    pub(super) fn scan_batch_commented(
+        &self,
+        src: &[u8],
+        cursor: &mut usize,
+        end: usize,
+        spans: &mut [FieldSpan],
+        comment: u8,
+    ) -> Result<(usize, usize, usize), CsvError> {
+        let (delim, quote) = (self.schema.delimiter, self.schema.quote);
+        let (reject_errors, batch_rows) = (self.opts.reject_errors, self.batch_rows);
+        let batch_start = *cursor;
+        let mut pos = batch_start;
+        let mut row = 0usize;
+
+        while pos < end && row < batch_rows {
+            if src[pos] == comment {
+                pos = match memchr::memchr(b'\n', &src[pos..end]) {
+                    Some(rel) => pos + rel + 1,
+                    None => end,
+                };
+                continue;
+            }
+            let row_start = pos;
+            let mut field_start = pos;
+            let mut col = 0usize;
+            let mut in_quote = false;
+            let mut q_count = 0u32;
+
+            while pos < end {
+                let b = src[pos];
+                if b == quote {
+                    in_quote = !in_quote;
+                    q_count = q_count.saturating_add(1).min(3);
+                    pos += 1;
+                } else if !in_quote && (b == delim || b == b'\n') {
+                    let is_nl = b == b'\n';
+                    let field_end = if is_nl && pos > field_start && src[pos - 1] == b'\r' {
+                        pos - 1
+                    } else {
+                        pos
+                    };
+                    let span = make_quoted_span(
+                        src,
+                        field_start,
+                        field_end,
+                        q_count,
+                        quote,
+                        reject_errors,
+                    )?;
+                    self.store_span(row, col, span, spans);
+                    col += 1;
+                    pos += 1;
+                    field_start = pos;
+                    q_count = 0;
+                    if is_nl {
+                        self.finish_row_spans(row, col, row_start, pos - 1, spans, reject_errors)?;
+                        row += 1;
+                        break;
+                    }
+                } else {
+                    pos += 1;
+                }
+            }
+
+            if pos == end && (field_start < end || col > 0) && (in_quote || src[end - 1] != b'\n') {
+                if in_quote && reject_errors {
+                    return Err(CsvError::UnclosedQuote {
+                        offset: field_start,
+                    });
+                }
+                let field_end = if end > field_start && src[end - 1] == b'\r' && !in_quote {
+                    end - 1
+                } else {
+                    end
+                };
+                let span =
+                    make_quoted_span(src, field_start, field_end, q_count, quote, reject_errors)?;
+                self.store_span(row, col, span, spans);
+                self.finish_row_spans(row, col + 1, row_start, end, spans, reject_errors)?;
+                row += 1;
+            }
+        }
+
+        *cursor = pos;
+        Ok((row, batch_start, pos))
     }
 
     /// Quote-aware SIMD path using 64-byte `prefix_xor_u64` for RFC 4180 quoted fields, embedded

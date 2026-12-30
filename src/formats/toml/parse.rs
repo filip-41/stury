@@ -76,6 +76,17 @@ pub(crate) fn parse_toml_cst_with_limits_offset(
     spec: TomlSpec,
     limits: TomlLimits,
 ) -> Result<CstTree, (EditError, usize)> {
+    let seed = default_seed(src.as_bytes().len());
+    parse_toml_cst_with_limits_and_seed_offset(src, spec, limits, seed)
+}
+
+#[cfg(feature = "cst")]
+pub(crate) fn parse_toml_cst_with_limits_and_seed_offset(
+    src: SourceBuf,
+    spec: TomlSpec,
+    limits: TomlLimits,
+    seed: u64,
+) -> Result<CstTree, (EditError, usize)> {
     let src_len = src.as_bytes().len();
     if src_len > u32::MAX as usize {
         return Err((EditError::Limit(CstLimitError::SourceTooLarge), 0));
@@ -85,8 +96,7 @@ pub(crate) fn parse_toml_cst_with_limits_offset(
         section_open: false,
     };
     let (done, _) =
-        TomlParser::<CstPolicy>::new_with_seed(sink, spec, limits, default_seed(src_len))
-            .parse_with_offset()?;
+        TomlParser::<CstPolicy>::new_with_seed(sink, spec, limits, seed).parse_with_offset()?;
     done.b.finish().map_err(|e| (EditError::from(e), 0))
 }
 

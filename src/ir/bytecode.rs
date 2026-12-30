@@ -144,6 +144,8 @@ pub(crate) enum SqStructPat {
     Glob(String),
     Regex { source: String, flags: String },
     Object(Vec<(String, u32)>),
+    Array { items: Vec<u32>, open: bool },
+    Or(Vec<u32>),
 }
 
 #[allow(dead_code)]

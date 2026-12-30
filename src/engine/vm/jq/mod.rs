@@ -39,7 +39,7 @@ pub(crate) use paths::{eval_delpaths, eval_getpath, eval_jq_index, eval_jq_slice
 
 pub(crate) const MAX_GENERATED_STR_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_BUILTIN_WORK: usize = 4_000_000;
-const MAX_FLATTEN_ELEMS: usize = 1_000_000;
+pub(in crate::engine::vm) const MAX_FLATTEN_ELEMS: usize = 1_000_000;
 
 #[derive(Clone, Copy)]
 pub(crate) struct EvalLimits<'a> {

@@ -363,7 +363,10 @@ impl<'src> VectorBatch<'src> {
                 col.compact_by_sel(&sel);
             }
             if let Some(bm) = &self.outlier_mask {
-                let c = bm.compact_by_sel(&sel);
+                let mut c = ValidityBitmap::with_capacity(sel.len());
+                for &idx in &sel {
+                    c.push((idx as usize) < bm.len() && bm.is_valid(idx as usize));
+                }
                 self.outlier_mask = (c.count_valid() > 0).then_some(c);
             }
             if let Some(old_rows) = self.outlier_rows.take() {
@@ -828,5 +831,31 @@ mod tests {
                 "row_004098_payload_exceeds_inline"
             ))
         );
+    }
+
+    #[test]
+    fn compact_handles_short_outlier_mask_without_panic() {
+        let mut batch = VectorBatch::dense(
+            alloc::vec![ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(alloc::vec![10, 20, 30, 40, 50]),
+            )],
+            5,
+            0,
+        );
+        // Simulate a short outlier_mask (len 1 < raw_len 5) directly.
+        let mut short_bm = ValidityBitmap::with_capacity(1);
+        short_bm.push(true);
+        batch.outlier_mask = Some(short_bm);
+        assert_eq!(batch.outlier_mask.as_ref().unwrap().len(), 1);
+        batch.apply_selection(alloc::vec![0, 4]);
+        batch.compact();
+        assert_eq!(batch.len(), 2);
+        let bm = batch.outlier_mask.as_ref().unwrap();
+        assert_eq!(bm.len(), 2);
+        assert!(bm.is_valid(0));
+        assert!(!bm.is_valid(1));
+        assert_eq!(batch.columns[0].slice_row_scalar(0), ScalarValue::Int64(10));
+        assert_eq!(batch.columns[0].slice_row_scalar(1), ScalarValue::Int64(50));
     }
 }

@@ -33,7 +33,7 @@ use super::dates::{
 use super::formula::{excel_to_openformula, normalize_formula, recalculate_workbook};
 use super::ods::parse_ods_content_xml;
 use super::xlsx::{
-    XlsxDateKind, XlsxStyles, parse_shared_strings_bytes, parse_styles_xml,
+    XlsxDateKind, XlsxStyles, decode_ooxml_escapes, parse_shared_strings_bytes, parse_styles_xml,
     parse_workbook_meta_bytes, parse_worksheet_xml,
 };
 use super::{
@@ -42,9 +42,27 @@ use super::{
     parse_a1, scan_xml,
 };
 
+#[inline]
+fn is_ooxml_hex4_at(b: &[u8], i: usize) -> bool {
+    i + 7 <= b.len()
+        && b[i] == b'_'
+        && b[i + 1] == b'x'
+        && b[i + 6] == b'_'
+        && b[i + 2..i + 6].iter().all(u8::is_ascii_hexdigit)
+}
+
 fn push_xml_escaped(dst: &mut Vec<u8>, s: &str, is_attr: bool) {
+    push_xml_escaped_inner(dst, s, is_attr, false);
+}
+
+fn push_ooxml_str_escaped(dst: &mut Vec<u8>, s: &str) {
+    push_xml_escaped_inner(dst, s, false, true);
+}
+
+fn push_xml_escaped_inner(dst: &mut Vec<u8>, s: &str, is_attr: bool, escape_ooxml_hex: bool) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for b in s.bytes() {
+    let bytes = s.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
         match b {
             b'&' => dst.extend_from_slice(b"&amp;"),
             b'<' => dst.extend_from_slice(b"&lt;"),
@@ -53,6 +71,9 @@ fn push_xml_escaped(dst: &mut Vec<u8>, s: &str, is_attr: bool) {
             b'\r' => dst.extend_from_slice(b"&#xD;"),
             b'\n' if is_attr => dst.extend_from_slice(b"&#xA;"),
             b'\t' if is_attr => dst.extend_from_slice(b"&#x9;"),
+            b'_' if escape_ooxml_hex && is_ooxml_hex4_at(bytes, i) => {
+                dst.extend_from_slice(b"_x005F_");
+            }
             0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F => {
                 dst.extend_from_slice(&[
                     b'_',
@@ -453,14 +474,48 @@ fn apply_edits_and_recalc(
     Ok((touched, formula_changed))
 }
 
+fn is_xmlsignature_entry(name: &str) -> bool {
+    let trimmed = name.trim_start_matches('/');
+    trimmed
+        .get(..15)
+        .is_some_and(|p| p.eq_ignore_ascii_case("_xmlsignatures/"))
+        || trimmed.eq_ignore_ascii_case("_xmlsignatures")
+}
+
 /// Surgically patches an `.xlsx` or `.xlsm` archive in memory, decompressing each entry at most
 /// once, preserving untouched ZIP entries byte-for-byte, and cleaning stale `xl/calcChain.xml`.
+///
+/// Refuses digitally signed workbooks containing `_xmlsignatures/` entries; use
+/// [`patch_xlsx_with_strip_signatures`] to explicitly opt into stripping signatures.
 pub fn patch_xlsx(
     src_bytes: &[u8],
     edits: &[CellEdit],
     opts: &PatchOptions,
 ) -> Result<Vec<u8>, SheetError> {
+    patch_xlsx_with_strip_signatures(src_bytes, edits, opts, false)
+}
+
+/// Surgically patches an `.xlsx` or `.xlsm` archive with an explicit digital-signature policy.
+///
+/// When `strip_signatures` is `false`, any archive containing `_xmlsignatures/` entries is
+/// rejected with [`SheetError::Unsupported`]. When `true`, `_xmlsignatures/*` entries and their
+/// `.rels` / `[Content_Types].xml` references are removed cleanly.
+pub fn patch_xlsx_with_strip_signatures(
+    src_bytes: &[u8],
+    edits: &[CellEdit],
+    opts: &PatchOptions,
+    strip_signatures: bool,
+) -> Result<Vec<u8>, SheetError> {
     let archive = ZipArchive::open(src_bytes, opts.limits.zip_limits())?;
+    let has_signatures = archive
+        .entries()
+        .iter()
+        .any(|e| is_xmlsignature_entry(&e.name));
+    if has_signatures && !strip_signatures {
+        return Err(SheetError::Unsupported(
+            "cannot patch digitally signed OOXML archive containing _xmlsignatures/",
+        ));
+    }
     let budget = opts.limits.max_uncompressed_bytes;
     let wb_bytes = archive
         .read_entry_by_name_bounded("xl/workbook.xml", budget)?
@@ -543,33 +598,59 @@ pub fn patch_xlsx(
     }
 
     let drop_cc = archive.find_entry("xl/calcChain.xml").is_some() && !edits.is_empty();
+    let strip_sigs = has_signatures && strip_signatures;
     let has_attr = |attrs: &[XmlAttr<'_>], k: &str, f: fn(&str) -> bool| {
         find_attr(attrs, k)
             .and_then(|a| a.decode().ok())
             .is_some_and(|v| f(&v))
     };
-    if drop_cc {
+    if drop_cc || strip_sigs {
         if let Some(ct_bytes) = archive.read_entry_by_name_bounded("[Content_Types].xml", budget)? {
             let cleaned =
                 strip_matching_elements(&ct_bytes, opts.limits.max_xml_depth, |loc, a| {
                     loc == "Override"
-                        && has_attr(a, "PartName", |p| {
-                            p.eq_ignore_ascii_case("/xl/calcChain.xml")
-                        })
+                        && ((drop_cc
+                            && has_attr(a, "PartName", |p| {
+                                p.eq_ignore_ascii_case("/xl/calcChain.xml")
+                            }))
+                            || (strip_sigs
+                                && (has_attr(a, "PartName", is_xmlsignature_entry)
+                                    || has_attr(a, "ContentType", |ct| {
+                                        ct.to_ascii_lowercase().contains("digital-signature")
+                                    }))))
                 })?;
             patched_entries.insert(String::from("[Content_Types].xml"), cleaned);
         }
         if let Some(ref rels) = rels_bytes {
             let cleaned = strip_matching_elements(rels, opts.limits.max_xml_depth, |loc, a| {
                 loc == "Relationship"
-                    && (has_attr(a, "Type", |t| t.ends_with("/calcChain"))
-                        || has_attr(a, "Target", |t| {
-                            let t = t.trim_start_matches('/');
-                            t.eq_ignore_ascii_case("calcChain.xml")
-                                || t.eq_ignore_ascii_case("xl/calcChain.xml")
-                        }))
+                    && ((drop_cc
+                        && (has_attr(a, "Type", |t| t.ends_with("/calcChain"))
+                            || has_attr(a, "Target", |t| {
+                                let t = t.trim_start_matches('/');
+                                t.eq_ignore_ascii_case("calcChain.xml")
+                                    || t.eq_ignore_ascii_case("xl/calcChain.xml")
+                            })))
+                        || (strip_sigs
+                            && (has_attr(a, "Target", is_xmlsignature_entry)
+                                || has_attr(a, "Type", |t| {
+                                    t.to_ascii_lowercase().contains("digital-signature")
+                                }))))
             })?;
             patched_entries.insert(String::from("xl/_rels/workbook.xml.rels"), cleaned);
+        }
+        if strip_sigs
+            && let Some(root_rels) = archive.read_entry_by_name_bounded("_rels/.rels", budget)?
+        {
+            let cleaned =
+                strip_matching_elements(&root_rels, opts.limits.max_xml_depth, |loc, a| {
+                    loc == "Relationship"
+                        && (has_attr(a, "Target", is_xmlsignature_entry)
+                            || has_attr(a, "Type", |t| {
+                                t.to_ascii_lowercase().contains("digital-signature")
+                            }))
+                })?;
+            patched_entries.insert(String::from("_rels/.rels"), cleaned);
         }
     }
     if drop_cc || formula_changed {
@@ -584,6 +665,7 @@ pub fn patch_xlsx(
         src_bytes.len() + 4096,
         &patched_entries,
         drop_cc.then_some("xl/calcChain.xml"),
+        strip_sigs,
         false,
     )
 }
@@ -668,9 +750,9 @@ impl<'a> SharedStringsPatcher<'a> {
                     if si_d > 0 && depth < si_d {
                         si_d = 0;
                         if is_plain {
-                            plain_map
-                                .entry(core::mem::take(&mut cur_t))
-                                .or_insert(orig_si_count);
+                            let decoded = decode_ooxml_escapes(&cur_t);
+                            cur_t.clear();
+                            plain_map.entry(decoded).or_insert(orig_si_count);
                         }
                         orig_si_count += 1;
                     } else if saw_sst && xml_local_name(name) == "sst" && depth == 0 {
@@ -755,7 +837,7 @@ fn append_si_elem(dst: &mut Vec<u8>, p: &str, s: &str) {
         ""
     };
     wf!(dst, "<{p}si><{p}t{sp}>");
-    push_xml_escaped(dst, s, false);
+    push_ooxml_str_escaped(dst, s);
     wf!(dst, "</{p}t></{p}si>");
 }
 
@@ -778,6 +860,7 @@ fn write_patched_zip(
     cap: usize,
     patched: &BTreeMap<String, Vec<u8>>,
     drop_entry: Option<&str>,
+    strip_signatures: bool,
     ods_mimetype_first: bool,
 ) -> Result<Vec<u8>, SheetError> {
     let mut writer = ZipWriter::with_capacity(cap);
@@ -791,6 +874,7 @@ fn write_patched_zip(
     for entry in archive.entries() {
         if (ods_mimetype_first && entry.name.eq_ignore_ascii_case("mimetype"))
             || drop_entry.is_some_and(|d| entry.name.eq_ignore_ascii_case(d))
+            || (strip_signatures && is_xmlsignature_entry(&entry.name))
         {
             continue;
         }
@@ -987,10 +1071,14 @@ fn patch_worksheet_xml(
 
     let mut eff = touched_coords.clone();
     for (&id, &mc) in &sh_masters {
-        if touched_coords.contains(&mc)
-            && let Some(fl) = sh_followers.get(&id)
-        {
-            eff.extend(fl.iter().copied());
+        let fl = sh_followers.get(&id);
+        let group_touched = touched_coords.contains(&mc)
+            || fl.is_some_and(|f| f.iter().any(|c| touched_coords.contains(c)));
+        if group_touched {
+            eff.insert(mc);
+            if let Some(fl) = fl {
+                eff.extend(fl.iter().copied());
+            }
         }
     }
     let mut by_row: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
@@ -1143,7 +1231,7 @@ fn emit_xlsx_cell(
                 ""
             };
             wf!(dst, r#" t="inlineStr"><{p}is><{p}t{sp}>"#);
-            push_xml_escaped(dst, s, false);
+            push_ooxml_str_escaped(dst, s);
             wf!(dst, "</{p}t></{p}is></{p}c>");
         }
         return;
@@ -1179,7 +1267,12 @@ fn emit_xlsx_cell(
                 timestamp_us_to_excel_serial(*us, ctx.date_1904)
             );
         }
-        CellValue::Str(s) | CellValue::Error(s) => {
+        CellValue::Str(s) => {
+            wf!(dst, "<{p}v>");
+            push_ooxml_str_escaped(dst, s);
+            wf!(dst, "</{p}v>");
+        }
+        CellValue::Error(s) => {
             wf!(dst, "<{p}v>");
             push_xml_escaped(dst, s, false);
             wf!(dst, "</{p}v>");
@@ -1340,7 +1433,14 @@ pub fn patch_ods(
         String::from("content.xml"),
         apply_byte_splices(&orig_content, splices),
     );
-    write_patched_zip(&archive, src_bytes.len() + 2048, &patched, None, true)
+    write_patched_zip(
+        &archive,
+        src_bytes.len() + 2048,
+        &patched,
+        None,
+        false,
+        true,
+    )
 }
 
 fn group_cells_by_row(sh: &SheetData) -> BTreeMap<u32, Vec<(u32, &CellData)>> {
@@ -2427,6 +2527,220 @@ mod tests {
         assert_eq!(
             SheetReader::open(&ods_bytes).unwrap().sheet_names(),
             vec!["OdsReport"]
+        );
+    }
+
+    #[test]
+    fn ooxml_rels_traversal_signatures_shared_formula_and_hex_escape_regressions() {
+        use super::super::xlsx::parse_workbook_meta_bytes;
+        use super::super::{CellCoord, CellEdit, SheetReadOptions, SheetReader, SheetTarget};
+
+        // 1. Reject TargetMode="External", backslashes, URI schemes, and `..` escaping root.
+        let wb_xml = br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
+        let bad_rels: &[&[u8]] = &[
+            br#"<Relationships><Relationship Id="rId1" TargetMode="External" Target="https://evil.test/x.xml"/></Relationships>"#,
+            br#"<Relationships><Relationship Id="rId1" Target="worksheets\sheet1.xml"/></Relationships>"#,
+            br#"<Relationships><Relationship Id="rId1" Target="file:///etc/passwd"/></Relationships>"#,
+            br#"<Relationships><Relationship Id="rId1" Target="../../etc/passwd"/></Relationships>"#,
+            br#"<Relationships><Relationship Id="rId1" Target="/../etc/passwd"/></Relationships>"#,
+            br#"<Relationships><Relationship Id="rId1" Target="xl/../../etc/passwd"/></Relationships>"#,
+        ];
+        for (i, rels) in bad_rels.iter().enumerate() {
+            assert!(
+                parse_workbook_meta_bytes(wb_xml, Some(rels), &SheetLimits::default()).is_err(),
+                "bad rels case {i} must be rejected"
+            );
+        }
+
+        // 2. `_xmlsignatures/` detection: default `patch_xlsx` refuses; strip_signatures cleans.
+        let mut wb = WorkbookData::new(SheetFormat::Xlsx);
+        let mut sh = SheetData::new("Sheet1");
+        sh.set(0, 0, CellData::value(CellValue::Str("orig".into())));
+        sh.set(
+            1,
+            0,
+            CellData::value(CellValue::Str("keep_x000A_lit".into())),
+        );
+        wb.sheets.push(sh);
+        let base_xlsx = write_xlsx_workbook_with_options(
+            &wb,
+            &XlsxWriteOptions {
+                shared_strings: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Inject `_xmlsignatures/sig1.xml`, signature override, and `_rels/.rels` reference.
+        let base_arc = ZipArchive::open(&base_xlsx, SheetLimits::default().zip_limits()).unwrap();
+        let mut signed_w = ZipWriter::with_capacity(base_xlsx.len() + 1024);
+        for e in base_arc.entries() {
+            if e.name == "[Content_Types].xml" {
+                let mut ct =
+                    String::from_utf8(base_arc.read_entry_by_name(&e.name).unwrap().unwrap())
+                        .unwrap();
+                ct = ct.replace(
+                    "</Types>",
+                    r#"<Override PartName="/_xmlsignatures/sig1.xml" ContentType="application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"/></Types>"#,
+                );
+                signed_w.add_deflated(&e.name, ct.as_bytes()).unwrap();
+            } else if e.name == "_rels/.rels" {
+                let mut r =
+                    String::from_utf8(base_arc.read_entry_by_name(&e.name).unwrap().unwrap())
+                        .unwrap();
+                r = r.replace(
+                    "</Relationships>",
+                    r#"<Relationship Id="rSig" Type="http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin" Target="_xmlsignatures/origin.sigs"/></Relationships>"#,
+                );
+                signed_w.add_deflated(&e.name, r.as_bytes()).unwrap();
+            } else {
+                signed_w.copy_raw_entry(&base_arc, e).unwrap();
+            }
+        }
+        signed_w
+            .add_deflated("_xmlsignatures/sig1.xml", b"<Signature/>")
+            .unwrap();
+        let signed_xlsx = signed_w.finish().unwrap();
+
+        let edits = [CellEdit::SetValue {
+            sheet: SheetTarget::Index(0),
+            coord: CellCoord::new(0, 0),
+            value: CellValue::Str("patched_x005F_x000A_ok".into()),
+        }];
+        assert!(matches!(
+            patch_xlsx(&signed_xlsx, &edits, &PatchOptions::default()),
+            Err(SheetError::Unsupported(_))
+        ));
+        let stripped =
+            patch_xlsx_with_strip_signatures(&signed_xlsx, &edits, &PatchOptions::default(), true)
+                .unwrap();
+        let stripped_arc =
+            ZipArchive::open(&stripped, SheetLimits::default().zip_limits()).unwrap();
+        assert!(
+            stripped_arc
+                .entries()
+                .iter()
+                .all(|e| !e.name.to_ascii_lowercase().starts_with("_xmlsignatures/"))
+        );
+        let ct_clean = String::from_utf8(
+            stripped_arc
+                .read_entry_by_name("[Content_Types].xml")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!ct_clean.contains("_xmlsignatures"));
+        let rels_clean = String::from_utf8(
+            stripped_arc
+                .read_entry_by_name("_rels/.rels")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!rels_clean.contains("_xmlsignatures"));
+
+        // Verify `_x000A_` and `_x005F_x000A_` round-trip verbatim through SST + patch!
+        let rd = SheetReader::open(&stripped).unwrap();
+        let read_wb = rd.read_workbook(&SheetReadOptions::default()).unwrap();
+        assert_eq!(
+            read_wb.sheets[0]
+                .cells
+                .get(&CellCoord::new(0, 0))
+                .unwrap()
+                .value,
+            CellValue::Str("patched_x005F_x000A_ok".into())
+        );
+        assert_eq!(
+            read_wb.sheets[0]
+                .cells
+                .get(&CellCoord::new(1, 0))
+                .unwrap()
+                .value,
+            CellValue::Str("keep_x000A_lit".into())
+        );
+
+        // 3. Shared formula follower edit materializes master + all followers.
+        let mut sh_zw = ZipWriter::with_capacity(2048);
+        sh_zw
+            .add_deflated(
+                "[Content_Types].xml",
+                br#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#,
+            )
+            .unwrap();
+        sh_zw
+            .add_deflated(
+                "_rels/.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#,
+            )
+            .unwrap();
+        sh_zw
+            .add_deflated(
+                "xl/_rels/workbook.xml.rels",
+                br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#,
+            )
+            .unwrap();
+        sh_zw.add_deflated("xl/workbook.xml", wb_xml).unwrap();
+        sh_zw
+            .add_deflated(
+                "xl/worksheets/sheet1.xml",
+                br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>10</v></c><c r="B1"><f t="shared" ref="B1:B3" si="0">A1*2</f><v>20</v></c></row><row r="2"><c r="A2"><v>20</v></c><c r="B2"><f t="shared" si="0"/><v>40</v></c></row><row r="3"><c r="A3"><v>30</v></c><c r="B3"><f t="shared" si="0"/><v>60</v></c></row></sheetData></worksheet>"#,
+            )
+            .unwrap();
+        let sh_xlsx = sh_zw.finish().unwrap();
+
+        // Edit follower B2 (NOT master B1): B1, B2, and B3 must all remain intact and materialized.
+        let patched_sh = patch_xlsx(
+            &sh_xlsx,
+            &[CellEdit::SetValue {
+                sheet: SheetTarget::Index(0),
+                coord: CellCoord::new(1, 1), // B2
+                value: CellValue::Int(999),
+            }],
+            &PatchOptions::default(),
+        )
+        .unwrap();
+        let ps_arc = ZipArchive::open(&patched_sh, SheetLimits::default().zip_limits()).unwrap();
+        let ws_after = String::from_utf8(
+            ps_arc
+                .read_entry_by_name("xl/worksheets/sheet1.xml")
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !ws_after.contains(r#"t="shared""#),
+            "shared group must be materialized when a follower is edited: {ws_after}"
+        );
+        let wb_after = SheetReader::open(&patched_sh)
+            .unwrap()
+            .read_workbook(&SheetReadOptions {
+                evaluate_formulas: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            wb_after.sheets[0]
+                .cells
+                .get(&CellCoord::new(0, 1))
+                .unwrap()
+                .value,
+            CellValue::Int(20)
+        );
+        assert_eq!(
+            wb_after.sheets[0]
+                .cells
+                .get(&CellCoord::new(1, 1))
+                .unwrap()
+                .value,
+            CellValue::Int(999)
+        );
+        assert_eq!(
+            wb_after.sheets[0]
+                .cells
+                .get(&CellCoord::new(2, 1))
+                .unwrap()
+                .value,
+            CellValue::Int(60)
         );
     }
 }

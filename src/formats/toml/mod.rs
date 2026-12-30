@@ -21,7 +21,7 @@ use crate::model::cst::{SyntaxKind, TokenKind};
 #[cfg(feature = "cst")]
 pub use edit::TomlCstAdapter;
 #[cfg(feature = "cst")]
-pub(crate) use parse::parse_toml_cst_with_limits_offset;
+pub(crate) use parse::parse_toml_cst_with_limits_and_seed_offset;
 #[cfg(feature = "cst")]
 pub use parse::{parse_toml_cst, parse_toml_cst_with_limits, parse_toml_cst_with_spec};
 pub use parse::{validate, validate_with_spec};
@@ -31,8 +31,8 @@ pub use project::project_toml_tape;
 pub use scalar::{
     TomlDateTime, TomlDateTimeKind, TomlNumber, parse_toml_datetime, parse_toml_number,
 };
-pub(crate) use tape::parse_toml_tape_with_options_offset;
-pub(crate) use tape::validate_with_options_offset;
+pub(crate) use tape::parse_toml_tape_with_options_and_seed_offset;
+pub(crate) use tape::validate_with_options_and_seed_offset;
 pub use tape::{
     parse_toml_tape, parse_toml_tape_with_options, parse_toml_tape_with_options_and_seed,
     validate_with_options, validate_with_options_and_seed,
@@ -481,5 +481,67 @@ mod tests {
         assert_eq!(len_b, Some(25));
         assert_eq!(nodes_a, nodes_b);
         assert_eq!(nodes_a, direct.nodes().len());
+    }
+
+    #[test]
+    fn toml_hash_probe_cap_promotes_to_btree_fallback_and_detects_duplicates() {
+        use alloc::format;
+        use alloc::string::String;
+        use alloc::vec::Vec;
+
+        // Build > 64 distinct keys that hash to the same slot mod 256 for `seed` so `DomArena`
+        // hits `MAX_PROBE = 64` and promotes to its `BTreeMap` fallback.
+        let seed: u64 = 0xCAFE_BABE_1234_5678;
+        let hash_for = |bytes: &[u8]| -> u64 {
+            const K: u64 = 0x517c_c1b7_2722_0a95;
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ seed ^ (bytes.len() as u64);
+            let (chunks, rem) = bytes.as_chunks::<8>();
+            for c in chunks {
+                h = (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(K);
+            }
+            for &b in rem {
+                h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+            }
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            let kh = h ^ (h >> 33);
+            (kh ^ (kh >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        };
+
+        let mut keys: Vec<String> = Vec::new();
+        let mut target: Option<usize> = None;
+        let mut n = 0usize;
+        while keys.len() < 80 {
+            let k = format!("k{n}");
+            let b = (hash_for(k.as_bytes()) as usize) & 255;
+            match target {
+                None => {
+                    target = Some(b);
+                    keys.push(k);
+                }
+                Some(tb) if b == tb => keys.push(k),
+                _ => {}
+            }
+            n += 1;
+        }
+
+        let mut doc = String::new();
+        for (i, k) in keys.iter().enumerate() {
+            doc.push_str(&format!("{k} = {i}\n"));
+        }
+        let opts = TomlParseOptions::default();
+        let tape = parse_toml_tape_with_options_and_seed(doc.as_bytes(), &opts, seed)
+            .expect("colliding TOML keys must succeed via BTreeMap fallback");
+        assert_eq!(tape.container_len(0), Some(80));
+        validate_with_options_and_seed(doc.as_bytes(), &opts, seed)
+            .expect("validate with colliding TOML keys must succeed");
+
+        let mut dup = doc;
+        dup.push_str(&format!("{} = 999\n", keys[79]));
+        assert!(
+            parse_toml_tape_with_options_and_seed(dup.as_bytes(), &opts, seed).is_err(),
+            "duplicate key after BTreeMap fallback must be rejected"
+        );
+        assert!(validate_with_options_and_seed(dup.as_bytes(), &opts, seed).is_err());
     }
 }

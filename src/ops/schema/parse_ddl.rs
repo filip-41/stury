@@ -576,16 +576,25 @@ pub fn parse_ddl_schema(sql: &str) -> Result<SchemaDoc, SchemaError> {
     parse_ddl_schema_with_options(sql, &SchemaLoadOptions::default())
 }
 
-/// Parses SQL DDL with explicit [`SchemaLoadOptions`] (recursion depth & node caps).
+/// Parses SQL DDL with explicit [`SchemaLoadOptions`] (recursion depth, node caps, and optional `root_name`).
 pub fn parse_ddl_schema_with_options(
     sql: &str,
     opts: &SchemaLoadOptions,
 ) -> Result<SchemaDoc, SchemaError> {
-    parse_ddl_tables_with_options(sql, opts)?
-        .into_iter()
-        .next()
-        .map(|(_, d)| d)
-        .ok_or_else(|| ddl_syn(0, "no CREATE TABLE statement found in SQL DDL"))
+    let tables = parse_ddl_tables_with_options(sql, opts)?;
+    if tables.is_empty() {
+        return Err(ddl_syn(0, "no CREATE TABLE statement found in SQL DDL"));
+    }
+    if let Some(root) = opts.root_name.as_deref() {
+        return tables
+            .into_iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(root))
+            .map(|(_, d)| d)
+            .ok_or_else(|| SchemaError::UnresolvedRef {
+                uri: String::from(root),
+            });
+    }
+    Ok(tables.into_iter().next().unwrap().1)
 }
 
 /// Parses all tables from SQL DDL (folding `ALTER TABLE` statements) into `(table_name, SchemaDoc)` pairs.
@@ -1526,5 +1535,30 @@ mod tests {
             panic!("expected Object");
         };
         assert_eq!(obj.props.len(), 2);
+    }
+
+    #[test]
+    fn load_schema_sql_ddl_honors_root_name_and_options() {
+        use crate::ops::schema::{EmptyResolver, load_schema};
+        let sql = b"
+            CREATE TABLE users (id INT NOT NULL);
+            CREATE TABLE orders (order_id INT NOT NULL, total NUMERIC(10, 2));
+        ";
+        let mut opts = SchemaLoadOptions {
+            root_name: Some(String::from("ORDERS")),
+            ..SchemaLoadOptions::default()
+        };
+        let doc = load_schema(sql, SchemaDialect::SqlDdl, &opts, &EmptyResolver).unwrap();
+        let Constraint::Object(obj) = doc.constraint(doc.root) else {
+            panic!("expected Object");
+        };
+        let names: Vec<&str> = obj.props.iter().filter_map(|p| doc.sym(p.name)).collect();
+        assert_eq!(names, vec!["order_id", "total"]);
+
+        opts.root_name = Some(String::from("missing_table"));
+        assert!(matches!(
+            load_schema(sql, SchemaDialect::SqlDdl, &opts, &EmptyResolver),
+            Err(SchemaError::UnresolvedRef { .. })
+        ));
     }
 }

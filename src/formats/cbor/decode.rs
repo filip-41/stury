@@ -246,6 +246,9 @@ impl BinaryDecodeDriver for CborDriver {
         role: NodeRole,
         err: &mut Option<Self::Err>,
     ) -> usize {
+        if opts.max_nodes > 0 && (dec.node_count as usize) >= opts.max_nodes {
+            return fail_binary(err, CborError::LimitExceeded(pos as u64));
+        }
         let item_start = pos;
         if (lead >> 5) == 6 {
             match decode_tagged(dec, stack.len(), pos, role) {
@@ -707,5 +710,35 @@ mod tests {
         assert!(matches!(validate(&seq), Err(CborError::TrailingBytes(_))));
         validate_stream(&seq).unwrap();
         validate_stream(&[]).unwrap();
+
+        // Tag 37 round-trip via CborWriter must emit Tag 37 + bstr(16) (valid CBOR), NOT tstr(36).
+        let rt = super::super::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap();
+        assert_eq!(rt, raw, "Tag 37 UUID round-trip must preserve bstr(16)");
+        validate(&rt).unwrap();
+        let doc2 = parse(&rt).unwrap();
+        assert_eq!(
+            doc2.tape.raw_bytes(doc2.tape.nodes()[0]),
+            Some(b"550e8400-e29b-41d4-a716-446655440000".as_slice())
+        );
+
+        // `max_nodes` enforced inside BinaryDecoder without building a full tape.
+        let arr_5 = [0x85, 0x01, 0x02, 0x03, 0x04, 0x05]; // 6 nodes (1 array + 5 ints)
+        let cap5 = CborOptions {
+            max_nodes: 5,
+            ..Default::default()
+        };
+        assert!(matches!(
+            validate_with_options(&arr_5, cap5),
+            Err(CborError::LimitExceeded(_))
+        ));
+        assert!(matches!(
+            parse_with_options(&arr_5, cap5),
+            Err(CborError::LimitExceeded(_))
+        ));
+        let cap6 = CborOptions {
+            max_nodes: 6,
+            ..Default::default()
+        };
+        validate_with_options(&arr_5, cap6).unwrap();
     }
 }

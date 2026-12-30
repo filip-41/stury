@@ -40,6 +40,10 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
         "Deterministic synthetic data generation from schemas or sketches",
     ),
     (
+        "pipeline",
+        "Run zero-serialization in-process declarative data pipelines",
+    ),
+    (
         "schema",
         "Infer, impact, migrate, codegen, or convert schemas",
     ),

@@ -1313,13 +1313,6 @@ impl WriterState {
             .map(|e| Arc::clone(e.reader()))
             .ok_or_else(|| DbError::MissingLiveSegment(SegmentKind::Sty.file_name(sid)))
     }
-    fn apply_vdead(&mut self, vdead: impl IntoIterator<Item = (SegmentId, u64)>) {
-        for (vid, bytes) in vdead {
-            if let Some(vm) = self.catalog.vlogs.get_mut(&vid) {
-                vm.dead_bytes = vm.dead_bytes.saturating_add(bytes).min(vm.total_bytes);
-            }
-        }
-    }
     fn ctx<'a>(&'a self, vfs: &'a dyn StoreVfs, idx: &'a IdxPageCache) -> StoreRead<'a> {
         StoreRead {
             vfs,
@@ -1702,10 +1695,13 @@ impl DbEngine {
             if strict || ws.rt.mem_bytes >= self.opts.memtable_flush_bytes {
                 self.flush_locked_inner(ws)?;
             }
-            if let Some(_gc_guard) = self.try_lock_gc_exclusive()? {
+            let gc_guard = self.try_lock_gc_exclusive()?;
+            if gc_guard.is_some() {
                 self.drain_pending_free_locked(ws)?;
                 self.unlink_retired_locked(ws)?;
             }
+            let clean_shutdown =
+                strict && gc_guard.is_some() && ws.catalog.retired_files.is_empty();
             if strict || !ws.rt.pending_maint_edits.is_empty() {
                 self.persist_superblock_flip(
                     ws,
@@ -1713,7 +1709,7 @@ impl DbEngine {
                     ws.roots,
                     ws.index_allocated_pages,
                     None,
-                    strict,
+                    clean_shutdown,
                 )?;
             } else {
                 let next = self.build_next_superblock(

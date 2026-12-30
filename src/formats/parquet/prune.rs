@@ -80,6 +80,32 @@ pub struct RowGroupColumnStats {
     pub row_count: u64,
 }
 
+/// Returns `true` when `meta` is a Parquet UUID logical column (`FIXED_LEN_BYTE_ARRAY(16)`
+/// mapped to lowercase RFC 4122 `Utf8`).
+#[inline]
+pub(crate) fn is_uuid_col(meta: &ColumnMeta) -> bool {
+    meta.physical_type == PhysicalType::FixedLenByteArray
+        && meta.logical_type == LogicalType::Utf8
+        && meta.type_length == Some(16)
+}
+
+/// Formats 16 big-endian UUID bytes as lowercase RFC 4122 (`8-4-4-4-12`), preserving unsigned
+/// 16-byte lexicographic order.
+#[inline]
+pub(crate) fn format_uuid_rfc4122(raw: &[u8; 16], out: &mut [u8; 36]) {
+    const H: &[u8; 16] = b"0123456789abcdef";
+    let mut o = 0usize;
+    for (i, &b) in raw.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out[o] = b'-';
+            o += 1;
+        }
+        out[o] = H[(b >> 4) as usize];
+        out[o + 1] = H[(b & 0xF) as usize];
+        o += 2;
+    }
+}
+
 /// Decodes raw Parquet statistics min/max bytes into a [`ScalarValue`].
 pub(crate) fn decode_stat_scalar(bytes: &[u8], col: &ColumnMeta) -> Option<ScalarValue> {
     match col.physical_type {
@@ -122,17 +148,27 @@ pub(crate) fn decode_stat_scalar(bytes: &[u8], col: &ColumnMeta) -> Option<Scala
             let v = f64::from_le_bytes(bytes.try_into().ok()?);
             (!v.is_nan()).then_some(ScalarValue::Float64(v))
         }
-        PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => match col.logical_type {
-            LogicalType::Decimal { precision, scale } => Some(ScalarValue::Decimal128 {
-                value: decode_be_decimal_i128(bytes).ok()?,
-                precision,
-                scale,
-            }),
-            LogicalType::Utf8 => core::str::from_utf8(bytes)
-                .ok()
-                .map(|s| ScalarValue::Utf8(String::from(s))),
-            _ => Some(ScalarValue::Binary(bytes.to_vec())),
-        },
+        PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => {
+            if is_uuid_col(col) {
+                let arr: [u8; 16] = bytes.try_into().ok()?;
+                let mut buf = [0u8; 36];
+                format_uuid_rfc4122(&arr, &mut buf);
+                return core::str::from_utf8(&buf)
+                    .ok()
+                    .map(|s| ScalarValue::Utf8(String::from(s)));
+            }
+            match col.logical_type {
+                LogicalType::Decimal { precision, scale } => Some(ScalarValue::Decimal128 {
+                    value: decode_be_decimal_i128(bytes).ok()?,
+                    precision,
+                    scale,
+                }),
+                LogicalType::Utf8 => core::str::from_utf8(bytes)
+                    .ok()
+                    .map(|s| ScalarValue::Utf8(String::from(s))),
+                _ => Some(ScalarValue::Binary(bytes.to_vec())),
+            }
+        }
         PhysicalType::Int96 => None,
     }
 }
@@ -1332,5 +1368,104 @@ mod tests {
             &[&p_miss],
             &[]
         ));
+    }
+
+    #[test]
+    fn uuid_stat_decode_tautology_and_row_group_pruning() {
+        use super::super::thrift::ColumnChunk;
+
+        let uuid_col = ColumnMeta {
+            name: String::from("id"),
+            file_col_idx: 0,
+            physical_type: PhysicalType::FixedLenByteArray,
+            logical_type: LogicalType::Utf8,
+            type_length: Some(16),
+            max_def_level: 1,
+            is_uint32: false,
+            is_uint64: false,
+        };
+        let lo_raw = [
+            0x10u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01,
+        ];
+        let hi_raw = [
+            0x20u8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x02,
+        ];
+        assert_eq!(
+            decode_stat_scalar(&lo_raw, &uuid_col),
+            Some(ScalarValue::Utf8(String::from(
+                "10000000-0000-4000-8000-000000000001"
+            )))
+        );
+        assert_eq!(decode_stat_scalar(&[0u8; 15], &uuid_col), None);
+
+        let rg = RowGroup {
+            columns: vec![ColumnChunk {
+                file_path: None,
+                meta_data: Some(ColumnMetaData {
+                    physical_type: PhysicalType::FixedLenByteArray,
+                    codec: CompressionCodec::Uncompressed,
+                    num_values: 10,
+                    total_compressed_size: 160,
+                    data_page_offset: 4,
+                    dictionary_page_offset: None,
+                    statistics: Some(Statistics {
+                        null_count: Some(0),
+                        min_value: Some(lo_raw.to_vec()),
+                        max_value: Some(hi_raw.to_vec()),
+                        min: None,
+                        max: None,
+                    }),
+                    bloom_filter_offset: None,
+                    bloom_filter_length: None,
+                }),
+                offset_index_offset: None,
+                offset_index_length: None,
+                column_index_offset: None,
+                column_index_length: None,
+            }],
+            num_rows: 10,
+        };
+        let schema = [uuid_col];
+        let proj = [0usize];
+
+        // Covering RFC 4122 range is a true tautology.
+        let p_cover = ScanPredicate {
+            col: 0,
+            op: PredicateOp::Between {
+                lo: ScalarValue::Utf8(String::from("00000000-0000-0000-0000-000000000000")),
+                hi: ScalarValue::Utf8(String::from("30000000-0000-0000-0000-000000000000")),
+                lo_inclusive: true,
+                hi_inclusive: true,
+            },
+        };
+        assert!(row_group_between_is_tautology(
+            &rg, &schema, &proj, &p_cover
+        ));
+
+        // Partial range MUST NOT be treated as a tautology.
+        let p_partial = ScanPredicate {
+            col: 0,
+            op: PredicateOp::Between {
+                lo: ScalarValue::Utf8(String::from("15000000-0000-0000-0000-000000000000")),
+                hi: ScalarValue::Utf8(String::from("30000000-0000-0000-0000-000000000000")),
+                lo_inclusive: true,
+                hi_inclusive: true,
+            },
+        };
+        assert!(!row_group_between_is_tautology(
+            &rg, &schema, &proj, &p_partial
+        ));
+
+        // Disjoint range prunes the row group.
+        let p_miss = ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(
+                CmpOp::Eq,
+                ScalarValue::Utf8(String::from("99999999-0000-4000-8000-000000000000")),
+            ),
+        };
+        assert!(!row_group_may_match(&rg, &schema, &proj, &[p_miss]));
     }
 }

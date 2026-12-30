@@ -28,7 +28,7 @@ def _try_import(name: str) -> Any | None:
 def _rss_mib() -> float:
     usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # macOS reports bytes; Linux reports KiB.
-    if usage > 10_000_000:
+    if sys.platform == "darwin":
         return usage / (1024 * 1024)
     return usage / 1024
 
@@ -186,7 +186,7 @@ def main() -> int:
         record("model_dump_batch", "msgspec", lambda: ms_enc.encode(ms_models), len(arr_bytes))
 
     # 3. JSON Schema Draft 2020-12 batch validation.
-    compiled_schema = stury.load_schema(schema_bytes)
+    compiled_schema = stury.compile_schema(schema_bytes)
     record(
         "schema_validate_ndjson",
         "stury.Schema",
@@ -209,7 +209,7 @@ def main() -> int:
     record(
         "arrow_query_ndjson",
         "stury.query_arrow",
-        lambda: stury.query_arrow(ndjson_bytes, sql, lang="sql", format="ndjson"),
+        lambda: stury.query_arrow(ndjson_bytes, sql, lang="sql", format="ndjson").read_all(),
         len(ndjson_bytes),
     )
     if pa is not None:

@@ -4,9 +4,11 @@
 #![forbid(unsafe_code)]
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::engine::{BudgetPool, MemoryReservation};
 use crate::host::CancelToken;
 use crate::model::columnar::OwnedBatch;
 use crate::ops::schema::{
@@ -23,6 +25,8 @@ pub(crate) struct CheckBatchOutcome {
     /// Quarantined invalid rows (`Some` only when `on_error == CheckOnError::Quarantine` and
     /// at least one row failed).
     pub(crate) quarantined: Option<OwnedBatch>,
+    /// Budget reservation covering memory gathered into `quarantined`.
+    pub(crate) quarantine_res: Option<MemoryReservation>,
     /// Number of valid rows.
     pub(crate) rows_valid: usize,
     /// Number of invalid rows.
@@ -36,12 +40,14 @@ pub(crate) struct CheckBatchOutcome {
 /// - When `on_error == CheckOnError::Quarantine`, partitions `batch` into `(good, quarantined)`
 ///   columnar batches using selection-vector compaction so exact `Decimal128`, `Date32`,
 ///   `Timestamp64`, `Binary`, and `Variant` columns are preserved untouched.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_batch_in_process(
     stage_index: usize,
     mut batch: OwnedBatch,
     col_names: &[String],
     doc: &SchemaDoc,
     on_error: CheckOnError,
+    budget: &Arc<BudgetPool>,
     scratch: &mut ValidateScratch,
     cancel: &dyn CancelToken,
 ) -> Result<CheckBatchOutcome, PipelineError> {
@@ -52,6 +58,7 @@ pub(crate) fn check_batch_in_process(
         return Ok(CheckBatchOutcome {
             good: Some(batch),
             quarantined: None,
+            quarantine_res: None,
             rows_valid: 0,
             rows_failed: 0,
         });
@@ -77,6 +84,7 @@ pub(crate) fn check_batch_in_process(
         return Ok(CheckBatchOutcome {
             good: Some(batch),
             quarantined: None,
+            quarantine_res: None,
             rows_valid: n_rows,
             rows_failed: 0,
         });
@@ -95,18 +103,20 @@ pub(crate) fn check_batch_in_process(
     }
 
     // Quarantine mode: collect failing row indices from `detail.instance_path` (`/{row}...`).
+    // If any error has an empty/non-row instance path (root-level failure), quarantine all rows
+    // so per-row errors never mask a batch-wide root constraint violation.
     let mut bad_flags = vec![false; n_rows];
-    let mut any_marked = false;
+    let mut any_root_error = false;
     for detail in &report.details {
         if let Some(row_idx) = parse_row_index(&detail.instance_path)
             && row_idx < n_rows
         {
             bad_flags[row_idx] = true;
-            any_marked = true;
+        } else {
+            any_root_error = true;
         }
     }
-    // If a root-level schema constraint failed without a per-row prefix, quarantine all rows.
-    if !any_marked {
+    if any_root_error || report.details.is_empty() {
         bad_flags.fill(true);
     }
 
@@ -123,19 +133,25 @@ pub(crate) fn check_batch_in_process(
     let rows_valid = good_sel.len();
     let rows_failed = bad_sel.len();
 
-    let (good, quarantined) = if bad_sel.is_empty() {
-        (Some(batch), None)
+    let (good, quarantined, quarantine_res) = if bad_sel.is_empty() {
+        (Some(batch), None, None)
     } else if good_sel.is_empty() {
         // Every row failed: move the batch straight into quarantine with zero clone.
-        (None, Some(batch))
+        (None, Some(batch), None)
     } else {
-        // Mixed batch: gather only failing rows into quarantine instead of cloning the full batch.
+        // Mixed batch: gather only failing rows into quarantine under the shared BudgetPool.
+        let q_res = budget.register_default_reservation();
+        let limit_bytes = budget.limit();
         let mut q_cols = Vec::with_capacity(batch.columns.len());
         for col in &batch.columns {
             let gathered = col.try_gather_indices(
                 &bad_sel,
-                &mut |_| Ok(()),
-                || PipelineError::Stage(String::from("quarantine gather out of memory")),
+                &mut |bytes| {
+                    q_res
+                        .try_reserve(bytes)
+                        .map_err(|_| PipelineError::MemoryLimitExceeded { limit_bytes })
+                },
+                || PipelineError::MemoryLimitExceeded { limit_bytes },
                 0,
                 128,
                 || PipelineError::Stage(String::from("quarantine gather failed")),
@@ -152,12 +168,13 @@ pub(crate) fn check_batch_in_process(
         }
         batch.apply_selection(good_sel);
         batch.compact();
-        (Some(batch), Some(q))
+        (Some(batch), Some(q), Some(q_res))
     };
 
     Ok(CheckBatchOutcome {
         good,
         quarantined,
+        quarantine_res,
         rows_valid,
         rows_failed,
     })

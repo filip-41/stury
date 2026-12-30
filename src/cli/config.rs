@@ -25,7 +25,7 @@ use super::args::{
 use super::baseline::load_baseline;
 use super::diag::{CliError as E, EXIT_OK};
 use super::input::{Res, map_write_err, s_obj, sb, sf, ss, su};
-use super::io::{lexical_clean, strip_win_verbatim_path};
+use super::jail::{JailPolicy, JailedWorkspace};
 use super::out::{OutWriter, pretty_json_scalar};
 use super::report_ci::{canonicalize_best_effort, clean_slashes, rel_path};
 use super::walk::{CompiledGlob, glob_list_matches, has_positive_glob};
@@ -573,34 +573,27 @@ impl<'a> CfgParser<'a> {
         }
         let (p, root) = (Path::new(raw), self.root_dir);
         if !self.explicit {
-            let esc = |kind| {
+            if raw.starts_with("$ORIGIN") {
+                return Err(self.err(format!(
+                    "'{key}' path '{raw}' escapes config root directory"
+                )));
+            }
+            let jail = JailedWorkspace::from_root(root);
+            let map_je = |je| {
                 self.err(format!(
-                    "'{key}' {kind} '{raw}' escapes config root directory"
+                    "'{key}' path '{raw}' escapes config root directory: {je}"
                 ))
             };
-            if raw.starts_with("$ORIGIN") || p.is_absolute() || raw.starts_with(['/', '\\']) {
-                return Err(esc("path"));
-            }
-            let cand = lexical_clean(&root.join(p));
-            let Ok(rel) = cand.strip_prefix(root) else {
-                return Err(esc("path"));
-            };
-            let mut cur = root.to_path_buf();
-            for comp in rel.components() {
-                cur.push(comp);
-                let Ok(lm) = fs::symlink_metadata(&cur) else {
-                    break;
-                };
-                if lm.file_type().is_symlink()
-                    && !fs::canonicalize(&cur)
-                        .is_ok_and(|rc| strip_win_verbatim_path(&rc).starts_with(root))
-                {
-                    return Err(esc("symlink"));
-                }
-            }
+            let cand = jail
+                .resolve_lexical(raw, JailPolicy::SCHEMA_REF)
+                .map_err(map_je)?;
+            jail.check_components_no_escape(&cand, raw, JailPolicy::SCHEMA_REF)
+                .map_err(map_je)?;
             let res = canonicalize_best_effort(&cand);
-            if !res.starts_with(root) {
-                return Err(esc("path"));
+            if !res.starts_with(jail.canon_root()) {
+                return Err(self.err(format!(
+                    "'{key}' path '{raw}' escapes config root directory"
+                )));
             }
             return Ok(clean_slashes(&res.to_string_lossy()));
         }
@@ -1007,6 +1000,36 @@ const CONFIG_SCHEMA_JSON: &str = concat!(
     r#""files":{"type":"object","additionalProperties":false,"properties":{"include":{"type":"array","items":{"type":"string"}},"exclude":{"type":"array","items":{"type":"string"}},"respect_gitignore":{"type":"boolean"},"hidden":{"type":"boolean"}}},"#,
     r#""check":{"type":"object","additionalProperties":false,"properties":{"report":{"enum":["lines","json","sarif","github","gitlab","junit"]},"baseline":{"type":"string"},"max_errors":{"type":"integer","minimum":1},"skip_bad":{"type":"boolean"},"max_bad_rows":{"type":"integer","minimum":0},"max_bad_ratio":{"type":"number","minimum":0.0,"maximum":1.0}}},"#,
     r#""fmt":{"type":"object","additionalProperties":false,"properties":{"indent":{"type":"integer","minimum":0,"maximum":7},"tab":{"type":"boolean"},"compact":{"type":"boolean"},"sort_keys":{"type":"boolean"},"ascii":{"type":"boolean"},"facts_policy":{"enum":["preserve","drop","strict","warn"]},"report":{"enum":["lines","json","sarif","github","gitlab","junit"]}}},"#,
-    r#""rules":{"type":"array","items":{"type":"object","required":["files"],"additionalProperties":false,"properties":{"files":{"type":"array","minItems":1,"items":{"type":"string"}},"exclude":{"type":"array","items":{"type":"string"}},"format":{"type":"string"},"schema":{"type":"string"},"indent":{"type":"integer","minimum":0,"maximum":7},"tab":{"type":"boolean"},"compact":{"type":"boolean"},"sort_keys":{"type":"boolean"},"ascii":{"type":"boolean"},"facts_policy":{"enum":["preserve","drop","strict","warn"]},"delimiter":{"type":"string"},"comment":{"type":"string"},"quote":{"type":"string"},"no_header":{"type":"boolean"},"ragged":{"type":"boolean"},"all_strings":{"type":"boolean"},"sheet":{"type":"string"},"eval_formulas":{"type":"boolean"},"expand_env":{"type":"boolean"}}}}"#,
+    r#""rules":{"type":"array","items":{"type":"object","required":["files"],"additionalProperties":false,"properties":{"files":{"type":"array","minItems":1,"items":{"type":"string"}},"exclude":{"type":"array","items":{"type":"string"}},"format":{"type":"string"},"schema":{"type":"string"},"indent":{"type":"integer","minimum":0,"maximum":7},"tab":{"type":"boolean"},"compact":{"type":"boolean"},"sort_keys":{"type":"boolean"},"ascii":{"type":"boolean"},"facts_policy":{"enum":["preserve","drop","strict","warn"]},"delimiter":{"type":"string"},"comment":{"type":"string"},"quote":{"type":"string"},"no_header":{"type":"boolean"},"ragged":{"type":"boolean"},"all_strings":{"type":"boolean"},"sheet":{"type":"string"},"eval_formulas":{"type":"boolean"},"expand_env":{"type":"boolean"}}}},"#,
+    r#""pipeline":{"type":"object"}"#,
     "}}\n"
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use stury::host::os_seed;
+
+    #[test]
+    fn auto_discovered_config_uses_jail_and_schema_allows_pipeline() {
+        let dir = std::env::temp_dir().join(format!("stury-cfg-jail-{:016x}", os_seed()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("stury.toml");
+        let cfg_path_s = cfg_path.to_string_lossy();
+        let p = CfgParser {
+            path: &cfg_path_s,
+            root_dir: &dir,
+            explicit: false,
+        };
+        assert!(p.resolve_path("check.baseline", "baseline.json").is_ok());
+        assert!(p.resolve_path("check.baseline", "../escape.json").is_err());
+        assert!(p.resolve_path("defaults.lib_dirs", "$ORIGIN/lib").is_err());
+        assert!(p.resolve_path("rules[0].schema", ".ssh/id_rsa").is_err());
+        assert!(p.resolve_path("rules[0].schema", ".git/config").is_err());
+
+        // CONFIG_SCHEMA_JSON must include `"pipeline":{"type":"object"}`.
+        assert!(CONFIG_SCHEMA_JSON.contains(r#""pipeline":{"type":"object"}"#));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

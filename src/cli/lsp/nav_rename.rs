@@ -656,7 +656,21 @@ fn strip_outer_quotes(src: &[u8], span: Span) -> Span {
 // ============================================================================
 
 fn is_xml_hash_ref_attr(name_lc: &str) -> bool {
-    matches!(name_lc, "href" | "xlink:href" | "src" | "usemap") || name_lc.starts_with("aria-")
+    matches!(name_lc, "href" | "xlink:href" | "src" | "usemap")
+}
+
+fn is_aria_idref_attr(name_lc: &str) -> bool {
+    matches!(
+        name_lc,
+        "aria-activedescendant"
+            | "aria-controls"
+            | "aria-describedby"
+            | "aria-details"
+            | "aria-errormessage"
+            | "aria-flowto"
+            | "aria-labelledby"
+            | "aria-owns"
+    )
 }
 
 fn collect_xml_sites(text: &str, tree: &CstTree) -> Vec<SymbolSite> {
@@ -730,7 +744,7 @@ fn collect_xml_sites(text: &str, tree: &CstTree) -> Vec<SymbolSite> {
                 let sp = (inner.0 + lead, inner.0 + lead + trimmed.len());
                 refs.push((trimmed.to_owned(), sp, sp));
             }
-        } else if name_lc == "idrefs" {
+        } else if name_lc == "idrefs" || is_aria_idref_attr(&name_lc) {
             let mut offset = 0usize;
             for tok in val.split_ascii_whitespace() {
                 if let Some(rel) = val[offset..].find(tok) {

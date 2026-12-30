@@ -450,11 +450,6 @@ impl DemandSink for TapeSink<'_> {
         kind: NodeKind,
         role: NodeRole,
     ) -> (TapeRegs, SinkAction) {
-        debug_assert_eq!(
-            role,
-            NodeRole::Value,
-            "containers must have NodeRole::Value"
-        );
         if regs.out == self.out_end {
             let byte_off = if kind == NodeKind::Element { 0 } else { lo };
             regs.out = self.grow_cold_for(regs.out, 1, byte_off);
@@ -501,8 +496,8 @@ impl DemandSink for TapeSink<'_> {
         let children = regs.top as u32;
         // SAFETY: `TapeSink` is crate-internal and callers strictly balance `on_open`/`on_close`,
         // so `self.depth > 0` and `open_idx < cur_idx` within `self.base..regs.out`.
-        // Containers always have `NodeRole::Value` (0), so one 8-byte `hi` store writes
-        // `(n, kind, role, flags)` without two separate RMW stores.
+        // Preserve the `NodeRole` byte written by `on_open` (e.g. `NodeRole::Key` for CBOR/MsgPack
+        // container map keys).
         unsafe {
             let cur_idx = regs.out.offset_from(self.base) as u32;
             let flags = if children < u32::from(node_flags::CONTAINER_MAX_CHILDREN) {
@@ -513,15 +508,13 @@ impl DemandSink for TapeSink<'_> {
                 }
                 node_flags::CONTAINER_MAX_CHILDREN
             };
+            let hi_slot = self.base.add(open_idx as usize).cast::<u64>().add(1);
+            let role_bits = hi_slot.read() & (0xFFu64 << 40);
             let hi = u64::from(cur_idx - open_idx)
                 | (u64::from(kind as u8) << 32)
-                | (u64::from(NodeRole::Value as u8) << 40)
+                | role_bits
                 | (u64::from(flags) << 48);
-            self.base
-                .add(open_idx as usize)
-                .cast::<u64>()
-                .add(1)
-                .write(hi);
+            hi_slot.write(hi);
             let d = self.depth - 1;
             self.depth = d;
             regs.top = if d < INLINE_DEPTH {
@@ -1377,5 +1370,31 @@ mod tests {
                 Some(expected.as_bytes())
             );
         }
+    }
+
+    #[test]
+    fn container_key_role_preserved_on_open_and_close() {
+        let mut sink = TapeSink::new(&[]);
+        let mut regs = sink.init_regs();
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
+        // Key is an array `[1, 2]` with NodeRole::Key.
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Key);
+        (regs, _) = sink.on_typed_scalar(regs, 1, 0, NodeKind::Int, NodeRole::Value, 0);
+        (regs, _) = sink.on_typed_scalar(regs, 2, 0, NodeKind::Int, NodeRole::Value, 0);
+        (regs, _) = sink.on_close(regs, 0, NodeKind::Array);
+        // Value is `42` with NodeRole::Value.
+        (regs, _) = sink.on_typed_scalar(regs, 42, 0, NodeKind::Int, NodeRole::Value, 0);
+        (regs, _) = sink.on_close(regs, 0, NodeKind::Object);
+        sink.finish_regs(regs);
+        let tape = sink.finish(0).unwrap();
+
+        assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Object));
+        assert_eq!(tape.container_len(0), Some(1));
+        assert_eq!(tape.nodes()[1].kind(), Some(NodeKind::Array));
+        assert_eq!(tape.nodes()[1].role(), Some(NodeRole::Key));
+        assert_eq!(tape.container_len(1), Some(2));
+        assert_eq!(tape.next_sibling(1), 4);
+        assert_eq!(tape.nodes()[4].kind(), Some(NodeKind::Int));
+        assert_eq!(tape.nodes()[4].role(), Some(NodeRole::Value));
     }
 }

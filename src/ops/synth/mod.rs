@@ -489,7 +489,33 @@ fn emit_schema_node(
             }
         }
         Constraint::AllOf(ids) => {
-            if let Some(&first) = ids.first() {
+            let mut merged_props: Vec<(crate::ops::schema::SymbolId, SchemaNodeId)> = Vec::new();
+            let mut merged_req: Vec<crate::ops::schema::SymbolId> = Vec::new();
+            let mut any_obj = false;
+            collect_allof_object_branches(
+                doc,
+                ids,
+                &mut merged_props,
+                &mut merged_req,
+                &mut any_obj,
+                depth,
+                limits.max_depth,
+                refs_left,
+            )?;
+            if any_obj {
+                emit_object_props(
+                    doc,
+                    &merged_props,
+                    &merged_req,
+                    rng,
+                    limits,
+                    depth,
+                    refs_left,
+                    fallback_pattern,
+                    pattern_fallbacks,
+                    out,
+                )?;
+            } else if let Some(&first) = ids.first() {
                 emit_schema_node(
                     doc,
                     first,
@@ -518,17 +544,18 @@ fn emit_schema_node(
                     _ => 0.0,
                 });
             let hi = max_opt.unwrap_or(lo + 100.0);
-            let (mut lo, mut hi) = if hi < lo { (hi, lo) } else { (lo, hi) };
-            if spec.min_exclusive {
-                lo += if is_int { 1.0 } else { 0.01 };
-            }
-            if spec.max_exclusive {
-                hi -= if is_int { 1.0 } else { 0.01 };
-            }
-            if hi < lo {
-                hi = lo;
-            }
+            let (orig_lo, orig_hi) = if hi < lo { (hi, lo) } else { (lo, hi) };
+            let (mut lo, mut hi) = (orig_lo, orig_hi);
             if is_int {
+                if spec.min_exclusive {
+                    lo += 1.0;
+                }
+                if spec.max_exclusive {
+                    hi -= 1.0;
+                }
+                if hi < lo {
+                    hi = lo;
+                }
                 let li = libm::ceil(lo) as i64;
                 let hi_i = libm::floor(hi).max(libm::ceil(lo)) as i64;
                 let span = (i128::from(hi_i) - i128::from(li)).max(0) as u64;
@@ -539,10 +566,30 @@ fn emit_schema_node(
                 };
                 out.extend_from_slice(format!("{val}").as_bytes());
             } else {
+                let span = orig_hi - orig_lo;
+                if span > 0.0 && span.is_finite() {
+                    let eps = span * 0.01;
+                    if spec.min_exclusive {
+                        lo += eps;
+                        if lo <= orig_lo {
+                            lo = orig_lo + span * 0.25;
+                        }
+                    }
+                    if spec.max_exclusive {
+                        hi -= eps;
+                        if hi >= orig_hi {
+                            hi = orig_hi - span * 0.25;
+                        }
+                    }
+                }
+                if hi < lo {
+                    lo = (orig_lo + orig_hi) * 0.5;
+                    hi = lo;
+                }
                 let u = (rng.next_word() as f64) / (u64::MAX as f64);
                 let val = lo + u * (hi - lo);
                 let safe = if val.is_finite() { val } else { 0.0 };
-                out.extend_from_slice(format!("{safe:.2}").as_bytes());
+                out.extend_from_slice(format!("{safe}").as_bytes());
             }
         }
         Constraint::String(spec) => {
@@ -625,45 +672,177 @@ fn emit_schema_node(
             out.push(b']');
         }
         Constraint::Object(obj) => {
-            out.push(b'{');
-            let mut emitted = 0usize;
-            for prop in &obj.props {
-                if emitted >= limits.max_map_entries {
-                    break;
-                }
-                if (out.len() as u64) > limits.max_output_bytes {
-                    return Err(SynthError::MaxOutputBytesExceeded {
-                        max_output_bytes: limits.max_output_bytes,
-                    });
-                }
-                let required = obj.required.contains(&prop.name);
-                if !required && (rng.next_word() & 3) == 0 {
-                    continue;
-                }
-                if emitted > 0 {
-                    out.push(b',');
-                }
-                let name = doc.sym(prop.name).unwrap_or("");
-                push_json_str(out, name);
-                out.push(b':');
-                emit_schema_node(
-                    doc,
-                    prop.schema,
-                    rng,
-                    limits,
-                    depth + 1,
-                    refs_left,
-                    fallback_pattern,
-                    pattern_fallbacks,
-                    out,
-                )?;
-                emitted += 1;
-            }
-            out.push(b'}');
+            let props: Vec<(crate::ops::schema::SymbolId, SchemaNodeId)> =
+                obj.props.iter().map(|p| (p.name, p.schema)).collect();
+            emit_object_props(
+                doc,
+                &props,
+                &obj.required,
+                rng,
+                limits,
+                depth,
+                refs_left,
+                fallback_pattern,
+                pattern_fallbacks,
+                out,
+            )?;
         }
         Constraint::TypeOnly(t) => emit_for_type(t, rng, limits, out),
         _ => emit_for_type(types, rng, limits, out),
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_allof_object_branches(
+    doc: &SchemaDoc,
+    ids: &[SchemaNodeId],
+    props: &mut Vec<(crate::ops::schema::SymbolId, SchemaNodeId)>,
+    required: &mut Vec<crate::ops::schema::SymbolId>,
+    any_obj: &mut bool,
+    depth: usize,
+    max_depth: usize,
+    refs_left: &mut usize,
+) -> Result<(), SynthError> {
+    if depth >= max_depth {
+        return Ok(());
+    }
+    for &id in ids {
+        match doc.constraint(id) {
+            Constraint::Object(obj) => {
+                *any_obj = true;
+                for &req in &obj.required {
+                    if !required.contains(&req) {
+                        required.push(req);
+                    }
+                }
+                for p in &obj.props {
+                    if let Some(existing) = props.iter_mut().find(|(n, _)| *n == p.name) {
+                        existing.1 = p.schema;
+                    } else {
+                        props.push((p.name, p.schema));
+                    }
+                }
+            }
+            Constraint::AllOf(sub) => {
+                collect_allof_object_branches(
+                    doc,
+                    sub,
+                    props,
+                    required,
+                    any_obj,
+                    depth + 1,
+                    max_depth,
+                    refs_left,
+                )?;
+            }
+            Constraint::StaticRef { target, .. } => {
+                if *refs_left == 0 {
+                    return Err(SynthError::MaxRefExpansionsExceeded);
+                }
+                *refs_left -= 1;
+                collect_allof_object_branches(
+                    doc,
+                    &[target],
+                    props,
+                    required,
+                    any_obj,
+                    depth + 1,
+                    max_depth,
+                    refs_left,
+                )?;
+            }
+            Constraint::DynamicRef { fallback, .. } => {
+                if *refs_left == 0 {
+                    return Err(SynthError::MaxRefExpansionsExceeded);
+                }
+                *refs_left -= 1;
+                collect_allof_object_branches(
+                    doc,
+                    &[fallback],
+                    props,
+                    required,
+                    any_obj,
+                    depth + 1,
+                    max_depth,
+                    refs_left,
+                )?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_object_props(
+    doc: &SchemaDoc,
+    props: &[(crate::ops::schema::SymbolId, SchemaNodeId)],
+    required: &[crate::ops::schema::SymbolId],
+    rng: &mut SplitMix64,
+    limits: &SynthLimits,
+    depth: usize,
+    refs_left: &mut usize,
+    fallback_pattern: Option<&str>,
+    pattern_fallbacks: &mut u64,
+    out: &mut Vec<u8>,
+) -> Result<(), SynthError> {
+    out.push(b'{');
+    let mut emitted = 0usize;
+    for &(pname, pschema) in props {
+        if emitted >= limits.max_map_entries {
+            break;
+        }
+        if (out.len() as u64) > limits.max_output_bytes {
+            return Err(SynthError::MaxOutputBytesExceeded {
+                max_output_bytes: limits.max_output_bytes,
+            });
+        }
+        let is_req = required.contains(&pname);
+        if !is_req && (rng.next_word() & 3) == 0 {
+            continue;
+        }
+        if emitted > 0 {
+            out.push(b',');
+        }
+        let name = doc.sym(pname).unwrap_or("");
+        push_json_str(out, name);
+        out.push(b':');
+        emit_schema_node(
+            doc,
+            pschema,
+            rng,
+            limits,
+            depth + 1,
+            refs_left,
+            fallback_pattern,
+            pattern_fallbacks,
+            out,
+        )?;
+        emitted += 1;
+    }
+    for &req in required {
+        if props.iter().any(|(n, _)| *n == req) {
+            continue;
+        }
+        if emitted >= limits.max_map_entries {
+            break;
+        }
+        if (out.len() as u64) > limits.max_output_bytes {
+            return Err(SynthError::MaxOutputBytesExceeded {
+                max_output_bytes: limits.max_output_bytes,
+            });
+        }
+        if emitted > 0 {
+            out.push(b',');
+        }
+        let name = doc.sym(req).unwrap_or("");
+        push_json_str(out, name);
+        out.push(b':');
+        emit_random_primitive(rng, limits, out);
+        emitted += 1;
+    }
+    out.push(b'}');
     Ok(())
 }
 
@@ -1120,5 +1299,51 @@ mod tests {
         assert!(generate_pattern("(a+)+", &mut rng, 1024, 64).is_ok());
         assert!(generate_pattern("(?=foo)", &mut rng, 1024, 64).is_err());
         assert!(generate_pattern("[a-z]{999}", &mut rng, 1024, 64).is_err());
+    }
+
+    #[cfg(feature = "schema-validate")]
+    #[test]
+    fn synth_allof_merges_object_branches_and_scales_exclusive_float_epsilon() {
+        use crate::ops::schema::{
+            EmptyResolver, SchemaDialect, SchemaLoadOptions, ValidateOptions, ValidateScratch,
+            load_schema, validate_json_bytes,
+        };
+        let schema = br#"{
+            "allOf": [
+                {
+                    "type": "object",
+                    "required": ["a"],
+                    "properties": {
+                        "a": {"type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 0.005}
+                    }
+                },
+                {
+                    "type": "object",
+                    "required": ["b"],
+                    "properties": {
+                        "b": {"type": "string", "minLength": 2}
+                    }
+                }
+            ]
+        }"#;
+        let doc = load_schema(
+            schema,
+            SchemaDialect::JsonDraft202012,
+            &SchemaLoadOptions::default(),
+            &EmptyResolver,
+        )
+        .unwrap();
+        let opts = SynthOptions {
+            rows: 5,
+            seed: 99,
+            ..Default::default()
+        };
+        let (bytes, _) = generate_ndjson(&SynthSource::Schema(&doc), &opts).unwrap();
+        let mut sc = ValidateScratch::default();
+        for line in core::str::from_utf8(&bytes).unwrap().lines() {
+            let rep =
+                validate_json_bytes(&doc, line.as_bytes(), &ValidateOptions::default(), &mut sc);
+            assert!(rep.valid, "synthesized row failed validation: {line}");
+        }
     }
 }

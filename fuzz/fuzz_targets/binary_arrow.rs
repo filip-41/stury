@@ -191,6 +191,7 @@ fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
         max_tag_chain: 8,
         max_empty_chunks: 32,
         max_bytes: MAX_DECODE_BYTES,
+        max_nodes: 0,
         strict_utf8: (flags & 1) == 0,
         validate_tags: (flags & 2) == 0,
     };
@@ -317,6 +318,7 @@ fn fuzz_msgpack(payload: &[u8], flags: u8, scalar: &ScalarValue) {
     let opts = MsgPackOptions {
         max_depth: 48,
         max_bytes: MAX_DECODE_BYTES,
+        max_nodes: 0,
         strict_utf8: (flags & 1) == 0,
         validate_timestamps: (flags & 2) == 0,
     };

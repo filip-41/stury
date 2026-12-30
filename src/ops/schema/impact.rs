@@ -23,6 +23,7 @@ use super::{SchemaError, SchemaLoadOptions, SchemaResolver, load_json_schema};
 
 /// Schema compatibility direction checked during evolution analysis.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub enum CompatMode {
     /// New schema accepts every instance valid under the old schema (`L(old) ⊆ L(new)`).
     Backward,
@@ -47,6 +48,7 @@ impl CompatMode {
 
 /// High-level compatibility classification for a schema change or overall evolution.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[non_exhaustive]
 pub enum CompatVerdict {
     /// Change is proven compatible under the requested [`CompatMode`].
     Compatible,

@@ -147,12 +147,15 @@ pub(crate) struct CheckedProgram {
     pub std_aliases: BTreeMap<String, String>,
 }
 
+const MAX_TOTAL_MODULE_LOADS: usize = 512;
+
 struct LinkCtx<'a> {
     opts: &'a SqCompileOptions<'a>,
     active: BTreeSet<String>,
     imports: Vec<String>,
     std_aliases: BTreeMap<String, String>,
     out: Vec<Decl>,
+    total_loads: usize,
 }
 
 pub(crate) fn check_and_link(
@@ -160,7 +163,7 @@ pub(crate) fn check_and_link(
     src: &str,
     opts: &SqCompileOptions<'_>,
 ) -> Result<CheckedProgram, SqError> {
-    let mut lctx = mk!(LinkCtx, opts; active: BTreeSet::new(); imports: Vec::new(); std_aliases: BTreeMap::new(); out: Vec::new());
+    let mut lctx = mk!(LinkCtx, opts; active: BTreeSet::new(); imports: Vec::new(); std_aliases: BTreeMap::new(); out: Vec::new(); total_loads: 0);
     lctx.link_decls(&prog.decls, (src, opts.file_name), 0, None)?;
     prog.decls = lctx.out;
 
@@ -205,6 +208,10 @@ pub(crate) fn check_and_link(
         ck.validate_type(ty, 0, false)?;
         ck.scopes[0].get_mut("input").unwrap().ty = Some(ty.clone());
     }
+
+    // Pass 1.5: monotone least-fixpoint over `Decl::Def` `returns_seq` so forward references
+    // (`def a() { b() }; def b() { input[*] }`) infer accurate sequence return categories.
+    infer_defs_returns_seq(&prog.decls, &mut ck.defs, &ck.std_aliases);
 
     // Pass 2: check declarations & program body.
     for decl in &mut prog.decls {
@@ -272,7 +279,8 @@ impl<'a> LinkCtx<'a> {
                         let m = "module import depth limit exceeded";
                         return Err(at(sc, span.start, SqErrorKind::Depth, m));
                     }
-                    self.std_aliases.insert(alias.clone(), path.clone());
+                    let scoped = ns.map_or_else(|| alias.clone(), |p| format!("{p}.{alias}"));
+                    self.std_aliases.insert(scoped, path.clone());
                     self.imports.push(path.clone());
                     continue;
                 }
@@ -296,11 +304,7 @@ impl<'a> LinkCtx<'a> {
                 match &mut d {
                     Decl::Def(dd) => q(&mut dd.name),
                     Decl::Shape(sd) => q(&mut sd.name),
-                    Decl::Let { pat, .. } => {
-                        if let PatternKind::Bind(ref mut n) = pat.kind {
-                            q(n);
-                        }
-                    }
+                    Decl::Let { pat, .. } => qualify_pat_binds(pat, pfx),
                     Decl::InputType { span, .. } => {
                         let m = "'input:' declaration is not allowed in imported modules";
                         return Err(at(sc, span.start, SqErrorKind::Module, m));
@@ -326,6 +330,11 @@ impl<'a> LinkCtx<'a> {
         let ks = if alias.is_some() { "import" } else { "include" };
         if depth >= MAX_IMPORT_DEPTH {
             let m = format!("module {ks} depth limit exceeded");
+            return Err(at(sc, off, SqErrorKind::Depth, m));
+        }
+        self.total_loads += 1;
+        if self.total_loads > MAX_TOTAL_MODULE_LOADS {
+            let m = format!("module {ks} load budget exceeded (max {MAX_TOTAL_MODULE_LOADS})");
             return Err(at(sc, off, SqErrorKind::Depth, m));
         }
         validate_module_rel_path(path).map_err(merr)?;
@@ -1533,28 +1542,179 @@ fn expr_references_any(expr: &mut Expr, names: &BTreeSet<String>) -> bool {
     found
 }
 
+fn qualify_pat_binds(pat: &mut Pattern, ns: &str) {
+    match &mut pat.kind {
+        PatternKind::Bind(n) if !n.contains('.') => *n = format!("{ns}.{n}"),
+        PatternKind::Array { items, rest } => {
+            for it in items {
+                qualify_pat_binds(it, ns);
+            }
+            if let Some(Some(r)) = rest
+                && !r.contains('.')
+            {
+                *r = format!("{ns}.{r}");
+            }
+        }
+        PatternKind::Object { fields, rest } => {
+            for (_, p) in fields {
+                qualify_pat_binds(p, ns);
+            }
+            if let Some(Some(r)) = rest
+                && !r.contains('.')
+            {
+                *r = format!("{ns}.{r}");
+            }
+        }
+        PatternKind::Or(alts) => {
+            for alt in alts {
+                qualify_pat_binds(alt, ns);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expr_may_return_seq(
+    expr: &Expr,
+    seq_vars: &BTreeSet<String>,
+    defs: &BTreeMap<String, DefSig>,
+    std_aliases: &BTreeMap<String, String>,
+) -> bool {
+    use ExprKind as EK;
+    match &expr.kind {
+        EK::Ident(n) => n == "inputs" || seq_vars.contains(n),
+        EK::ProjectAll(_) | EK::For(_) | EK::Group(_) => true,
+        EK::Field { base, name, .. } => {
+            if let EK::Ident(al) = &base.kind
+                && seq_vars.contains(&format!("{al}.{name}"))
+            {
+                return true;
+            }
+            expr_may_return_seq(base, seq_vars, defs, std_aliases)
+        }
+        EK::Index { base, .. } | EK::Slice { base, .. } | EK::FactStep { base, .. } => {
+            expr_may_return_seq(base, seq_vars, defs, std_aliases)
+        }
+        EK::Call { callee, args } => {
+            let (mask, rseq) = match &callee.kind {
+                EK::Field {
+                    base,
+                    name: mn,
+                    optional: false,
+                } if matches!(&base.kind, EK::Ident(_)) => {
+                    let EK::Ident(al) = &base.kind else {
+                        unreachable!();
+                    };
+                    if let Some(sm) = std_aliases.get(al) {
+                        if std_module_contains(sm, mn)
+                            && let Some(s) = lookup_builtin_sig(mn)
+                        {
+                            let m = u64::from(s.seq_mask & !ALL_SEQ)
+                                | (u64::from((s.seq_mask & ALL_SEQ) != 0) << 63);
+                            (m, s.returns_seq)
+                        } else {
+                            (0, false)
+                        }
+                    } else if let Some(sig) = defs.get(&format!("{al}.{mn}")) {
+                        (sig.seq_mask, sig.returns_seq)
+                    } else {
+                        (0, false)
+                    }
+                }
+                EK::Ident(n) => {
+                    if let Some(sig) = defs.get(n) {
+                        (sig.seq_mask, sig.returns_seq)
+                    } else if let Some(s) = lookup_builtin_sig(n) {
+                        let m = u64::from(s.seq_mask & !ALL_SEQ)
+                            | (u64::from((s.seq_mask & ALL_SEQ) != 0) << 63);
+                        (m, s.returns_seq)
+                    } else {
+                        (0, false)
+                    }
+                }
+                _ => (0, false),
+            };
+            if rseq {
+                return true;
+            }
+            let all = (mask & (1u64 << 63)) != 0;
+            args.iter().enumerate().any(|(i, a)| {
+                !(all || (i < 63 && ((mask >> i) & 1) != 0))
+                    && expr_may_return_seq(a, seq_vars, defs, std_aliases)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn infer_defs_returns_seq(
+    decls: &[Decl],
+    defs: &mut BTreeMap<String, DefSig>,
+    std_aliases: &BTreeMap<String, String>,
+) {
+    let mut seq_lets = BTreeSet::new();
+    let max_iters = decls.len().saturating_add(1);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for d in decls {
+            match d {
+                Decl::Let { pat, value, .. } => {
+                    if let PatternKind::Bind(n) = &pat.kind
+                        && !seq_lets.contains(n)
+                        && expr_may_return_seq(value, &seq_lets, defs, std_aliases)
+                    {
+                        seq_lets.insert(n.clone());
+                        changed = true;
+                    }
+                }
+                Decl::Def(dd) => {
+                    if defs.get(&dd.name).is_some_and(|s| s.returns_seq) {
+                        continue;
+                    }
+                    let mut sv = seq_lets.clone();
+                    for p in &dd.params {
+                        if p.ty == Some(TypeExpr::Seq) {
+                            sv.insert(p.name.clone());
+                        } else {
+                            sv.remove(&p.name);
+                        }
+                    }
+                    if expr_may_return_seq(&dd.body, &sv, defs, std_aliases)
+                        && let Some(sig) = defs.get_mut(&dd.name)
+                    {
+                        sig.returns_seq = true;
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 fn qualify_module_decls(decls: &mut [Decl], ns: &str) {
-    let (mut lvals, mut lshapes) = (BTreeSet::new(), BTreeSet::new());
+    let (mut lvals, mut lshapes, mut laliases) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for d in decls.iter() {
         match d {
             Decl::Def(dd) => _ = lvals.insert(dd.name.clone()),
             Decl::Shape(sd) => _ = lshapes.insert(sd.name.clone()),
-            Decl::Let { pat, .. } => {
-                if let PatternKind::Bind(n) = &pat.kind {
-                    lvals.insert(n.clone());
-                }
-            }
+            Decl::Let { pat, .. } => collect_pat_vars_into(pat, &mut lvals),
+            Decl::Import { alias, .. } => _ = laliases.insert(alias.clone()),
             _ => {}
         }
     }
     let qual_e = |e: &mut Expr, sh: &BTreeSet<String>| {
         visit(e, sh, &mut |n, cs| {
-            if !cs.contains(n) && lvals.contains(n) {
+            if !cs.contains(n) && (lvals.contains(n) || laliases.contains(n)) {
                 *n = format!("{ns}.{n}");
             }
         });
     };
-    let qt = |t: &mut TypeExpr| qualify_ty(t, ns, &lshapes);
+    let qt = |t: &mut TypeExpr| qualify_ty(t, ns, &lshapes, &laliases);
     for d in decls {
         match d {
             Decl::Def(dd) => {
@@ -1576,16 +1736,21 @@ fn qualify_module_decls(decls: &mut [Decl], ns: &str) {
     }
 }
 
-fn qualify_ty(ty: &mut TypeExpr, ns: &str, ls: &BTreeSet<String>) {
+fn qualify_ty(ty: &mut TypeExpr, ns: &str, ls: &BTreeSet<String>, la: &BTreeSet<String>) {
     match ty {
         TypeExpr::Named { alias: None, name } if ls.contains(name) => {
             *name = format!("{ns}.{name}")
         }
-        TypeExpr::List(e) | TypeExpr::Map(e) | TypeExpr::Nullable(e) => qualify_ty(e, ns, ls),
-        TypeExpr::Union(ts) => ts.iter_mut().for_each(|t| qualify_ty(t, ns, ls)),
+        TypeExpr::Named {
+            alias: Some(al), ..
+        } if la.contains(al) => {
+            *al = format!("{ns}.{al}");
+        }
+        TypeExpr::List(e) | TypeExpr::Map(e) | TypeExpr::Nullable(e) => qualify_ty(e, ns, ls, la),
+        TypeExpr::Union(ts) => ts.iter_mut().for_each(|t| qualify_ty(t, ns, ls, la)),
         TypeExpr::InlineObj { fields, .. } => fields
             .iter_mut()
-            .for_each(|f| qualify_ty(&mut f.ty, ns, ls)),
+            .for_each(|f| qualify_ty(&mut f.ty, ns, ls, la)),
         _ => {}
     }
 }

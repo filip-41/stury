@@ -9,16 +9,41 @@ use crate::parse::{
     DefaultSpec, DeriveItem, EnumTagging, Error, Field, Fields, ItemBody, ParamKind, Variant,
 };
 
-const CUR: &str = "::stury::formats::json::cursor";
-const MOD: &str = "::stury::model";
-const TM: &str = "::stury::model::typed_model";
-const DEC_USE: &str = "use ::core::option::Option::{None as __N,Some as __S};\
-    use ::core::result::Result::{Err as __Er,Ok as __Ok};\
-    use ::stury::formats::json::cursor::{AdjacentContent as __Ac,FlatObject as __Fl,JsonKind as __Jk,SturyDecode as __D};\
-    use ::stury::model::{ParseError as __E,ParseErrorKind as __K};";
-const ENC_USE: &str = "use ::stury::formats::json::cursor::SturyEncode as __S;";
 const AW: &str = "#[allow(unused_mut,unused_variables,unused_imports)]";
 const RS: &str = "::core::result::Result<Self,__E>";
+
+struct Paths {
+    root: String,
+    cur: String,
+    model: String,
+    tm: String,
+    dec_use: String,
+    enc_use: String,
+}
+
+impl Paths {
+    fn new(crate_path: Option<&str>) -> Self {
+        let root = crate_path.unwrap_or("::stury").to_owned();
+        let cur = format!("{root}::formats::json::cursor");
+        let model = format!("{root}::model");
+        let tm = format!("{root}::model::typed_model");
+        let dec_use = format!(
+            "use ::core::option::Option::{{None as __N,Some as __S}};\
+             use ::core::result::Result::{{Err as __Er,Ok as __Ok}};\
+             use {cur}::{{AdjacentContent as __Ac,FlatObject as __Fl,JsonKind as __Jk,SturyDecode as __D}};\
+             use {model}::{{ParseError as __E,ParseErrorKind as __K}};"
+        );
+        let enc_use = format!("use {cur}::SturyEncode as __S;");
+        Self {
+            root,
+            cur,
+            model,
+            tm,
+            dec_use,
+            enc_use,
+        }
+    }
+}
 
 macro_rules! w { ($o:expr, $($t:tt)*) => {{ let _ = writeln!($o, $($t)*); }}; }
 fn q(s: &str) -> String {
@@ -96,20 +121,12 @@ fn tuple_args(fs: &[Field]) -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
-fn finish_ts(mut code: String, root: Option<&str>) -> Result<TokenStream, Error> {
+fn finish_ts(mut code: String) -> Result<TokenStream, Error> {
     code.push('}');
-    parse_ts(&code, root)
+    parse_ts(&code)
 }
-fn parse_ts(code: &str, root: Option<&str>) -> Result<TokenStream, Error> {
-    let owned;
-    let src = match root {
-        Some(r) => {
-            owned = code.replace("::stury::", &format!("{r}::"));
-            &owned
-        }
-        None => code,
-    };
-    src.parse()
+fn parse_ts(code: &str) -> Result<TokenStream, Error> {
+    code.parse()
         .map_err(|e| Error::new(Span::call_site(), format!("codegen error: {e}")))
 }
 fn impl_open_trait(item: &DeriveItem, tr: &str, with_de: bool, type_bound: Option<&str>) -> String {
@@ -151,21 +168,23 @@ fn impl_open_trait(item: &DeriveItem, tr: &str, with_de: bool, type_bound: Optio
     };
     format!("#[automatically_derived]\nimpl{p} {tr} for {ty}{wc}{{\n")
 }
-fn impl_open(item: &DeriveItem, dec: bool) -> String {
+fn impl_open(item: &DeriveItem, p: &Paths, dec: bool) -> String {
     let tr = if dec {
-        format!("{CUR}::SturyDecode<'__de>")
+        format!("{}::SturyDecode<'__de>", p.cur)
     } else {
-        format!("{CUR}::SturyEncode")
+        format!("{}::SturyEncode", p.cur)
     };
     impl_open_trait(item, &tr, dec, Some(&tr))
 }
 
 /// Emits the `SturyEncode` implementation for `item`.
 pub(crate) fn emit_encode(item: &DeriveItem) -> Result<TokenStream, Error> {
+    let p = Paths::new(item.crate_path.as_deref());
+    let (cur, enc_use) = (p.cur.as_str(), p.enc_use.as_str());
     let (mut buf, es, fsig) = (
-        impl_open(item, false),
-        format!("(&self,__e:&mut {CUR}::JsonEncoder)"),
-        format!("(&self,__e:&mut {CUR}::JsonEncoder,__f:&mut bool)"),
+        impl_open(item, &p, false),
+        format!("(&self,__e:&mut {cur}::JsonEncoder)"),
+        format!("(&self,__e:&mut {cur}::JsonEncoder,__f:&mut bool)"),
     );
     let o = &mut buf;
     match &item.body {
@@ -176,24 +195,24 @@ pub(crate) fn emit_encode(item: &DeriveItem) -> Result<TokenStream, Error> {
                 let i = act[0];
                 w!(
                     o,
-                    "fn encode_json{es}{{{ENC_USE}__S::encode_json(&self.{i},__e);}}"
+                    "fn encode_json{es}{{{enc_use}__S::encode_json(&self.{i},__e);}}"
                 );
                 w!(
                     o,
-                    "fn encode_json_fields{fsig}{{{ENC_USE}__S::encode_json_fields(&self.{i},__e,__f);}}"
+                    "fn encode_json_fields{fsig}{{{enc_use}__S::encode_json_fields(&self.{i},__e,__f);}}"
                 );
             } else {
-                w!(o, "fn encode_json{es}{{{ENC_USE}");
+                w!(o, "fn encode_json{es}{{{enc_use}");
                 emit_tuple_enc(o, fs, |i| format!("&self.{i}"));
                 o.push_str("}\n");
             }
         }
         ItemBody::Struct(Fields::Named(fs)) => {
-            w!(o, "{AW} fn encode_json{es}{{{ENC_USE}");
+            w!(o, "{AW} fn encode_json{es}{{{enc_use}");
             if has_flat(fs) {
                 w!(
                     o,
-                    "__e.begin_object();let mut __f=true;<Self as {CUR}::SturyEncode>::encode_json_fields(self,__e,&mut __f);__e.end_object();}}"
+                    "__e.begin_object();let mut __f=true;<Self as {cur}::SturyEncode>::encode_json_fields(self,__e,&mut __f);__e.end_object();}}"
                 );
             } else {
                 emit_named_enc(o, fs, "&mut __f", true, false, |_, f| {
@@ -201,14 +220,14 @@ pub(crate) fn emit_encode(item: &DeriveItem) -> Result<TokenStream, Error> {
                 });
                 o.push_str("}\n");
             }
-            w!(o, "{AW} fn encode_json_fields{fsig}{{{ENC_USE}");
+            w!(o, "{AW} fn encode_json_fields{fsig}{{{enc_use}");
             emit_named_enc(o, fs, "__f", false, false, |_, f| {
                 format!("&self.{}", f.ident.as_deref().unwrap())
             });
             o.push_str("}\n");
         }
         ItemBody::Enum(vs) => {
-            w!(o, "{AW} fn encode_json{es}{{{ENC_USE}match *self{{");
+            w!(o, "{AW} fn encode_json{es}{{{enc_use}match *self{{");
             for v in vs {
                 emit_var_enc(o, v, &item.tagging);
             }
@@ -217,8 +236,8 @@ pub(crate) fn emit_encode(item: &DeriveItem) -> Result<TokenStream, Error> {
     }
     buf.push('}');
     buf.push('\n');
-    emit_tape_encode_into(&mut buf, item);
-    parse_ts(&buf, item.crate_path.as_deref())
+    emit_tape_encode_into(&mut buf, item, &p);
+    parse_ts(&buf)
 }
 
 fn emit_named_enc(
@@ -377,52 +396,59 @@ fn emit_var_enc(o: &mut String, v: &Variant, tagging: &EnumTagging) {
 
 /// Emits the `SturyDecode` implementation for `item`.
 pub(crate) fn emit_decode(item: &DeriveItem) -> Result<TokenStream, Error> {
-    let mut buf = impl_open(item, true);
+    let p = Paths::new(item.crate_path.as_deref());
+    let (cur, model, dec_use) = (p.cur.as_str(), p.model.as_str(), p.dec_use.as_str());
+    let mut buf = impl_open(item, &p, true);
     let o = &mut buf;
     let sig = format!(
-        "(__cur:&mut {CUR}::JsonCursor<'__de>)->::core::result::Result<Self,{MOD}::ParseError>"
+        "(__cur:&mut {cur}::JsonCursor<'__de>)->::core::result::Result<Self,{model}::ParseError>"
     );
     let fsig = format!(
-        "(__flat:&mut {CUR}::FlatObject<'__de>)->::core::result::Result<Self,{MOD}::ParseError>"
+        "(__flat:&mut {cur}::FlatObject<'__de>)->::core::result::Result<Self,{model}::ParseError>"
     );
     let osig = format!(
-        "(__cur:&mut {CUR}::JsonCursor<'__de>,__first:&mut bool,__deny:bool)->::core::result::Result<::core::option::Option<Self>,{MOD}::ParseError>"
+        "(__cur:&mut {cur}::JsonCursor<'__de>,__first:&mut bool,__deny:bool)->::core::result::Result<::core::option::Option<Self>,{model}::ParseError>"
     );
     let ak =
-        |o: &mut String, ex: &str| w!(o, "fn accepts_kind(__k: {CUR}::JsonKind)->bool{{{ex}}}");
+        |o: &mut String, ex: &str| w!(o, "fn accepts_kind(__k: {cur}::JsonKind)->bool{{{ex}}}");
     match &item.body {
         ItemBody::Struct(Fields::Unit) => {
             w!(
                 o,
-                "fn decode_json{sig}{{{DEC_USE}__cur.next_null()?;__Ok(Self)}}"
+                "fn decode_json{sig}{{{dec_use}__cur.next_null()?;__Ok(Self)}}"
             );
-            ak(o, &format!("__k=={CUR}::JsonKind::Null"));
+            ak(o, &format!("__k=={cur}::JsonKind::Null"));
         }
         ItemBody::Struct(Fields::Tuple(fs)) => {
             let act = active(fs);
-            w!(o, "{AW} fn decode_json{sig}{{{DEC_USE}");
+            w!(o, "{AW} fn decode_json{sig}{{{dec_use}");
             emit_tuple_dec(o, "Self", fs, "__cur");
             o.push_str("}\n");
             if act.len() == 1 {
                 let i = act[0];
+                let chk = if item.deny_unknown {
+                    "__flat.check_all_consumed()?;"
+                } else {
+                    ""
+                };
                 w!(
                     o,
-                    "{AW} fn decode_json_flat{fsig}{{{DEC_USE}let __f{i}=__D::decode_json_flat(__flat)?;__Ok(Self({}))}}",
+                    "{AW} fn decode_json_flat{fsig}{{{dec_use}let __f{i}=__D::decode_json_flat(__flat)?;{chk}__Ok(Self({}))}}",
                     tuple_args(fs)
                 );
                 ak(
                     o,
                     &format!(
-                        "<{} as {CUR}::SturyDecode<'__de>>::accepts_kind(__k)",
+                        "<{} as {cur}::SturyDecode<'__de>>::accepts_kind(__k)",
                         fs[i].ty
                     ),
                 );
             } else {
-                ak(o, &format!("__k=={CUR}::JsonKind::Array"));
+                ak(o, &format!("__k=={cur}::JsonKind::Array"));
             }
         }
         ItemBody::Struct(Fields::Named(fs)) => {
-            ak(o, &format!("__k=={CUR}::JsonKind::Object"));
+            ak(o, &format!("__k=={cur}::JsonKind::Object"));
             if has_flat(fs) {
                 let chk = if item.deny_unknown {
                     "__fl.check_all_consumed()?;"
@@ -431,12 +457,12 @@ pub(crate) fn emit_decode(item: &DeriveItem) -> Result<TokenStream, Error> {
                 };
                 w!(
                     o,
-                    "{AW} fn decode_json{sig}{{{DEC_USE}let mut __fl=__Fl::collect(__cur)?;let __v=<Self as {CUR}::SturyDecode<'__de>>::decode_json_flat(&mut __fl)?;{chk}__Ok(__v)}}"
+                    "{AW} fn decode_json{sig}{{{dec_use}let mut __fl=__Fl::collect(__cur)?;let __v=<Self as {cur}::SturyDecode<'__de>>::decode_json_flat(&mut __fl)?;{chk}__Ok(__v)}}"
                 );
             } else {
                 w!(
                     o,
-                    "#[inline] {AW} fn decode_json_open_object{osig}{{{DEC_USE}"
+                    "#[inline] {AW} fn decode_json_open_object{osig}{{{dec_use}"
                 );
                 emit_named_open(
                     o,
@@ -452,26 +478,33 @@ pub(crate) fn emit_decode(item: &DeriveItem) -> Result<TokenStream, Error> {
                 o.push_str("}\n");
                 w!(
                     o,
-                    "{AW} fn decode_json{sig}{{{DEC_USE}__cur.begin_object()?;let mut __f=true;match <Self as {CUR}::SturyDecode<'__de>>::decode_json_open_object(__cur,&mut __f,false)?{{__S(__v)=>__Ok(__v),__N=>::core::unreachable!()}}}}"
+                    "{AW} fn decode_json{sig}{{{dec_use}__cur.begin_object()?;let mut __f=true;match <Self as {cur}::SturyDecode<'__de>>::decode_json_open_object(__cur,&mut __f,false)?{{__S(__v)=>__Ok(__v),__N=>::core::unreachable!()}}}}"
                 );
             }
-            w!(o, "{AW} fn decode_json_flat{fsig}{{{DEC_USE}");
-            emit_named_flat(o, "Self", fs, "__flat", item.container_default);
+            w!(o, "{AW} fn decode_json_flat{fsig}{{{dec_use}");
+            emit_named_flat(
+                o,
+                "Self",
+                fs,
+                "__flat",
+                item.container_default,
+                item.deny_unknown,
+            );
             o.push_str("}\n");
         }
         ItemBody::Enum(vs) => {
-            w!(o, "{AW} fn decode_json{sig}{{{DEC_USE}");
-            emit_enum_dec(o, vs, &item.tagging, item.deny_unknown);
+            w!(o, "{AW} fn decode_json{sig}{{{dec_use}");
+            emit_enum_dec(o, &p, vs, &item.tagging, item.deny_unknown);
             o.push_str("}\n");
-            w!(o, "{AW} fn decode_json_flat{fsig}{{{DEC_USE}");
+            w!(o, "{AW} fn decode_json_flat{fsig}{{{dec_use}");
             emit_enum_flat(o, vs, &item.tagging, item.deny_unknown);
             o.push_str("}\n");
         }
     }
     buf.push('}');
     buf.push('\n');
-    emit_tape_decode_into(&mut buf, item);
-    parse_ts(&buf, item.crate_path.as_deref())
+    emit_tape_decode_into(&mut buf, item, &p);
+    parse_ts(&buf)
 }
 
 fn emit_tuple_dec(o: &mut String, ctor: &str, fs: &[Field], cur: &str) {
@@ -559,7 +592,7 @@ fn emit_named_open(
     emit_named_ctor(o, ctor, fs, cdef, dyn_deny, "__D");
 }
 
-fn emit_named_flat(o: &mut String, ctor: &str, fs: &[Field], flat: &str, cdef: bool) {
+fn emit_named_flat(o: &mut String, ctor: &str, fs: &[Field], flat: &str, cdef: bool, deny: bool) {
     w!(o, "let __cl={flat}.close_offset();");
     for (i, f) in fs.iter().enumerate().filter(|(_, f)| !f.skip && !f.flatten) {
         let mk = if cdef && f.default == DefaultSpec::None {
@@ -575,6 +608,9 @@ fn emit_named_flat(o: &mut String, ctor: &str, fs: &[Field], flat: &str, cdef: b
     }
     for (i, _) in fs.iter().enumerate().filter(|(_, f)| f.flatten && !f.skip) {
         w!(o, "let __f{i}=__D::decode_json_flat({flat})?;");
+    }
+    if deny {
+        w!(o, "{flat}.check_all_consumed()?;");
     }
     emit_named_ctor(o, ctor, fs, cdef, false, "__D");
 }
@@ -662,7 +698,7 @@ fn emit_flat_wrap(
             tuple_args(fs)
         );
     } else {
-        emit_named_flat(o, ctor, fs, "__fr", false);
+        emit_named_flat(o, ctor, fs, "__fr", false, deny);
     }
     let chk = if deny {
         "__fl.check_all_consumed()?;"
@@ -684,7 +720,8 @@ fn emit_var_payload(o: &mut String, ctor: &str, fs: &Fields, cur: &str, deny: bo
     }
 }
 
-fn emit_enum_dec(o: &mut String, vs: &[Variant], tagging: &EnumTagging, deny: bool) {
+fn emit_enum_dec(o: &mut String, p: &Paths, vs: &[Variant], tagging: &EnumTagging, deny: bool) {
+    let cur = p.cur.as_str();
     let ce = err("__cur.pos()");
     match tagging {
         EnumTagging::External => {
@@ -742,7 +779,7 @@ fn emit_enum_dec(o: &mut String, vs: &[Variant], tagging: &EnumTagging, deny: bo
                     ""
                 };
                 format!(
-                    "let mut __fl=__Fl::collect(__cur)?;let __v=<Self as {CUR}::SturyDecode<'__de>>::decode_json_flat(&mut __fl)?;{chk}return __Ok(__v);"
+                    "let mut __fl=__Fl::collect(__cur)?;let __v=<Self as {cur}::SturyDecode<'__de>>::decode_json_flat(&mut __fl)?;{chk}return __Ok(__v);"
                 )
             } else {
                 format!("let(__t,__e)=__cur.find_tag({tq})?;(__t,false,__e)")
@@ -875,28 +912,39 @@ fn emit_enum_flat(o: &mut String, vs: &[Variant], tagging: &EnumTagging, deny: b
                 let ctor = format!("Self::{}", v.ident);
                 w!(o, "{}=>{{", q(&v.wire_name));
                 if adj.is_some() {
+                    let chk = if deny {
+                        "__flat.check_all_consumed()?;"
+                    } else {
+                        ""
+                    };
                     if matches!(v.fields, Fields::Unit) {
                         w!(
                             o,
-                            "if let __S(mut __cc)=__c{{__cc.next_null()?;}}__Ok({ctor})"
+                            "if let __S(mut __cc)=__c{{__cc.next_null()?;}}{chk}__Ok({ctor})"
                         );
                     } else {
                         w!(
                             o,
-                            "let __S(mut __cc)=__c else{{return {fe};}};let __cr=&mut __cc;"
+                            "let __S(mut __cc)=__c else{{return {fe};}};let __cr=&mut __cc;let __v: {RS}=(||{{"
                         );
                         emit_var_payload(o, &ctor, &v.fields, "__cr", deny);
+                        w!(o, "}})();let __v=__v?;{chk}__Ok(__v)");
                     }
                 } else {
+                    let chk = if deny {
+                        "__flat.check_all_consumed()?;"
+                    } else {
+                        ""
+                    };
                     match &v.fields {
-                        Fields::Unit => w!(o, "__Ok({ctor})"),
+                        Fields::Unit => w!(o, "{chk}__Ok({ctor})"),
                         Fields::Tuple(f) => w!(
                             o,
-                            "let __f{}=__D::decode_json_flat(__flat)?;__Ok({ctor}({}))",
+                            "let __f{}=__D::decode_json_flat(__flat)?;{chk}__Ok({ctor}({}))",
                             active(f)[0],
                             tuple_args(f)
                         ),
-                        Fields::Named(f) => emit_named_flat(o, &ctor, f, "__flat", false),
+                        Fields::Named(f) => emit_named_flat(o, &ctor, f, "__flat", false, deny),
                     }
                 }
                 o.push_str("}\n");
@@ -904,17 +952,22 @@ fn emit_enum_flat(o: &mut String, vs: &[Variant], tagging: &EnumTagging, deny: b
             w!(o, "_=>{fe},}}");
         }
         EnumTagging::External => {
+            let chk = if deny {
+                "__flat.check_all_consumed()?;"
+            } else {
+                ""
+            };
             for v in vs
                 .iter()
                 .filter(|v| !v.skip && !matches!(v.fields, Fields::Unit))
             {
                 w!(
                     o,
-                    "if let __S(mut __vc)=__flat.take_last({}){{return (||{{let __c=&mut __vc;",
+                    "if let __S(mut __vc)=__flat.take_last({}){{let __v: {RS}=(||{{let __c=&mut __vc;",
                     q(&v.wire_name)
                 );
                 emit_var_payload(o, &format!("Self::{}", v.ident), &v.fields, "__c", deny);
-                o.push_str("})();}\n");
+                w!(o, "}})();let __v=__v?;{chk}return __Ok(__v);}}");
             }
             w!(o, "{fe}");
         }
@@ -924,13 +977,18 @@ fn emit_enum_flat(o: &mut String, vs: &[Variant], tagging: &EnumTagging, deny: b
                 match &v.fields {
                     Fields::Named(f) => {
                         w!(o, "let __sn=__flat.snapshot_used();let __r: {RS}=(||{{");
-                        emit_named_flat(o, &ctor, f, "__flat", false);
+                        emit_named_flat(o, &ctor, f, "__flat", false, deny);
                         o.push_str("})();if let __Ok(__v)=__r{return __Ok(__v);}__flat.restore_used(&__sn);\n");
                     }
                     Fields::Tuple(f) if active(f).len() == 1 => {
+                        let chk = if deny {
+                            "__flat.check_all_consumed()?;"
+                        } else {
+                            ""
+                        };
                         w!(
                             o,
-                            "let __sn=__flat.snapshot_used();if let __Ok(__f{}) = __D::decode_json_flat(__flat){{return __Ok({ctor}({}));}}__flat.restore_used(&__sn);",
+                            "let __sn=__flat.snapshot_used();let __r: {RS}=(||{{let __f{}=__D::decode_json_flat(__flat)?;{chk}__Ok({ctor}({}))}})();if let __Ok(__v)=__r{{return __Ok(__v);}}__flat.restore_used(&__sn);",
                             active(f)[0],
                             tuple_args(f)
                         );
@@ -977,34 +1035,36 @@ fn var_match_pat(v: &Variant) -> String {
     }
 }
 
-fn emit_tape_encode_into(o: &mut String, item: &DeriveItem) {
-    let b = format!("{CUR}::SturyEncode");
+fn emit_tape_encode_into(o: &mut String, item: &DeriveItem, p: &Paths) {
+    let (root, cur, tm) = (p.root.as_str(), p.cur.as_str(), p.tm.as_str());
+    let b = format!("{cur}::SturyEncode");
     o.push_str(&impl_open_trait(
         item,
-        &format!("{TM}::TapeEncode"),
+        &format!("{tm}::TapeEncode"),
         false,
         Some(&b),
     ));
     w!(
         o,
-        "fn encode_tape(&self,__b:&mut {TM}::TapeBuilder){{let __j=::stury::formats::json::to_json_vec(self);if let ::core::result::Result::Ok(__t)=::stury::formats::json::build(&__j){{{TM}::copy_tape_into(&__t,__b);}}}}\n}}"
+        "fn encode_tape(&self,__b:&mut {tm}::TapeBuilder){{let __j={root}::formats::json::to_json_vec(self);if let ::core::result::Result::Ok(__t)={root}::formats::json::build(&__j){{{tm}::copy_tape_into(&__t,__b);}}}}\n}}"
     );
 }
 
-fn emit_tape_decode_into(o: &mut String, item: &DeriveItem) {
+fn emit_tape_decode_into(o: &mut String, item: &DeriveItem, p: &Paths) {
     if !item.borrowed_lifetimes.is_empty() {
         return;
     }
-    let b = format!("for<'__de> {CUR}::SturyDecode<'__de>");
+    let (cur, model, tm) = (p.cur.as_str(), p.model.as_str(), p.tm.as_str());
+    let b = format!("for<'__de> {cur}::SturyDecode<'__de>");
     o.push_str(&impl_open_trait(
         item,
-        &format!("{TM}::TapeDecode"),
+        &format!("{tm}::TapeDecode"),
         false,
         Some(&b),
     ));
     w!(
         o,
-        "fn decode_tape(__t:&{MOD}::TreeTape<'_>,__i:usize)->::core::result::Result<Self,{MOD}::ParseError>{{let __j={TM}::tape_node_to_compact_json(__t,__i);let mut __c={CUR}::JsonCursor::new(__j.as_bytes());let __v=<Self as {CUR}::SturyDecode<'_>>::decode_json(&mut __c)?;__c.finish()?;::core::result::Result::Ok(__v)}}\n}}"
+        "fn decode_tape(__t:&{model}::TreeTape<'_>,__i:usize)->::core::result::Result<Self,{model}::ParseError>{{let __j={tm}::tape_node_to_compact_json(__t,__i);let mut __c={cur}::JsonCursor::new(__j.as_bytes());let __v=<Self as {cur}::SturyDecode<'_>>::decode_json(&mut __c)?;__c.finish()?;::core::result::Result::Ok(__v)}}\n}}"
     );
 }
 
@@ -1012,18 +1072,42 @@ fn ptr_escape(seg: &str) -> String {
     format!("/{}", seg.replace('~', "~0").replace('/', "~1"))
 }
 
-fn emit_field_checks(o: &mut String, acc: &str, seg: &str, f: &Field) {
+fn has_field_checks(f: &Field) -> bool {
+    let c = &f.constraints;
+    c.min_length.is_some()
+        || c.max_length.is_some()
+        || c.pattern.is_some()
+        || c.format.is_some()
+        || c.minimum.is_some()
+        || c.maximum.is_some()
+        || c.exclusive_minimum.is_some()
+        || c.exclusive_maximum.is_some()
+        || c.multiple_of.is_some()
+        || c.min_items.is_some()
+        || c.max_items.is_some()
+        || c.nested
+}
+
+fn emit_field_checks(
+    o: &mut String,
+    p: &Paths,
+    acc: &str,
+    base_p: &str,
+    seg: Option<&str>,
+    f: &Field,
+) {
+    let tm = p.tm.as_str();
     let c = &f.constraints;
     let (mut b, mut s, mut n, mut it) =
         (String::new(), String::new(), String::new(), String::new());
     for (v, k) in [(c.min_length, "min_len"), (c.max_length, "max_len")] {
         if let Some(m) = v {
-            w!(s, "{TM}::validate_{k}(__s,{m},&__fp,__out);");
+            w!(s, "{tm}::validate_{k}(__s,{m},__fp,__out);");
         }
     }
     for (v, k) in [(&c.pattern, "pattern"), (&c.format, "format")] {
-        if let Some(p) = v {
-            w!(s, "{TM}::validate_{k}(__s,{},&__fp,__out);", q(p));
+        if let Some(pat) = v {
+            w!(s, "{tm}::validate_{k}(__s,{},__fp,__out);", q(pat));
         }
     }
     for (v, k) in [
@@ -1034,12 +1118,12 @@ fn emit_field_checks(o: &mut String, acc: &str, seg: &str, f: &Field) {
         (c.multiple_of, "multiple_of"),
     ] {
         if let Some(x) = v {
-            w!(n, "{TM}::validate_{k}(__n,{x:?}_f64,&__fp,__out);");
+            w!(n, "{tm}::validate_{k}(__n,{x:?}_f64,__fp,__out);");
         }
     }
     for (v, k) in [(c.min_items, "min_items"), (c.max_items, "max_items")] {
         if let Some(m) = v {
-            w!(it, "{TM}::validate_{k}(__l,{m},&__fp,__out);");
+            w!(it, "{tm}::validate_{k}(__l,{m},__fp,__out);");
         }
     }
     for (tr, var, inner) in [
@@ -1050,50 +1134,168 @@ fn emit_field_checks(o: &mut String, acc: &str, seg: &str, f: &Field) {
         if !inner.is_empty() {
             w!(
                 b,
-                "if let ::core::option::Option::Some({var})={TM}::{tr}({acc}){{{inner}}}"
+                "if let ::core::option::Option::Some({var})={tm}::{tr}({acc}){{{inner}}}"
             );
         }
     }
     if c.nested {
-        w!(b, "{TM}::SturyModel::validate_into({acc},&__fp,__out);");
+        w!(b, "{tm}::SturyModel::validate_into({acc},__fp,__out);");
     }
     if !b.is_empty() {
-        w!(o, "{{let __fp={TM}::join_pointer(__p,{});{b}}}", q(seg));
+        if let Some(seg) = seg {
+            w!(
+                o,
+                "{{let __fp_s={tm}::join_pointer({base_p},{});let __fp=__fp_s.as_str();{b}}}",
+                q(seg)
+            );
+        } else {
+            w!(o, "{{let __fp: &str={base_p};{b}}}");
+        }
     }
 }
 
 /// Emits the `SturyModel` implementation for `item`.
 pub(crate) fn emit_model(item: &DeriveItem) -> Result<TokenStream, Error> {
-    let mut buf = impl_open_trait(item, &format!("{TM}::SturyModel"), false, None);
+    let p = Paths::new(item.crate_path.as_deref());
+    let (model, tm) = (p.model.as_str(), p.tm.as_str());
+    let mut buf = impl_open_trait(item, &format!("{tm}::SturyModel"), false, None);
     let (o, mut red, mut defs) = (&mut buf, Vec::new(), Vec::new());
     w!(
         o,
-        "{AW} fn validate_into(&self,__p:&str,__out:&mut {TM}::IssueList){{"
+        "{AW} fn validate_into(&self,__p:&str,__out:&mut {tm}::IssueList){{"
     );
     match &item.body {
         ItemBody::Struct(Fields::Named(fs)) => {
             for f in fs.iter().filter(|f| !f.skip) {
                 let id = f.ident.as_deref().unwrap();
-                emit_field_checks(o, &format!("&self.{id}"), &f.wire_name, f);
+                emit_field_checks(o, &p, &format!("&self.{id}"), "__p", Some(&f.wire_name), f);
                 if f.constraints.redact {
                     red.push(ptr_escape(&f.wire_name));
                 }
-                if let DefaultSpec::FnPath(p) = &f.default {
-                    defs.push((id.to_owned(), ptr_escape(&f.wire_name), p.clone()));
+                match &f.default {
+                    DefaultSpec::FnPath(fp) => {
+                        defs.push((id.to_owned(), ptr_escape(&f.wire_name), Some(fp.clone())));
+                    }
+                    DefaultSpec::Default => {
+                        defs.push((id.to_owned(), ptr_escape(&f.wire_name), None));
+                    }
+                    DefaultSpec::None => {}
                 }
             }
         }
         ItemBody::Struct(Fields::Tuple(fs)) => {
-            for (i, f) in fs.iter().enumerate().filter(|(_, f)| !f.skip) {
-                emit_field_checks(o, &format!("&self.{i}"), &i.to_string(), f);
+            let act = active(fs);
+            for (pos, &i) in act.iter().enumerate() {
+                let f = &fs[i];
+                emit_field_checks(o, &p, &format!("&self.{i}"), "__p", Some(&i.to_string()), f);
+                if f.constraints.redact {
+                    if act.len() == 1 {
+                        red.push(String::new());
+                    } else {
+                        red.push(format!("/{pos}"));
+                    }
+                }
             }
         }
-        _ => {}
+        ItemBody::Enum(vs) => {
+            o.push_str("match *self{\n");
+            for v in vs {
+                let _ = write!(o, "{}=>{{", var_match_pat(v));
+                if !v.skip {
+                    match &v.fields {
+                        Fields::Unit => {}
+                        Fields::Named(fs) => {
+                            let any_checks = fs.iter().any(|f| !f.skip && has_field_checks(f));
+                            if any_checks {
+                                let (base_p, seg) = match &item.tagging {
+                                    EnumTagging::External => {
+                                        ("__vp.as_str()", Some(v.wire_name.as_str()))
+                                    }
+                                    EnumTagging::Adjacent { content, .. } => {
+                                        ("__vp.as_str()", Some(content.as_str()))
+                                    }
+                                    EnumTagging::Internal { .. } | EnumTagging::Untagged => {
+                                        ("__p", None)
+                                    }
+                                };
+                                if let Some(s) = seg {
+                                    w!(o, "let __vp={tm}::join_pointer(__p,{});", q(s));
+                                }
+                                for (i, f) in fs.iter().enumerate().filter(|(_, f)| !f.skip) {
+                                    emit_field_checks(
+                                        o,
+                                        &p,
+                                        &format!("__f{i}"),
+                                        base_p,
+                                        Some(&f.wire_name),
+                                        f,
+                                    );
+                                }
+                            }
+                        }
+                        Fields::Tuple(fs) => {
+                            let act = active(fs);
+                            let any_checks = act.iter().any(|&i| has_field_checks(&fs[i]));
+                            if any_checks {
+                                if act.len() == 1 {
+                                    let i = act[0];
+                                    let seg = match &item.tagging {
+                                        EnumTagging::External => Some(v.wire_name.as_str()),
+                                        EnumTagging::Adjacent { content, .. } => {
+                                            Some(content.as_str())
+                                        }
+                                        EnumTagging::Internal { .. } | EnumTagging::Untagged => {
+                                            None
+                                        }
+                                    };
+                                    emit_field_checks(
+                                        o,
+                                        &p,
+                                        &format!("__f{i}"),
+                                        "__p",
+                                        seg,
+                                        &fs[i],
+                                    );
+                                } else {
+                                    let (base_p, seg) = match &item.tagging {
+                                        EnumTagging::External => {
+                                            ("__vp.as_str()", Some(v.wire_name.as_str()))
+                                        }
+                                        EnumTagging::Adjacent { content, .. } => {
+                                            ("__vp.as_str()", Some(content.as_str()))
+                                        }
+                                        EnumTagging::Internal { .. } | EnumTagging::Untagged => {
+                                            ("__p", None)
+                                        }
+                                    };
+                                    if let Some(s) = seg {
+                                        w!(o, "let __vp={tm}::join_pointer(__p,{});", q(s));
+                                    }
+                                    for (pos, &i) in act.iter().enumerate() {
+                                        emit_field_checks(
+                                            o,
+                                            &p,
+                                            &format!("__f{i}"),
+                                            base_p,
+                                            Some(&pos.to_string()),
+                                            &fs[i],
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                o.push_str("}\n");
+            }
+            o.push_str("}\n");
+        }
+        ItemBody::Struct(Fields::Unit) => {}
     }
     for af in &item.after {
         w!(
             o,
-            "if __p.is_empty(){{({af})(self,__out);}}else{{let mut __sub={TM}::IssueList::new();({af})(self,&mut __sub);for mut __i in __sub{{__i.pointer={TM}::prefix_pointer(__p,&__i.pointer);__out.push(__i);}}}}"
+            "if __p.is_empty(){{({af})(self,__out);}}else{{let mut __sub={tm}::IssueList::new();({af})(self,&mut __sub);for mut __i in __sub{{__i.pointer={tm}::prefix_pointer(__p,&__i.pointer);__out.push(__i);}}}}"
         );
     }
     o.push_str("}\n");
@@ -1113,20 +1315,30 @@ pub(crate) fn emit_model(item: &DeriveItem) -> Result<TokenStream, Error> {
     {
         w!(
             o,
-            "fn to_dump_tape(&self,__opts:&{TM}::DumpOptions<'_>)->::core::result::Result<{MOD}::TreeTape<'static>,{MOD}::ParseError> where Self: {TM}::TapeEncode{{let __raw=<Self as {TM}::TapeEncode>::to_tape(self)?;let mut __excl=[\"\" ;{}];let mut __en=0usize;if __opts.exclude_defaults{{",
+            "fn to_dump_tape(&self,__opts:&{tm}::DumpOptions<'_>)->::core::result::Result<{model}::TreeTape<'static>,{model}::ParseError> where Self: {tm}::TapeEncode{{let __raw=<Self as {tm}::TapeEncode>::to_tape(self)?;let mut __excl=[\"\" ;{}];let mut __en=0usize;if __opts.exclude_defaults{{",
             defs.len()
         );
-        for (id, ptr, p) in &defs {
+        if defs.iter().any(|(_, _, fp)| fp.is_none()) {
             w!(
                 o,
-                "if let (::core::result::Result::Ok(__a),::core::result::Result::Ok(__b))=({TM}::TapeEncode::to_tape(&self.{id}),{TM}::TapeEncode::to_tape(&({p})())){{if {TM}::tape_eq(&__a,0,&__b,0){{__excl[__en]={};__en+=1;}}}}",
+                "fn __stury_def_of<__T: ::core::default::Default>(_:&__T)->__T{{::core::default::Default::default()}}"
+            );
+        }
+        for (id, ptr, fp) in &defs {
+            let def_expr = match fp {
+                Some(path) => format!("({path})()"),
+                None => format!("__stury_def_of(&self.{id})"),
+            };
+            w!(
+                o,
+                "if let (::core::result::Result::Ok(__a),::core::result::Result::Ok(__b))=({tm}::TapeEncode::to_tape(&self.{id}),{tm}::TapeEncode::to_tape(&({def_expr}))){{if {tm}::tape_eq(&__a,0,&__b,0){{__excl[__en]={};__en+=1;}}}}",
                 q(ptr)
             );
         }
         w!(
             o,
-            "}}{TM}::filter_and_redact_tape(&__raw,__opts,Self::redacted_paths(),&__excl[..__en])}}"
+            "}}{tm}::filter_and_redact_tape(&__raw,__opts,Self::redacted_paths(),&__excl[..__en])}}"
         );
     }
-    finish_ts(buf, item.crate_path.as_deref())
+    finish_ts(buf)
 }

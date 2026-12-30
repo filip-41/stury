@@ -17,12 +17,27 @@ from where group having window qualify order limit offset union intersect except
 join inner left right full cross semi anti asof natural on using into set when then else end as and or fetch for";
 
 pub(super) fn parse_statement(tokens: &[Token], max_depth: usize) -> Result<Stmt, SqlError> {
+    parse_statement_with_depths(tokens, 0, 0, max_depth.clamp(4, super::MAX_SQL_DEPTH))
+}
+
+pub(super) fn parse_statement_with_depths(
+    tokens: &[Token],
+    depth: usize,
+    stmt_depth: usize,
+    max_depth: usize,
+) -> Result<Stmt, SqlError> {
+    if depth >= max_depth || stmt_depth >= max_depth {
+        return Err(Parser::depth_err(
+            tokens.first().map_or(0, |t| t.offset),
+            "SQL nesting depth exceeded",
+        ));
+    }
     let mut p = Parser {
         tokens,
         pos: 0,
-        depth: 0,
-        stmt_depth: 0,
-        max_depth: max_depth.clamp(4, super::MAX_SQL_DEPTH),
+        depth,
+        stmt_depth,
+        max_depth: max_depth.min(super::MAX_SQL_DEPTH),
     };
     let stmt = p.parse_stmt()?;
     p.eat(Tok::Semicolon);
@@ -32,8 +47,13 @@ pub(super) fn parse_statement(tokens: &[Token], max_depth: usize) -> Result<Stmt
     Ok(stmt)
 }
 
-pub(super) fn parse_single_expr(tokens: &[Token], max_depth: usize) -> Result<SqlExpr, SqlError> {
-    if max_depth == 0 {
+pub(super) fn parse_single_expr_with_depths(
+    tokens: &[Token],
+    depth: usize,
+    stmt_depth: usize,
+    max_depth: usize,
+) -> Result<SqlExpr, SqlError> {
+    if depth >= max_depth {
         return Err(Parser::depth_err(
             tokens.first().map_or(0, |t| t.offset),
             "SQL expression nesting depth exceeded",
@@ -42,8 +62,8 @@ pub(super) fn parse_single_expr(tokens: &[Token], max_depth: usize) -> Result<Sq
     let mut p = Parser {
         tokens,
         pos: 0,
-        depth: 0,
-        stmt_depth: 0,
+        depth,
+        stmt_depth,
         max_depth: max_depth.min(super::MAX_SQL_DEPTH),
     };
     let e = p.parse_expr(0)?;

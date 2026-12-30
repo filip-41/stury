@@ -1289,7 +1289,7 @@ fn drive_inputs_dyn(
                                     ln,
                                     ok_b,
                                     tape.expect("build_tape=true"),
-                                    CliDupsPolicy::Default,
+                                    eff.dups,
                                     visit,
                                 )
                             },

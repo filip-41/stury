@@ -1500,15 +1500,19 @@ impl ExprArena {
                             "arithmetic expression requires numeric operands",
                         ));
                     };
-                    match lr.max(rr) {
-                        4 => T::Float64,
-                        2 if lr == 2 && rr == 2 => T::UInt64,
-                        2 | 3 => T::Decimal {
-                            precision: 38,
-                            scale: 0,
-                        },
-                        1 => T::Int64,
-                        _ => T::Int32,
+                    if dialect == EvalDialect::Jq2vl && op == BinaryOp::Div {
+                        T::Float64
+                    } else {
+                        match lr.max(rr) {
+                            4 => T::Float64,
+                            2 if lr == 2 && rr == 2 => T::UInt64,
+                            2 | 3 => T::Decimal {
+                                precision: 38,
+                                scale: 0,
+                            },
+                            1 => T::Int64,
+                            _ => T::Int32,
+                        }
                     }
                 };
                 Ok(ExprTypeInfo::new(ty, nl, ab))

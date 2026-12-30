@@ -251,8 +251,9 @@ mod query_api {
         catalog: &SqlCatalog,
         options: &SqlOptions,
     ) -> Result<CompiledSql, SqlError> {
-        let tokens = lex::tokenize(query)?;
-        let stmt = parse::parse_statement(&tokens, options.max_depth.min(MAX_SQL_DEPTH))?;
+        let max_depth = options.max_depth.min(MAX_SQL_DEPTH);
+        let tokens = lex::tokenize_with_depth(query, max_depth)?;
+        let stmt = parse::parse_statement(&tokens, max_depth)?;
         bind::bind_statement(&stmt, catalog, options)
     }
 }
@@ -426,5 +427,75 @@ mod tests {
         );
         let empty_emb = compile_sql("SELECT ~jq(){.} FROM _", &cat).unwrap_err();
         assert_eq!(empty_emb.kind, CompileErrorKind::Syntax);
+    }
+
+    #[test]
+    fn sql_audit_regressions_null_missing_paths_depth_pivot_window_types_and_validators() {
+        use crate::ir::ExprNode;
+
+        // 1. `--null-missing-columns` preserves 2-part `doc.field` and 3-part `t.doc.field` PathGet.
+        let cat = SqlCatalog::new().with_primary(TableSchema::from_pairs([
+            ("doc", LogicalType::Variant),
+            ("x", LogicalType::Int64),
+        ]));
+        let nopts = SqlOptions {
+            null_missing_columns: true,
+            ..Default::default()
+        };
+        for q in ["SELECT doc.a FROM _", "SELECT t.doc.a FROM _ t"] {
+            let c = compile_sql_with_options(q, &cat, &nopts).unwrap();
+            assert!(
+                c.plan
+                    .exprs()
+                    .nodes()
+                    .iter()
+                    .any(|n| matches!(n, ExprNode::PathGet(..))),
+                "expected PathGet for '{q}' under --null-missing-columns"
+            );
+        }
+
+        // 2. Embed parsing preserves depth without clamping up to 4.
+        let dopts = SqlOptions {
+            max_depth: 6,
+            ..Default::default()
+        };
+        let nested_emb =
+            "SELECT ~jq(SELECT ~jq(SELECT ~jq(SELECT ~jq(SELECT 1){.}){.}){.}){.} FROM _";
+        assert!(compile_sql_with_options(nested_emb, &cat, &dopts).is_err());
+
+        // 3. `PIVOT ... GROUP BY` rejects non-column expressions.
+        assert!(
+            compile_sql("PIVOT _ ON doc USING count(x) GROUP BY x + 1", &cat).is_err(),
+            "non-column PIVOT GROUP BY must fail"
+        );
+
+        // 4. Transitive `WINDOW` inheritance works and cyclic `WINDOW` errors cleanly.
+        assert!(
+            compile_sql(
+                "SELECT sum(x) OVER w2 FROM _ WINDOW w1 AS (PARTITION BY doc), w2 AS (w1 ORDER BY x)",
+                &cat
+            )
+            .is_ok()
+        );
+        assert!(
+            compile_sql(
+                "SELECT sum(x) OVER w1 FROM _ WINDOW w1 AS (w2), w2 AS (w1)",
+                &cat
+            )
+            .is_err()
+        );
+
+        // 5. `VARCHAR(10` missing `)` fails; `DECIMAL(10, -2)` succeeds; `DECIMAL(5, 6)` fails.
+        assert!(compile_sql("SELECT CAST(x AS VARCHAR(10) FROM _", &cat).is_err());
+        assert!(compile_sql("SELECT CAST(x AS DECIMAL(10, -2)) FROM _", &cat).is_ok());
+        assert!(compile_sql("SELECT CAST(x AS DECIMAL(5, 6)) FROM _", &cat).is_err());
+
+        // 6. `approx_quantile` validates q in [0,1] and alpha > 0; numeric `generate_series` rejects strings.
+        assert!(compile_sql("SELECT approx_quantile(x, 1.5) FROM _", &cat).is_err());
+        assert!(compile_sql("SELECT approx_quantile_rel(x, 0.5, 0) FROM _", &cat).is_err());
+        assert!(compile_sql("SELECT * FROM generate_series('a', 'b')", &cat).is_err());
+
+        // 7. `ORDER BY` does not swallow non-missing-column semantic errors.
+        assert!(compile_sql("SELECT x FROM _ ORDER BY no_such_func(x)", &cat).is_err());
     }
 }

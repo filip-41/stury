@@ -838,20 +838,20 @@ pub unsafe extern "C" fn stury_cursor_field(
             if vi >= end {
                 break;
             }
-            let key_bytes: &[u8] = if kn.kind() == Some(NodeKind::String) {
+            let key_bytes: Option<&[u8]> = if kn.kind() == Some(NodeKind::String) {
                 if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-                    tape.raw_bytes(kn).unwrap_or(&[])
+                    tape.raw_bytes(kn)
                 } else if matches!(tape.decode_string(kn, &mut scratch), Some(Ok(()))) {
-                    scratch.as_slice()
+                    Some(scratch.as_slice())
                 } else {
-                    &[]
+                    None
                 }
             } else if kn.role() == Some(NodeRole::Key) {
-                tape.raw_bytes(kn).unwrap_or(&[])
+                tape.raw_bytes(kn)
             } else {
-                &[]
+                None
             };
-            if key_bytes == target {
+            if key_bytes == Some(target) {
                 matched = Some(vi);
             }
             ki = tape.next_sibling(vi);

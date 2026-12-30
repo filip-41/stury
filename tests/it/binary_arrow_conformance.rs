@@ -357,13 +357,13 @@ fn cbor_tags_indefinite_non_string_keys_multidoc_and_deterministic_writer() {
         Err(CborError::InvalidUtf8(_))
     ));
 
-    // Non-string map keys: integer key & array key (containers use NodeRole::Value per TapeSink).
+    // Non-string map keys: integer key & array key preserve NodeRole::Key.
     let non_str_map = hex("a2 01 61 61 82 02 03 61 62");
     let dmap = cbor::parse(&non_str_map).unwrap();
     assert_eq!(dmap.tape.nodes()[0].kind(), Some(NodeKind::Object));
     assert_eq!(dmap.tape.nodes()[1].role(), Some(NodeRole::Key));
     assert_eq!(dmap.tape.nodes()[3].kind(), Some(NodeKind::Array));
-    assert_eq!(dmap.tape.nodes()[3].role(), Some(NodeRole::Value));
+    assert_eq!(dmap.tape.nodes()[3].role(), Some(NodeRole::Key));
     assert_eq!(
         cbor::to_bytes(&dmap.tape, Some(&dmap.facts), true).unwrap(),
         non_str_map
@@ -579,11 +579,11 @@ fn msgpack_roundtrip_timestamps_ext_bin_str_and_multidoc() {
     assert_eq!(doc.tape.nodes()[8].kind(), Some(NodeKind::Int));
     assert_eq!(doc.tape.nodes()[8].lo() as i64, i64::MIN);
 
-    // Non-string array key parses and round-trips cleanly (containers use NodeRole::Value per TapeSink).
+    // Non-string array key parses and round-trips cleanly preserving NodeRole::Key.
     let arr_key_map = hex("81 92 01 02 a1 76");
     let dak = msgpack::parse(&arr_key_map).unwrap();
     assert_eq!(dak.tape.nodes()[1].kind(), Some(NodeKind::Array));
-    assert_eq!(dak.tape.nodes()[1].role(), Some(NodeRole::Value));
+    assert_eq!(dak.tape.nodes()[1].role(), Some(NodeRole::Key));
     assert_eq!(
         msgpack::to_bytes(&dak.tape, Some(&dak.facts)).unwrap(),
         arr_key_map

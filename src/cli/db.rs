@@ -801,10 +801,12 @@ fn run_db_search(o: &CliOptions) -> Res {
     let def = rtx
         .table_def(table)
         .ok_or_else(|| E::rt_at(db_dir, DbError::NotFound(format!("table '{table}'"))))?;
-    let opts = SearchOptions {
-        limit: Some(o.search_limit.unwrap_or(20)),
-        require_all_terms: o.search_require_all,
-        ..Default::default()
+    #[allow(clippy::field_reassign_with_default)]
+    let opts = {
+        let mut opts = SearchOptions::default();
+        opts.limit = Some(o.search_limit.unwrap_or(20));
+        opts.require_all_terms = o.search_require_all;
+        opts
     };
     let hits = rtx
         .search(table, index, query, &opts)

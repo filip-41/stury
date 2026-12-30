@@ -718,30 +718,66 @@ fn execute_stage_into_sink<'src>(
     let collected: SyncLock<Vec<(usize, WorkerResult)>> =
         SyncLock::new(Vec::with_capacity(workers));
     let first_err: SyncLock<Option<(usize, EngineError)>> = SyncLock::new(None);
-    let run_one = |wid: usize| match run_stage_worker(
-        &exec_ctx,
-        wid,
-        stream_bridge.as_ref(),
-        source,
-        scan_schema,
-        &post_proj_schema,
-    ) {
-        Ok(res) => collected.with(|all| all.push((wid, res))),
-        Err(EngineError::Cancelled) if stage_cancel.is_cancelled() && !cancel.is_cancelled() => {}
-        Err(e) => {
-            exec_ctx.error_aborted.store(true, Ordering::Release);
-            stage_cancel.cancel();
-            first_err.with(|slot| {
-                if slot.as_ref().is_none_or(|(prev_wid, _)| wid < *prev_wid) {
-                    *slot = Some((wid, e));
-                }
-            });
+    struct StageWorkerGuard<'a, 's> {
+        ctx: &'a StageExec<'s>,
+        _ordered: Option<
+            crate::io::ordered::OrderedWorkerGuard<
+                'a,
+                OwnedBatch,
+                CountingSink<'s>,
+                crate::model::columnar::BatchSeq,
+                crate::engine::MemoryReservation,
+            >,
+        >,
+        cancel_on_drop: bool,
+    }
+    impl Drop for StageWorkerGuard<'_, '_> {
+        fn drop(&mut self) {
+            if self.cancel_on_drop {
+                self.ctx.error_aborted.store(true, Ordering::Release);
+                self.ctx.sink_ctx.stage_cancel.cancel();
+            }
+        }
+    }
+    let run_one = |wid: usize, active_workers: usize| {
+        let active_workers = active_workers.max(1);
+        if let Some(st) = stream_bridge.as_ref() {
+            st.set_active_workers(active_workers);
+        }
+        let mut guard = StageWorkerGuard {
+            ctx: &exec_ctx,
+            _ordered: stream_bridge.as_ref().map(|st| st.worker_guard(wid)),
+            cancel_on_drop: true,
+        };
+        let res = run_stage_worker(
+            &exec_ctx,
+            wid,
+            active_workers,
+            stream_bridge.as_ref(),
+            source,
+            scan_schema,
+            &post_proj_schema,
+        );
+        guard.cancel_on_drop = false;
+        match res {
+            Ok(res) => collected.with(|all| all.push((wid, res))),
+            Err(EngineError::Cancelled)
+                if stage_cancel.is_cancelled() && !cancel.is_cancelled() => {}
+            Err(e) => {
+                exec_ctx.error_aborted.store(true, Ordering::Release);
+                stage_cancel.cancel();
+                first_err.with(|slot| {
+                    if slot.as_ref().is_none_or(|(prev_wid, _)| wid < *prev_wid) {
+                        *slot = Some((wid, e));
+                    }
+                });
+            }
         }
     };
     if workers <= 1 {
-        run_one(0);
+        run_one(0, 1);
     } else {
-        exec.run_parallel(workers, &|wid, _| run_one(wid));
+        exec.run_parallel(workers, &|wid, active_workers| run_one(wid, active_workers));
     }
     if let Some((_, err)) = first_err.into_inner() {
         return Err(err);
@@ -835,12 +871,17 @@ fn execute_stage_into_sink<'src>(
 fn run_stage_worker<'src, 's>(
     ctx: &StageExec<'s>,
     wid: usize,
+    active_workers: usize,
     stream_collect: Option<&StreamCollect<'s>>,
     source: &dyn DynMorselSource<'src>,
     scan_schema: &[LogicalType],
     post_proj_schema: &[LogicalType],
 ) -> Result<WorkerResult, EngineError> {
     let stage = ctx.stage;
+    let worker_sink_ctx = SinkContext {
+        workers: active_workers,
+        ..ctx.sink_ctx
+    };
     let (mut scan_prof, mut flt_prof, mut proj_prof) = (
         OperatorProfile::new("Scan"),
         OperatorProfile::new("Filter"),
@@ -853,7 +894,7 @@ fn run_stage_worker<'src, 's>(
         match f {
             StageOpFactory::Plain(plain) => worker_ops.push(plain()),
             StageOpFactory::Artifact(art_fn) => {
-                worker_ops.push(art_fn(ctx.artifacts, ctx.sink_ctx.budget_acct)?);
+                worker_ops.push(art_fn(ctx.artifacts, worker_sink_ctx.budget_acct)?);
             }
         }
     }
@@ -864,15 +905,17 @@ fn run_stage_worker<'src, 's>(
     let cutoff = stage.sink.cutoff_seq();
     let combined_cancel = CombinedCancel {
         outer: ctx.cancel,
-        stage: ctx.sink_ctx.stage_cancel,
+        stage: worker_sink_ctx.stage_cancel,
     };
+    let acc = (!has_factories && stream_collect.is_none())
+        .then(|| stage.sink.new_worker(post_proj_schema, &worker_sink_ctx))
+        .transpose()?;
     let mut bridge = WorkerSinkBridge {
         ctx,
+        sink_ctx: worker_sink_ctx,
         wid,
         stream: stream_collect,
-        acc: (!has_factories && stream_collect.is_none())
-            .then(|| stage.sink.new_worker(post_proj_schema, &ctx.sink_ctx))
-            .transpose()?,
+        acc,
         schema_resolved: !has_factories,
         sink_prof: OperatorProfile::new(stage.sink.name()),
     };
@@ -968,7 +1011,7 @@ fn run_stage_worker<'src, 's>(
         let _ = chain.finish_all()?;
     }
     if let Some(st) = stream_collect
-        && ctx.sink_ctx.workers > 1
+        && active_workers > 1
     {
         let ts0 = ctx.clock.now_ns();
         st.step(wid, None, None, |o, b| o.push_batch(b))?;
@@ -976,10 +1019,10 @@ fn run_stage_worker<'src, 's>(
     }
     if let Some(acc) = bridge.acc.as_deref_mut() {
         let ts0 = ctx.clock.now_ns();
-        acc.finish_worker(&ctx.sink_ctx)?;
+        acc.finish_worker(&bridge.sink_ctx)?;
         bridge.sink_prof.time_ns += ctx.clock.now_ns().saturating_sub(ts0);
     } else if stream_collect.is_none() {
-        stage.sink.skip_worker(&ctx.sink_ctx)?;
+        stage.sink.skip_worker(&bridge.sink_ctx)?;
     }
     Ok(WorkerResult {
         sink: bridge.acc,
@@ -998,6 +1041,7 @@ fn add_prof(dst: &mut OperatorProfile, src: &OperatorProfile) {
 
 struct WorkerSinkBridge<'a, 's> {
     ctx: &'a StageExec<'s>,
+    sink_ctx: SinkContext<'s>,
     wid: usize,
     stream: Option<&'a StreamCollect<'s>>,
     acc: Option<Box<dyn WorkerSink>>,
@@ -1017,7 +1061,7 @@ impl WorkerSinkBridge<'_, '_> {
         self.sink_prof.batches += 1;
         let res = f(
             self.acc.as_deref_mut().expect("worker sink"),
-            &self.ctx.sink_ctx,
+            &self.sink_ctx,
         );
         self.sink_prof.time_ns += self.ctx.clock.now_ns().saturating_sub(ts0);
         res
@@ -1038,7 +1082,7 @@ impl WorkerSinkBridge<'_, '_> {
         if owned.is_empty() {
             return Ok(());
         }
-        if self.ctx.sink_ctx.workers <= 1 {
+        if self.sink_ctx.workers <= 1 {
             st.out.with(|o| o.push_batch(owned))
         } else {
             let (s, bs, e) = (
@@ -1071,12 +1115,7 @@ impl WorkerSinkBridge<'_, '_> {
                 slot.get_or_insert_with(|| schema.clone());
             });
             if self.stream.is_none() {
-                self.acc = Some(
-                    self.ctx
-                        .stage
-                        .sink
-                        .new_worker(&schema, &self.ctx.sink_ctx)?,
-                );
+                self.acc = Some(self.ctx.stage.sink.new_worker(&schema, &self.sink_ctx)?);
             }
             self.schema_resolved = true;
         }

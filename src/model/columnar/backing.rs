@@ -334,7 +334,29 @@ impl<'src> BufferBacking<'src> {
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<BufferBacking<'static>> {
         match self {
-            Self::Borrowed(s) => BufferBacking::from_vec_with_budget(s.to_vec(), budget),
+            Self::Borrowed(s) => {
+                if let Some(acct) = budget
+                    && !s.is_empty()
+                {
+                    if !acct.try_reserve(s.len()) {
+                        return None;
+                    }
+                    let mut data = Vec::new();
+                    if data.try_reserve_exact(s.len()).is_err() {
+                        acct.release(s.len());
+                        return None;
+                    }
+                    data.extend_from_slice(s);
+                    Some(BufferBacking::from_tracked(Arc::new(
+                        TrackedBuf::with_budget(data, s.len(), Arc::clone(acct)),
+                    )))
+                } else {
+                    let mut data = Vec::new();
+                    data.try_reserve_exact(s.len()).ok()?;
+                    data.extend_from_slice(s);
+                    Some(BufferBacking::from_vec(data))
+                }
+            }
             Self::Owned { buf, offset, len } => Some(BufferBacking::Owned { buf, offset, len }),
         }
     }
@@ -722,5 +744,47 @@ mod tests {
         assert!(list.is_empty());
         assert!(list.pop().is_none());
         assert_eq!(acct.released.load(Ordering::Relaxed), 80);
+    }
+
+    #[test]
+    fn into_owned_with_budget_reserves_before_copying() {
+        struct CapBudget {
+            cap: usize,
+            used: AtomicUsize,
+        }
+        impl BudgetAccount for CapBudget {
+            fn try_reserve(&self, bytes: usize) -> bool {
+                let cur = self.used.load(Ordering::Acquire);
+                if cur.saturating_add(bytes) > self.cap {
+                    return false;
+                }
+                self.used.fetch_add(bytes, Ordering::AcqRel);
+                true
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::AcqRel);
+            }
+        }
+        let budget = Arc::new(CapBudget {
+            cap: 16,
+            used: AtomicUsize::new(0),
+        });
+        let acct: Arc<dyn BudgetAccount> = Arc::clone(&budget) as Arc<dyn BudgetAccount>;
+        let big = [0xABu8; 64];
+        assert!(
+            BufferBacking::Borrowed(&big)
+                .into_owned_with_budget(Some(&acct))
+                .is_none()
+        );
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+
+        let small = [0xCDu8; 16];
+        let owned = BufferBacking::Borrowed(&small)
+            .into_owned_with_budget(Some(&acct))
+            .expect("exact fit succeeds");
+        assert_eq!(owned.as_slice(), &small);
+        assert_eq!(budget.used.load(Ordering::Acquire), 16);
+        drop(owned);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
     }
 }

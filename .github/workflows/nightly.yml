@@ -170,10 +170,15 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libxml2-utils python3-venv
-          curl -fsSL https://install.duckdb.org | sh
-          echo "$HOME/.duckdb/cli/latest" >> "$GITHUB_PATH"
           mkdir -p "$HOME/.local/bin"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz -o "$tmp_dir/duckdb.tar.gz"
+          echo "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  $tmp_dir/duckdb.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dir/duckdb.tar.gz" -C "$HOME/.local/bin" duckdb
+          chmod +x "$HOME/.local/bin/duckdb"
           curl -fsSL https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64 -o "$HOME/.local/bin/jq"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  $HOME/.local/bin/jq" | sha256sum -c -
           chmod +x "$HOME/.local/bin/jq"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           python3 -m venv .venv-diff

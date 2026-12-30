@@ -37,7 +37,7 @@ fn parse_ooxml_hex4(b: &[u8], off: usize) -> Option<u32> {
 }
 
 #[must_use]
-fn decode_ooxml_escapes(s: &str) -> String {
+pub(crate) fn decode_ooxml_escapes(s: &str) -> String {
     if !s.contains("_x") {
         return String::from(s);
     }
@@ -309,7 +309,14 @@ pub(crate) fn parse_workbook_meta_bytes(
                 && xml_local_name(name) == "Relationship"
                 && let (Some(id), Some(tgt)) = (attr_opt(attrs, "Id")?, attr_opt(attrs, "Target")?)
             {
-                rels_map.insert(id, resolve_xl_target(&tgt));
+                if attr_opt(attrs, "TargetMode")?
+                    .is_some_and(|m| m.eq_ignore_ascii_case("External"))
+                {
+                    return Err(SheetError::InvalidFormat(
+                        "external OOXML relationship TargetMode is not allowed",
+                    ));
+                }
+                rels_map.insert(id, resolve_xl_target(&tgt)?);
             }
             Ok(())
         })?;
@@ -348,25 +355,45 @@ pub(crate) fn parse_workbook_meta_bytes(
     Ok((date_1904, sheets))
 }
 
-fn resolve_xl_target(target: &str) -> String {
+fn resolve_xl_target(target: &str) -> Result<String, SheetError> {
     let t = target.trim();
-    if let Some(stripped) = t.strip_prefix('/') {
-        return stripped.to_string();
+    if t.is_empty() {
+        return Err(SheetError::InvalidFormat("empty OOXML relationship target"));
     }
-    if t.starts_with("xl/") {
-        return t.to_string();
+    if t.contains('\\') || t.contains(':') || t.contains('\0') {
+        return Err(SheetError::InvalidFormat(
+            "unsafe OOXML relationship target",
+        ));
     }
-    let mut parts: Vec<&str> = alloc::vec!["xl"];
-    for seg in t.split('/') {
+    let (rooted, rest) = match t.strip_prefix('/') {
+        Some(stripped) => (true, stripped),
+        None if t.starts_with("xl/") => (true, t),
+        None => (false, t),
+    };
+    let mut parts: Vec<&str> = if rooted {
+        Vec::new()
+    } else {
+        alloc::vec!["xl"]
+    };
+    for seg in rest.split('/') {
         match seg {
             "" | "." => {}
             ".." => {
-                parts.pop();
+                if parts.pop().is_none() {
+                    return Err(SheetError::InvalidFormat(
+                        "OOXML relationship target escapes package root",
+                    ));
+                }
             }
             s => parts.push(s),
         }
     }
-    parts.join("/")
+    if parts.is_empty() {
+        return Err(SheetError::InvalidFormat(
+            "empty resolved OOXML relationship target",
+        ));
+    }
+    Ok(parts.join("/"))
 }
 
 /// Parses raw `xl/sharedStrings.xml` bytes.

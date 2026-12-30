@@ -288,11 +288,13 @@ pub fn match_segment_slice<S: AsRef<str>>(
         }
     };
     let (mut pi, mut si, mut star) = (0usize, 0usize, None::<(usize, usize)>);
-    while pi < pat.len() {
-        let p = pat[pi].as_ref();
-        if p == "**" {
+    while pi < pat.len() || (!prefix_match && si < len) {
+        if pi < pat.len() && pat[pi].as_ref() == "**" {
             (pi, star) = (pi + 1, Some((pi + 1, si)));
-        } else if si < len && (p == "*" || p == seg(si)) {
+        } else if pi < pat.len() && si < len && {
+            let p = pat[pi].as_ref();
+            p == "*" || p == seg(si)
+        } {
             (pi, si) = (pi + 1, si + 1);
         } else if let Some((sp, ss)) = star
             && ss < len
@@ -332,6 +334,26 @@ mod tests {
             &["deep", "nested"],
             Some("etag"),
             true
+        ));
+        assert!(match_segment_slice(
+            &["a", "**"],
+            &["a", "b", "c"],
+            None,
+            false
+        ));
+        assert!(match_segment_slice(&["a", "**"], &["a"], None, false));
+        assert!(match_segment_slice(&["**", "a"], &["a", "a"], None, false));
+        assert!(match_segment_slice(
+            &["**", "a", "b"],
+            &["a", "a", "b"],
+            None,
+            false
+        ));
+        assert!(!match_segment_slice(
+            &["a", "**", "b"],
+            &["a", "c"],
+            None,
+            false
         ));
     }
 }

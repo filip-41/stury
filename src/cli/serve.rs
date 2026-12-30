@@ -48,8 +48,9 @@ use super::edit::{
     verify_and_commit_atomic,
 };
 use super::eval::{
-    CompiledQuery, EvalError, QueryInput, compile_query, decode_doc_bytes, eval_compiled,
-    infer_schema_str, parse_json_tape, parse_query_lang, write_scalars_to_format,
+    CompiledQuery, EvalError, QueryInput, compile_query, decode_doc_bytes,
+    eval_compiled_with_cancel, infer_schema_str, parse_json_tape, parse_query_lang,
+    write_scalars_to_format,
 };
 use super::input::{
     ReadLineOutcome, Res, make_engine, read_bounded_line, read_opts_from_cli, s_obj, sb, sf, ss, su,
@@ -621,7 +622,7 @@ impl ServerState {
                 ]);
                 Ok(obj([su("requests", self.total_requests), sf("cache", cs)]))
             }
-            "query" => self.op_query(p),
+            "query" => self.op_query(p, &tok),
             "validate" | "check" => self.op_validate(p, &tok),
             "convert" | "fmt" => self.op_convert(p),
             "diff" => self.op_diff(p),
@@ -652,7 +653,14 @@ impl ServerState {
         }
     }
 
-    fn op_query(&mut self, p: &SV) -> Result<SV, OpError> {
+    fn op_query(&mut self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
+        if tok.is_cancelled() {
+            return Err(if cancel::is_cancelled() {
+                OpError::rt("cancelled")
+            } else {
+                OpError::timeout()
+            });
+        }
         let filter = s_str(p, "filter")
             .ok_or_else(|| OpError::invalid("missing required string field 'filter'"))?;
         let lang = match s_str(p, "lang") {
@@ -711,7 +719,18 @@ impl ServerState {
         }
         let inp = QueryInput::raw(&raw, fmt, false);
         let vals =
-            eval_compiled(&compiled, inp, opts_ref, &eng, &clk).map_err(OpError::from_eval)?;
+            eval_compiled_with_cancel(&compiled, inp, opts_ref, &eng, &clk, tok).map_err(|e| {
+                match e {
+                    EvalError::Cancelled => {
+                        if cancel::is_cancelled() {
+                            OpError::rt("cancelled")
+                        } else {
+                            OpError::timeout()
+                        }
+                    }
+                    other => OpError::from_eval(other),
+                }
+            })?;
         let out_f = if let Some(to_n) = s_str(p, "to") {
             let tf = F::from_name(to_n)
                 .ok_or_else(|| OpError::invalid(format!("unknown output format '{to_n}'")))?;
@@ -1662,6 +1681,7 @@ impl ServerState {
             CompatVerdict::Breaking => "breaking",
             // Keep hyphenated wire string for MCP compatibility.
             CompatVerdict::ReviewRequired => "review-required",
+            _ => v.as_str(),
         };
         let findings: Vec<SV> = rep
             .findings
@@ -1983,6 +2003,41 @@ fn parse_rpc_envelope<'a>(
     Ok((id, method, params))
 }
 
+fn dispatch_locked(
+    srv: &Mutex<ServerState>,
+    op: &str,
+    params: &SV,
+    req_timeout: Option<Duration>,
+) -> Result<SV, OpError> {
+    if is_db_op(op) {
+        let deadline = req_timeout.map(|d| Instant::now() + d);
+        let ctx = {
+            let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
+            g.total_requests += 1;
+            g.req_db().map(|(db, p)| (db, p, g.max_file_bytes))
+        };
+        let tok = DeadlineToken(deadline);
+        match ctx {
+            Ok((db, db_path, max_resp)) => {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    Err(OpError::timeout())
+                } else {
+                    let out = dispatch_db_op(&db, &db_path, max_resp, op, params, &tok);
+                    if deadline.is_some_and(|d| Instant::now() >= d) {
+                        Err(OpError::timeout())
+                    } else {
+                        out
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
+        g.dispatch(op, params, req_timeout)
+    }
+}
+
 fn handle_serve_line_locked(
     srv: &Mutex<ServerState>,
     opts: &CliOptions,
@@ -2002,33 +2057,7 @@ fn handle_serve_line_locked(
             Err(e) => return Some(e),
         };
         let id0 = id.clone().unwrap_or(SV::Null);
-        let res = if is_db_op(method) {
-            let deadline = req_timeout.map(|d| Instant::now() + d);
-            let ctx = {
-                let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
-                g.total_requests += 1;
-                g.req_db().map(|(db, p)| (db, p, g.max_file_bytes))
-            };
-            let tok = DeadlineToken(deadline);
-            match ctx {
-                Ok((db, db_path, max_resp)) => {
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        Err(OpError::timeout())
-                    } else {
-                        let out = dispatch_db_op(&db, &db_path, max_resp, method, params, &tok);
-                        if deadline.is_some_and(|d| Instant::now() >= d) {
-                            Err(OpError::timeout())
-                        } else {
-                            out
-                        }
-                    }
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
-            g.dispatch(method, params, req_timeout)
-        };
+        let res = dispatch_locked(srv, method, params, req_timeout);
         let resp = match res {
             Ok(val) => rpc_ok(id0, val),
             Err(e) => rpc_err(id0, e.1, &e.2),
@@ -2043,33 +2072,7 @@ fn handle_serve_line_locked(
             "missing required string field 'op'",
         ));
     };
-    let res = if is_db_op(op) {
-        let deadline = req_timeout.map(|d| Instant::now() + d);
-        let ctx = {
-            let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
-            g.total_requests += 1;
-            g.req_db().map(|(db, p)| (db, p, g.max_file_bytes))
-        };
-        let tok = DeadlineToken(deadline);
-        match ctx {
-            Ok((db, db_path, max_resp)) => {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    Err(OpError::timeout())
-                } else {
-                    let out = dispatch_db_op(&db, &db_path, max_resp, op, &req, &tok);
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        Err(OpError::timeout())
-                    } else {
-                        out
-                    }
-                }
-            }
-            Err(e) => Err(e),
-        }
-    } else {
-        let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
-        g.dispatch(op, &req, req_timeout)
-    };
+    let res = dispatch_locked(srv, op, &req, req_timeout);
     Some(match res {
         Ok(res) => {
             let mut fs = id.map_or_else(Vec::new, |v| vec![sf("id", v)]);
@@ -2285,9 +2288,9 @@ fn run_serve_unix_socket(_o: &CliOptions, _sock_path: &str, _limits: ServeLimits
     ))
 }
 
-pub(crate) fn run_serve(o: &CliOptions) -> Res {
+fn serve_limits_from_cli(o: &CliOptions) -> ServeLimits {
     let def = ServeLimits::default();
-    let limits = ServeLimits {
+    ServeLimits {
         conn_timeout: o
             .serve_conn_timeout
             .map(Duration::from_secs)
@@ -2302,8 +2305,11 @@ pub(crate) fn run_serve(o: &CliOptions) -> Res {
             .map(Duration::from_secs)
             .or(def.request_timeout),
         max_conns: o.serve_max_conns.unwrap_or(def.max_conns),
-    };
-    run_serve_with_limits(o, limits)
+    }
+}
+
+pub(crate) fn run_serve(o: &CliOptions) -> Res {
+    run_serve_with_limits(o, serve_limits_from_cli(o))
 }
 
 pub(crate) fn run_serve_with_limits(o: &CliOptions, limits: ServeLimits) -> Res {
@@ -2350,7 +2356,12 @@ const MCP_TOOLS_JSON: &str = r#"{"tools":[
 {"name":"stury_schema_impact","description":"Check formal schema compatibility and synthesize verified breaking-change counterexample witnesses. Use old_path/new_path for workspace schema files.","inputSchema":{"type":"object","properties":{"old_schema":{"description":"Old schema inline content (JSON Schema, DDL, or XSD) — NOT a file path"},"new_schema":{"description":"New schema inline content (JSON Schema, DDL, or XSD) — NOT a file path"},"old_path":{"type":"string","description":"Workspace-jailed path to old schema file"},"new_path":{"type":"string","description":"Workspace-jailed path to new schema file"},"dialect":{"type":"string","enum":["json-schema","sql-ddl","xsd"],"description":"Schema dialect (default: json-schema)"},"mode":{"type":"string","enum":["backward","forward","full"],"description":"Compatibility direction (default: backward)"}}}}
 ]}"#;
 
-fn handle_mcp_tool_call(srv: &mut ServerState, id: SV, params: &SV) -> String {
+fn handle_mcp_tool_call(
+    srv: &mut ServerState,
+    id: SV,
+    params: &SV,
+    req_timeout: Option<Duration>,
+) -> String {
     let Some(name) = s_str(params, "name") else {
         return rpc_err(id, RPC_INVALID_PARAMS, "tools/call requires string 'name'");
     };
@@ -2381,13 +2392,57 @@ fn handle_mcp_tool_call(srv: &mut ServerState, id: SV, params: &SV) -> String {
         "stury_schema_impact" => "schema.impact",
         u => return rpc_err(id, RPC_INVALID_PARAMS, &format!("unknown tool '{u}'")),
     };
-    match srv.dispatch(op, args, None) {
+    match srv.dispatch(op, args, req_timeout) {
         Ok(res) => mcp_text(id, compact_json_scalar(&res), false),
         Err(e) if e.1 == RPC_INVALID_PARAMS && e.0 == "INVALID_REQUEST" => {
             rpc_err(id, RPC_INVALID_PARAMS, &e.2)
         }
         Err(e) => mcp_text(id, e.2, true),
     }
+}
+
+fn percent_encode_uri_path(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn percent_decode_uri_path(raw: &str) -> Result<String, &'static str> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return Err("file URI contains NUL byte");
+        }
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("invalid percent-encoding in file URI");
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
+                .map_err(|_| "invalid percent-encoding in file URI")?;
+            let b =
+                u8::from_str_radix(hex, 16).map_err(|_| "invalid percent-encoding in file URI")?;
+            if b == 0 {
+                return Err("file URI contains NUL byte (%00)");
+            }
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "file URI is not valid UTF-8")
 }
 
 fn mime_for_path(path: &Path) -> &'static str {
@@ -2449,7 +2504,7 @@ fn collect_workspace_resources(root: &Path, dir: &Path, depth: usize, out: &mut 
         };
         let rel_s = rel.to_string_lossy().replace('\\', "/");
         out.push(obj([
-            ss("uri", format!("file://{rel_s}")),
+            ss("uri", format!("file://{}", percent_encode_uri_path(&rel_s))),
             ss("name", rel_s),
             ss("mimeType", mime_for_path(&path)),
         ]));
@@ -2547,7 +2602,11 @@ fn handle_mcp_resources_read(srv: &ServerState, id: SV, params: &SV) -> String {
             &format!("Unknown resource URI '{uri}'"),
         );
     };
-    let (canon, bytes) = match srv.read_jailed_file(raw_path) {
+    let decoded_path = match percent_decode_uri_path(raw_path) {
+        Ok(p) => p,
+        Err(msg) => return rpc_err(id, RPC_INVALID_PARAMS, msg),
+    };
+    let (canon, bytes) = match srv.read_jailed_file(&decoded_path) {
         Ok(v) => v,
         Err(e) => return rpc_err(id, e.1, &e.2),
     };
@@ -2697,7 +2756,17 @@ fn handle_mcp_prompts_get(id: SV, params: &SV) -> String {
     )
 }
 
+#[cfg(test)]
 fn handle_mcp_message(srv: &mut ServerState, payload: &[u8]) -> Option<String> {
+    let req_timeout = srv.opts.serve_request_timeout.map(Duration::from_secs);
+    handle_mcp_message_with_timeout(srv, payload, req_timeout)
+}
+
+fn handle_mcp_message_with_timeout(
+    srv: &mut ServerState,
+    payload: &[u8],
+    req_timeout: Option<Duration>,
+) -> Option<String> {
     let req = match parse_req_obj(&srv.opts, payload, true) {
         Ok(Some(r)) => r,
         Ok(None) => return None,
@@ -2744,7 +2813,7 @@ fn handle_mcp_message(srv: &mut ServerState, payload: &[u8]) -> Option<String> {
             );
             rpc_ok(id, list)
         }
-        "tools/call" => handle_mcp_tool_call(srv, id, params),
+        "tools/call" => handle_mcp_tool_call(srv, id, params, req_timeout),
         "resources/list" => handle_mcp_resources_list(srv, id),
         "resources/templates/list" => handle_mcp_resource_templates_list(id),
         "resources/read" => handle_mcp_resources_read(srv, id, params),
@@ -2852,17 +2921,51 @@ fn write_http_response(
     w.flush()
 }
 
-fn handle_mcp_http_conn(srv: &Mutex<ServerState>, stream: TcpStream, idle: Option<Duration>) {
+fn cap_request_timeout(
+    req_timeout: Option<Duration>,
+    conn_deadline: Option<Instant>,
+) -> Option<Duration> {
+    let rem = conn_deadline.map(|d| d.saturating_duration_since(Instant::now()));
+    req_timeout
+        .zip(rem)
+        .map(|(a, b)| a.min(b))
+        .or(req_timeout)
+        .or(rem)
+}
+
+fn handle_mcp_http_conn(srv: &Mutex<ServerState>, stream: TcpStream, limits: ServeLimits) {
+    let conn_deadline = limits.conn_timeout.map(|d| Instant::now() + d);
+    let io_timeout = effective_io_timeout(limits.idle_timeout, conn_deadline);
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(idle);
-    let _ = stream.set_write_timeout(idle);
+    let _ = stream.set_read_timeout(io_timeout);
+    let _ = stream.set_write_timeout(io_timeout);
     let Ok(writer) = stream.try_clone() else {
         return;
     };
-    handle_mcp_http_io(srv, stream, writer);
+    handle_mcp_http_io_with_limits(srv, stream, writer, limits.request_timeout, conn_deadline);
 }
 
-fn handle_mcp_http_io<R: Read, W: Write>(srv: &Mutex<ServerState>, reader: R, mut writer: W) {
+#[cfg(test)]
+fn handle_mcp_http_io<R: Read, W: Write>(srv: &Mutex<ServerState>, reader: R, writer: W) {
+    let req_timeout = srv
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .opts
+        .serve_request_timeout
+        .map(Duration::from_secs);
+    handle_mcp_http_io_with_limits(srv, reader, writer, req_timeout, None);
+}
+
+fn handle_mcp_http_io_with_limits<R: Read, W: Write>(
+    srv: &Mutex<ServerState>,
+    reader: R,
+    mut writer: W,
+    req_timeout: Option<Duration>,
+    conn_deadline: Option<Instant>,
+) {
+    if conn_deadline.is_some_and(|d| Instant::now() >= d) {
+        return;
+    }
     let max_req = srv
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3120,9 +3223,13 @@ fn handle_mcp_http_io<R: Read, W: Write>(srv: &Mutex<ServerState>, reader: R, mu
         );
         return;
     }
+    if conn_deadline.is_some_and(|d| Instant::now() >= d) {
+        return;
+    }
+    let eff_timeout = cap_request_timeout(req_timeout, conn_deadline);
     let (resp, proto) = {
         let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
-        let r = handle_mcp_message(&mut g, &body);
+        let r = handle_mcp_message_with_timeout(&mut g, &body, eff_timeout);
         (r, g.negotiated_mcp_version)
     };
     match resp {
@@ -3154,18 +3261,13 @@ fn run_mcp_http(o: &CliOptions, addr_raw: &str) -> Res {
         io::stderr().lock(),
         "stury mcp listening on http://{local}/mcp"
     );
-    let idle = match o.serve_idle_timeout {
-        Some(0) => None,
-        Some(s) => Some(Duration::from_secs(s)),
-        None => Some(DEFAULT_SOCKET_TIMEOUT),
-    };
-    let max_conns = o.serve_max_conns.unwrap_or(DEFAULT_MAX_CONNS);
+    let limits = serve_limits_from_cli(o);
     let srv = Arc::new(Mutex::new(ServerState::new(o)));
     let active = Arc::new(AtomicUsize::new(0));
     while !cancel::is_cancelled() {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                let Some(guard) = try_acquire_conn(&active, max_conns) else {
+                let Some(guard) = try_acquire_conn(&active, limits.max_conns) else {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
                     let reply = format_overload_reply(true);
@@ -3179,7 +3281,7 @@ fn run_mcp_http(o: &CliOptions, addr_raw: &str) -> Res {
                     .name("stury-mcp-http".into())
                     .spawn(move || {
                         let _g = guard;
-                        handle_mcp_http_conn(&srv_c, stream, idle);
+                        handle_mcp_http_conn(&srv_c, stream, limits);
                     });
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -3192,18 +3294,25 @@ fn run_mcp_http(o: &CliOptions, addr_raw: &str) -> Res {
     Ok(RunExit::Code(EXIT_OK))
 }
 
-pub(crate) fn run_mcp(o: &CliOptions) -> Res {
-    if let Some(ref addr) = o.serve_http {
-        return run_mcp_http(o, addr);
-    }
-    let mut srv = ServerState::new(o);
-    let (stdin, stdout) = (io::stdin(), io::stdout());
-    let (mut br, mut bw) = (BufReader::new(stdin.lock()), stdout.lock());
-    while !cancel::is_cancelled() {
+fn run_mcp_stdio_io<R: Read, W: Write>(
+    srv: &mut ServerState,
+    reader: R,
+    mut bw: W,
+    limits: ServeLimits,
+) -> Res {
+    let conn_deadline = limits.conn_timeout.map(|d| Instant::now() + d);
+    let mut br = BufReader::new(reader);
+    while !cancel::is_cancelled() && conn_deadline.is_none_or(|d| Instant::now() < d) {
         let out = match read_rpc_message(&mut br, srv.max_request_bytes, true) {
             Ok(RpcRead::Eof) => break,
             Ok(RpcRead::Err(m, fr)) => Some((rpc_err(SV::Null, RPC_INVALID_REQUEST, &m), fr)),
-            Ok(RpcRead::Msg(body, fr)) => handle_mcp_message(&mut srv, &body).map(|r| (r, fr)),
+            Ok(RpcRead::Msg(body, fr)) => {
+                if conn_deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+                let eff_timeout = cap_request_timeout(limits.request_timeout, conn_deadline);
+                handle_mcp_message_with_timeout(srv, &body, eff_timeout).map(|r| (r, fr))
+            }
             Err(e) => {
                 if matches!(
                     e.kind(),
@@ -3232,6 +3341,16 @@ pub(crate) fn run_mcp(o: &CliOptions) -> Res {
         }
     }
     Ok(RunExit::Code(EXIT_OK))
+}
+
+pub(crate) fn run_mcp(o: &CliOptions) -> Res {
+    if let Some(ref addr) = o.serve_http {
+        return run_mcp_http(o, addr);
+    }
+    let limits = serve_limits_from_cli(o);
+    let mut srv = ServerState::new(o);
+    let (stdin, stdout) = (io::stdin(), io::stdout());
+    run_mcp_stdio_io(&mut srv, stdin.lock(), stdout.lock(), limits)
 }
 
 #[cfg(test)]
@@ -4098,5 +4217,121 @@ mod tests {
             r_utf8.starts_with("HTTP/1.1 400 Bad Request") || r_utf8.contains("-32700"),
             "{r_utf8}"
         );
+    }
+
+    #[test]
+    fn serve_query_timeout_mcp_timeouts_and_percent_decoded_resources() {
+        use stury::host::os_seed;
+
+        let opts = CliOptions::default();
+        let mut st = ServerState::new(&opts);
+        let q_params = obj([
+            ss("filter", ".a"),
+            ss("data", r#"{"a":42}"#),
+            ss("format", "json"),
+        ]);
+
+        // 1. op_query with expired DeadlineToken returns REQUEST_TIMEOUT.
+        let expired = DeadlineToken(Some(Instant::now()));
+        let err = st
+            .op_query(&q_params, &expired)
+            .expect_err("expired deadline must cancel op_query");
+        assert_eq!(err.0, "REQUEST_TIMEOUT");
+        assert_eq!(err.1, RPC_REQUEST_TIMEOUT);
+
+        // Mid-query cancellation inside eval_compiled_with_cancel maps to REQUEST_TIMEOUT.
+        struct CancelOnSecond(std::sync::atomic::AtomicUsize);
+        impl CancelToken for CancelOnSecond {
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1
+            }
+        }
+        let mid = CancelOnSecond(std::sync::atomic::AtomicUsize::new(0));
+        let err_mid = st
+            .op_query(&q_params, &mid)
+            .expect_err("mid-query cancellation must return timeout error");
+        assert_eq!(err_mid.0, "REQUEST_TIMEOUT");
+        assert_eq!(err_mid.1, RPC_REQUEST_TIMEOUT);
+
+        // 2. MCP stdio respects request_timeout and conn_timeout.
+        let call_req = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"stury_query","#,
+            r#""arguments":{"filter":".a","data":"{\"a\":1}"}}}"#,
+            "\n"
+        );
+        let mut out_to = Vec::new();
+        let mut st_mcp = ServerState::new(&opts);
+        run_mcp_stdio_io(
+            &mut st_mcp,
+            call_req.as_bytes(),
+            &mut out_to,
+            ServeLimits {
+                request_timeout: Some(Duration::ZERO),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let out_to_s = String::from_utf8(out_to).unwrap();
+        assert!(
+            out_to_s.contains("timed out") && out_to_s.contains("\"isError\":true"),
+            "{out_to_s}"
+        );
+
+        let mut out_conn = Vec::new();
+        run_mcp_stdio_io(
+            &mut st_mcp,
+            call_req.as_bytes(),
+            &mut out_conn,
+            ServeLimits {
+                conn_timeout: Some(Duration::ZERO),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(out_conn.is_empty(), "expired conn_timeout must stop loop");
+
+        // 3. MCP resources/list & resources/read percent-decode URIs and reject %00 / traversal.
+        let dir = std::env::temp_dir().join(format!("stury-mcp-uri-{:016x}", os_seed()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("my file.json"), r#"{"ok":true}"#).unwrap();
+
+        let o_ws = CliOptions {
+            baseline_root: Some(dir.to_string_lossy().into_owned()),
+            ..CliOptions::default()
+        };
+        let mut st_ws = ServerState::new(&o_ws);
+
+        let list_r = handle_mcp_message(
+            &mut st_ws,
+            br#"{"jsonrpc":"2.0","id":1,"method":"resources/list","params":{}}"#,
+        )
+        .unwrap();
+        assert!(
+            list_r.contains("file://my%20file.json"),
+            "expected percent-encoded URI in resources/list: {list_r}"
+        );
+
+        let read_ok = handle_mcp_message(
+            &mut st_ws,
+            br#"{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"file://my%20file.json"}}"#,
+        )
+        .unwrap();
+        assert!(read_ok.contains(r#"{\"ok\":true}"#), "{read_ok}");
+
+        let read_nul = handle_mcp_message(
+            &mut st_ws,
+            br#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"file://my%00file.json"}}"#,
+        )
+        .unwrap();
+        assert!(read_nul.contains("-32602"), "{read_nul}");
+
+        let read_esc = handle_mcp_message(
+            &mut st_ws,
+            br#"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"file://..%2Fetc%2Fpasswd"}}"#,
+        )
+        .unwrap();
+        assert!(read_esc.contains("\"error\""), "{read_esc}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

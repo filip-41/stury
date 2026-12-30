@@ -12,7 +12,7 @@
 use alloc::borrow::Cow;
 #[cfg(feature = "cst")]
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 #[cfg(feature = "cst")]
 use alloc::vec;
 use alloc::vec::Vec;
@@ -64,6 +64,7 @@ const MAX_INPUT_FOR_ALIAS_BUDGET: usize = 32 * 1024 * 1024;
 const NODE_COST_BYTES: usize = 256;
 const MAX_EXPANDED_TAG_BYTES: usize = 16 * 1024 * 1024;
 const SMALL_MAP_DEDUP_THRESHOLD: usize = 16;
+const MAX_PROBE: usize = 64;
 
 /// Resource caps enforced during YAML CST-to-`TreeTape` projection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -347,13 +348,23 @@ fn hash_resolved_key(rk: &RK<'_>, seed: u64) -> u64 {
     }
 }
 
-fn probe_slot(slots: &[u32], rk: &RK<'_>, seed: u64, mut eq: impl FnMut(usize) -> bool) -> usize {
+fn probe_slot_bounded(
+    slots: &[u32],
+    rk: &RK<'_>,
+    seed: u64,
+    mut eq: impl FnMut(usize) -> bool,
+) -> Result<usize, ()> {
     let mask = slots.len() - 1;
     let mut idx = (hash_resolved_key(rk, seed) as usize) & mask;
+    let mut probes = 0usize;
     while slots[idx] != u32::MAX && !eq(slots[idx] as usize) {
+        probes += 1;
+        if probes > MAX_PROBE {
+            return Err(());
+        }
         idx = (idx + 1) & mask;
     }
-    idx
+    Ok(idx)
 }
 
 fn reset_hash_slots(slots: &mut Vec<u32>, len: usize) {
@@ -361,6 +372,41 @@ fn reset_hash_slots(slots: &mut Vec<u32>, len: usize) {
     if len > SMALL_MAP_DEDUP_THRESHOLD {
         slots.resize(len.saturating_mul(2).next_power_of_two().max(32), u32::MAX);
     }
+}
+
+#[cold]
+fn dedup_entries_btree<M>(
+    entries: &mut [MapEntry<'_, M>],
+    policy: DuplicateKeyPolicy,
+    start_idx: usize,
+) -> Result<(), u32> {
+    let mut seen: BTreeMap<RK<'_>, usize> = BTreeMap::new();
+    for (j, entry) in entries[..start_idx].iter().enumerate() {
+        if entry.keep
+            && let Some(rk) = entry.rk.as_ref()
+        {
+            seen.insert(rk.clone(), j);
+        }
+    }
+    for i in start_idx..entries.len() {
+        let Some(rk_i) = entries[i].rk.clone() else {
+            continue;
+        };
+        if let Some(&prev) = seen.get(&rk_i) {
+            match policy {
+                DuplicateKeyPolicy::Refuse => return Err(entries[i].entry),
+                DuplicateKeyPolicy::First => entries[i].keep = false,
+                DuplicateKeyPolicy::Last => {
+                    entries[prev].keep = false;
+                    seen.insert(rk_i, i);
+                }
+                DuplicateKeyPolicy::All => {}
+            }
+        } else {
+            seen.insert(rk_i, i);
+        }
+    }
+    Ok(())
 }
 
 fn dedup_entries<M>(
@@ -379,7 +425,12 @@ fn dedup_entries<M>(
             continue;
         };
         let (slot_idx, prev_opt) = if use_hash {
-            let idx = probe_slot(slots, rk_i, seed, |j| entries[j].rk.as_ref() == Some(rk_i));
+            let Ok(idx) =
+                probe_slot_bounded(slots, rk_i, seed, |j| entries[j].rk.as_ref() == Some(rk_i))
+            else {
+                slots.clear();
+                return dedup_entries_btree(entries, policy, i);
+            };
             (idx, (slots[idx] != u32::MAX).then_some(slots[idx] as usize))
         } else {
             (
@@ -409,6 +460,7 @@ fn dedup_entries<M>(
 struct KeySet<'a> {
     keys: Vec<RK<'a>>,
     slots: Vec<u32>,
+    fallback: Option<BTreeSet<RK<'a>>>,
 }
 
 impl<'a> KeySet<'a> {
@@ -416,20 +468,46 @@ impl<'a> KeySet<'a> {
         Self {
             keys: Vec::new(),
             slots: Vec::new(),
+            fallback: None,
         }
     }
 
-    fn contains(&self, rk: &RK<'_>, seed: u64) -> bool {
+    #[cold]
+    fn promote_to_fallback(&mut self) {
+        let mut set = BTreeSet::new();
+        for k in self.keys.drain(..) {
+            set.insert(k);
+        }
+        self.slots.clear();
+        self.fallback = Some(set);
+    }
+
+    fn contains(&mut self, rk: &RK<'_>, seed: u64) -> bool {
+        if let Some(set) = &self.fallback {
+            return set.contains(rk);
+        }
         if self.slots.is_empty() {
             self.keys.iter().any(|k| k == rk)
         } else {
-            self.slots[probe_slot(&self.slots, rk, seed, |j| &self.keys[j] == rk)] != u32::MAX
+            match probe_slot_bounded(&self.slots, rk, seed, |j| &self.keys[j] == rk) {
+                Ok(s) => self.slots[s] != u32::MAX,
+                Err(()) => {
+                    self.promote_to_fallback();
+                    self.fallback.as_ref().unwrap().contains(rk)
+                }
+            }
         }
     }
 
     fn insert(&mut self, rk: RK<'a>, seed: u64) -> bool {
+        if let Some(set) = &mut self.fallback {
+            return set.insert(rk);
+        }
         if self.contains(&rk, seed) {
             return false;
+        }
+        if let Some(set) = &mut self.fallback {
+            return set.insert(rk);
         }
         let pos = self.keys.len() as u32;
         self.keys.push(rk);
@@ -437,12 +515,19 @@ impl<'a> KeySet<'a> {
             if self.slots.len() < self.keys.len().saturating_mul(2) {
                 reset_hash_slots(&mut self.slots, self.keys.len());
                 for (i, k) in self.keys.iter().enumerate() {
-                    let s = probe_slot(&self.slots, k, seed, |j| &self.keys[j] == k);
+                    let Ok(s) = probe_slot_bounded(&self.slots, k, seed, |j| &self.keys[j] == k)
+                    else {
+                        self.promote_to_fallback();
+                        return true;
+                    };
                     self.slots[s] = i as u32;
                 }
             } else {
                 let k = &self.keys[pos as usize];
-                let s = probe_slot(&self.slots, k, seed, |j| &self.keys[j] == k);
+                let Ok(s) = probe_slot_bounded(&self.slots, k, seed, |j| &self.keys[j] == k) else {
+                    self.promote_to_fallback();
+                    return true;
+                };
                 self.slots[s] = pos;
             }
         }
@@ -2614,39 +2699,27 @@ fn run_fast_projector<'a, 'd, S: DemandSink>(
     }
 }
 
-pub(super) fn validate_yaml_docs_fast_with_limits_offset(
+pub(super) fn validate_yaml_docs_fast_with_limits_and_seed_offset(
     src: &[u8],
     limits: YamlProjectionLimits,
     dup_policy: DuplicateKeyPolicy,
     schema: YamlSchema,
+    seed: u64,
 ) -> Result<(), YamlErrorInfo> {
     parse_fast_yaml_docs_offset(src, limits, |doc, limits, budget| {
-        let _ = run_fast_projector(
-            doc,
-            ValidateSink,
-            dup_policy,
-            limits,
-            schema,
-            budget,
-            DEFAULT_YAML_SEED,
-        )?;
+        let _ = run_fast_projector(doc, ValidateSink, dup_policy, limits, schema, budget, seed)?;
         Ok(true)
     })
 }
 
-pub(super) fn validate_yaml_refuse_dups_with_limits_offset(
+pub(super) fn validate_yaml_refuse_dups_with_limits_and_seed_offset(
     src: &[u8],
     limits: YamlProjectionLimits,
     schema: YamlSchema,
+    seed: u64,
 ) -> Result<(), YamlErrorInfo> {
     check_yaml_input_bytes(src).map_err(|err| YamlErrorInfo::syntax(err, 0))?;
-    let sink = DirectTapeSink::new_validate(
-        src,
-        DuplicateKeyPolicy::Refuse,
-        schema,
-        limits,
-        DEFAULT_YAML_SEED,
-    );
+    let sink = DirectTapeSink::new_validate(src, DuplicateKeyPolicy::Refuse, schema, limits, seed);
     match parse_yaml_with_policy_offset::<DirectTapePolicy<'_, '_>>(sink, limits.max_depth) {
         Ok((done, _, _)) if !done.fallback => return Ok(()),
         Ok(_) => {}
@@ -2659,7 +2732,22 @@ pub(super) fn validate_yaml_refuse_dups_with_limits_offset(
             });
         }
     }
-    validate_yaml_docs_fast_with_limits_offset(src, limits, DuplicateKeyPolicy::Refuse, schema)
+    validate_yaml_docs_fast_with_limits_and_seed_offset(
+        src,
+        limits,
+        DuplicateKeyPolicy::Refuse,
+        schema,
+        seed,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn validate_yaml_refuse_dups_with_limits_offset(
+    src: &[u8],
+    limits: YamlProjectionLimits,
+    schema: YamlSchema,
+) -> Result<(), YamlErrorInfo> {
+    validate_yaml_refuse_dups_with_limits_and_seed_offset(src, limits, schema, DEFAULT_YAML_SEED)
 }
 
 // ---------------------------------------------------------------------------
@@ -2714,6 +2802,7 @@ struct DirectFrame {
     key_mark: u32,
     slot_mark: u32,
     slot_len: u32,
+    fallback_idx: u32,
 }
 
 type DirectDocCb<'a, 'f> = &'f mut dyn FnMut(&TreeTape<'a>) -> Result<bool, EE>;
@@ -2739,6 +2828,7 @@ struct DirectTapeSink<'a, 'f> {
     frames: Vec<DirectFrame>,
     keys: Vec<DirectKey<'a>>,
     hash_slots: Vec<u32>,
+    fallback_sets: Vec<BTreeSet<(u8, &'a [u8])>>,
     fallback: bool,
     dup_hit: bool,
 }
@@ -2776,6 +2866,7 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
             frames: Vec::with_capacity(16),
             keys: Vec::with_capacity(32),
             hash_slots: Vec::new(),
+            fallback_sets: Vec::new(),
             fallback: false,
             dup_hit: false,
         }
@@ -2811,6 +2902,7 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
             frames: Vec::with_capacity(16),
             keys: Vec::with_capacity(32),
             hash_slots: Vec::new(),
+            fallback_sets: Vec::new(),
             fallback: false,
             dup_hit: false,
         }
@@ -2901,7 +2993,10 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
             frame.key_mark as usize,
             self.keys.len() - frame.key_mark as usize,
         );
-        if frame.slot_len == 0 && count < SMALL_MAP_DEDUP_THRESHOLD {
+        if frame.slot_len == 0
+            && frame.fallback_idx == u32::MAX
+            && count < SMALL_MAP_DEDUP_THRESHOLD
+        {
             for k in &self.keys[base..] {
                 if k.quick == dk.quick && k.bytes == dk.bytes {
                     return self.on_dup();
@@ -2913,9 +3008,40 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
         self.record_key_hashed(dk)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn promote_direct_frame_to_fallback(&mut self, dk: DirectKey<'a>) -> Result<(), EE> {
+        let frame = self.frames.last_mut().unwrap();
+        let base = frame.key_mark as usize;
+        let sm = frame.slot_mark as usize;
+        let mut set = BTreeSet::new();
+        for &k in &self.keys[base..] {
+            set.insert(((k.quick & 7) as u8, k.bytes));
+        }
+        self.hash_slots.truncate(sm);
+        frame.slot_len = 0;
+        let fidx = self.fallback_sets.len() as u32;
+        let inserted = set.insert(((dk.quick & 7) as u8, dk.bytes));
+        self.fallback_sets.push(set);
+        frame.fallback_idx = fidx;
+        if !inserted {
+            return self.on_dup();
+        }
+        self.keys.push(dk);
+        Ok(())
+    }
+
     #[inline(never)]
     fn record_key_hashed(&mut self, dk: DirectKey<'a>) -> Result<(), EE> {
         let frame = self.frames.last_mut().unwrap();
+        if frame.fallback_idx != u32::MAX {
+            let set = &mut self.fallback_sets[frame.fallback_idx as usize];
+            if !set.insert(((dk.quick & 7) as u8, dk.bytes)) {
+                return self.on_dup();
+            }
+            self.keys.push(dk);
+            return Ok(());
+        }
         let (base, count) = (
             frame.key_mark as usize,
             self.keys.len() - frame.key_mark as usize,
@@ -2937,7 +3063,12 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
             let mask = sl - 1;
             for (rel, &k) in self.keys[base..].iter().enumerate() {
                 let mut idx = (hash_direct_key(k, seed) as usize) & mask;
+                let mut probes = 0usize;
                 while self.hash_slots[sm + idx] != u32::MAX {
+                    probes += 1;
+                    if probes > MAX_PROBE {
+                        return self.promote_direct_frame_to_fallback(dk);
+                    }
                     idx = (idx + 1) & mask;
                 }
                 self.hash_slots[sm + idx] = rel as u32;
@@ -2945,10 +3076,15 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
         }
         let mask = sl - 1;
         let mut idx = (hash_direct_key(dk, seed) as usize) & mask;
+        let mut probes = 0usize;
         while self.hash_slots[sm + idx] != u32::MAX {
             let ex = self.keys[base + self.hash_slots[sm + idx] as usize];
             if ex.quick == dk.quick && ex.bytes == dk.bytes {
                 return self.on_dup();
+            }
+            probes += 1;
+            if probes > MAX_PROBE {
+                return self.promote_direct_frame_to_fallback(dk);
             }
             idx = (idx + 1) & mask;
         }
@@ -3213,6 +3349,7 @@ impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
         s.frames.clear();
         s.keys.clear();
         s.hash_slots.clear();
+        s.fallback_sets.clear();
         s.root_end = s.src.len() as u64;
         s.emit_enabled = !s.validate_only && (!s.first_only || s.doc_idx == 0);
         if s.emit_enabled
@@ -3296,6 +3433,7 @@ impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
             key_mark: s.keys.len() as u32,
             slot_mark: s.hash_slots.len() as u32,
             slot_len: 0,
+            fallback_idx: u32::MAX,
         });
         Ok(())
     }
@@ -3304,6 +3442,9 @@ impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
         let frame = s.frames.pop().ok_or(EE::InvalidTarget)?;
         s.keys.truncate(frame.key_mark as usize);
         s.hash_slots.truncate(frame.slot_mark as usize);
+        if frame.fallback_idx != u32::MAX {
+            s.fallback_sets.truncate(frame.fallback_idx as usize);
+        }
         if s.frames.is_empty() {
             s.root_end = end_pos as u64;
         }
@@ -3526,20 +3667,30 @@ pub fn parse_yaml_to_tape_with_limits_and_seed<'a>(
         .map_err(|e| e.err)
 }
 
+pub(crate) fn parse_yaml_to_tape_with_schema_and_seed_offset<'a>(
+    src: &'a [u8],
+    max_depth: usize,
+    dup_policy: DuplicateKeyPolicy,
+    schema: YamlSchema,
+    seed: u64,
+) -> Result<TreeTape<'a>, YamlErrorInfo> {
+    let limits = YamlProjectionLimits {
+        max_depth,
+        ..YamlProjectionLimits::for_source_len(src.len())
+    };
+    parse_yaml_to_tape_with_limits_and_seed_offset(src, dup_policy, limits, schema, seed)
+}
+
 pub(crate) fn parse_yaml_to_tape_with_schema_offset<'a>(
     src: &'a [u8],
     max_depth: usize,
     dup_policy: DuplicateKeyPolicy,
     schema: YamlSchema,
 ) -> Result<TreeTape<'a>, YamlErrorInfo> {
-    let limits = YamlProjectionLimits {
-        max_depth,
-        ..YamlProjectionLimits::for_source_len(src.len())
-    };
-    parse_yaml_to_tape_with_limits_and_seed_offset(
+    parse_yaml_to_tape_with_schema_and_seed_offset(
         src,
+        max_depth,
         dup_policy,
-        limits,
         schema,
         DEFAULT_YAML_SEED,
     )
@@ -3658,18 +3809,21 @@ pub fn for_each_yaml_doc_tape_with_limits_and_schema<'a, E: From<EE>>(
     }
 }
 
-pub(crate) fn for_each_yaml_doc_tape_with_schema_offset<'a, E: From<YamlErrorInfo>>(
+pub(crate) fn for_each_yaml_doc_tape_with_schema_and_seed_offset<'a, E: From<YamlErrorInfo>>(
     src: &'a [u8],
     max_depth: usize,
     dup_policy: DuplicateKeyPolicy,
     schema: YamlSchema,
+    seed: u64,
     on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
     let limits = YamlProjectionLimits {
         max_depth,
         ..YamlProjectionLimits::for_source_len(src.len())
     };
-    for_each_yaml_doc_tape_with_limits_and_schema_offset(src, dup_policy, limits, schema, on_doc)
+    for_each_yaml_doc_tape_with_limits_and_schema_and_seed_offset(
+        src, dup_policy, limits, schema, seed, on_doc,
+    )
 }
 
 fn for_each_yaml_doc_tape_with_limits_and_schema_offset<'a, E: From<YamlErrorInfo>>(
@@ -3677,9 +3831,26 @@ fn for_each_yaml_doc_tape_with_limits_and_schema_offset<'a, E: From<YamlErrorInf
     dup_policy: DuplicateKeyPolicy,
     limits: YamlProjectionLimits,
     schema: YamlSchema,
+    on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
+) -> Result<(), E> {
+    for_each_yaml_doc_tape_with_limits_and_schema_and_seed_offset(
+        src,
+        dup_policy,
+        limits,
+        schema,
+        DEFAULT_YAML_SEED,
+        on_doc,
+    )
+}
+
+fn for_each_yaml_doc_tape_with_limits_and_schema_and_seed_offset<'a, E: From<YamlErrorInfo>>(
+    src: &'a [u8],
+    dup_policy: DuplicateKeyPolicy,
+    limits: YamlProjectionLimits,
+    schema: YamlSchema,
+    seed: u64,
     mut on_doc: impl FnMut(&TreeTape<'a>) -> Result<(), E>,
 ) -> Result<(), E> {
-    let seed = DEFAULT_YAML_SEED;
     check_yaml_input_bytes(src).map_err(|err| E::from(YamlErrorInfo::syntax(err, 0)))?;
     let mut user_err: Option<E> = None;
     let mut direct_err: Option<YamlErrorInfo> = None;

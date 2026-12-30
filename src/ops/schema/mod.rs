@@ -381,6 +381,7 @@ impl SchemaResolver for MapResolver {
 }
 /// Configuration options shared across schema frontend loaders.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SchemaLoadOptions {
     /// Optional explicit dialect override (when `None`, JSON Schema auto-detects from `$schema`).
     pub dialect: Option<SchemaDialect>,
@@ -468,7 +469,7 @@ pub fn load_schema(
                 offset: 0,
                 message: String::from("SQL DDL input is not valid UTF-8"),
             })?;
-            parse_ddl::parse_ddl_schema(text)
+            parse_ddl::parse_ddl_schema_with_options(text, opts)
         }
         #[cfg(feature = "fmt-xml")]
         SchemaDialect::Xsd10 => parse_xsd::parse_xsd_schema(src, opts, resolver),

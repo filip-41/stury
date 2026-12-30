@@ -319,12 +319,13 @@ fn has_ssse3() -> bool {
     {
         true
     }
-    #[cfg(not(target_feature = "ssse3"))]
+    #[cfg(all(not(target_feature = "ssse3"), feature = "std"))]
     {
-        matches!(
-            crate::kern::detect_tier(),
-            crate::kern::IsaTier::X86V2 | crate::kern::IsaTier::X86V3 | crate::kern::IsaTier::X86V4
-        )
+        std::arch::is_x86_feature_detected!("ssse3")
+    }
+    #[cfg(all(not(target_feature = "ssse3"), not(feature = "std")))]
+    {
+        false
     }
 }
 

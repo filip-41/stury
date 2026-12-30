@@ -12,6 +12,7 @@ import enum
 import inspect
 import pathlib
 import sys
+import threading
 import types
 import typing
 import uuid
@@ -1434,6 +1435,7 @@ class _SlotDescriptor:
         raise AttributeError(f"cannot delete field {self.name!r}")
 
 
+_MODEL_LOCK = threading.RLock()
 _GENERIC_CACHE: weakref.WeakValueDictionary[tuple[type, tuple[Any, ...]], type] = (
     weakref.WeakValueDictionary()
 )
@@ -1616,23 +1618,24 @@ class Model(_ModelBase, metaclass=ModelMeta):
         if not isinstance(params, tuple):
             params = (params,)
         key = (cls, params)
-        cached = _GENERIC_CACHE.get(key)
-        if cached is not None:
-            return cached
-        type_params = getattr(cls, "__parameters__", ())
-        if not type_params:
-            return cls
-        mapping = dict(zip(type_params, params))
-        param_names = ", ".join(getattr(p, "__name__", repr(p)) for p in params)
-        sub_name = f"{cls.__name__}[{param_names}]"
-        ns: dict[str, Any] = {
-            "__module__": cls.__module__,
-            "__qualname__": f"{cls.__qualname__}[{param_names}]",
-            "__stury_typevars__": mapping,
-        }
-        sub = ModelMeta(sub_name, (cls,), ns)
-        _GENERIC_CACHE[key] = sub
-        return sub
+        with _MODEL_LOCK:
+            cached = _GENERIC_CACHE.get(key)
+            if cached is not None:
+                return cached
+            type_params = getattr(cls, "__parameters__", ())
+            if not type_params:
+                return cls
+            mapping = dict(zip(type_params, params))
+            param_names = ", ".join(getattr(p, "__name__", repr(p)) for p in params)
+            sub_name = f"{cls.__name__}[{param_names}]"
+            ns: dict[str, Any] = {
+                "__module__": cls.__module__,
+                "__qualname__": f"{cls.__qualname__}[{param_names}]",
+                "__stury_typevars__": mapping,
+            }
+            sub = ModelMeta(sub_name, (cls,), ns)
+            _GENERIC_CACHE[key] = sub
+            return sub
 
     def __new__(cls, *_args: Any, **_kwargs: Any) -> Any:
         # Always derive frozenness from class config so a field named `is_frozen` never collides.
@@ -1644,34 +1647,35 @@ class Model(_ModelBase, metaclass=ModelMeta):
         localns: dict[str, Any] | None = None,
         local_scope: tuple[str, str] | None = None,
     ) -> None:
-        resolved_fields: dict[str, FieldInfo] = {}
-        resolved_hints: dict[str, Any] = {}
-        spec = _build_model_spec(
-            cls,
-            {},
-            localns=localns,
-            local_scope=local_scope,
-            out_fields=resolved_fields,
-            out_hints=resolved_hints,
-        )
-        compiled = _compile_model(spec)
-        field_names = tuple(f["name"] for f in spec["fields"])
-        field_index = {name: i for i, name in enumerate(field_names)}
-        comp_names = tuple(c["name"] for c in spec["computed_fields"])
+        with _MODEL_LOCK:
+            resolved_fields: dict[str, FieldInfo] = {}
+            resolved_hints: dict[str, Any] = {}
+            spec = _build_model_spec(
+                cls,
+                {},
+                localns=localns,
+                local_scope=local_scope,
+                out_fields=resolved_fields,
+                out_hints=resolved_hints,
+            )
+            compiled = _compile_model(spec)
+            field_names = tuple(f["name"] for f in spec["fields"])
+            field_index = {name: i for i, name in enumerate(field_names)}
+            comp_names = tuple(c["name"] for c in spec["computed_fields"])
 
-        # Install Rust-slot descriptors for every field.
-        for i, fname in enumerate(field_names):
-            fi = resolved_fields.get(fname)
-            f_frozen = bool(fi.frozen) if fi is not None and fi.frozen is not None else False
-            setattr(cls, fname, _SlotDescriptor(i, fname, f_frozen))
+            # Install Rust-slot descriptors for every field.
+            for i, fname in enumerate(field_names):
+                fi = resolved_fields.get(fname)
+                f_frozen = bool(fi.frozen) if fi is not None and fi.frozen is not None else False
+                setattr(cls, fname, _SlotDescriptor(i, fname, f_frozen))
 
-        # Atomically swap the single-generation `_CompiledModel` reference!
-        cls.__stury_fields__ = resolved_fields
-        cls.__stury_resolved_hints__ = resolved_hints
-        cls.__stury_field_order__ = field_names
-        cls.__stury_field_index__ = field_index
-        cls.__stury_computed_names__ = comp_names
-        cls.__stury_compiled__ = compiled
+            # Atomically swap the single-generation `_CompiledModel` reference!
+            cls.__stury_fields__ = resolved_fields
+            cls.__stury_resolved_hints__ = resolved_hints
+            cls.__stury_field_order__ = field_names
+            cls.__stury_field_index__ = field_index
+            cls.__stury_computed_names__ = comp_names
+            cls.__stury_compiled__ = compiled
 
     @classmethod
     def model_rebuild(cls, *, _types_namespace: dict[str, Any] | None = None) -> None:

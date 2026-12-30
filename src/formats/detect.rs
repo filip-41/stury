@@ -210,14 +210,16 @@ pub fn sniff_bytes_with_eof(buf: &[u8], eof: bool) -> SniffResult {
     if let Some(f) = sniff_magic(buf, eof) {
         return hit(f, Sc::Definite, Te::Binary, 100);
     }
+    let head_eof = eof && buf.len() <= DEFAULT_PEEK_BYTES;
+    let buf = &buf[..buf.len().min(DEFAULT_PEEK_BYTES)];
     if let Some(r) = sniff_comp(buf) {
         return r;
     }
     if buf.len() >= 4 && matches!(&buf[..4], b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08") {
         return sniff_zip(buf);
     }
-    if let Some((enc, utf8)) = detect_utf(buf, eof) {
-        let mut r = classify_text(&utf8, eof);
+    if let Some((enc, utf8)) = detect_utf(buf, head_eof) {
+        let mut r = classify_text(&utf8, head_eof);
         r.encoding = enc;
         return r;
     }
@@ -225,7 +227,7 @@ pub fn sniff_bytes_with_eof(buf: &[u8], eof: bool) -> SniffResult {
     let (tb, enc) = bom.map_or((buf, Te::Utf8), |s| (s, Te::Utf8Bom));
     let clean = match core::str::from_utf8(tb) {
         Ok(s) => Some(s),
-        Err(e) if !eof && e.error_len().is_none() => {
+        Err(e) if !head_eof && e.error_len().is_none() => {
             core::str::from_utf8(&tb[..e.valid_up_to()]).ok()
         }
         Err(_) => None,
@@ -234,11 +236,11 @@ pub fn sniff_bytes_with_eof(buf: &[u8], eof: bool) -> SniffResult {
         && s.bytes()
             .all(|c| c >= 0x20 || b"\t\n\r\x0C\x1E".contains(&c))
     {
-        let mut r = classify_text(s, eof);
+        let mut r = classify_text(s, head_eof);
         r.encoding = enc;
         return r;
     }
-    sniff_binary(buf, eof).unwrap_or_else(|| {
+    sniff_binary(buf, head_eof).unwrap_or_else(|| {
         let br = !buf.starts_with(b"ORC") && looks_like_brotli(buf);
         let (cf, ck, sc) = if br {
             (Sc::Low, Ck::Brotli, 35)
@@ -788,6 +790,9 @@ fn scan_json(t: &str, eof: bool) -> Option<F> {
                 i += 2 + off.map_or(b.len() - i - 2, |x| x + 2);
             }
             c @ (b'{' | b'[') if st == 0 => {
+                if stack.len() >= 256 {
+                    return None;
+                }
                 stack.push(c);
                 (comma, st, i) = (false, u8::from(c == b'{'), i + 1);
             }
@@ -2065,5 +2070,17 @@ mod sty_detect_tests {
         // YAML block scalar containing Markdown-looking `# Heading` + table must remain YAML.
         let yaml_block = b"title: demo\nbody: |\n  # Not a heading\n  | a | b |\n  | --- | --- |\n  | 1 | 2 |\nport: 8080\n";
         assert_eq!(sniff_bytes(yaml_block).format, Some(F::Yaml));
+
+        // Large JSON (> DEFAULT_PEEK_BYTES) clamps to prefix cleanly with head_eof = false.
+        let mut big_json = alloc::vec![b'['];
+        while big_json.len() < DEFAULT_PEEK_BYTES * 4 {
+            big_json.extend_from_slice(br#"{"id":1,"name":"demo"},"#);
+        }
+        big_json.extend_from_slice(b"{\"id\":2}]");
+        assert_eq!(sniff_bytes(&big_json).format, Some(F::Json));
+
+        // Deeply nested `[` payload exceeds scan_json stack cap (256) without unbounded growth.
+        let deep = alloc::vec![b'['; DEFAULT_PEEK_BYTES + 1024];
+        assert_ne!(sniff_bytes(&deep).format, Some(F::Json));
     }
 }

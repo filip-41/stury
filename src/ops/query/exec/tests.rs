@@ -495,6 +495,7 @@ fn grace_join_mark_3vl_and_variant_cross_type_and_no_oom_duplicate() {
         standalone: true,
         out_schema: vec![LogicalType::Int64],
         cur_batch: None,
+        cur_items: None,
         cur_row: 0,
         cur_item: 0,
         next_sub_seq: 0,
@@ -1162,4 +1163,54 @@ fn inlj_swapped_fallback_swaps_output_live_bitmaps() {
             ]
         );
     }
+}
+
+#[test]
+fn unnest_generic_caches_variant_array_across_have_more_output_batches() {
+    let n = BATCH_SIZE * 2 + 17;
+    let arr = ScalarValue::List((0..n).map(|i| ScalarValue::Int64(i as i64)).collect());
+    let var_col = ColumnVector::try_from_scalars(LogicalType::Variant, &[arr]).unwrap();
+    let in_b = VectorBatch::dense(vec![var_col], 1, 0);
+    let mut unnest = UnnestOp {
+        col: 0,
+        outer: false,
+        with_ordinality: true,
+        standalone: true,
+        out_schema: vec![LogicalType::Variant, LogicalType::Int64],
+        cur_batch: None,
+        cur_items: None,
+        cur_row: 0,
+        cur_item: 0,
+        next_sub_seq: 0,
+    };
+    let mut input = Some(in_b);
+    let mut collected = Vec::new();
+    let mut batch_count = 0usize;
+    loop {
+        let mut out_b = None;
+        let status = unnest.execute(input.take(), &mut out_b).unwrap();
+        if let Some(b) = out_b {
+            batch_count += 1;
+            for r in 0..b.len() {
+                collected.push((
+                    b.columns[0].slice_row_typed_scalar(r),
+                    b.columns[1].slice_row_typed_scalar(r),
+                ));
+            }
+        }
+        if matches!(status, OpStatus::NeedMoreInput) {
+            break;
+        }
+    }
+    assert_eq!(batch_count, 3);
+    assert_eq!(collected.len(), n);
+    assert_eq!(collected[0], (ScalarValue::Int64(0), ScalarValue::Int64(1)));
+    assert_eq!(
+        collected[n - 1],
+        (
+            ScalarValue::Int64((n - 1) as i64),
+            ScalarValue::Int64(n as i64)
+        )
+    );
+    assert!(unnest.cur_items.is_none());
 }

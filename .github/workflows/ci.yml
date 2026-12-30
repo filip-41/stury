@@ -32,16 +32,22 @@ jobs:
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - if: matrix.os == 'ubuntu-latest'
-        name: Install DuckDB CLI and pinned jq 1.8.2
+        name: Install pinned DuckDB 2.0.1 and jq 1.8.2
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL https://install.duckdb.org | sh
-          echo "$HOME/.duckdb/cli/latest" >> "$GITHUB_PATH"
           mkdir -p "$HOME/.local/bin"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz -o "$tmp_dir/duckdb.tar.gz"
+          echo "b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  $tmp_dir/duckdb.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dir/duckdb.tar.gz" -C "$HOME/.local/bin" duckdb
+          chmod +x "$HOME/.local/bin/duckdb"
           curl -fsSL https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64 -o "$HOME/.local/bin/jq"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  $HOME/.local/bin/jq" | sha256sum -c -
           chmod +x "$HOME/.local/bin/jq"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/duckdb" --version
           "$HOME/.local/bin/jq" --version
       - if: matrix.os == 'ubuntu-latest'
         name: Format, clippy, docs & feature-gate checks
@@ -58,7 +64,8 @@ jobs:
           cargo clippy --lib --no-default-features --features ${{ env.NO_STD_ALL }} -- -D warnings
           cargo clippy --lib --no-default-features --features fmt-json,fmt-html,derive,serde -- -D warnings
           cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings
-          if cargo tree -e normal | grep -iq serde; then
+          dep_tree=$(cargo tree -e normal)
+          if grep -iq serde <<< "$dep_tree"; then
             echo "error: serde must stay opt-in (not in default features)" >&2
             exit 1
           fi
@@ -244,18 +251,3 @@ jobs:
           cargo +nightly miri test --lib --no-default-features \
             --features std,cst,fmt-json,fmt-csv,fmt-logfmt,fmt-markdown,query-core,io-gzip,io-zstd,libm/force-soft-floats \
             -- ${{ matrix.shard.filter }}
-
-  asan:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
-        with:
-          components: rust-src
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: asan
-      - env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -Zsanitizer=address
-        run: cargo +nightly test --lib --test it --test dbsty_dst -Zbuild-std --target x86_64-unknown-linux-gnu

@@ -484,9 +484,14 @@ impl ReadTx {
         if pk.len() != def.pk_cols.len() {
             return Err(pk_len_mismatch(pk.len(), def.pk_cols.len()));
         }
-        if let [ScalarValue::Int64(v)] = *pk {
+        if let [ScalarValue::Int64(v)] = *pk
+            && *def.columns[def.pk_cols[0]].logical_type.unwrap_dict() == LogicalType::Int64
+        {
             let probe = encode_i64_pk_probe(def.table_id, v, self.read_seq);
             return self.get_by_encoded_pk(def, &probe[..13], &probe, proj);
+        }
+        for (&ci, val) in def.pk_cols.iter().zip(pk) {
+            validate_scalar_against_col(val, &def.columns[ci], false)?;
         }
         self.get_projected_general(def, pk, proj)
     }

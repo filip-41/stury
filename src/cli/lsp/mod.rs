@@ -18,24 +18,28 @@ mod schema_ctx;
 mod tests;
 
 use std::collections::{HashMap, VecDeque};
+use std::fs;
 use std::io::{self, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use stury::formats::dispatch::{ReadOptions, format_cst_bytes, validate_bytes, with_doc_tape};
 use stury::formats::json as fjson;
 use stury::host::InlineExecutor;
 use stury::model::columnar::ScalarValue as SV;
+use stury::model::cst::editor::TapeProvenance;
+use stury::model::cst::tree::CstTree;
 use stury::model::format::FormatId as F;
-use stury::model::{SourceError, SourceErrorKind};
+use stury::model::{NodeKind, SourceError, SourceErrorKind, TreeTape, node_flags};
 use stury::ops::edit::EditSession;
 use stury::ops::outline::{OutlineOptions, PathStyle, outline_tape};
 use stury::ops::schema::{
     EmptyResolver, SchemaDoc, SchemaLoadOptions, ValidateOptions, ValidateScratch,
 };
 
+use self::position::prov_byte_span;
 use self::schema_ctx::{
     LoadedSchema, extract_schema_ref_string, head_slice_4k, resolve_jailed_schema_path,
     uri_to_local_path,
@@ -45,7 +49,7 @@ use super::args::CliOptions;
 use super::config::{ProjectConfig, discover_and_load, resolve_opt_for_file};
 use super::diag::{CliError as E, EXIT_OK};
 use super::input::{Res, s_obj, sb, sf, ss};
-use super::io::{detect_format_from_path, read_file_bounded};
+use super::io::{detect_format_from_path, read_file_bounded, strip_win_verbatim_path};
 use super::jail::{JailPolicy, JailedWorkspace};
 use super::jsonrpc::{
     RPC_INVALID_PARAMS, RPC_INVALID_REQUEST, RPC_METHOD_NOT_FOUND, RPC_PARSE_ERROR,
@@ -258,6 +262,16 @@ enum ReaderEvent {
     IoErr,
 }
 
+struct CachedSchema {
+    loaded: LoadedSchema,
+    stamp: Option<(SystemTime, u64)>,
+}
+
+fn schema_file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
 struct LspState {
     cli_opts: CliOptions,
     project_cfg: Option<ProjectConfig>,
@@ -272,7 +286,7 @@ struct LspState {
     formatting_enabled: bool,
     pos_encoding: PosEncoding,
     schema: Option<LoadedSchema>,
-    doc_schemas: HashMap<PathBuf, LoadedSchema>,
+    doc_schemas: HashMap<PathBuf, CachedSchema>,
     doc_schema_order: VecDeque<PathBuf>,
     schema_scratch: ValidateScratch,
     pending_diag: HashMap<String, (Instant, i64)>,
@@ -448,18 +462,34 @@ impl LspState {
         }
 
         let resolved_key = if let Some((jail, sp)) = jailed_target {
-            if !self.doc_schemas.contains_key(&sp)
-                && let Some(p_str) = sp.to_str()
-                && let Ok(doc) = load_offline_schema_jailed(&self.cli_opts, &jail, &sp, p_str)
-            {
-                if self.doc_schemas.len() >= MAX_CACHED_SCHEMAS
-                    && let Some(evict) = self.doc_schema_order.pop_front()
+            let cur_stamp = schema_file_stamp(&sp);
+            let needs_reload = match self.doc_schemas.get(&sp) {
+                None => true,
+                Some(entry) => force || entry.stamp != cur_stamp,
+            };
+            if needs_reload {
+                if let Some(p_str) = sp.to_str()
+                    && let Ok(doc) = load_offline_schema_jailed(&self.cli_opts, &jail, &sp, p_str)
                 {
-                    self.doc_schemas.remove(&evict);
+                    if !self.doc_schemas.contains_key(&sp) {
+                        if self.doc_schemas.len() >= MAX_CACHED_SCHEMAS
+                            && let Some(evict) = self.doc_schema_order.pop_front()
+                        {
+                            self.doc_schemas.remove(&evict);
+                        }
+                        self.doc_schema_order.push_back(sp.clone());
+                    }
+                    self.doc_schemas.insert(
+                        sp.clone(),
+                        CachedSchema {
+                            loaded: LoadedSchema::from_doc(doc),
+                            stamp: cur_stamp,
+                        },
+                    );
+                } else {
+                    self.doc_schemas.remove(&sp);
+                    self.doc_schema_order.retain(|p| p != &sp);
                 }
-                self.doc_schema_order.push_back(sp.clone());
-                self.doc_schemas
-                    .insert(sp.clone(), LoadedSchema::from_doc(doc));
             }
             self.doc_schemas.contains_key(&sp).then_some(sp)
         } else {
@@ -473,11 +503,35 @@ impl LspState {
         }
     }
 
+    fn evict_saved_schema(&mut self, uri: &str, out: &mut impl io::Write) {
+        let Some(local) = uri_to_local_path(uri) else {
+            return;
+        };
+        let canon = fs::canonicalize(&local)
+            .map(|p| strip_win_verbatim_path(&p))
+            .unwrap_or(local);
+        if self.doc_schemas.remove(&canon).is_none() {
+            return;
+        }
+        self.doc_schema_order.retain(|p| p != &canon);
+        let dependents: Vec<String> = self
+            .docs
+            .iter()
+            .filter(|(u, d)| u.as_str() != uri && d.schema_key.as_ref() == Some(&canon))
+            .map(|(u, _)| u.clone())
+            .collect();
+        for dep_uri in dependents {
+            self.refresh_doc_schema(&dep_uri, true);
+            self.schedule_diagnostics(&dep_uri, true, out);
+        }
+    }
+
     fn schema_for_doc(&self, doc: &DocEntry) -> Option<&LoadedSchema> {
         self.schema.as_ref().or_else(|| {
             doc.schema_key
                 .as_ref()
                 .and_then(|p| self.doc_schemas.get(p))
+                .map(|c| &c.loaded)
         })
     }
 
@@ -585,6 +639,7 @@ impl LspState {
                 doc.schema_key
                     .as_ref()
                     .and_then(|p| self.doc_schemas.get(p))
+                    .map(|c| &c.loaded)
             });
             if let Some(loaded) = active_schema {
                 let mut opts = ValidateOptions::default();
@@ -885,6 +940,7 @@ impl LspState {
                     .and_then(|p| s_get(p, "textDocument"))
                     .and_then(|td| s_str(td, "uri"))
                 {
+                    self.evict_saved_schema(uri, out);
                     self.refresh_doc_schema(uri, true);
                     self.schedule_diagnostics(uri, true, out);
                 }
@@ -1024,58 +1080,82 @@ impl LspState {
         }
     }
 
-    fn handle_document_symbol(&self, id: SV, params: Option<&SV>) -> String {
+    fn handle_document_symbol(&mut self, id: SV, params: Option<&SV>) -> String {
         let Some(uri) = params
             .and_then(|p| s_get(p, "textDocument"))
             .and_then(|td| s_str(td, "uri"))
         else {
             return rpc_err(id, RPC_INVALID_PARAMS, "Missing textDocument.uri");
         };
-        let Some(doc) = self.docs.get(uri) else {
-            return rpc_ok(id, SV::List(Vec::new()));
-        };
-        if doc.too_large {
+        let uri_owned = uri.to_owned();
+        if !self.docs.contains_key(&uri_owned) {
             return rpc_ok(id, SV::List(Vec::new()));
         }
-        let ro = ReadOptions::default();
+        if self.docs[&uri_owned].too_large {
+            return rpc_ok(id, SV::List(Vec::new()));
+        }
+        self.ensure_parsed_cache(&uri_owned);
+        let doc = &self.docs[&uri_owned];
+        let enc = self.pos_encoding;
         let opts = OutlineOptions {
             budget_bytes: 64 * 1024,
             max_depth: Some(12),
             path_style: PathStyle::Jq,
             ..OutlineOptions::default()
         };
-        let syms =
+        let build_syms = |tape: &TreeTape<'_>, prov_ctx: Option<(&CstTree, &[TapeProvenance])>| {
+            let report = outline_tape(doc.format.name(), tape, &opts);
+            let mut spans = HashMap::new();
+            collect_symbol_spans(tape, prov_ctx, &mut spans);
+            let list: Vec<SV> = report
+                .entries
+                .into_iter()
+                .take(MAX_SYMBOLS)
+                .map(|entry| {
+                    let kind = match entry.value_type.as_str() {
+                        "object" | "element" | "document" => 19, // Object
+                        "array" => 18,                           // Array
+                        "string" => 15,                          // String
+                        "int" | "uint" | "float" | "number" | "decimal" => 16, // Number
+                        "bool" => 17,                            // Boolean
+                        _ => 21,                                 // Null
+                    };
+                    let r = match spans.get(&entry.path) {
+                        Some(&(s, e)) => {
+                            let (sl, sc) = doc.line_index.to_position(&doc.text, s, enc);
+                            let (el, ec) = doc.line_index.to_position(&doc.text, e, enc);
+                            lsp_range(sl, sc, el, ec)
+                        }
+                        None => zero_range(),
+                    };
+                    let name = if entry.path == "." {
+                        "<root>".to_owned()
+                    } else {
+                        entry.path
+                    };
+                    s_obj(vec![
+                        ss("name", name),
+                        sf("kind", SV::Int64(kind)),
+                        sf(
+                            "location",
+                            s_obj(vec![ss("uri", &uri_owned), sf("range", r)]),
+                        ),
+                    ])
+                })
+                .collect();
+            list
+        };
+        let syms = if let Some(session) = self.cached_session(&uri_owned, doc)
+            && let Ok((tape, _facts, prov)) = session.project_tape()
+        {
+            build_syms(&tape, Some((session.tree(), &prov)))
+        } else {
+            let ro = ReadOptions::default();
             with_doc_tape::<_, SourceError>(doc.text.as_bytes(), doc.format, &ro, |tape, _| {
-                let report = outline_tape(doc.format.name(), tape, &opts);
-                let list: Vec<SV> = report
-                    .entries
-                    .into_iter()
-                    .take(MAX_SYMBOLS)
-                    .map(|entry| {
-                        let kind = match entry.value_type.as_str() {
-                            "object" | "element" | "document" => 19, // Object
-                            "array" => 18,                           // Array
-                            "string" => 15,                          // String
-                            "int" | "uint" | "float" | "number" | "decimal" => 16, // Number
-                            "bool" => 17,                            // Boolean
-                            _ => 21,                                 // Null
-                        };
-                        let name = if entry.path == "." {
-                            "<root>".to_owned()
-                        } else {
-                            entry.path.clone()
-                        };
-                        let r = zero_range();
-                        s_obj(vec![
-                            ss("name", name),
-                            sf("kind", SV::Int64(kind)),
-                            sf("location", s_obj(vec![ss("uri", uri), sf("range", r)])),
-                        ])
-                    })
-                    .collect();
-                Ok(list)
+                Ok(build_syms(tape, None))
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+        };
         rpc_ok(id, SV::List(syms))
     }
 
@@ -1175,6 +1255,7 @@ impl LspState {
             doc.schema_key
                 .as_ref()
                 .and_then(|k| self.doc_schemas.get(k))
+                .map(|c| &c.loaded)
         });
         let session = self
             .parsed_cache
@@ -1245,9 +1326,11 @@ impl LspState {
 }
 
 fn load_schema_from_raw(o: &CliOptions, path: &str, raw: &[u8]) -> Result<SchemaDoc, E> {
-    let mut opts = SchemaLoadOptions {
-        assert_format: o.schema_format_assert,
-        ..SchemaLoadOptions::default()
+    #[allow(clippy::field_reassign_with_default)]
+    let mut opts = {
+        let mut opts = SchemaLoadOptions::default();
+        opts.assert_format = o.schema_format_assert;
+        opts
     };
     if let Some(d) = o.max_depth {
         opts.max_depth = d;
@@ -1380,6 +1463,262 @@ pub(super) fn lsp_range(sl: u32, sc: u32, el: u32, ec: u32) -> SV {
 
 fn zero_range() -> SV {
     lsp_range(0, 0, 0, 0)
+}
+
+fn is_jq_ident(s: &str) -> bool {
+    let mut bs = s.bytes();
+    let Some(first) = bs.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bs.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn join_jq_key(parent: &str, key: &str) -> String {
+    let mut out = String::with_capacity(parent.len() + key.len() + 4);
+    if parent == "." {
+        out.push('.');
+    } else {
+        out.push_str(parent);
+        out.push('.');
+    }
+    if is_jq_ident(key) {
+        out.push_str(key);
+    } else {
+        out.push('"');
+        for ch in key.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ =
+                        std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+    out
+}
+
+fn merge_spans(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> Option<(usize, usize)> {
+    match (a, b) {
+        (Some((as_, ae)), Some((bs, be))) => Some((as_.min(bs), ae.max(be))),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+fn tape_leaf_span(node: stury::model::Node) -> Option<(usize, usize)> {
+    let kind = node.kind();
+    if node.is_container()
+        || (node.flags() & node_flags::IN_ARENA) != 0
+        || kind.is_some_and(NodeKind::is_inline_typed)
+    {
+        return None;
+    }
+    let start = (node.lo() & ((1u64 << 40) - 1)) as usize;
+    let len = node.n() as usize;
+    if len == 0
+        && matches!(
+            kind,
+            Some(NodeKind::True | NodeKind::False | NodeKind::Null | NodeKind::Number)
+        )
+    {
+        return None;
+    }
+    Some((start, start.saturating_add(len)))
+}
+
+fn tape_node_byte_span(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    prov_ctx: Option<(&CstTree, &[TapeProvenance])>,
+) -> Option<(usize, usize)> {
+    if let Some((tree, prov)) = prov_ctx
+        && let Some(&p) = prov.get(idx)
+        && let Some(sp) = prov_byte_span(tree, p)
+    {
+        return Some(sp);
+    }
+    let nodes = tape.nodes();
+    let node = *nodes.get(idx)?;
+    if !node.is_container() {
+        return tape_leaf_span(node);
+    }
+    let end = tape.next_sibling(idx).min(nodes.len());
+    let mut span = None;
+    for &n in &nodes[idx + 1..end] {
+        span = merge_spans(span, tape_leaf_span(n));
+    }
+    span
+}
+
+fn collect_symbol_spans(
+    tape: &TreeTape<'_>,
+    prov_ctx: Option<(&CstTree, &[TapeProvenance])>,
+    out: &mut HashMap<String, (usize, usize)>,
+) {
+    let nodes = tape.nodes();
+    if nodes.is_empty() {
+        return;
+    }
+    let root_idx = if nodes[0].kind() == Some(NodeKind::Document) {
+        let end = tape.next_sibling(0).min(nodes.len());
+        let mut cur = 1usize;
+        let mut elem_count = 0usize;
+        let mut single_elem = None;
+        let mut other = false;
+        while cur < end {
+            let cn = nodes[cur];
+            match cn.kind() {
+                Some(NodeKind::Element) => {
+                    elem_count += 1;
+                    single_elem = Some(cur);
+                }
+                Some(NodeKind::Text) if cn.is_ws_only() => {}
+                Some(NodeKind::Comment | NodeKind::Doctype) => {}
+                _ => other = true,
+            }
+            cur = tape.next_sibling(cur);
+        }
+        if elem_count == 1 && !other {
+            single_elem.unwrap_or(0)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let mut stack: Vec<(usize, String, usize)> = vec![(root_idx, ".".into(), 0)];
+    let mut key_buf = Vec::new();
+    while let Some((idx, path, depth)) = stack.pop() {
+        if out.len() >= MAX_SYMBOLS * 2 {
+            break;
+        }
+        if let Some(sp) = tape_node_byte_span(tape, idx, prov_ctx) {
+            out.entry(path.clone()).or_insert(sp);
+        }
+        if depth >= 12 {
+            continue;
+        }
+        let end = tape.next_sibling(idx).min(nodes.len());
+        match nodes[idx].kind() {
+            Some(NodeKind::Object) => {
+                let mut cur = idx + 1;
+                let mut children = Vec::new();
+                while cur < end {
+                    let kn = nodes[cur];
+                    let val_idx = tape.next_sibling(cur);
+                    if val_idx >= end {
+                        break;
+                    }
+                    if !kn.is_container()
+                        && let Ok(ks) =
+                            core::str::from_utf8(tape.decode_key_bytes(kn, &mut key_buf))
+                    {
+                        let child_path = join_jq_key(&path, ks);
+                        let member_span = merge_spans(
+                            tape_node_byte_span(tape, cur, prov_ctx),
+                            tape_node_byte_span(tape, val_idx, prov_ctx),
+                        );
+                        if let Some(sp) = member_span {
+                            out.entry(child_path.clone()).or_insert(sp);
+                        }
+                        children.push((val_idx, child_path, depth + 1));
+                    }
+                    cur = tape.next_sibling(val_idx);
+                }
+                for c in children.into_iter().rev() {
+                    stack.push(c);
+                }
+            }
+            Some(NodeKind::Array) => {
+                let mut cur = idx + 1;
+                let mut i = 0usize;
+                let mut children = Vec::new();
+                while cur < end {
+                    let child_path = format!("{path}[{i}]");
+                    children.push((cur, child_path, depth + 1));
+                    cur = tape.next_sibling(cur);
+                    i += 1;
+                }
+                for c in children.into_iter().rev() {
+                    stack.push(c);
+                }
+            }
+            Some(NodeKind::Element) => {
+                let mut cur = idx + 1;
+                // Skip tag name node if present.
+                if cur < end && nodes[cur].kind() == Some(NodeKind::String) {
+                    cur = tape.next_sibling(cur);
+                }
+                let mut children = Vec::new();
+                let mut tag_counts: HashMap<String, usize> = HashMap::new();
+                let mut scan = cur;
+                while scan < end {
+                    if nodes[scan].kind() == Some(NodeKind::Element)
+                        && scan + 1 < end
+                        && let Ok(tn) = core::str::from_utf8(
+                            tape.decode_key_bytes(nodes[scan + 1], &mut key_buf),
+                        )
+                    {
+                        *tag_counts.entry(tn.to_owned()).or_insert(0) += 1;
+                    }
+                    scan = tape.next_sibling(scan);
+                }
+                let mut tag_seen: HashMap<String, usize> = HashMap::new();
+                while cur < end {
+                    match nodes[cur].kind() {
+                        Some(NodeKind::Attr) => {
+                            let attr_end = tape.next_sibling(cur).min(end);
+                            if cur + 1 < attr_end
+                                && let Ok(an) = core::str::from_utf8(
+                                    tape.decode_key_bytes(nodes[cur + 1], &mut key_buf),
+                                )
+                            {
+                                let key = format!("@{an}");
+                                let child_path = join_jq_key(&path, &key);
+                                if let Some(sp) = tape_node_byte_span(tape, cur, prov_ctx) {
+                                    out.entry(child_path).or_insert(sp);
+                                }
+                            }
+                        }
+                        Some(NodeKind::Element) => {
+                            if cur + 1 < end
+                                && let Ok(tn) = core::str::from_utf8(
+                                    tape.decode_key_bytes(nodes[cur + 1], &mut key_buf),
+                                )
+                            {
+                                let base = join_jq_key(&path, tn);
+                                let total = tag_counts.get(tn).copied().unwrap_or(1);
+                                let child_path = if total > 1 {
+                                    let entry = tag_seen.entry(tn.to_owned()).or_insert(0);
+                                    let idx_n = *entry;
+                                    *entry += 1;
+                                    format!("{base}[{idx_n}]")
+                                } else {
+                                    base
+                                };
+                                children.push((cur, child_path, depth + 1));
+                            }
+                        }
+                        _ => {}
+                    }
+                    cur = tape.next_sibling(cur);
+                }
+                for c in children.into_iter().rev() {
+                    stack.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn lsp_diag(sl: u32, sc: u32, el: u32, ec: u32, severity: i64, source: &str, msg: &str) -> SV {

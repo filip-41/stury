@@ -1526,6 +1526,11 @@ pub(crate) fn emit_flat_kv_doc(
         return Err(WriteError::UnsupportedValue("root must be an object"));
     }
     let dropped = present_facts(tape, facts) - keep_facts;
+    check_facts_policy(
+        opts.facts_policy,
+        dropped,
+        "format cannot represent dropped facts",
+    )?;
     let mut scratch = Vec::new();
     let entries = collect_kv_entries(tape, 0, opts.sort_keys, &mut scratch, |vi, sc| {
         crate::model::cst::helpers::format_kv_tape_scalar(
@@ -3219,61 +3224,135 @@ fn write_variant_framed_json(
 }
 
 /// Writes a [`ScalarValue`] as JSON into `sink`, honoring indentation, color, and key sorting.
+///
+/// Uses an explicit heap work stack so deep nesting up to `MAX_JSON_WRITE_DEPTH` never overflows
+/// the call stack.
 #[cfg(feature = "__columnar")]
 pub(crate) fn write_scalar_json(
     val: &ScalarValue,
     depth: usize,
     sink: &mut JsonSink<'_>,
 ) -> Result<(), WriteError> {
-    if depth > MAX_JSON_WRITE_DEPTH {
-        return Err(WriteError::UnsupportedValue(
-            "JSON nesting depth limit exceeded",
-        ));
+    enum ScalarFrame<'a> {
+        List {
+            items: &'a [ScalarValue],
+            idx: usize,
+            depth: usize,
+        },
+        Struct {
+            fields: &'a [(Box<str>, ScalarValue)],
+            order: Option<Vec<usize>>,
+            idx: usize,
+            depth: usize,
+        },
     }
-    if emit_value_view_scalar(val.as_view(), sink)? {
-        return Ok(());
-    }
-    match val {
-        ScalarValue::Variant(raw) => write_variant_framed_json(raw, depth, sink),
-        ScalarValue::List(items) => {
-            if items.is_empty() {
-                return sink.push_colored(C_ARR, b"[]");
-            }
-            sink.push_colored(C_ARR, b"[")?;
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    sink.push_colored(C_ARR, sink.comma())?;
-                }
-                sink.push_indent(depth + 1)?;
-                write_scalar_json(item, depth + 1, sink)?;
-            }
-            sink.push_indent(depth)?;
-            sink.push_colored(C_ARR, b"]")
+
+    fn emit_or_push<'a>(
+        v: &'a ScalarValue,
+        depth: usize,
+        sink: &mut JsonSink<'_>,
+        stack: &mut Vec<ScalarFrame<'a>>,
+    ) -> Result<(), WriteError> {
+        if depth > MAX_JSON_WRITE_DEPTH {
+            return Err(WriteError::UnsupportedValue(
+                "JSON nesting depth limit exceeded",
+            ));
         }
-        ScalarValue::Struct(fields) => {
-            if fields.is_empty() {
-                return sink.push_colored(C_OBJ, b"{}");
-            }
-            let colon = sink.colon();
-            let mut order: Vec<usize> = (0..fields.len()).collect();
-            if sink.sort_keys {
-                order.sort_by(|&a, &b| fields[a].0.as_bytes().cmp(fields[b].0.as_bytes()));
-            }
-            sink.push_colored(C_OBJ, b"{")?;
-            for (i, idx) in order.into_iter().enumerate() {
-                if i > 0 {
-                    sink.push_colored(C_OBJ, sink.comma())?;
-                }
-                sink.push_indent(depth + 1)?;
-                sink.push_json_str(fields[idx].0.as_bytes(), C_FIELD)?;
-                sink.push_colored(C_OBJ, colon)?;
-                write_scalar_json(&fields[idx].1, depth + 1, sink)?;
-            }
-            sink.push_indent(depth)?;
-            sink.push_colored(C_OBJ, b"}")
+        if emit_value_view_scalar(v.as_view(), sink)? {
+            return Ok(());
         }
-        _ => unreachable!(),
+        match v {
+            ScalarValue::Variant(raw) => write_variant_framed_json(raw, depth, sink),
+            ScalarValue::List(items) => {
+                if items.is_empty() {
+                    sink.push_colored(C_ARR, b"[]")
+                } else {
+                    sink.push_colored(C_ARR, b"[")?;
+                    stack.push(ScalarFrame::List {
+                        items,
+                        idx: 0,
+                        depth,
+                    });
+                    Ok(())
+                }
+            }
+            ScalarValue::Struct(fields) => {
+                if fields.is_empty() {
+                    sink.push_colored(C_OBJ, b"{}")
+                } else {
+                    let order = if sink.sort_keys {
+                        let mut ord: Vec<usize> = (0..fields.len()).collect();
+                        ord.sort_by(|&a, &b| fields[a].0.as_bytes().cmp(fields[b].0.as_bytes()));
+                        Some(ord)
+                    } else {
+                        None
+                    };
+                    sink.push_colored(C_OBJ, b"{")?;
+                    stack.push(ScalarFrame::Struct {
+                        fields,
+                        order,
+                        idx: 0,
+                        depth,
+                    });
+                    Ok(())
+                }
+            }
+            _ => unreachable!(),
+        }
     }
+
+    let mut stack: Vec<ScalarFrame<'_>> = Vec::with_capacity(16);
+    emit_or_push(val, depth, sink, &mut stack)?;
+    let colon = sink.colon();
+    while let Some(frame) = stack.last_mut() {
+        match frame {
+            ScalarFrame::List { items, idx, depth } => {
+                if *idx < items.len() {
+                    let i = *idx;
+                    let d = *depth;
+                    *idx += 1;
+                    if i > 0 {
+                        sink.push_colored(C_ARR, sink.comma())?;
+                    }
+                    sink.push_indent(d + 1)?;
+                    let item = &items[i];
+                    emit_or_push(item, d + 1, sink, &mut stack)?;
+                } else {
+                    let d = *depth;
+                    stack.pop();
+                    sink.push_indent(d)?;
+                    sink.push_colored(C_ARR, b"]")?;
+                }
+            }
+            ScalarFrame::Struct {
+                fields,
+                order,
+                idx,
+                depth,
+            } => {
+                if *idx < fields.len() {
+                    let i = *idx;
+                    let d = *depth;
+                    *idx += 1;
+                    let fidx = order.as_ref().map_or(i, |o| o[i]);
+                    if i > 0 {
+                        sink.push_colored(C_OBJ, sink.comma())?;
+                    }
+                    sink.push_indent(d + 1)?;
+                    sink.push_json_str(fields[fidx].0.as_bytes(), C_FIELD)?;
+                    sink.push_colored(C_OBJ, colon)?;
+                    let fval = &fields[fidx].1;
+                    emit_or_push(fval, d + 1, sink, &mut stack)?;
+                } else {
+                    let d = *depth;
+                    stack.pop();
+                    sink.push_indent(d)?;
+                    sink.push_colored(C_OBJ, b"}")?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Formats a [`ScalarValue`] as compact RFC 8259 JSON into `out`.
@@ -3655,7 +3734,12 @@ impl crate::model::DemandSink for JsonEncodeSink<'_> {
                 self.out.push(b'"');
             }
             _ => {
-                let s = if k == NodeKind::Number { b } else { b"null" };
+                let s = match k {
+                    NodeKind::Number => b,
+                    NodeKind::True => b"true",
+                    NodeKind::False => b"false",
+                    _ => b"null",
+                };
                 if is_k {
                     self.out.push(b'"');
                 }
@@ -3679,7 +3763,10 @@ impl crate::model::DemandSink for JsonEncodeSink<'_> {
         let Some(is_k) = self.before() else {
             return ((), crate::model::SinkAction::Continue);
         };
-        let (o, q) = (&mut self.out, is_k || k == NodeKind::Timestamp64);
+        let (o, q) = (
+            &mut self.out,
+            is_k || matches!(k, NodeKind::Date32 | NodeKind::Timestamp64),
+        );
         if q {
             o.push(b'"');
         }
@@ -3695,6 +3782,7 @@ impl crate::model::DemandSink for JsonEncodeSink<'_> {
             },
             NodeKind::False => o.extend_from_slice(b"false"),
             NodeKind::True => o.extend_from_slice(b"true"),
+            NodeKind::Date32 => write_date32_bytes(lo as i32, o),
             NodeKind::Timestamp64 => {
                 write_timestamp64_raw_bytes(lo as i64, ((m >> 16) & 3) as u8, m as u16, o);
             }
@@ -4191,5 +4279,38 @@ mod tests {
             sink.flush_buf().unwrap();
             assert_eq!(core::str::from_utf8(&out).unwrap(), "{}");
         }
+    }
+
+    #[cfg(feature = "__columnar")]
+    #[test]
+    fn write_scalar_json_handles_deep_nesting_iteratively() {
+        let depth = 2000usize;
+        let mut val = ScalarValue::Int64(42);
+        for _ in 0..depth {
+            val = ScalarValue::List(alloc::vec![val]);
+        }
+        let mut out = String::new();
+        format_scalar_json(&val, &mut out);
+        assert_eq!(out.len(), depth * 2 + 2);
+        assert!(out.starts_with("[[[["));
+        assert!(out.ends_with("]]]]"));
+        assert!(out.contains("[42]"));
+    }
+
+    #[cfg(feature = "fmt-binary")]
+    #[test]
+    fn json_encode_sink_handles_date32_and_bool_bytes() {
+        use crate::model::{DemandSink, NodeRole};
+
+        let mut sink = JsonEncodeSink::new(b"");
+        let _ = sink.on_open((), 0, NodeKind::Array, NodeRole::Value);
+        let _ = sink.on_typed_scalar((), 0, 0, NodeKind::Date32, NodeRole::Value, 0);
+        let _ = sink.on_scalar_bytes((), b"", NodeKind::True, NodeRole::Value, 0);
+        let _ = sink.on_scalar_bytes((), b"", NodeKind::False, NodeRole::Value, 0);
+        let _ = sink.on_close((), 0, NodeKind::Array);
+        assert_eq!(
+            core::str::from_utf8(&sink.out).unwrap(),
+            r#"["1970-01-01",true,false]"#
+        );
     }
 }

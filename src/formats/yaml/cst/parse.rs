@@ -607,14 +607,46 @@ pub(crate) fn validate_yaml_with_depth_schema_dups_offset(
     validate_yaml_with_limits_schema_dups_offset(src, limits, dup_policy, schema)
 }
 
+pub(crate) fn validate_yaml_with_depth_schema_dups_and_seed_offset(
+    src: &[u8],
+    max_depth: usize,
+    dup_policy: super::project::DuplicateKeyPolicy,
+    schema: YamlSchema,
+    seed: u64,
+) -> Result<(), super::project::YamlErrorInfo> {
+    let limits = super::project::YamlProjectionLimits {
+        max_depth,
+        ..super::project::YamlProjectionLimits::for_source_len(src.len())
+    };
+    validate_yaml_with_limits_schema_dups_and_seed_offset(src, limits, dup_policy, schema, seed)
+}
+
 fn validate_yaml_with_limits_schema_dups_offset(
     src: &[u8],
     limits: super::project::YamlProjectionLimits,
     dup_policy: super::project::DuplicateKeyPolicy,
     schema: YamlSchema,
 ) -> Result<(), super::project::YamlErrorInfo> {
+    validate_yaml_with_limits_schema_dups_and_seed_offset(
+        src,
+        limits,
+        dup_policy,
+        schema,
+        0x9E37_79B9_7F4A_7C15,
+    )
+}
+
+fn validate_yaml_with_limits_schema_dups_and_seed_offset(
+    src: &[u8],
+    limits: super::project::YamlProjectionLimits,
+    dup_policy: super::project::DuplicateKeyPolicy,
+    schema: YamlSchema,
+    seed: u64,
+) -> Result<(), super::project::YamlErrorInfo> {
     if dup_policy == super::project::DuplicateKeyPolicy::Refuse {
-        return super::project::validate_yaml_refuse_dups_with_limits_offset(src, limits, schema);
+        return super::project::validate_yaml_refuse_dups_with_limits_and_seed_offset(
+            src, limits, schema, seed,
+        );
     }
     check_yaml_input_bytes(src).map_err(|err| super::project::YamlErrorInfo::syntax(err, 0))?;
     let st = ValidateState {
@@ -631,8 +663,8 @@ fn validate_yaml_with_limits_schema_dups_offset(
     let (done, _, _) = parse_yaml_with_policy_offset::<ValidatePolicy<'_>>(st, limits.max_depth)
         .map_err(|(err, offset, _)| super::project::YamlErrorInfo::syntax(err, offset))?;
     if done.needs_full_resolve {
-        super::project::validate_yaml_docs_fast_with_limits_offset(
-            src, limits, dup_policy, schema,
+        super::project::validate_yaml_docs_fast_with_limits_and_seed_offset(
+            src, limits, dup_policy, schema, seed,
         )?;
     }
     Ok(())

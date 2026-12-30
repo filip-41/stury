@@ -3070,6 +3070,7 @@ impl PipelineSink for HashJoinBuildSink {
         }
         let flat_schema: Vec<LogicalType> = schema.iter().map(unwrap_dict_type).collect();
         let mut all_batches = Vec::new();
+        let mut build_res = Vec::with_capacity(workers.len());
         let mut merged_stats = BuildKeyStats::empty();
         let mut has_i64_stats = false;
         for w in workers {
@@ -3077,7 +3078,7 @@ impl PipelineSink for HashJoinBuildSink {
                 has_i64_stats |= bw.track_i64_key_col.is_some();
                 merged_stats.merge(bw.stats);
                 all_batches.extend(bw.batches);
-                drop(bw.res);
+                build_res.push(bw.res);
             }
         }
         all_batches.sort_by_key(VectorBatch::seq);
@@ -3098,6 +3099,7 @@ impl PipelineSink for HashJoinBuildSink {
             allow_df && self.dyn_filter_slot.is_some(),
         )?;
         drop(all_batches);
+        drop(build_res);
         if allow_df && let (Some(slot), Some(df)) = (&self.dyn_filter_slot, &df_arc) {
             slot.publish_filters(vec![Arc::clone(df)]);
         }

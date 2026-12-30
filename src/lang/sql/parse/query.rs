@@ -586,11 +586,17 @@ impl<'a> Parser<'a> {
                             e.offset = e.offset.saturating_add(toff);
                             e
                         };
-                        let toks = super::super::lex::tokenize(&sql_src).map_err(shift)?;
                         let rem = p.max_depth.saturating_sub(p.depth);
-                        super::parse_statement(&toks, rem)
-                            .map(Box::new)
-                            .map_err(shift)
+                        let toks =
+                            super::super::lex::tokenize_with_depth(&sql_src, rem).map_err(shift)?;
+                        super::parse_statement_with_depths(
+                            &toks,
+                            p.depth,
+                            p.stmt_depth,
+                            p.max_depth,
+                        )
+                        .map(Box::new)
+                        .map_err(shift)
                     })
                     .transpose()?;
                 (TableFactor::Embed(lang, body, target), false)

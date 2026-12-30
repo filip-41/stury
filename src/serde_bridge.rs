@@ -680,8 +680,22 @@ impl<'de> de::Deserializer<'de> for TapeDeserializer<'de> {
     de_small! {
         deserialize_str() => |s, v| match s.resolve()?.1 { n if n.kind() == Some(NodeKind::Decimal64) => v.visit_string(format_date_ts_dec(NodeKind::Decimal64, n.lo(), n.n())), _ => s.deserialize_any(v) },
         deserialize_string() => |s, v| s.deserialize_str(v),
-        deserialize_f64() => |s, v| match s.decode_float(s.resolve()?.1, |x| x, |x| x as f64, |x| x as f64)? { Some(f) if f.is_finite() => v.visit_f64(f), Some(_) => Err(msg("number out of f64 range")), None => s.deserialize_any(v) },
-        deserialize_f32() => |s, v| match s.decode_float(s.resolve()?.1, |x| x as f32, |x| x as f32, |x| x as f32)? { Some(f) if f.is_finite() => v.visit_f32(f), Some(_) => Err(msg("number out of f32 range")), None => s.deserialize_any(v) },
+        deserialize_f64() => |s, v| {
+            let node = s.resolve()?.1;
+            match s.decode_float(node, |x| x, |x| x as f64, |x| x as f64)? {
+                Some(f) if f.is_finite() || node.kind() == Some(NodeKind::Float) => v.visit_f64(f),
+                Some(_) => Err(msg("number out of f64 range")),
+                None => s.deserialize_any(v),
+            }
+        },
+        deserialize_f32() => |s, v| {
+            let node = s.resolve()?.1;
+            match s.decode_float(node, |x| x as f32, |x| x as f32, |x| x as f32)? {
+                Some(f) if f.is_finite() || node.kind() == Some(NodeKind::Float) => v.visit_f32(f),
+                Some(_) => Err(msg("number out of f32 range")),
+                None => s.deserialize_any(v),
+            }
+        },
         deserialize_option() => |s, v| {
             let (idx, node) = s.resolve()?;
             match node.kind() {
@@ -1559,6 +1573,39 @@ mod tests {
             en_m,
             DocEnum::P(alloc::vec![String::from("a"), String::from("b")])
         );
+    }
+
+    #[test]
+    fn deserialize_non_finite_float_node_vs_ascii_overflow() {
+        use crate::model::{DemandSink, NodeKind, NodeRole, TapeSink};
+
+        // Non-finite Float nodes (e.g., CBOR/MsgPack/YAML) must deserialize into f64/f32.
+        for val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut sink = TapeSink::new(b"");
+            let regs = sink.init_regs();
+            let (regs, _) =
+                sink.on_typed_scalar(regs, val.to_bits(), 0, NodeKind::Float, NodeRole::Value, 0);
+            sink.finish_regs(regs);
+            let tape = sink.finish(0).unwrap();
+            let got64: f64 = de::Deserialize::deserialize(TapeDeserializer::new(&tape, 0)).unwrap();
+            let got32: f32 = de::Deserialize::deserialize(TapeDeserializer::new(&tape, 0)).unwrap();
+            if val.is_nan() {
+                assert!(got64.is_nan());
+                assert!(got32.is_nan());
+            } else {
+                assert_eq!(got64, val);
+                assert_eq!(got32, val as f32);
+            }
+        }
+
+        // ASCII Number overflowing to infinity must still be rejected.
+        let mut sink = TapeSink::new(b"1e999");
+        let regs = sink.init_regs();
+        let (regs, _) = sink.on_scalar(regs, 0, 5, NodeKind::Number, NodeRole::Value, 0);
+        sink.finish_regs(regs);
+        let tape = sink.finish(5).unwrap();
+        assert!(<f64 as de::Deserialize>::deserialize(TapeDeserializer::new(&tape, 0)).is_err());
+        assert!(<f32 as de::Deserialize>::deserialize(TapeDeserializer::new(&tape, 0)).is_err());
     }
 
     #[cfg(all(feature = "derive", feature = "fmt-json"))]

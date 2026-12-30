@@ -49,13 +49,14 @@ stury db index drop <DB_DIR> <NAME>
 
 stury anonymize [OPTIONS] [FILE]
 stury synth [OPTIONS]
+stury pipeline [OPTIONS] [SPEC]
 stury config [show|validate|schema] [OPTIONS]
 stury repl [OPTIONS] [FILE]
 stury serve <--stdio|--socket PATH> [OPTIONS]
 stury mcp [OPTIONS]
 stury lsp [--stdio] [--schema PATH] [OPTIONS]
 stury completions <bash|zsh|fish|powershell|elvish> [-o FILE]
-stury help [SUBCOMMAND|anonymize|synth|config|jq|sq|sql|jsonpath|xpath|css|peg|formats|languages|ci|streaming|joins|follow|lsp|exit-codes|all]
+stury help [SUBCOMMAND|anonymize|synth|pipeline|config|jq|sq|sql|jsonpath|xpath|css|peg|formats|languages|ci|streaming|joins|follow|lsp|exit-codes|all]
 stury help <db|schema> <SUBCMD>
 stury -h | --help | -V | --version
 ```
@@ -114,13 +115,14 @@ stury inspect --table warehouse.parquet
 | `db` | Manage experimental embedded ACID/MVCC `.dbsty/` directory databases (`init`, `import`, `export`, `search`, `get`, `delete`, `drop`, `compact`, `verify`, `status`, `index create|list|drop`). |
 | `anonymize` | Keyed deterministic pseudonymization and heuristic sanitization across CST formats, NDJSON, RFC 7464 JSON-seq, CSV, and TSV (zero ambient entropy). |
 | `synth` | Deterministic synthetic data generation from JSON Schema, privacy-aware `STSP` sketch profiles, or sampled data (parallel order-preserving morsels). |
+| `pipeline` | Run zero-serialization declarative multi-stage data pipelines (in-process `VectorBatch` passing). |
 | `config` | Inspect effective project configuration (`show`, default), validate `stury.toml` and referenced schemas/baselines (`validate`), or emit its JSON Schema (`schema`). |
 | `repl` | Interactive cancellable multi-language query REPL (equivalent to `stury --repl`). |
 | `serve` | Persistent NDJSON / JSON-RPC 2.0 daemon over `--stdio` or Unix domain `--socket PATH` with bounded LRU caching. |
 | `mcp` | Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio or loopback HTTP (`--http`) exposing workspace-jailed `stury_*` tools (equivalent to `stury --mcp`). |
 | `lsp` | Lightweight synchronous stdio Language Server Protocol (LSP) server with offline schema diagnostics, hover, document symbols, completion, code actions, and lossless CST formatting. |
 | `completions` | Emit shell completion scripts for `bash`, `zsh`, `fish`, `powershell`, or `elvish`. |
-| `help` | Show focused help for a subcommand, language, or topic (`validate`, `check`, `edit`, `patch`, `rewrite`, `fmt`, `diff`, `merge`, `inspect`, `outline`, `anonymize`, `synth`, `config`, `db`, `schema`, `repl`, `follow`, `serve`, `mcp`, `lsp`, `completions`, `formats`, `languages`, `jq`, `sq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`, `ci`, `streaming`, `joins`, `exit-codes`, `all`), plus sub-subcommand help via `stury help db <subcmd>`, `stury help schema <subcmd>`, or `stury <subcmd> <sub-subcmd> --help`. |
+| `help` | Show focused help for a subcommand, language, or topic (`validate`, `check`, `edit`, `patch`, `rewrite`, `fmt`, `diff`, `merge`, `inspect`, `outline`, `anonymize`, `synth`, `pipeline`, `config`, `db`, `schema`, `repl`, `follow`, `serve`, `mcp`, `lsp`, `completions`, `formats`, `languages`, `jq`, `sq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`, `ci`, `streaming`, `joins`, `exit-codes`, `all`), plus sub-subcommand help via `stury help db <subcmd>`, `stury help schema <subcmd>`, or `stury <subcmd> <sub-subcmd> --help`. |
 
 ### Subcommand details
 

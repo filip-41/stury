@@ -655,7 +655,11 @@ pub(super) fn eval_binary<'src>(
     }
 
     let promoted = if let Some((lk, rk)) = num_kind(&l).zip(num_kind(&r)) {
-        promote_num(lk, rk)
+        if dialect == EvalDialect::Jq2vl && op == BinaryOp::Div {
+            NumKind::F64
+        } else {
+            promote_num(lk, rk)
+        }
     } else if matches!(
         (lt_base, rt_base),
         (LogicalType::Float64, LogicalType::Decimal { .. })
@@ -743,7 +747,24 @@ fn eval_decimal_binary<'src>(
         let jq_add = dialect == EvalDialect::Jq2vl && op == BinaryOp::Add;
         let a = ctx.rescale_i128(l, i32::from(scale) - i32::from(sl), jq_add)?;
         let b = ctx.rescale_i128(r, i32::from(scale) - i32::from(sr), jq_add)?;
-        return ctx.eval_int(op, &a, &b, out_ty);
+        let out = ctx.eval_num_loop(
+            op,
+            &a,
+            &b,
+            0i128,
+            |x, y| x.checked_add(y).filter(|v| v.unsigned_abs() < DEC128_BOUND),
+            |x, y| {
+                let res = match op {
+                    BinaryOp::Add => x.checked_add(y),
+                    BinaryOp::Sub => x.checked_sub(y),
+                    _ => unreachable!(),
+                };
+                res.filter(|v| v.unsigned_abs() < DEC128_BOUND)
+                    .map(Some)
+                    .ok_or(EvalErrorCode::Overflow)
+            },
+        )?;
+        return Ok(ctx.finish(out_ty, ColumnData::FlatI128(out)));
     }
     if op == BinaryOp::Mod {
         let a = ctx.rescale_i128(l, i32::from(scale) - i32::from(sl), false)?;
@@ -935,4 +956,52 @@ fn eval_variant_arith<'src>(
     flush_arena_chunk(&mut owned, &mut buffers, None)?;
     out_vc.buffers = buffers.into_owned();
     Ok(ctx.finish(LogicalType::Variant, ColumnData::Variant(Box::new(out_vc))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jq2vl_int_div_promotes_to_f64_and_dec128_add_checks_bound() {
+        let l = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1]));
+        let r = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![2]));
+        let empty_err = ErrorMask::new(1);
+        let res = eval_binary(
+            BinaryOp::Div,
+            &l,
+            &empty_err,
+            &r,
+            &empty_err,
+            1,
+            EvalDialect::Jq2vl,
+            ErrorPolicy::FailFast,
+        )
+        .unwrap();
+        assert_eq!(res.logical_type, LogicalType::Float64);
+        assert_eq!(res.slice_row_scalar(0), ScalarValue::Float64(0.5));
+
+        let big = DEC128_BOUND as i128 - 1;
+        let dec_ty = LogicalType::Decimal {
+            precision: 38,
+            scale: 0,
+        };
+        let dl = ColumnVector::new(dec_ty.clone(), ColumnData::FlatI128(vec![big]));
+        let dr = ColumnVector::new(dec_ty, ColumnData::FlatI128(vec![1]));
+        let err = eval_binary(
+            BinaryOp::Add,
+            &dl,
+            &empty_err,
+            &dr,
+            &empty_err,
+            1,
+            EvalDialect::Sql3vl,
+            ErrorPolicy::FailFast,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, EngineError::Overflow),
+            "expected Overflow, got {err:?}"
+        );
+    }
 }

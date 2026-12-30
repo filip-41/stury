@@ -35,7 +35,7 @@ MAINTAINER = "Filip Szewczyk <filip-41@users.noreply.github.com>"
 WINGET_ID = "filip-41.stury"
 WINGET_SCHEMA_VERSION = "1.6.0"
 # Homebrew refuses descriptions opening with an article or exceeding 80 characters.
-DESC = "Query, schema, and lossless edit tool for 20 formats (sq, jq, SQL, JSONPath)"
+DESC = "Query, schema, and lossless edit tool for 30 formats (sq, jq, SQL, JSONPath)"
 ARCHIVE_RE = re.compile(
     r"stury-(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)-(macos|linux|windows)-(x86_64|aarch64)(?:-(musl))?\.(tar\.gz|zip)"
 )
@@ -332,12 +332,13 @@ def render_nfpm_config(a: Archive, packager: str, stage_dir: str) -> str:
         raise ValueError(f"unsupported nfpm packager: {packager}")
     nfpm_arch = NFPM_ARCH[a.arch]
     stage_posix = stage_dir.replace(os.sep, "/")
+    release = "0" if packager == "apk" else "1"
     lines = [
         'name: "stury"',
         f"arch: {_yaml_quote(nfpm_arch)}",
         'platform: "linux"',
         f"version: {_yaml_quote(a.version)}",
-        'release: "1"',
+        f"release: {_yaml_quote(release)}",
         'section: "utils"',
         'priority: "optional"',
         f"maintainer: {_yaml_quote(MAINTAINER)}",
@@ -415,6 +416,14 @@ def write_nfpm(found: list[Archive], out: str) -> list[str]:
     return written
 
 
+def _arch_pkgver(version: str) -> str:
+    """Convert a SemVer string to a valid Arch Linux PKGBUILD `pkgver` (forbids `-`)."""
+    pkgver = version.replace("-", "_")
+    if not re.fullmatch(r"[A-Za-z0-9._+]+", pkgver):
+        raise ValueError(f"invalid Arch pkgver derived from {version!r}")
+    return pkgver
+
+
 def render_pkgbuild(found: list[Archive]) -> tuple[str, str]:
     linux = {a.arch: a for a in found if a.os == "linux" and not a.is_musl}
     missing = [f"linux-{c}" for c in ("x86_64", "aarch64") if c not in linux]
@@ -423,11 +432,15 @@ def render_pkgbuild(found: list[Archive]) -> tuple[str, str]:
     x86 = linux["x86_64"]
     arm = linux["aarch64"]
     version = x86.version
+    pkgver = _arch_pkgver(version)
+    ver_var = "_pkgver" if pkgver != version else "pkgver"
+    upstream_line = f"_pkgver={version}\n" if pkgver != version else ""
 
     pkgbuild = (
         f"# Maintainer: {MAINTAINER}\n"
         "pkgname=stury-bin\n"
-        f"pkgver={version}\n"
+        f"{upstream_line}"
+        f"pkgver={pkgver}\n"
         "pkgrel=1\n"
         f'pkgdesc="{DESC}"\n'
         "arch=('x86_64' 'aarch64')\n"
@@ -435,13 +448,13 @@ def render_pkgbuild(found: list[Archive]) -> tuple[str, str]:
         "license=('MIT')\n"
         "provides=('stury')\n"
         "conflicts=('stury')\n"
-        f'source_x86_64=("stury-${{pkgver}}-linux-x86_64.tar.gz::https://github.com/{REPOSITORY}/releases/download/v${{pkgver}}/stury-${{pkgver}}-linux-x86_64.tar.gz")\n'
-        f'source_aarch64=("stury-${{pkgver}}-linux-aarch64.tar.gz::https://github.com/{REPOSITORY}/releases/download/v${{pkgver}}/stury-${{pkgver}}-linux-aarch64.tar.gz")\n'
+        f'source_x86_64=("stury-${{{ver_var}}}-linux-x86_64.tar.gz::https://github.com/{REPOSITORY}/releases/download/v${{{ver_var}}}/stury-${{{ver_var}}}-linux-x86_64.tar.gz")\n'
+        f'source_aarch64=("stury-${{{ver_var}}}-linux-aarch64.tar.gz::https://github.com/{REPOSITORY}/releases/download/v${{{ver_var}}}/stury-${{{ver_var}}}-linux-aarch64.tar.gz")\n'
         f"sha256sums_x86_64=('{x86.sha256}')\n"
         f"sha256sums_aarch64=('{arm.sha256}')\n"
         "\n"
         "package() {\n"
-        '  local _dir="${srcdir}/stury-${pkgver}-linux-${CARCH}"\n'
+        f'  local _dir="${{srcdir}}/stury-${{{ver_var}}}-linux-${{CARCH}}"\n'
         '  install -Dm755 "${_dir}/stury" "${pkgdir}/usr/bin/stury"\n'
         '  install -Dm644 "${_dir}/docs/stury.1" "${pkgdir}/usr/share/man/man1/stury.1"\n'
         '  install -Dm644 "${_dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"\n'
@@ -451,7 +464,7 @@ def render_pkgbuild(found: list[Archive]) -> tuple[str, str]:
     srcinfo = (
         "pkgbase = stury-bin\n"
         f"\tpkgdesc = {DESC}\n"
-        f"\tpkgver = {version}\n"
+        f"\tpkgver = {pkgver}\n"
         "\tpkgrel = 1\n"
         f"\turl = https://github.com/{REPOSITORY}\n"
         "\tarch = x86_64\n"

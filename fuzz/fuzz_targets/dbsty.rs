@@ -452,28 +452,27 @@ fn fuzz_search_params(seed: &[u8]) -> (String, String, String, SearchOptions) {
     } else {
         sql_safe
     };
-    let opts = SearchOptions {
-        limit: (b(1) & 1 != 0).then_some((b(2) as usize) % 16),
-        k1: match b(3) & 3 {
-            0 => 1.2,
-            1 => 0.0,
-            2 => f64::from(b(4)) / 10.0,
-            _ => f64::NAN,
-        },
-        b: match (b(3) >> 2) & 3 {
-            0 => 0.75,
-            1 => 0.0,
-            2 => 1.0,
-            _ => f64::from(b(5)) / 255.0,
-        },
-        field_weights: if b(3) & 16 != 0 {
-            vec![f64::from(b(4)), f64::from(b(5))]
-        } else {
-            Vec::new()
-        },
-        field_b: Vec::new(),
-        require_all_terms: (b(3) & 32) != 0,
+    let mut opts = SearchOptions::default();
+    opts.limit = (b(1) & 1 != 0).then_some((b(2) as usize) % 16);
+    opts.k1 = match b(3) & 3 {
+        0 => 1.2,
+        1 => 0.0,
+        2 => f64::from(b(4)) / 10.0,
+        _ => f64::NAN,
     };
+    opts.b = match (b(3) >> 2) & 3 {
+        0 => 0.75,
+        1 => 0.0,
+        2 => 1.0,
+        _ => f64::from(b(5)) / 255.0,
+    };
+    opts.field_weights = if b(3) & 16 != 0 {
+        vec![f64::from(b(4)), f64::from(b(5))]
+    } else {
+        Vec::new()
+    };
+    opts.field_b = Vec::new();
+    opts.require_all_terms = (b(3) & 32) != 0;
     (q_str, like_pat, re_pat, opts)
 }
 

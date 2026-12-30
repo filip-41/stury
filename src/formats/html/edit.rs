@@ -1807,9 +1807,40 @@ impl HtmlEditor {
         if !is_valid_tag_name_strict(new_tag) {
             return Err(HtmlEditError::InvalidTagName);
         }
-        let en = self.get_live_mut(node).ok_or(HtmlEditError::NodeNotFound)?;
         let lower = new_tag.to_ascii_lowercase();
         let new_atom = TagAtom::from_lower(lower.as_bytes());
+        let (ns, new_is_void) = {
+            let en = self.get_live(node).ok_or(HtmlEditError::NodeNotFound)?;
+            match &en.kind {
+                EditNodeKind::Source(s) if s.replaced_outer.is_none() => {
+                    let nv = s.ns == Namespace::Html && new_atom.is_serialize_void();
+                    if s.is_void != nv {
+                        return Err(HtmlEditError::InvalidTarget);
+                    }
+                    (s.ns, nv)
+                }
+                EditNodeKind::SynthElem { ns, .. } => {
+                    let nv = *ns == Namespace::Html && new_atom.is_serialize_void();
+                    if nv
+                        && en
+                            .children
+                            .iter()
+                            .any(|&cid| !self.nodes[cid.0 as usize].deleted)
+                    {
+                        return Err(HtmlEditError::VoidElement);
+                    }
+                    (*ns, nv)
+                }
+                _ => return Err(HtmlEditError::InvalidTarget),
+            }
+        };
+        if !new_is_void && (is_rawtext_tag(ns, new_atom) || is_rcdata_tag(ns, new_atom)) {
+            let inner_bytes = self.render_element_inner_bytes(node)?;
+            let inner_str =
+                core::str::from_utf8(&inner_bytes).map_err(|_| HtmlEditError::UnsafeRawText)?;
+            validate_rawtext_content(&lower, inner_str)?;
+        }
+        let en = self.get_live_mut(node).ok_or(HtmlEditError::NodeNotFound)?;
         match &mut en.kind {
             EditNodeKind::Source(s) if s.replaced_outer.is_none() => {
                 s.renamed_tag = Some(String::from(new_tag));
@@ -1826,7 +1857,7 @@ impl HtmlEditor {
             } => {
                 *tag = String::from(new_tag);
                 *atom = new_atom;
-                *is_void = *ns == Namespace::Html && new_atom.is_serialize_void();
+                *is_void = new_is_void;
                 *canon_name = canon_tag_name(*ns, lower.as_bytes());
             }
             _ => return Err(HtmlEditError::InvalidTarget),
@@ -2039,6 +2070,129 @@ impl HtmlEditor {
         }
     }
 
+    fn render_element_inner_bytes(&self, node: HtmlNodeId) -> Result<Vec<u8>, HtmlEditError> {
+        let en = &self.nodes[node.0 as usize];
+        if en.deleted {
+            return Ok(Vec::new());
+        }
+        match &en.kind {
+            EditNodeKind::Source(s) => {
+                if s.is_void {
+                    return Ok(Vec::new());
+                }
+                if s.self_closing || s.inner_replaced {
+                    let mut buf = Vec::new();
+                    self.render_nodes(&en.children, &mut buf);
+                    return Ok(buf);
+                }
+                let (lo, hi) = (s.inner.start, s.inner.end);
+                let mut raw: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+                self.collect_splices(node, &mut raw)?;
+                let mut local = Vec::new();
+                for (a, b, r) in raw {
+                    if a >= lo && b <= hi {
+                        local.push((a - lo, b - lo, r));
+                    }
+                }
+                let (bytes, _) = normalize_and_apply_splices(&self.src[lo..hi], local)?;
+                Ok(bytes)
+            }
+            EditNodeKind::SynthElem { is_void, .. } => {
+                if *is_void {
+                    return Ok(Vec::new());
+                }
+                let mut buf = Vec::new();
+                self.render_nodes(&en.children, &mut buf);
+                Ok(buf)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn has_edited_inner(&self, root: HtmlNodeId) -> bool {
+        let en = &self.nodes[root.0 as usize];
+        match &en.kind {
+            EditNodeKind::SynthElem { .. } => return true,
+            EditNodeKind::Source(s) => {
+                if s.renamed_tag.is_some()
+                    || s.inner_replaced
+                    || self.reordered_parents.contains_key(&root)
+                {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+        let mut stack: Vec<HtmlNodeId> = en.children.clone();
+        while let Some(cid) = stack.pop() {
+            let cn = &self.nodes[cid.0 as usize];
+            if cn.deleted {
+                return true;
+            }
+            match &cn.kind {
+                EditNodeKind::Source(cs) => {
+                    if cs.replaced_outer.is_some()
+                        || cs.renamed_tag.is_some()
+                        || cs.inner_replaced
+                        || !cs.added_attrs.is_empty()
+                        || cs
+                            .attr_edits
+                            .iter()
+                            .any(|e| !matches!(e, ExistingAttrEdit::Unchanged))
+                        || self.reordered_parents.contains_key(&cid)
+                    {
+                        return true;
+                    }
+                    stack.extend(cn.children.iter().copied());
+                }
+                EditNodeKind::SynthElem { .. } | EditNodeKind::RawBytes(_) => return true,
+                EditNodeKind::Document => {}
+            }
+        }
+        false
+    }
+
+    fn validate_edited_rawtext_elements(&self) -> Result<(), HtmlEditError> {
+        let mut stack = vec![HtmlNodeId::DOCUMENT];
+        while let Some(nid) = stack.pop() {
+            let en = &self.nodes[nid.0 as usize];
+            if en.deleted {
+                continue;
+            }
+            let raw_ctx = match &en.kind {
+                EditNodeKind::Source(s) if s.replaced_outer.is_none() && !s.is_void => {
+                    if is_rawtext_tag(s.ns, s.atom) || is_rcdata_tag(s.ns, s.atom) {
+                        Some(s.canon_name.to_ascii_lowercase())
+                    } else {
+                        None
+                    }
+                }
+                EditNodeKind::SynthElem {
+                    ns,
+                    atom,
+                    canon_name,
+                    is_void,
+                    ..
+                } if !*is_void && (is_rawtext_tag(*ns, *atom) || is_rcdata_tag(*ns, *atom)) => {
+                    Some(canon_name.to_ascii_lowercase())
+                }
+                _ => None,
+            };
+            if let Some(lower) = raw_ctx
+                && self.has_edited_inner(nid)
+            {
+                let inner_bytes = self.render_element_inner_bytes(nid)?;
+                let inner_str =
+                    core::str::from_utf8(&inner_bytes).map_err(|_| HtmlEditError::UnsafeRawText)?;
+                validate_rawtext_content(&lower, inner_str)?;
+            }
+            if !matches!(&en.kind, EditNodeKind::Source(s) if s.replaced_outer.is_some()) {
+                stack.extend(en.children.iter().copied());
+            }
+        }
+        Ok(())
+    }
+
     /// Commits all pending edits into final HTML bytes and minimal sorted non-overlapping splices.
     ///
     /// Untouched regions of the original document are preserved 100% byte-for-byte.
@@ -2049,6 +2203,7 @@ impl HtmlEditor {
                 splices: Vec::new(),
             });
         }
+        self.validate_edited_rawtext_elements()?;
         let mut raw: Vec<(usize, usize, Vec<u8>)> = Vec::new();
         self.collect_splices(HtmlNodeId::DOCUMENT, &mut raw)?;
         let (bytes, splices) = normalize_and_apply_splices(&self.src, raw)?;
@@ -2319,7 +2474,7 @@ fn spec_raw_bytes(
     if !is_raw {
         return format_text_for_context(ns, atom, lower, content);
     }
-    if is_rawtext_tag(ns, atom) {
+    if is_rawtext_tag(ns, atom) || is_rcdata_tag(ns, atom) {
         validate_rawtext_content(lower, content)?;
     }
     Ok(content.as_bytes().to_vec())
@@ -2702,5 +2857,98 @@ mod tests {
         let out = String::from_utf8(ed.commit_verified().unwrap().bytes).unwrap();
         assert_eq!(out, "<ul><li>b</li><!--mid--><li>a</li></ul>");
         assert_eq!(ed.children(ul).len(), 2);
+    }
+
+    #[test]
+    fn rename_element_void_guard_and_rawtext_rcdata_breakout_protection() {
+        // 1. Reject void <-> non-void renames on Source nodes.
+        let mut ed = HtmlEditor::parse(b"<div>hi</div><br>").unwrap();
+        let div = ed.find_elements_by_tag("div")[0];
+        let br = ed.find_elements_by_tag("br")[0];
+        assert_eq!(
+            ed.rename_element(div, "br"),
+            Err(HtmlEditError::InvalidTarget)
+        );
+        assert_eq!(
+            ed.rename_element(br, "span"),
+            Err(HtmlEditError::InvalidTarget)
+        );
+
+        // 2. Reject renaming an element to script/title when its inner content breaks out.
+        let mut ed2 =
+            HtmlEditor::parse(b"<div>x</script><img onerror=1></div><p>a</title>b</p>").unwrap();
+        let d2 = ed2.find_elements_by_tag("div")[0];
+        let p2 = ed2.find_elements_by_tag("p")[0];
+        assert_eq!(
+            ed2.rename_element(d2, "script"),
+            Err(HtmlEditError::UnsafeRawText)
+        );
+        assert_eq!(
+            ed2.rename_element(p2, "title"),
+            Err(HtmlEditError::UnsafeRawText)
+        );
+
+        // Safe rename to rawtext/RCDATA succeeds.
+        let mut ed_ok = HtmlEditor::parse(b"<div>var x = 1;</div>").unwrap();
+        let d_ok = ed_ok.find_elements_by_tag("div")[0];
+        ed_ok.rename_element(d_ok, "script").unwrap();
+        assert_eq!(
+            String::from_utf8(ed_ok.commit_verified().unwrap().bytes).unwrap(),
+            "<script>var x = 1;</script>"
+        );
+
+        // 3. Reject RawHtml RCDATA breakout directly in spec_raw_bytes.
+        let mut ed3 = HtmlEditor::parse(b"<title>ok</title><textarea>hi</textarea>").unwrap();
+        let title = ed3.find_elements_by_tag("title")[0];
+        let ta = ed3.find_elements_by_tag("textarea")[0];
+        assert_eq!(
+            ed3.insert_child(
+                title,
+                HtmlInsertPos::Last,
+                HtmlChildSpec::RawHtml(String::from("</title><script>1</script>")),
+            ),
+            Err(HtmlEditError::UnsafeRawText)
+        );
+        assert_eq!(
+            ed3.insert_child(
+                ta,
+                HtmlInsertPos::Last,
+                HtmlChildSpec::RawHtml(String::from("</textarea><img src=x>")),
+            ),
+            Err(HtmlEditError::UnsafeRawText)
+        );
+
+        // 4. Split-child concatenation breakout inside <script> and <title> caught on commit().
+        let mut ed4 = HtmlEditor::parse(b"<script></script>").unwrap();
+        let sc = ed4.find_elements_by_tag("script")[0];
+        ed4.insert_child(
+            sc,
+            HtmlInsertPos::Last,
+            HtmlChildSpec::Text(String::from("</scr")),
+        )
+        .unwrap();
+        ed4.insert_child(
+            sc,
+            HtmlInsertPos::Last,
+            HtmlChildSpec::Text(String::from("ipt><img onerror=1>")),
+        )
+        .unwrap();
+        assert_eq!(ed4.commit(), Err(HtmlEditError::UnsafeRawText));
+
+        let mut ed5 = HtmlEditor::parse(b"<title></title>").unwrap();
+        let ti = ed5.find_elements_by_tag("title")[0];
+        ed5.insert_child(
+            ti,
+            HtmlInsertPos::Last,
+            HtmlChildSpec::RawHtml(String::from("</tit")),
+        )
+        .unwrap();
+        ed5.insert_child(
+            ti,
+            HtmlInsertPos::Last,
+            HtmlChildSpec::RawHtml(String::from("le><b>x</b>")),
+        )
+        .unwrap();
+        assert_eq!(ed5.commit(), Err(HtmlEditError::UnsafeRawText));
     }
 }

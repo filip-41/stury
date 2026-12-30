@@ -204,6 +204,16 @@ struct ParallelWriteWorker<W: FormatBatchWriter, O: ByteWrite> {
     builder: Option<Box<dyn BatchChunkBuilder>>,
     wid: usize,
     seq: Option<(BatchSeq, u64)>,
+    single_worker: bool,
+    finished: bool,
+}
+
+impl<W: FormatBatchWriter, O: ByteWrite> Drop for ParallelWriteWorker<W, O> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.stream.finish_worker(self.wid);
+        }
+    }
 }
 
 impl<W: FormatBatchWriter + 'static, O: ByteWrite + 'static> WorkerSink
@@ -220,13 +230,18 @@ impl<W: FormatBatchWriter + 'static, O: ByteWrite + 'static> WorkerSink
         let c = Some(ctx.stage_cancel as &dyn CancelToken);
         let Some(ref mut b) = self.builder else {
             let o = take_to_owned_batch(batch.clone(), Some(ctx.budget_acct))?;
-            let (s, bs) = (o.seq(), o.batch_seq);
-            put_write(
-                &self.stream,
-                self.wid,
-                Some((s, bs, WriteItem::Batch(o))),
-                c,
-            )?;
+            if self.single_worker {
+                self.stream
+                    .with_out(|w| commit_write(w, WriteItem::Batch(o)))?;
+            } else {
+                let (s, bs) = (o.seq(), o.batch_seq);
+                put_write(
+                    &self.stream,
+                    self.wid,
+                    Some((s, bs, WriteItem::Batch(o))),
+                    c,
+                )?;
+            }
             return Ok(false);
         };
         let ns = batch.batch_seq;
@@ -235,16 +250,26 @@ impl<W: FormatBatchWriter + 'static, O: ByteWrite + 'static> WorkerSink
             && ns != ls.saturating_add(1)
         {
             if let Some(ch) = b.finish_chunk()? {
-                let it = Some((fs, ls, WriteItem::Chunk(ch)));
-                put_write(&self.stream, self.wid, it, c)?;
+                if self.single_worker {
+                    self.stream
+                        .with_out(|w| commit_write(w, WriteItem::Chunk(ch)))?;
+                } else {
+                    let it = Some((fs, ls, WriteItem::Chunk(ch)));
+                    put_write(&self.stream, self.wid, it, c)?;
+                }
             }
             self.seq = None;
         }
         let (mut s0, mut done) = (self.seq.map_or_else(|| batch.seq(), |x| x.0), Vec::new());
         b.push_batch(batch, &mut done)?;
         for ch in done {
-            let it = Some((s0, ns, WriteItem::Chunk(ch)));
-            put_write(&self.stream, self.wid, it, c)?;
+            if self.single_worker {
+                self.stream
+                    .with_out(|w| commit_write(w, WriteItem::Chunk(ch)))?;
+            } else {
+                let it = Some((s0, ns, WriteItem::Chunk(ch)));
+                put_write(&self.stream, self.wid, it, c)?;
+            }
             s0 = batch.seq();
         }
         self.seq = Some((s0, ns));
@@ -254,10 +279,21 @@ impl<W: FormatBatchWriter + 'static, O: ByteWrite + 'static> WorkerSink
         if let (Some((fs, ls)), Some(b)) = (self.seq.take(), self.builder.as_mut())
             && let Some(ch) = b.finish_chunk()?
         {
-            let it = Some((fs, ls, WriteItem::Chunk(ch)));
-            put_write(&self.stream, self.wid, it, None)?;
+            if self.single_worker {
+                self.stream
+                    .with_out(|w| commit_write(w, WriteItem::Chunk(ch)))?;
+            } else {
+                let it = Some((fs, ls, WriteItem::Chunk(ch)));
+                put_write(&self.stream, self.wid, it, None)?;
+            }
         }
-        put_write(&self.stream, self.wid, None, None)
+        self.finished = true;
+        if self.single_worker {
+            self.stream.finish_worker(self.wid);
+            Ok(())
+        } else {
+            put_write(&self.stream, self.wid, None, None)
+        }
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
         self
@@ -286,15 +322,21 @@ impl<W: FormatBatchWriter + 'static, O: ByteWrite + 'static> PipelineSink
             w.ensure_started(Some(schema))?;
             Ok(w.writer.new_chunk_builder())
         })?;
+        let active = ctx.workers.max(1);
+        self.0.set_active_workers(active);
         Ok(Box::new(ParallelWriteWorker {
             stream: Arc::clone(&self.0),
             builder,
-            wid: self.0.claim(ctx.workers),
+            wid: self.0.claim(active),
             seq: None,
+            single_worker: active <= 1,
+            finished: false,
         }))
     }
     fn skip_worker(&self, ctx: &SinkContext<'_>) -> Result<(), EngineError> {
-        put_write(&self.0, self.0.claim(ctx.workers), None, None)
+        let active = ctx.workers.max(1);
+        self.0.set_active_workers(active);
+        put_write(&self.0, self.0.claim(active), None, None)
     }
     fn finalize(
         &self,
@@ -523,6 +565,7 @@ impl PipelineSink for LimitSink {
             rows_by_seq: Arc::clone(&self.rows_by_seq),
             batches: Vec::new(),
             res: ctx.budget.register_reservation(0),
+            seen_dicts: SeenDictPtrs::default(),
         }))
     }
     fn finalize(
@@ -621,6 +664,7 @@ enum BuiltInWorker {
         rows_by_seq: Arc<SyncLock<BTreeMap<u64, usize>>>,
         batches: Vec<OwnedBatch>,
         res: MemoryReservation,
+        seen_dicts: SeenDictPtrs,
     },
     UngroupedAgg(UngroupedState),
     GroupedAgg(Box<WorkerGroupedState>, AggregateSpec),
@@ -715,6 +759,7 @@ impl WorkerSink for BuiltInWorker {
                 rows_by_seq,
                 batches,
                 res,
+                seen_dicts,
             } => {
                 if *target == Some(0) {
                     ctx.stage_cancel.cancel();
@@ -748,16 +793,22 @@ impl WorkerSink for BuiltInWorker {
                 if batch.batch_seq > cur_cut {
                     return Ok(true);
                 }
+                let added_bytes = seen_dicts.estimate_batch_untracked(&batch);
                 batches.push(batch);
+                let prev_len = batches.len();
                 if cur_cut < u64::MAX {
                     batches.retain(|b| b.batch_seq <= cur_cut);
                 }
-                let mut seen = SeenDictPtrs::default();
-                let bytes: usize = batches
-                    .iter()
-                    .map(|b| seen.estimate_batch_untracked(b))
-                    .sum();
-                res.set_usage(bytes)?;
+                if batches.len() == prev_len {
+                    res.track_add(added_bytes)?;
+                } else {
+                    *seen_dicts = SeenDictPtrs::default();
+                    let bytes: usize = batches
+                        .iter()
+                        .map(|b| seen_dicts.estimate_batch_untracked(b))
+                        .sum();
+                    res.set_usage(bytes)?;
+                }
                 if ctx.workers <= 1 && new_cut.is_some() {
                     ctx.stage_cancel.cancel();
                     return Ok(true);

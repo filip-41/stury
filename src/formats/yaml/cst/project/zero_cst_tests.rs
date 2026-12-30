@@ -3120,3 +3120,92 @@ fn yaml_cyclic_and_non_cyclic_complex_alias_keys() {
     assert!(validate_yaml(key_anchor_self_val).is_ok());
     assert_yaml_zero_cst_matches_cst(key_anchor_self_val, DuplicateKeyPolicy::Last);
 }
+
+#[test]
+fn yaml_hash_probe_cap_promotes_to_btree_fallback_across_all_paths() {
+    use alloc::format;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    // Craft 80 distinct string keys colliding into the same bucket mod 256 for a known seed
+    // so open-addressed tables exceed `MAX_PROBE = 64` and promote to `BTreeMap`/`BTreeSet`.
+    let seed: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut keys: Vec<String> = Vec::new();
+    let mut target_bucket: Option<usize> = None;
+    let mut n = 0usize;
+    while keys.len() < 80 {
+        let k = format!("k{n}");
+        let rk = RK::String(Cow::Borrowed(k.as_bytes()));
+        let b = (hash_resolved_key(&rk, seed) as usize) & 255;
+        match target_bucket {
+            None => {
+                target_bucket = Some(b);
+                keys.push(k);
+            }
+            Some(tb) if b == tb => keys.push(k),
+            _ => {}
+        }
+        n += 1;
+    }
+
+    // 1. DirectTapeSink path (no aliases/duplicates) + duplicate Refuse check.
+    let mut doc = String::new();
+    for (i, k) in keys.iter().enumerate() {
+        doc.push_str(&format!("{k}: {i}\n"));
+    }
+    let lim = YamlProjectionLimits::for_source_len(doc.len());
+    let tape = parse_yaml_to_tape_with_limits_and_seed(
+        doc.as_bytes(),
+        DuplicateKeyPolicy::Refuse,
+        lim,
+        YamlSchema::Core,
+        seed,
+    )
+    .expect("colliding keys must succeed via BTreeSet fallback");
+    assert_eq!(tape.container_len(0), Some(80));
+
+    let mut dup_doc = doc.clone();
+    dup_doc.push_str(&format!("{}: 999\n", keys[79]));
+    assert!(
+        parse_yaml_to_tape_with_limits_and_seed(
+            dup_doc.as_bytes(),
+            DuplicateKeyPolicy::Refuse,
+            lim,
+            YamlSchema::Core,
+            seed,
+        )
+        .is_err(),
+        "Refuse must still detect duplicate after BTree fallback"
+    );
+
+    // 2. FastProjector dedup_entries path (duplicate key forces fallback out of DirectTapeSink).
+    let tape_last = parse_yaml_to_tape_with_limits_and_seed(
+        dup_doc.as_bytes(),
+        DuplicateKeyPolicy::Last,
+        lim,
+        YamlSchema::Core,
+        seed,
+    )
+    .expect("dedup_entries BTreeMap fallback must succeed");
+    assert_eq!(tape_last.container_len(0), Some(80));
+
+    // 3. KeySet merge path (`<<: *base`).
+    let mut merge_doc = String::from("base: &b\n");
+    for (i, k) in keys.iter().enumerate() {
+        merge_doc.push_str(&format!("  {k}: {i}\n"));
+    }
+    merge_doc.push_str("merged:\n  <<: *b\n");
+    for (i, k) in keys.iter().take(70).enumerate() {
+        merge_doc.push_str(&format!("  {k}: {}\n", i + 1000));
+    }
+    let mlim = YamlProjectionLimits::for_source_len(merge_doc.len());
+    let mtape = parse_yaml_to_tape_with_limits_and_seed(
+        merge_doc.as_bytes(),
+        DuplicateKeyPolicy::Last,
+        mlim,
+        YamlSchema::Core,
+        seed,
+    )
+    .expect("KeySet BTreeSet fallback during merge must succeed");
+    assert_eq!(mtape.container_len(0), Some(2));
+}

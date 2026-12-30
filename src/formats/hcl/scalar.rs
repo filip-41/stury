@@ -303,6 +303,7 @@ fn run_str_scan_at(
                         let r = *ht;
                         i += 1;
                         st.pop();
+                        depth = depth.saturating_sub(1);
                         if st.is_empty() {
                             break Ok((i, false, r));
                         }

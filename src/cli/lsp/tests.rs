@@ -1749,3 +1749,164 @@ fn did_change_cached_line_index_and_bounded_parsed_cache() {
         .expect("hover after didChange");
     assert!(md.contains(".b"), "{md}");
 }
+
+#[test]
+fn lsp_audit_fixes_multiroot_uri_didsave_symbols_and_aria_idrefs() {
+    use super::{resolve_jailed_schema_path, s_i64};
+    use std::path::PathBuf;
+    use stury::host::os_seed;
+
+    // 1. uri_to_local_path rejects non-localhost authorities, strips query/fragment, and handles Windows drive letters.
+    assert_eq!(
+        uri_to_local_path("file://evil.example.com/etc/passwd"),
+        None
+    );
+    assert_eq!(
+        uri_to_local_path("file://localhost/tmp/a.json?v=1#frag"),
+        Some(PathBuf::from("/tmp/a.json"))
+    );
+    assert_eq!(
+        uri_to_local_path("file:///tmp/b.json#sec"),
+        Some(PathBuf::from("/tmp/b.json"))
+    );
+    assert_eq!(
+        uri_to_local_path("file:///C:/Users/dev/app.json"),
+        Some(PathBuf::from("C:/Users/dev/app.json"))
+    );
+    assert_eq!(
+        uri_to_local_path("file:///C%3A/Users/dev/app.json?x=1"),
+        Some(PathBuf::from("C:/Users/dev/app.json"))
+    );
+
+    // 2. Multi-root resolve_jailed_schema_path resolves file:// URI inside the second root.
+    let base = std::env::temp_dir().join(format!("stury-lsp-multiroot-{:016x}", os_seed()));
+    let r1 = base.join("root1");
+    let r2 = base.join("root2");
+    std::fs::create_dir_all(&r1).unwrap();
+    std::fs::create_dir_all(&r2).unwrap();
+    let s2 = r2.join("app.schema.json");
+    std::fs::write(
+        &s2,
+        r#"{"type":"object","properties":{"port":{"type":"integer"}}}"#,
+    )
+    .unwrap();
+    let d1 = r1.join("doc.json");
+    std::fs::write(&d1, "{}").unwrap();
+    let doc_uri = format!("file://{}", d1.display());
+    let s2_uri = format!("file://{}", s2.display());
+    let resolved = resolve_jailed_schema_path(&doc_uri, &s2_uri, &[r1.clone(), r2.clone()], None);
+    assert!(
+        resolved.is_some(),
+        "file:// schema in second workspace root must resolve"
+    );
+
+    // 3. didSave on a cached schema file evicts it and refreshes dependent open documents.
+    let mut st = LspState::new(&CliOptions::default(), None, None);
+    st.workspace_roots = vec![r1.clone(), r2.clone()];
+    let mut sink = Vec::new();
+    let doc_text = format!(r#"{{"$schema":"{s2_uri}","port":"bad"}}"#);
+    st.handle_notification(
+        "textDocument/didOpen",
+        Some(&s_obj(vec![sf(
+            "textDocument",
+            s_obj(vec![
+                ss("uri", &doc_uri),
+                ss("languageId", "json"),
+                sf("version", SV::Int64(1)),
+                ss("text", &doc_text),
+            ]),
+        )])),
+        &mut sink,
+    );
+    let d_before = st
+        .build_diagnostics_notification(&doc_uri)
+        .expect("diags before");
+    assert!(
+        d_before.contains("integer") || d_before.contains("type"),
+        "{d_before}"
+    );
+
+    // Now relax schema on disk to allow string and send didSave on the schema URI.
+    std::fs::write(
+        &s2,
+        r#"{"type":"object","properties":{"port":{"type":"string"}}}"#,
+    )
+    .unwrap();
+    sink.clear();
+    st.handle_notification(
+        "textDocument/didSave",
+        Some(&s_obj(vec![sf(
+            "textDocument",
+            s_obj(vec![ss("uri", &s2_uri)]),
+        )])),
+        &mut sink,
+    );
+    let d_after = st
+        .build_diagnostics_notification(&doc_uri)
+        .expect("diags after");
+    assert!(
+        d_after.contains(r#""diagnostics":[]"#),
+        "expected clean diagnostics after schema didSave eviction, got {d_after}"
+    );
+
+    // 4. textDocument/documentSymbol returns real line/column ranges (not all zero_range).
+    let json_doc = "{\n  \"server\": {\n    \"port\": 8080\n  }\n}\n";
+    let mut st_sym = new_state_with_doc("file:///sym.json", F::Json, json_doc, None);
+    let sym_resp = parse_resp(&st_sym.handle_document_symbol(
+        SV::Int64(1),
+        Some(&s_obj(vec![sf(
+            "textDocument",
+            s_obj(vec![ss("uri", "file:///sym.json")]),
+        )])),
+    ));
+    let SV::List(syms) = s_get(&sym_resp, "result").unwrap() else {
+        panic!("expected symbol list: {sym_resp:?}");
+    };
+    let port_sym = syms
+        .iter()
+        .find(|s| s_str(s, "name") == Some(".server.port"))
+        .expect("expected .server.port symbol");
+    let port_start_line = s_get(port_sym, "location")
+        .and_then(|l| s_get(l, "range"))
+        .and_then(|r| s_get(r, "start"))
+        .and_then(|p| s_i64(p, "line"));
+    assert_eq!(
+        port_start_line,
+        Some(2),
+        "expected line 2 for .server.port: {port_sym:?}"
+    );
+
+    // 5. aria-* IDREF attributes parse space-separated bare IDs (not #id).
+    let html = "<section>\n  <h1 id=\"hdr\">Title</h1>\n  <p id=\"desc\">Info</p>\n  <div aria-labelledby=\"hdr desc\" aria-label=\"hdr\">Body</div>\n</section>\n";
+    let mut st_aria = new_state_with_doc("file:///page.xml", F::Xml, html, None);
+    // Definition on `desc` inside `aria-labelledby="hdr desc"` (line 3, col 28).
+    let def_resp = parse_resp(
+        &st_aria.handle_definition(SV::Int64(2), Some(&pos_params("file:///page.xml", 3, 28))),
+    );
+    let def_line = s_get(&def_resp, "result")
+        .and_then(|r| s_get(r, "range"))
+        .and_then(|r| s_get(r, "start"))
+        .and_then(|p| s_i64(p, "line"));
+    assert_eq!(
+        def_line,
+        Some(2),
+        "expected definition at <p id=\"desc\"> line 2: {def_resp:?}"
+    );
+
+    // Rename `hdr` updates id="hdr" and aria-labelledby="hdr desc", NOT aria-label="hdr".
+    let ren_resp = parse_resp(&st_aria.handle_rename(
+        SV::Int64(3),
+        Some(&rename_params("file:///page.xml", 1, 11, "heading")),
+    ));
+    let changes = s_get(s_get(&ren_resp, "result").unwrap(), "changes").unwrap();
+    let SV::List(edits) = s_get(changes, "file:///page.xml").unwrap() else {
+        panic!("expected rename edits: {ren_resp:?}");
+    };
+    assert_eq!(
+        edits.len(),
+        2,
+        "expected exactly 2 edits (id + aria-labelledby, not aria-label): {edits:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -146,10 +146,12 @@ pub(crate) fn run_synth(o: &CliOptions) -> Res {
     let profile;
     let source = if let Some(ref sp) = o.schema_path {
         let bytes = read_file_bounded(sp, o.max_memory)?;
-        let load_opts = SchemaLoadOptions {
-            dialect: o.schema_draft,
-            root_name: o.proto_message.clone(),
-            ..SchemaLoadOptions::default()
+        #[allow(clippy::field_reassign_with_default)]
+        let load_opts = {
+            let mut load_opts = SchemaLoadOptions::default();
+            load_opts.dialect = o.schema_draft;
+            load_opts.root_name = o.proto_message.clone();
+            load_opts
         };
         let dialect =
             super::schema::detect_schema_dialect(sp, &bytes, o.schema_draft, o.schema_dtd);
@@ -443,7 +445,7 @@ impl CsvRowScratch {
             Some(stury::model::NodeKind::String) => {
                 if let Some(raw) = tape.raw_bytes(vn) {
                     if (vn.flags() & stury::model::node_flags::NEEDS_DECODE) != 0 {
-                        if stury::model::unescape_json_string(raw, arena).is_err() {
+                        if stury::model::unescape_json_string_append(raw, arena).is_err() {
                             arena.truncate(start);
                             arena.extend_from_slice(raw);
                         }
@@ -589,5 +591,24 @@ fn map_synth_err(e: SynthError) -> CliError {
             CliError::with_code(EXIT_RUNTIME, format!("stury: {e}"))
         }
         _ => CliError::with_code(EXIT_RUNTIME, format!("stury: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_row_scratch_preserves_prior_cells_across_escaped_strings() {
+        let mut scratch = CsvRowScratch::new(None);
+        let row1 = br#"{"a":"alpha","b":"line1\nline2","c":"say \"hi\" \u0041"}"#;
+        scratch.format_row(row1, b',').expect("row 1");
+        let s1 = std::str::from_utf8(&scratch.line_buf).unwrap();
+        assert_eq!(s1, "a,b,c\nalpha,\"line1\nline2\",\"say \"\"hi\"\" A\"\n");
+
+        let row2 = br#"{"a":"first","b":"tab\there","c":"plain"}"#;
+        scratch.format_row(row2, b'\t').expect("row 2");
+        let s2 = std::str::from_utf8(&scratch.line_buf).unwrap();
+        assert_eq!(s2, "first\t\"tab\there\"\tplain\n");
     }
 }

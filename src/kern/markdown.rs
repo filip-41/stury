@@ -527,9 +527,10 @@ mod x86 {
 
 /// Scans for the next line boundary (`\n`, `\r\n`, or bare `\r`) while simultaneously detecting
 /// any `0x00` byte in the line content (CommonMark §2.3).
+#[allow(dead_code)]
 #[inline]
 #[must_use]
-fn scan_line_end_with_tier(haystack: &[u8], tier: ClampedTier) -> LineScan {
+pub(crate) fn scan_line_end_with_tier(haystack: &[u8], tier: ClampedTier) -> LineScan {
     match tier.get() {
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         IsaTier::Arm64Neon => {
@@ -551,16 +552,30 @@ fn scan_line_end_with_tier(haystack: &[u8], tier: ClampedTier) -> LineScan {
 }
 
 /// Scans for the next line boundary (`\n`, `\r\n`, or bare `\r`) using the best supported ISA.
-#[inline]
+#[cfg_attr(target_feature = "neon", inline(always))]
+#[cfg_attr(not(target_feature = "neon"), inline)]
 #[must_use]
 pub(crate) fn scan_line_end(haystack: &[u8]) -> LineScan {
-    scan_line_end_with_tier(haystack, ClampedTier::detect())
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        // SAFETY: `target_feature = "neon"` is enabled at compile time.
+        unsafe { neon::scan_line_end(haystack) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+    {
+        scan_line_end_with_tier(haystack, ClampedTier::detect())
+    }
 }
 
 /// Returns a 64-bit mask of bytes in `haystack[..haystack.len().min(64)]` belonging to `lut`.
+#[allow(dead_code)]
 #[inline]
 #[must_use]
-fn scan_ascii_class_64_with_tier(haystack: &[u8], lut: &AsciiClassLut, tier: ClampedTier) -> u64 {
+pub(crate) fn scan_ascii_class_64_with_tier(
+    haystack: &[u8],
+    lut: &AsciiClassLut,
+    tier: ClampedTier,
+) -> u64 {
     match tier.get() {
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         IsaTier::Arm64Neon => {
@@ -582,10 +597,19 @@ fn scan_ascii_class_64_with_tier(haystack: &[u8], lut: &AsciiClassLut, tier: Cla
 }
 
 /// Returns a 64-bit mask of bytes in `haystack[..haystack.len().min(64)]` belonging to `lut`.
-#[inline]
+#[cfg_attr(target_feature = "neon", inline(always))]
+#[cfg_attr(not(target_feature = "neon"), inline)]
 #[must_use]
 pub(crate) fn scan_ascii_class_64(haystack: &[u8], lut: &AsciiClassLut) -> u64 {
-    scan_ascii_class_64_with_tier(haystack, lut, ClampedTier::detect())
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        // SAFETY: `target_feature = "neon"` is enabled at compile time.
+        unsafe { neon::scan_ascii_class_64(haystack, lut) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+    {
+        scan_ascii_class_64_with_tier(haystack, lut, ClampedTier::detect())
+    }
 }
 
 /// Vectorized scanner for top-level CommonMark 0.31.2 closing code fences.

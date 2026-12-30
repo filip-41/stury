@@ -788,7 +788,10 @@ impl Emitter {
             AstKind::Seq(t) => self.emit_seq(t, true),
             AstKind::Obj(inner) => {
                 self.push(PegInstr::OpenObj, alt.offset)?;
-                self.emit_cut_alt(inner)?;
+                let saved = core::mem::replace(&mut self.in_arr, false);
+                let res = self.emit_cut_alt(inner);
+                self.in_arr = saved;
+                res?;
                 self.push(PegInstr::CloseContainer, alt.offset)
             }
             _ => {
@@ -926,6 +929,38 @@ mod tests {
                 .filter(|i| matches!(i, PegInstr::Choice(..)))
                 .count()
                 >= 2
+        );
+    }
+
+    #[test]
+    fn emit_cut_alt_obj_clears_in_arr_inside_array() {
+        // Array `@[ ... ]` containing an LL(1) choice whose arm is an object calling an uncaptured
+        // rule: clearing `in_arr` inside `emit_cut_alt`'s `AstKind::Obj` arm ensures `sep` is NOT
+        // wrapped as an array element capture (`BeginCap`/`EndCap`) inside the object.
+        let grammar = r#"
+            entry <- @[ ({ a: 'x' sep b: 'y' } / { c: 'z' sep d: 'w' })+ ]
+            sep <- ','
+        "#;
+        let prog = compile(grammar).unwrap();
+        let open_pos = prog
+            .insts
+            .iter()
+            .position(|i| matches!(i, PegInstr::OpenObj))
+            .expect("expected OpenObj");
+        let close_pos = prog.insts[open_pos..]
+            .iter()
+            .position(|i| matches!(i, PegInstr::CloseContainer))
+            .expect("expected CloseContainer")
+            + open_pos;
+        // Between `OpenObj` and `CloseContainer`, only fields `a` and `b` should emit `CloseCap`
+        // (not `sep`, which would emit an extra `CloseCap` if `in_arr` leaked into the object).
+        let cap_calls = prog.insts[open_pos..close_pos]
+            .iter()
+            .filter(|i| matches!(i, PegInstr::CloseCap))
+            .count();
+        assert_eq!(
+            cap_calls, 2,
+            "in_arr must be cleared inside emit_cut_alt Obj"
         );
     }
 }

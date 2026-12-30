@@ -2928,16 +2928,14 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
     assert_eq!(alpha_hits[0].pk[0], ScalarValue::Int64(4));
 
     // 3. ReadTx::search_source returns `[id, title, body, _score]` queryable by SQL!
+    #[allow(clippy::field_reassign_with_default)]
+    let sopts = {
+        let mut o = SearchOptions::default();
+        o.require_all_terms = true;
+        o
+    };
     let ssrc = rtx
-        .search_source(
-            "docs",
-            "idx_docs_srch",
-            "rust columnar",
-            &SearchOptions {
-                require_all_terms: true,
-                ..SearchOptions::default()
-            },
-        )
+        .search_source("docs", "idx_docs_srch", "rust columnar", &sopts)
         .unwrap();
     let srows = QueryEngine::new()
         .with_table("s", Arc::new(ssrc) as Arc<dyn TableSource>)

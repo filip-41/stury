@@ -799,7 +799,9 @@ impl CsvReadAtSource {
                 data_start,
                 has_quotes,
             }
-        } else if req_chunk >= PAR_CSV_MIN_BYTES && exec.parallelism() <= 1 {
+        } else if (req_chunk >= PAR_CSV_MIN_BYTES && exec.parallelism() <= 1)
+            || p.opts.comment.is_some()
+        {
             eff_chunk = eff_chunk.min(MAX_STREAM_RECORD_BYTES.min(data_len));
             ReadAtMode::StreamingSingle {
                 start: data_start,
@@ -1342,18 +1344,46 @@ impl CsvReadAtSource {
                     tail_budget.release_all();
                     return Err(e.into());
                 }
-                let q_cnt = scan_csv_quote_parity_clamped(
-                    chunk_buf,
-                    self.core.plan.schema.quote,
-                    self.core.plan.tier,
-                );
-                let mut has_quotes = q_cnt > 0;
-                let ends_clean_nl = (q_cnt & 1) == 0 && chunk_buf.last().copied() == Some(b'\n');
+                let (mut has_quotes, ends_in_quote) = if let Some(comment) =
+                    self.core.plan.opts.comment
+                {
+                    let quote = self.core.plan.schema.quote;
+                    let (mut p, mut in_q, mut saw_q, mut at_line_start) =
+                        (0usize, false, false, true);
+                    while p < chunk_buf.len() {
+                        if at_line_start && !in_q && chunk_buf[p] == comment {
+                            p = match memchr::memchr(b'\n', &chunk_buf[p..]) {
+                                Some(rel) => p + rel + 1,
+                                None => chunk_buf.len(),
+                            };
+                            at_line_start = p < chunk_buf.len() || chunk_buf.last() == Some(&b'\n');
+                            continue;
+                        }
+                        let b = chunk_buf[p];
+                        if b == quote {
+                            in_q = !in_q;
+                            saw_q = true;
+                            at_line_start = false;
+                        } else {
+                            at_line_start = b == b'\n' && !in_q;
+                        }
+                        p += 1;
+                    }
+                    (saw_q, in_q)
+                } else {
+                    let q_cnt = scan_csv_quote_parity_clamped(
+                        chunk_buf,
+                        self.core.plan.schema.quote,
+                        self.core.plan.tier,
+                    );
+                    (q_cnt > 0, (q_cnt & 1) != 0)
+                };
+                let ends_clean_nl = !ends_in_quote && chunk_buf.last().copied() == Some(b'\n');
                 if win_start + base_len < morsel.file_end && !ends_clean_nl {
                     match self.extend_tail(
                         morsel.file_end,
                         win_start + base_len,
-                        (q_cnt & 1) != 0,
+                        ends_in_quote,
                         LOOKAHEAD_STRIP_BYTES,
                         0,
                         tail_budget,

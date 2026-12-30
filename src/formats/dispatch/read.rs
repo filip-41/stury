@@ -220,6 +220,23 @@ fn open_sheet(bytes: &[u8], fmt: F) -> Result<fmts::sheet::SheetReader<'_>, Sour
     Ok(r)
 }
 
+#[cfg(any(feature = "fmt-yaml", feature = "fmt-config"))]
+#[inline]
+fn dispatch_hash_seed(bytes: &[u8]) -> u64 {
+    #[cfg(feature = "std")]
+    {
+        let _ = bytes;
+        crate::host::os_seed()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let mut x = (bytes.len() as u64) ^ (bytes.as_ptr() as usize as u64) ^ 0x9e37_79b9_7f4a_7c15;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+}
+
 #[cfg(feature = "fmt-sheet")]
 fn sheet_read_options(
     reader: &fmts::sheet::SheetReader<'_>,
@@ -239,11 +256,15 @@ fn sheet_read_options(
             }
         }
     };
-    SheetReadOptions {
+    let mut so = SheetReadOptions {
         sheet,
         evaluate_formulas: opts.eval_formulas,
         ..SheetReadOptions::default()
+    };
+    if let Some(h) = opts.csv_header {
+        so.has_header = h;
     }
+    so
 }
 
 #[cfg(feature = "fmt-json")]
@@ -323,11 +344,12 @@ fn with_doc_tape_dyn(
                 .yaml_schema
                 .map(fmts::yaml::YamlSchema::from_u8)
                 .unwrap_or_default();
-            let t = fmts::yaml::cst::parse_yaml_to_tape_with_schema_offset(
+            let t = fmts::yaml::cst::parse_yaml_to_tape_with_schema_and_seed_offset(
                 bytes,
                 opts.max_depth.unwrap_or(128),
                 yaml_dup_policy(opts),
                 schema,
+                dispatch_hash_seed(bytes),
             )
             .map_err(|e| yaml_err(fmt, e))?;
             invoke(&t, None)
@@ -409,8 +431,12 @@ fn with_doc_tape_dyn(
                     max_nodes: opts.max_nodes.unwrap_or(0),
                 },
             };
-            let t = fmts::toml::parse_toml_tape_with_options_offset(bytes, &to)
-                .map_err(|(e, off)| ed_at(fmt, e, off))?;
+            let t = fmts::toml::parse_toml_tape_with_options_and_seed_offset(
+                bytes,
+                &to,
+                dispatch_hash_seed(bytes),
+            )
+            .map_err(|(e, off)| ed_at(fmt, e, off))?;
             invoke(&t, None)
         }
         #[cfg(all(feature = "fmt-config", feature = "cst"))]
@@ -424,10 +450,11 @@ fn with_doc_tape_dyn(
                 max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
                 max_nodes: opts.max_nodes.unwrap_or(0),
             };
-            let tree = fmts::toml::parse_toml_cst_with_limits_offset(
+            let tree = fmts::toml::parse_toml_cst_with_limits_and_seed_offset(
                 source_buf(fmt, bytes)?,
                 spec,
                 limits,
+                dispatch_hash_seed(bytes),
             )
             .map_err(|(e, off)| ed_at(fmt, e, off))?;
             let (t, fa, _) = fmts::toml::project_toml_tape(&tree).map_err(|e| ed(fmt, e))?;
@@ -509,6 +536,7 @@ fn with_doc_tape_dyn(
         F::Cbor => {
             let mut co = fmts::cbor::CborOptions::default();
             co.max_depth = opts.max_depth.unwrap_or(co.max_depth);
+            co.max_nodes = opts.max_nodes.unwrap_or(0);
             let d = fmts::cbor::parse_with_options(bytes, co)?;
             invoke(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
         }
@@ -516,6 +544,7 @@ fn with_doc_tape_dyn(
         F::MsgPack => {
             let mut mo = fmts::msgpack::MsgPackOptions::default();
             mo.max_depth = opts.max_depth.unwrap_or(mo.max_depth);
+            mo.max_nodes = opts.max_nodes.unwrap_or(0);
             let d = fmts::msgpack::parse_with_options(bytes, mo)?;
             invoke(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
         }
@@ -566,10 +595,7 @@ fn with_doc_tape_dyn(
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
             let r = open_sheet(bytes, fmt)?;
-            let mut so = sheet_read_options(&r, opts);
-            if let Some(h) = opts.csv_header {
-                so.has_header = h;
-            }
+            let so = sheet_read_options(&r, opts);
             let t = r.to_tree_tape(&so).map_err(|e| retag_src(fmt, e))?;
             invoke(&t, None)
         }
@@ -872,6 +898,7 @@ fn for_each_doc_tape_dyn(
         F::Cbor => {
             let mut co = fmts::cbor::CborOptions::default();
             co.max_depth = opts.max_depth.unwrap_or(co.max_depth);
+            co.max_nodes = opts.max_nodes.unwrap_or(0);
             stream_tapes!(fmts::cbor::CborError, SourceError::from, |emit| {
                 fmts::cbor::parse_stream_each_with_options(bytes, co, emit)
             })
@@ -880,6 +907,7 @@ fn for_each_doc_tape_dyn(
         F::MsgPack => {
             let mut mo = fmts::msgpack::MsgPackOptions::default();
             mo.max_depth = opts.max_depth.unwrap_or(mo.max_depth);
+            mo.max_nodes = opts.max_nodes.unwrap_or(0);
             stream_tapes!(fmts::msgpack::MsgPackError, SourceError::from, |emit| {
                 fmts::msgpack::parse_stream_each_with_options(bytes, mo, emit)
             })
@@ -893,10 +921,16 @@ fn for_each_doc_tape_dyn(
                 .map(fmts::yaml::YamlSchema::from_u8)
                 .unwrap_or_default();
             let dups = yaml_dup_policy(opts);
+            let seed = dispatch_hash_seed(bytes);
             stream_tapes!(yc::YamlErrorInfo, |e| yaml_err(fmt, e), |emit| {
-                yc::for_each_yaml_doc_tape_with_schema_offset(bytes, md, dups, schema, |t| {
-                    emit(t, None)
-                })
+                yc::for_each_yaml_doc_tape_with_schema_and_seed_offset(
+                    bytes,
+                    md,
+                    dups,
+                    schema,
+                    seed,
+                    |t| emit(t, None),
+                )
             })
         }
         #[cfg(all(feature = "fmt-yaml", feature = "cst"))]
@@ -1040,7 +1074,7 @@ pub fn validate_bytes(
                     max_nodes: 0,
                 },
             };
-            fmts::toml::validate_with_options_offset(bytes, &to)
+            fmts::toml::validate_with_options_and_seed_offset(bytes, &to, dispatch_hash_seed(bytes))
                 .map_err(|(e, off)| ed_at(fmt, e, off))
         }
         #[cfg(feature = "fmt-config")]
@@ -1077,26 +1111,29 @@ pub fn validate_bytes(
                 .yaml_schema
                 .map(fmts::yaml::YamlSchema::from_u8)
                 .unwrap_or_default();
-            fmts::yaml::cst::validate_yaml_with_depth_schema_dups_offset(
+            fmts::yaml::cst::validate_yaml_with_depth_schema_dups_and_seed_offset(
                 bytes,
                 opts.max_depth.unwrap_or(128),
                 yaml_dup_policy(opts),
                 schema,
+                dispatch_hash_seed(bytes),
             )
             .map_err(|e| yaml_err(fmt, e))
         }
         #[cfg(feature = "fmt-logfmt")]
         F::Logfmt => fmts::logfmt::validate_logfmt_with_options(bytes, logfmt_options(opts)),
         #[cfg(feature = "fmt-binary")]
-        F::Cbor if !has_node_cap => {
+        F::Cbor => {
             let mut co = fmts::cbor::CborOptions::default();
             co.max_depth = opts.max_depth.unwrap_or(co.max_depth);
+            co.max_nodes = opts.max_nodes.unwrap_or(0);
             fmts::cbor::validate_stream_with_options(bytes, co).map_err(SourceError::from)
         }
         #[cfg(feature = "fmt-binary")]
-        F::MsgPack if !has_node_cap => {
+        F::MsgPack => {
             let mut mo = fmts::msgpack::MsgPackOptions::default();
             mo.max_depth = opts.max_depth.unwrap_or(mo.max_depth);
+            mo.max_nodes = opts.max_nodes.unwrap_or(0);
             fmts::msgpack::validate_stream_with_options(bytes, mo).map_err(SourceError::from)
         }
         #[cfg(feature = "fmt-protobuf")]
@@ -1235,12 +1272,19 @@ pub(crate) fn read_table_batches(
         #[cfg(feature = "fmt-parquet")]
         F::Parquet => {
             let r = rd();
-            let p = fmts::parquet::ParquetSource::new(Arc::clone(&r), None, Vec::new(), None)?;
+            let p = fmts::parquet::ParquetSource::with_options(
+                r,
+                fmts::parquet::ParquetReadOptions {
+                    target_parallelism: exec.parallelism(),
+                    ..Default::default()
+                },
+            )?;
             let names = p.file_schema().iter().map(|m| m.name.clone()).collect();
-            let batches = fmts::parquet::read_parquet_batches(r, None, Vec::new(), exec, cancel)?;
+            let schema = p.logical_schema();
+            let batches = fmts::parquet::read_parquet_source_batches(&p, exec, cancel)?;
             Ok(TableBatches {
                 names,
-                schema: p.logical_schema(),
+                schema,
                 batches,
             })
         }
@@ -1345,9 +1389,26 @@ pub(super) fn infer_json_stream_schema(
     fmt: F,
     opts: &ReadOptions,
 ) -> Result<(Vec<String>, Vec<LogicalType>), SourceError> {
+    let (names, mut schema) = infer_json_stream_schema_raw(bytes, fmt, opts)?;
+    for ty in &mut schema {
+        if *ty == LogicalType::Null {
+            *ty = LogicalType::Utf8;
+        }
+    }
+    Ok((names, schema))
+}
+
+#[cfg(all(feature = "fmt-json", feature = "__columnar"))]
+pub(super) fn infer_json_stream_schema_raw(
+    bytes: &[u8],
+    fmt: F,
+    opts: &ReadOptions,
+) -> Result<(Vec<String>, Vec<LogicalType>), SourceError> {
     use crate::model::columnar::widen_logical_type;
     use crate::model::{NodeKind as NK, node_flags};
     let (mut names, mut schema, mut sc) = (Vec::new(), Vec::new(), Vec::new());
+    let mut name_to_idx: alloc::collections::BTreeMap<String, usize> =
+        alloc::collections::BTreeMap::new();
     for_each_doc_tape::<SourceError>(bytes, fmt, opts, |tape, _| {
         let nodes = tape.nodes();
         if nodes.first().and_then(|n| n.kind()) != Some(NK::Object) {
@@ -1406,21 +1467,19 @@ pub(super) fn infer_json_stream_schema(
                 }
                 _ => LogicalType::Variant,
             };
-            if let Some(pos) = names.iter().position(|n| n == key) {
+            if let Some(&pos) = name_to_idx.get(key) {
                 schema[pos] = widen_logical_type(&schema[pos], &ty);
             } else {
-                names.push(String::from(key));
+                let idx = names.len();
+                let owned = String::from(key);
+                name_to_idx.insert(owned.clone(), idx);
+                names.push(owned);
                 schema.push(ty);
             }
             ki = tape.next_sibling(vi);
         }
         Ok(())
     })?;
-    for ty in &mut schema {
-        if *ty == LogicalType::Null {
-            *ty = LogicalType::Utf8;
-        }
-    }
     Ok((names, schema))
 }
 

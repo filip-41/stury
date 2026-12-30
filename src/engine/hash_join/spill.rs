@@ -66,6 +66,9 @@ struct SpillCtx<'a> {
     right_schema: &'a [LogicalType],
     right_row_w: usize,
     spec: &'a JoinSpec,
+    part_left_keys: &'a [usize],
+    part_right_keys: &'a [usize],
+    has_mark_corr_prefix: bool,
     global_build_has_null: bool,
     global_build_non_empty: bool,
     budget: &'a BudgetPool,
@@ -73,6 +76,23 @@ struct SpillCtx<'a> {
     spilled_counter: &'a AtomicU64,
     exec: &'a dyn Executor,
     cancel: &'a dyn CancelToken,
+}
+
+#[inline]
+fn mark_partition_keys(spec: &JoinSpec) -> (&[usize], &[usize], bool) {
+    if spec.kind == JoinKind::Mark {
+        let corr_len = (0..spec.left_keys.len())
+            .take_while(|&ki| spec.key_null_eq(ki))
+            .count();
+        if corr_len > 0 {
+            return (
+                &spec.left_keys[..corr_len],
+                &spec.right_keys[..corr_len],
+                true,
+            );
+        }
+    }
+    (&spec.left_keys, &spec.right_keys, false)
 }
 
 #[inline]
@@ -167,6 +187,10 @@ pub(crate) fn execute_grace_probe_and_spill(
         (budget.limit() >= 4096).then(|| Arc::new(budget.clone()) as Arc<dyn BudgetAccount>);
 
     // Phase 1: Partition build side into 16 shared `RadixPartitionStore` buckets.
+    // For correlated `JoinKind::Mark` with a `null_eq == true` correlation prefix, partition
+    // strictly by the correlation keys so each correlation group's NULL and non-NULL rows stay
+    // co-located in the same partition.
+    let (part_left_keys, part_right_keys, has_mark_corr_prefix) = mark_partition_keys(spec);
     let mut build_store = RadixPartitionStore::new(
         &flat_right,
         SPILL_PARTITIONS,
@@ -177,7 +201,7 @@ pub(crate) fn execute_grace_probe_and_spill(
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        if spec.kind == JoinKind::Mark && !build_null_rows_exist {
+        if spec.kind == JoinKind::Mark && !has_mark_corr_prefix && !build_null_rows_exist {
             let sel = b.sel.as_deref();
             build_null_rows_exist = (0..b.len()).any(|i| {
                 let phys = sel.map_or(i, |s| s[i] as usize);
@@ -187,7 +211,7 @@ pub(crate) fn execute_grace_probe_and_spill(
                     .any(|(ki, &rc)| !spec.key_null_eq(ki) && col_row_is_null(&b.columns[rc], phys))
             });
         }
-        build_store.push_batch_by_keys(b, &spec.right_keys, seed, Some(&spilled_counter))?;
+        build_store.push_batch_by_keys(b, part_right_keys, seed, Some(&spilled_counter))?;
     }
 
     let round0_cap = ((budget.limit() * 45) / 100).max(32 * 1024);
@@ -265,7 +289,7 @@ pub(crate) fn execute_grace_probe_and_spill(
                 )
             })
             .transpose()?;
-        if let Some(art) = resident_artifact.as_mut() {
+        if !has_mark_corr_prefix && let Some(art) = resident_artifact.as_mut() {
             art.table
                 .set_global_mark_flags(build_null_rows_exist, global_build_non_empty);
         }
@@ -293,7 +317,7 @@ pub(crate) fn execute_grace_probe_and_spill(
             let sel = pb.sel.as_deref();
             for i in 0..pb.len() {
                 let phys = sel.map_or(i, |s| s[i] as usize);
-                let h = hash_batch_key_cols(pb, phys, &spec.left_keys, seed);
+                let h = hash_batch_key_cols(pb, phys, part_left_keys, seed);
                 if any_spilled && is_spilled[(h >> SPILL_PART_SHIFT) as usize] {
                     spill_idx.push(phys as u32);
                     spill_h.push(h);
@@ -348,6 +372,9 @@ pub(crate) fn execute_grace_probe_and_spill(
         right_schema: &flat_right,
         right_row_w,
         spec,
+        part_left_keys,
+        part_right_keys,
+        has_mark_corr_prefix,
         global_build_has_null: build_null_rows_exist,
         global_build_non_empty,
         budget,
@@ -391,19 +418,21 @@ fn emit_probe_against_empty_build(
         JoinKind::Mark => {
             let mut o = probe.clone();
             let sel = probe.sel.as_deref();
-            let key_col = &probe.columns[spec.left_keys[0]];
-            let null_eq0 = spec.key_null_eq(0);
+            let has_corr_prefix = spec.left_keys.first().is_some_and(|_| spec.key_null_eq(0));
             let marks: Vec<Option<bool>> = (0..n)
                 .map(|i| {
-                    if null_eq0 {
+                    if has_corr_prefix {
                         Some(false)
-                    } else if global_build_has_null
-                        || (global_build_non_empty
-                            && col_row_is_null(key_col, sel.map_or(i, |s| s[i] as usize)))
-                    {
-                        None
                     } else {
-                        Some(false)
+                        let phys = sel.map_or(i, |s| s[i] as usize);
+                        let probe_has_null = spec.left_keys.iter().enumerate().any(|(ki, &lc)| {
+                            !spec.key_null_eq(ki) && col_row_is_null(&probe.columns[lc], phys)
+                        });
+                        if global_build_has_null || (global_build_non_empty && probe_has_null) {
+                            None
+                        } else {
+                            Some(false)
+                        }
                     }
                 })
                 .collect();
@@ -489,8 +518,10 @@ fn process_spilled_partition(
             ctx.budget,
             Some(ctx.exec),
         )?;
-        art.table
-            .set_global_mark_flags(ctx.global_build_has_null, ctx.global_build_non_empty);
+        if !ctx.has_mark_corr_prefix {
+            art.table
+                .set_global_mark_flags(ctx.global_build_has_null, ctx.global_build_non_empty);
+        }
         drop(b_batches);
 
         let mut gate = SelectivityGate::new();
@@ -520,7 +551,7 @@ fn process_spilled_partition(
     let (sub_b_buckets, max_sub) = repartition_bucket(
         b_bucket,
         ctx.right_schema,
-        &ctx.spec.right_keys,
+        ctx.part_right_keys,
         sub_seed,
         ctx,
     )?;
@@ -529,13 +560,8 @@ fn process_spilled_partition(
 
     if !is_skewed && depth < 2 {
         stats.recursive_repartitions += 1;
-        let (sub_p_buckets, _) = repartition_bucket(
-            p_bucket,
-            ctx.left_schema,
-            &ctx.spec.left_keys,
-            sub_seed,
-            ctx,
-        )?;
+        let (sub_p_buckets, _) =
+            repartition_bucket(p_bucket, ctx.left_schema, ctx.part_left_keys, sub_seed, ctx)?;
         for (sb, sp) in sub_b_buckets.into_iter().zip(sub_p_buckets) {
             let sb_opt = (sb.total_rows() > 0).then_some(sb);
             if sb_opt.is_some() || sp.total_rows() > 0 {
@@ -692,7 +718,9 @@ fn run_horizontal_chunk(
 ) -> Result<(), EngineError> {
     stats.horizontal_chunks += 1;
     let (mut table, _) = JoinHashTable::build(&store, ctx.spec, seed, false, None)?;
-    table.set_global_mark_flags(ctx.global_build_has_null, ctx.global_build_non_empty);
+    if !ctx.has_mark_corr_prefix {
+        table.set_global_mark_flags(ctx.global_build_has_null, ctx.global_build_non_empty);
+    }
     let pin_bytes = store
         .estimated_bytes()
         .saturating_add(table.index_memory_bytes())
@@ -824,4 +852,135 @@ fn run_horizontal_chunk(
         Ok(())
     })?;
     flush_unmatched_build(&art, ctx.left_schema, seq, ctx.budget_acct, sink)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::CollectBatchSink;
+    use crate::host::{InlineExecutor, MemSpillIo, NeverCancel};
+    use crate::model::columnar::{ColumnData, ColumnVector, ScalarValue, ValidityBitmap};
+
+    fn i64_col(vals: &[Option<i64>]) -> ColumnVector<'static> {
+        let data: Vec<i64> = vals.iter().map(|v| v.unwrap_or(0)).collect();
+        let mut bm = ValidityBitmap::all_valid(vals.len());
+        let mut any_null = false;
+        for (i, v) in vals.iter().enumerate() {
+            if v.is_none() {
+                bm.set_null(i);
+                any_null = true;
+            }
+        }
+        ColumnVector::with_validity(
+            LogicalType::Int64,
+            ColumnData::FlatI64(data),
+            any_null.then_some(bm),
+        )
+    }
+
+    #[test]
+    fn grace_spill_correlated_multi_key_mark_join_preserves_3vl_per_group() {
+        // Correlated IN subquery: `corr_key IS NOT DISTINCT FROM r.corr_key AND val = r.val`
+        // Build side:
+        // - group 1 has (1, NULL) -> probe (1, 42) MUST yield NULL (UNKNOWN), (1, 7) with (1, 7) -> true
+        // - group 2 has (2, 10)   -> probe (2, 42) MUST yield false, (2, NULL) -> NULL
+        // - group 3 has NO rows   -> probe (3, NULL) MUST yield false (NOT NULL from group 1!)
+        let left_schema = vec![LogicalType::Int64, LogicalType::Int64];
+        let right_schema = vec![LogicalType::Int64, LogicalType::Int64];
+        let probe = VectorBatch::dense(
+            vec![
+                i64_col(&[Some(1), Some(1), Some(2), Some(2), Some(3)]),
+                i64_col(&[Some(42), Some(7), Some(42), None, None]),
+            ],
+            5,
+            0,
+        );
+        // Add padding rows in other groups so spill partitions are exercised under tight budget.
+        let mut b_corr = vec![Some(1), Some(1), Some(2)];
+        let mut b_val = vec![None, Some(7), Some(10)];
+        for g in 100i64..2600 {
+            b_corr.push(Some(g));
+            b_val.push(Some(g * 10));
+        }
+        let build = VectorBatch::dense(vec![i64_col(&b_corr), i64_col(&b_val)], b_corr.len(), 0);
+
+        let spec =
+            JoinSpec::new(JoinKind::Mark, vec![0, 1], vec![0, 1]).with_null_eq(vec![true, false]);
+        let spill = Arc::new(MemSpillIo::new(16 * 1024 * 1024));
+        let budget = BudgetPool::new(128 * 1024, Some(spill));
+        let mut out = CollectBatchSink::new();
+        let stats = execute_grace_probe_and_spill(
+            &[probe],
+            &left_schema,
+            &[build],
+            &right_schema,
+            &spec,
+            &budget,
+            0x1234_5678,
+            &InlineExecutor,
+            &NeverCancel,
+            &mut out,
+        )
+        .unwrap();
+        assert!(stats.spilled_partitions > 0, "expected spilled partitions");
+
+        let mut got: Vec<(i64, Option<i64>, Option<bool>)> = Vec::new();
+        for b in out.batches() {
+            for r in 0..b.len() {
+                let c = match b.columns[0].slice_row_scalar(r) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("unexpected corr {other:?}"),
+                };
+                let v = match b.columns[1].slice_row_scalar(r) {
+                    ScalarValue::Int64(v) => Some(v),
+                    ScalarValue::Null => None,
+                    other => panic!("unexpected val {other:?}"),
+                };
+                let m = match b.columns[2].slice_row_scalar(r) {
+                    ScalarValue::Bool(v) => Some(v),
+                    ScalarValue::Null => None,
+                    other => panic!("unexpected mark {other:?}"),
+                };
+                got.push((c, v, m));
+            }
+        }
+        got.sort_by_key(|&(c, v, _)| (c, v));
+        assert_eq!(
+            got,
+            vec![
+                (1, Some(7), Some(true)),
+                (1, Some(42), None),
+                (2, None, None),
+                (2, Some(42), Some(false)),
+                (3, None, Some(false)),
+            ]
+        );
+    }
+
+    #[test]
+    fn emit_probe_against_empty_build_checks_all_non_null_eq_keys() {
+        let right_schema = vec![LogicalType::Int64, LogicalType::Int64];
+        let probe = VectorBatch::dense(
+            vec![i64_col(&[Some(1), Some(2)]), i64_col(&[None, Some(5)])],
+            2,
+            0,
+        );
+        let spec =
+            JoinSpec::new(JoinKind::Mark, vec![0, 1], vec![0, 1]).with_null_eq(vec![false, false]);
+        let mut seq = 0u64;
+        let mut out = CollectBatchSink::new();
+        emit_probe_against_empty_build(
+            &probe,
+            &right_schema,
+            &spec,
+            false,
+            true,
+            &mut seq,
+            &mut out,
+        )
+        .unwrap();
+        let b = &out.batches()[0];
+        assert_eq!(b.columns[2].slice_row_scalar(0), ScalarValue::Null);
+        assert_eq!(b.columns[2].slice_row_scalar(1), ScalarValue::Bool(false));
+    }
 }

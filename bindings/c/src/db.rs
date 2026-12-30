@@ -776,7 +776,13 @@ db_ref_fns! {
         let rtx = d.engine.begin_read()?;
         let def = rtx.table_def(tbl).ok_or_else(|| FfiError::not_found(format!("table `{tbl}` not found")))?;
         let lim = if limit == 0 { 20 } else { (limit as usize).min(10_000) };
-        let items: Vec<_> = rtx.search(tbl, idx, q, &SearchOptions { limit: Some(lim), ..Default::default() })?
+        #[allow(clippy::field_reassign_with_default)]
+        let opts = {
+            let mut opts = SearchOptions::default();
+            opts.limit = Some(lim);
+            opts
+        };
+        let items: Vec<_> = rtx.search(tbl, idx, q, &opts)?
             .into_iter().map(|h| sv_obj!("score" => h.score, "pk" => h.pk, "row" => row_to_struct(&def, h.row))).collect();
         // SAFETY: `out_json` validated non-NULL above.
         unsafe { write_json_out(out_json, &ScalarValue::List(items), "out_json") }
