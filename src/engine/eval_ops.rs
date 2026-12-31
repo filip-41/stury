@@ -6,7 +6,7 @@ use core::cmp::Ordering;
 use crate::ir::{CmpMode, SortKey};
 use crate::model::columnar::hash::{f64_to_minmax_u64, f64_to_sortable_u64, hash_col_row, mix64};
 use crate::model::columnar::{
-    ColumnVector, LogicalType, PhysData, ScalarValue, VariantRef, VectorBatch, cmp_decimal_vs_f64,
+    ColumnVector, PhysData, ScalarValue, VariantRef, VectorBatch, cmp_decimal_vs_f64,
     cmp_decimal128_exact, decode_variant_framed, timestamp_to_nanos,
 };
 use crate::model::value_view::ValueView;
@@ -464,13 +464,6 @@ impl Ord for OrdScalar {
         }
         cmp_scalars(&self.0, &other.0, &SortKey::asc(0), CmpMode::Sql3vl)
     }
-}
-
-/// Maps a [`ScalarValue`] to its corresponding [`LogicalType`].
-#[inline]
-#[must_use]
-pub(crate) fn scalar_logical_type(v: &ScalarValue) -> LogicalType {
-    v.logical_type()
 }
 
 #[cfg(test)]

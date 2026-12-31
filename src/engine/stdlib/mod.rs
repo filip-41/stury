@@ -32,20 +32,15 @@ use super::filter::{ErrorMask, ErrorPolicy, EvalErrorCode};
 use super::row_store::{append_arena_view, flush_arena_chunk};
 
 pub(crate) use datetime::{
-    CivilTm, days_from_civil_i64, days_in_month, epoch_secs_to_tm, extract_date_part,
-    extract_date_part_from_parts, format_strftime_tm, parse_strptime_tm, ticks_to_us,
-};
-#[allow(unused_imports)]
-pub(crate) use datetime::{civil_from_days, day_of_year, parse_iso_date32, parse_iso_timestamp_us};
-pub(crate) use encoding::{
-    base32_decode_str, base32_encode_bytes, base58_decode_str, base58_encode_bytes, crc32_ieee,
-    hmac_sha256_bytes, hmac_sha512_bytes, sha1_bytes, sha512_bytes, uuid_v7_string,
+    CivilTm, civil_from_days, day_of_year, days_from_civil_i64, days_in_month, epoch_secs_to_tm,
+    extract_date_part, extract_date_part_from_parts, format_strftime_tm, parse_iso_date32,
+    parse_iso_timestamp_us, parse_strptime_tm, ticks_to_us,
 };
 pub(crate) use encoding::{
-    bytes_to_hex, format_uuid_bytes, html_escape_str, url_decode_bytes, url_encode_bytes,
+    base32_decode_str, base32_encode_bytes, base58_decode_str, base58_encode_bytes, bytes_to_hex,
+    crc32_ieee, format_uuid_bytes, hmac_sha512_bytes, html_escape_str, sha1_bytes, sha512_bytes,
+    url_decode_bytes, url_encode_bytes, uuid_v7_string,
 };
-#[allow(unused_imports)]
-pub(crate) use string::{match_like, match_similar_to};
 
 /// Transient evaluation context passed to every batch built-in kernel.
 #[derive(Debug)]
@@ -315,38 +310,11 @@ fn eval_columnar_from_view(
         ),
         T::Float64 => flat_out!(T::Float64, FlatF64, sv => view_req_f64(sv.as_view())?),
         T::Utf8 | T::Binary => {
-            let (mut views, mut owned, mut buffers) = (
-                Vec::with_capacity(ctx.row_count),
-                Vec::new(),
-                BufferBackingList::Empty,
-            );
-            let (val_bm, abs_bm) = drive_view_rows(
-                valid_args,
-                ctx,
-                policy,
-                |v| match eval_row(v)? {
-                    ScalarValue::Utf8(s) => Ok(Some(s.into_bytes())),
-                    ScalarValue::Binary(b) => Ok(Some(b)),
-                    _ => Err(ViewErr::Code(EvalErrorCode::TypeMismatch)),
-                },
-                |opt| {
-                    views.push(match opt {
-                        Some(b) => append_arena_view(&b, &mut owned, &mut buffers, None)?,
-                        None => StringView::EMPTY,
-                    });
-                    Ok(())
-                },
-            )?;
-            flush_arena_chunk(&mut owned, &mut buffers, None)?;
-            Ok(ColumnVector::with_validity_and_absent(
-                out_ty,
-                ColumnData::StringView {
-                    views,
-                    buffers: buffers.into_owned(),
-                },
-                val_bm,
-                abs_bm,
-            ))
+            eval_view_bytes_rows(valid_args, ctx, policy, out_ty, |v| match eval_row(v)? {
+                ScalarValue::Utf8(s) => Ok(Some(s.into_bytes())),
+                ScalarValue::Binary(b) => Ok(Some(b)),
+                _ => Err(ViewErr::Code(EvalErrorCode::TypeMismatch)),
+            })
         }
         _ => Err(EngineError::InvalidPlan("unsupported builtin output type")),
     }
@@ -603,22 +571,40 @@ pub(super) fn view_req_f64(v: ValueView<'_>) -> Result<f64, EvalErrorCode> {
 const MAX_STACK_ARGS: usize = 6;
 pub(super) const NON_SCALAR_VIEW: ValueView<'static> = ValueView::List(&[]);
 
-fn drive_view_rows<T>(
-    args: &[ColumnVector<'_>],
+pub(super) fn const_utf8_arg<'a>(
+    args: &'a [ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    idx: usize,
+) -> Option<&'a str> {
+    let col = args.get(idx)?;
+    if !col.is_fast_all_valid() || ctx.arg_errors.get(idx).is_some_and(|m| m.any_error()) {
+        return None;
+    }
+    match &col.data {
+        ColumnData::Constant {
+            value: ScalarValue::Utf8(s),
+            ..
+        } => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn drive_view_rows<'a, T>(
+    args: &'a [ColumnVector<'_>],
     ctx: &EvalContext<'_>,
     policy: &mut ErrorPolicy<'_>,
-    mut on_row: impl FnMut(&[ValueView<'_>]) -> Result<Option<T>, ViewErr>,
+    mut on_row: impl FnMut(&[ValueView<'a>]) -> Result<Option<T>, ViewErr>,
     mut on_out: impl FnMut(Option<T>) -> Result<(), EngineError>,
 ) -> Result<(Option<ValidityBitmap>, Option<Box<ValidityBitmap>>), EngineError> {
     let (len, n) = (ctx.row_count, args.len());
     debug_assert!(n <= MAX_STACK_ARGS);
     let (mut val_bm, mut abs_bm) = (None, None);
     let all_valid = ctx.arg_errors.is_empty() && args.iter().all(col_all_valid);
-    let mut decs = [None; MAX_STACK_ARGS];
+    let mut decs: [Option<DecodedSlice<'a>>; MAX_STACK_ARGS] = [None; MAX_STACK_ARGS];
     for (slot, col) in decs.iter_mut().zip(args) {
         *slot = Some(col.decode());
     }
-    let mut rviews = [ValueView::Null; MAX_STACK_ARGS];
+    let mut rviews: [ValueView<'a>; MAX_STACK_ARGS] = [ValueView::Null; MAX_STACK_ARGS];
     for row in 0..len {
         if !all_valid && !check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
             on_out(None)?;
@@ -644,13 +630,53 @@ fn drive_view_rows<T>(
     Ok((val_bm, abs_bm))
 }
 
-pub(super) fn eval_view_flat_opt_rows<T: Default>(
-    args: &[ColumnVector<'_>],
+fn eval_view_bytes_rows<'a, B: AsRef<[u8]>>(
+    args: &'a [ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+    ty: LogicalType,
+    f: impl FnMut(&[ValueView<'a>]) -> Result<Option<B>, ViewErr>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let (mut views, mut owned, mut buffers) = (
+        Vec::with_capacity(ctx.row_count),
+        Vec::new(),
+        BufferBackingList::Empty,
+    );
+    let (val_bm, abs_bm) = drive_view_rows(args, ctx, policy, f, |opt| {
+        views.push(match opt {
+            Some(b) => append_arena_view(b.as_ref(), &mut owned, &mut buffers, None)?,
+            None => StringView::EMPTY,
+        });
+        Ok(())
+    })?;
+    flush_arena_chunk(&mut owned, &mut buffers, None)?;
+    Ok(ColumnVector::with_validity_and_absent(
+        ty,
+        ColumnData::StringView {
+            views,
+            buffers: buffers.into_owned(),
+        },
+        val_bm,
+        abs_bm,
+    ))
+}
+
+pub(super) fn eval_view_utf8_rows<'a, S: AsRef<[u8]>>(
+    args: &'a [ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+    mut f: impl FnMut(&[ValueView<'a>]) -> Result<S, ViewErr>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    eval_view_bytes_rows(args, ctx, policy, LogicalType::Utf8, |v| Ok(Some(f(v)?)))
+}
+
+pub(super) fn eval_view_flat_opt_rows<'a, T: Default>(
+    args: &'a [ColumnVector<'_>],
     ctx: &EvalContext<'_>,
     policy: &mut ErrorPolicy<'_>,
     ty: LogicalType,
     wrap: fn(Vec<T>) -> ColumnData<'static>,
-    f: impl FnMut(&[ValueView<'_>]) -> Result<Option<T>, ViewErr>,
+    f: impl FnMut(&[ValueView<'a>]) -> Result<Option<T>, ViewErr>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     let mut out = Vec::with_capacity(ctx.row_count);
     let (val_bm, abs_bm) = drive_view_rows(args, ctx, policy, f, |opt| {
@@ -665,22 +691,22 @@ pub(super) fn eval_view_flat_opt_rows<T: Default>(
     ))
 }
 
-pub(super) fn eval_view_flat_rows<T: Default>(
-    args: &[ColumnVector<'_>],
+pub(super) fn eval_view_flat_rows<'a, T: Default>(
+    args: &'a [ColumnVector<'_>],
     ctx: &EvalContext<'_>,
     policy: &mut ErrorPolicy<'_>,
     ty: LogicalType,
     wrap: fn(Vec<T>) -> ColumnData<'static>,
-    mut f: impl FnMut(&[ValueView<'_>]) -> Result<T, EvalErrorCode>,
+    mut f: impl FnMut(&[ValueView<'a>]) -> Result<T, EvalErrorCode>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_view_flat_opt_rows(args, ctx, policy, ty, wrap, |v| Ok(Some(f(v)?)))
 }
 
-pub(super) fn eval_view_bool_rows(
-    args: &[ColumnVector<'_>],
+pub(super) fn eval_view_bool_rows<'a>(
+    args: &'a [ColumnVector<'_>],
     ctx: &EvalContext<'_>,
     policy: &mut ErrorPolicy<'_>,
-    mut f: impl FnMut(&[ValueView<'_>]) -> Result<bool, EvalErrorCode>,
+    mut f: impl FnMut(&[ValueView<'a>]) -> Result<bool, EvalErrorCode>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_view_flat_rows(
         args,

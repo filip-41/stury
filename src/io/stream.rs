@@ -455,11 +455,11 @@ impl ChunkTranscoder {
             TextEncoding::Utf32Le => self.transcode_utf32(input, false, out),
             TextEncoding::Utf32Be => self.transcode_utf32(input, true, out),
             TextEncoding::Latin1 => {
-                transcode_latin1(input, out);
+                transcode_single_byte::<false>(input, out);
                 Ok(())
             }
             TextEncoding::Windows1252 => {
-                transcode_cp1252(input, out);
+                transcode_single_byte::<true>(input, out);
                 Ok(())
             }
         }
@@ -627,7 +627,7 @@ fn could_be_longer_bom(buf: &[u8]) -> bool {
     )
 }
 
-fn transcode_latin1(input: &[u8], out: &mut Vec<u8>) {
+fn transcode_single_byte<const CP1252: bool>(input: &[u8], out: &mut Vec<u8>) {
     let mut start = 0usize;
     for (i, &b) in input.iter().enumerate() {
         if b < 0x80 {
@@ -636,25 +636,7 @@ fn transcode_latin1(input: &[u8], out: &mut Vec<u8>) {
         if start < i {
             out.extend_from_slice(&input[start..i]);
         }
-        out.push(0xC0 | (b >> 6));
-        out.push(0x80 | (b & 0x3F));
-        start = i + 1;
-    }
-    if start < input.len() {
-        out.extend_from_slice(&input[start..]);
-    }
-}
-
-fn transcode_cp1252(input: &[u8], out: &mut Vec<u8>) {
-    let mut start = 0usize;
-    for (i, &b) in input.iter().enumerate() {
-        if b < 0x80 {
-            continue;
-        }
-        if start < i {
-            out.extend_from_slice(&input[start..i]);
-        }
-        if b < 0xA0 {
+        if CP1252 && b < 0xA0 {
             push_char(CP1252_80_9F[(b - 0x80) as usize], out);
         } else {
             out.push(0xC0 | (b >> 6));

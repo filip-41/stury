@@ -138,11 +138,34 @@ fn make_utf8_col(vals: &[Option<&str>]) -> ColumnVector<'static> {
     )
 }
 
+fn orc_prim(kind: OrcTypeKind) -> OrcType {
+    OrcType {
+        kind,
+        subtypes: Vec::new(),
+        field_names: Vec::new(),
+        maximum_length: None,
+        precision: None,
+        scale: None,
+    }
+}
+
+fn orc_struct(fields: &[(&str, u32)]) -> OrcType {
+    OrcType {
+        kind: OrcTypeKind::Struct,
+        subtypes: fields.iter().map(|&(_, id)| id).collect(),
+        field_names: fields.iter().map(|&(name, _)| String::from(name)).collect(),
+        maximum_length: None,
+        precision: None,
+        scale: None,
+    }
+}
+
 fn make_raw_orc_file(
     types: Vec<OrcType>,
     streams: Vec<OrcStream>,
     columns: Vec<OrcColumnEncoding>,
     data_bytes: Vec<u8>,
+    index_len: u64,
     rows: u64,
 ) -> Vec<u8> {
     let mut out = Vec::new();
@@ -161,8 +184,8 @@ fn make_raw_orc_file(
         content_length: content_len,
         stripes: vec![OrcStripeInfo {
             offset: stripe_off,
-            index_length: 0,
-            data_length: data_bytes.len() as u64,
+            index_length: index_len,
+            data_length: (data_bytes.len() as u64) - index_len,
             footer_length: sf.len() as u64,
             number_of_rows: rows,
         }],
@@ -700,62 +723,19 @@ fn zone_map_pruning_and_projection_pushdown_skip_bytes() {
 fn map_and_union_decoding_work() {
     // Construct a minimal ORC file containing MAP<STRING, INT> and UNION<INT, STRING>.
     let types = vec![
+        orc_struct(&[("m", 1), ("u", 4)]),
         OrcType {
-            kind: OrcTypeKind::Struct,
-            subtypes: vec![1, 4],
-            field_names: vec![String::from("m"), String::from("u")],
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
-        OrcType {
-            kind: OrcTypeKind::Map,
             subtypes: vec![2, 3],
-            field_names: Vec::new(),
-            maximum_length: None,
-            precision: None,
-            scale: None,
+            ..orc_prim(OrcTypeKind::Map)
         },
+        orc_prim(OrcTypeKind::String),
+        orc_prim(OrcTypeKind::Int),
         OrcType {
-            kind: OrcTypeKind::String,
-            subtypes: Vec::new(),
-            field_names: Vec::new(),
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
-        OrcType {
-            kind: OrcTypeKind::Int,
-            subtypes: Vec::new(),
-            field_names: Vec::new(),
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
-        OrcType {
-            kind: OrcTypeKind::Union,
             subtypes: vec![5, 6],
-            field_names: Vec::new(),
-            maximum_length: None,
-            precision: None,
-            scale: None,
+            ..orc_prim(OrcTypeKind::Union)
         },
-        OrcType {
-            kind: OrcTypeKind::Int,
-            subtypes: Vec::new(),
-            field_names: Vec::new(),
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
-        OrcType {
-            kind: OrcTypeKind::String,
-            subtypes: Vec::new(),
-            field_names: Vec::new(),
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
+        orc_prim(OrcTypeKind::Int),
+        orc_prim(OrcTypeKind::String),
     ];
 
     let mut data = Vec::new();
@@ -804,7 +784,7 @@ fn map_and_union_decoding_work() {
         };
         7
     ];
-    let file = make_raw_orc_file(types, streams, cols, data, 2);
+    let file = make_raw_orc_file(types, streams, cols, data, 0, 2);
     let ra = Arc::new(OwnedReadAt::from_vec(file));
     let batches = read_orc_batches(ra, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
     assert_eq!(batches.len(), 1);
@@ -841,14 +821,10 @@ fn adversarial_safety_and_detection() {
 
     // 3) Cyclic Type.subtypes rejected cleanly without stack overflow.
     let cyclic = vec![OrcType {
-        kind: OrcTypeKind::List,
         subtypes: vec![0],
-        field_names: Vec::new(),
-        maximum_length: None,
-        precision: None,
-        scale: None,
+        ..orc_prim(OrcTypeKind::List)
     }];
-    let cyc_file = make_raw_orc_file(cyclic, Vec::new(), Vec::new(), Vec::new(), 0);
+    let cyc_file = make_raw_orc_file(cyclic, Vec::new(), Vec::new(), Vec::new(), 0, 0);
     let ra = Arc::new(OwnedReadAt::from_vec(cyc_file));
     assert!(matches!(
         open_orc_meta(ra.as_ref()),
@@ -856,24 +832,7 @@ fn adversarial_safety_and_detection() {
     ));
 
     // 4) Invalid UTF-8 in STRING column rejected cleanly.
-    let bad_utf8_types = vec![
-        OrcType {
-            kind: OrcTypeKind::Struct,
-            subtypes: vec![1],
-            field_names: vec![String::from("s")],
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
-        OrcType {
-            kind: OrcTypeKind::String,
-            subtypes: Vec::new(),
-            field_names: Vec::new(),
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
-    ];
+    let bad_utf8_types = vec![orc_struct(&[("s", 1)]), orc_prim(OrcTypeKind::String)];
     let mut len_enc = Vec::new();
     encode_rle_v2(&[2], false, &mut len_enc);
     let mut data = vec![0xFFu8, 0xFE];
@@ -900,6 +859,7 @@ fn adversarial_safety_and_detection() {
             2
         ],
         data,
+        0,
         1,
     );
     let ra = Arc::new(OwnedReadAt::from_vec(bad_file));
@@ -994,24 +954,7 @@ fn large_multibatch_sql_groupby_and_orderby() {
 
 #[test]
 fn stripe_with_index_streams_skips_index_bytes() {
-    let types = vec![
-        OrcType {
-            kind: OrcTypeKind::Struct,
-            subtypes: vec![1],
-            field_names: vec![String::from("x")],
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
-        OrcType {
-            kind: OrcTypeKind::Int,
-            subtypes: Vec::new(),
-            field_names: Vec::new(),
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
-    ];
+    let types = vec![orc_struct(&[("x", 1)]), orc_prim(OrcTypeKind::Int)];
     let idx_payload = vec![0xAAu8; 32];
     let mut data_payload = Vec::new();
     encode_rle_v2(&[10, 20, 30], true, &mut data_payload);
@@ -1031,52 +974,21 @@ fn stripe_with_index_streams_skips_index_bytes() {
             length: data_payload.len() as u64,
         },
     ];
-    let mut out = Vec::new();
-    out.extend_from_slice(ORC_MAGIC);
-    let stripe_off = out.len() as u64;
-    out.extend_from_slice(&all_bytes);
-    let sf = encode_stripe_footer(&OrcStripeFooter {
+    let stripe_off = ORC_MAGIC.len() as u64;
+    let out = make_raw_orc_file(
+        types,
         streams,
-        columns: vec![
+        vec![
             OrcColumnEncoding {
                 kind: ColumnEncodingKind::DirectV2,
                 dictionary_size: 0,
             };
             2
         ],
-        writer_timezone: None,
-    });
-    out.extend_from_slice(&sf);
-    let content_len = (out.len() as u64) - 3;
-    let footer = encode_footer(&OrcFooter {
-        header_length: 3,
-        content_length: content_len,
-        stripes: vec![OrcStripeInfo {
-            offset: stripe_off,
-            index_length: idx_payload.len() as u64,
-            data_length: data_payload.len() as u64,
-            footer_length: sf.len() as u64,
-            number_of_rows: 3,
-        }],
-        types,
-        number_of_rows: 3,
-        statistics: Vec::new(),
-        row_index_stride: 10_000,
-        writer: 0,
-    });
-    out.extend_from_slice(&footer);
-    let ps = encode_postscript(&OrcPostScript {
-        footer_length: footer.len() as u64,
-        compression: OrcCodec::None,
-        compression_block_size: 256 * 1024,
-        version: vec![0, 12],
-        metadata_length: 0,
-        writer_version: 6,
-        stripe_statistics_length: 0,
-        magic: String::from("ORC"),
-    });
-    out.extend_from_slice(&ps);
-    out.push(ps.len() as u8);
+        all_bytes,
+        idx_payload.len() as u64,
+        3,
+    );
 
     let counter = Arc::new(CountingReadAt::new(out));
     let batches = read_orc_batches(
@@ -1285,21 +1197,11 @@ fn decimal_large_precision_stats_merge_and_i64_min_scale_rejection() {
     data.extend_from_slice(&scale_enc);
     let file = make_raw_orc_file(
         vec![
+            orc_struct(&[("d", 1)]),
             OrcType {
-                kind: OrcTypeKind::Struct,
-                subtypes: vec![1],
-                field_names: vec![String::from("d")],
-                maximum_length: None,
-                precision: None,
-                scale: None,
-            },
-            OrcType {
-                kind: OrcTypeKind::Decimal,
-                subtypes: Vec::new(),
-                field_names: Vec::new(),
-                maximum_length: None,
                 precision: Some(18),
                 scale: Some(2),
+                ..orc_prim(OrcTypeKind::Decimal)
             },
         ],
         vec![
@@ -1322,6 +1224,7 @@ fn decimal_large_precision_stats_merge_and_i64_min_scale_rejection() {
             2
         ],
         data,
+        0,
         1,
     );
     assert!(matches!(
@@ -1354,32 +1257,11 @@ fn writer_rejects_uint64_overflow_and_variant_and_extra_adversarial_checks() {
 
     // 2) Duplicate field names in Struct rejected.
     let dup_types = vec![
-        OrcType {
-            kind: OrcTypeKind::Struct,
-            subtypes: vec![1, 2],
-            field_names: vec![String::from("a"), String::from("a")],
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
-        OrcType {
-            kind: OrcTypeKind::Int,
-            subtypes: Vec::new(),
-            field_names: Vec::new(),
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
-        OrcType {
-            kind: OrcTypeKind::Int,
-            subtypes: Vec::new(),
-            field_names: Vec::new(),
-            maximum_length: None,
-            precision: None,
-            scale: None,
-        },
+        orc_struct(&[("a", 1), ("a", 2)]),
+        orc_prim(OrcTypeKind::Int),
+        orc_prim(OrcTypeKind::Int),
     ];
-    let dup_file = make_raw_orc_file(dup_types, Vec::new(), Vec::new(), Vec::new(), 0);
+    let dup_file = make_raw_orc_file(dup_types, Vec::new(), Vec::new(), Vec::new(), 0, 0);
     assert!(matches!(
         open_orc_meta(&OwnedReadAt::from_vec(dup_file)),
         Err(OrcError::Corrupt(_))
@@ -1387,24 +1269,7 @@ fn writer_rejects_uint64_overflow_and_variant_and_extra_adversarial_checks() {
 
     // 3) BINARY column with DictionaryV2 encoding rejected.
     let bin_dict_file = make_raw_orc_file(
-        vec![
-            OrcType {
-                kind: OrcTypeKind::Struct,
-                subtypes: vec![1],
-                field_names: vec![String::from("b")],
-                maximum_length: None,
-                precision: None,
-                scale: None,
-            },
-            OrcType {
-                kind: OrcTypeKind::Binary,
-                subtypes: Vec::new(),
-                field_names: Vec::new(),
-                maximum_length: None,
-                precision: None,
-                scale: None,
-            },
-        ],
+        vec![orc_struct(&[("b", 1)]), orc_prim(OrcTypeKind::Binary)],
         Vec::new(),
         vec![
             OrcColumnEncoding {
@@ -1417,6 +1282,7 @@ fn writer_rejects_uint64_overflow_and_variant_and_extra_adversarial_checks() {
             },
         ],
         Vec::new(),
+        0,
         1,
     );
     assert!(matches!(
@@ -1432,24 +1298,7 @@ fn writer_rejects_uint64_overflow_and_variant_and_extra_adversarial_checks() {
 
     // 4) Encrypted stream rejected cleanly with Unsupported.
     let enc_file = make_raw_orc_file(
-        vec![
-            OrcType {
-                kind: OrcTypeKind::Struct,
-                subtypes: vec![1],
-                field_names: vec![String::from("x")],
-                maximum_length: None,
-                precision: None,
-                scale: None,
-            },
-            OrcType {
-                kind: OrcTypeKind::Int,
-                subtypes: Vec::new(),
-                field_names: Vec::new(),
-                maximum_length: None,
-                precision: None,
-                scale: None,
-            },
-        ],
+        vec![orc_struct(&[("x", 1)]), orc_prim(OrcTypeKind::Int)],
         vec![OrcStream {
             kind: StreamKind::EncryptedData,
             column: 1,
@@ -1463,6 +1312,7 @@ fn writer_rejects_uint64_overflow_and_variant_and_extra_adversarial_checks() {
             2
         ],
         vec![0, 1, 2, 3],
+        0,
         1,
     );
     assert!(matches!(
@@ -1536,23 +1386,12 @@ fn writer_rejects_uint64_overflow_and_variant_and_extra_adversarial_checks() {
     let mut deep_types = Vec::with_capacity(depth + 1);
     for i in 0..depth {
         deep_types.push(OrcType {
-            kind: OrcTypeKind::List,
             subtypes: vec![(i + 1) as u32],
-            field_names: Vec::new(),
-            maximum_length: None,
-            precision: None,
-            scale: None,
+            ..orc_prim(OrcTypeKind::List)
         });
     }
-    deep_types.push(OrcType {
-        kind: OrcTypeKind::Int,
-        subtypes: Vec::new(),
-        field_names: Vec::new(),
-        maximum_length: None,
-        precision: None,
-        scale: None,
-    });
-    let deep_file = make_raw_orc_file(deep_types, Vec::new(), Vec::new(), Vec::new(), 0);
+    deep_types.push(orc_prim(OrcTypeKind::Int));
+    let deep_file = make_raw_orc_file(deep_types, Vec::new(), Vec::new(), Vec::new(), 0, 0);
     assert!(matches!(
         open_orc_meta(&OwnedReadAt::from_vec(deep_file)),
         Err(OrcError::Corrupt(_))
@@ -1654,27 +1493,11 @@ fn writer_rejects_uint64_overflow_and_variant_and_extra_adversarial_checks() {
 fn oversized_stripe_row_count_int_sum_and_budget_lease() {
     // 1) Oversized stripe row count (`MAX_STRIPE_ROWS + 1`) fails loudly in `open_orc_meta`.
     let bad_file = make_raw_orc_file(
-        vec![
-            OrcType {
-                kind: OrcTypeKind::Struct,
-                subtypes: vec![1],
-                field_names: vec![String::from("x")],
-                maximum_length: None,
-                precision: None,
-                scale: None,
-            },
-            OrcType {
-                kind: OrcTypeKind::Int,
-                subtypes: Vec::new(),
-                field_names: Vec::new(),
-                maximum_length: None,
-                precision: None,
-                scale: None,
-            },
-        ],
+        vec![orc_struct(&[("x", 1)]), orc_prim(OrcTypeKind::Int)],
         Vec::new(),
         Vec::new(),
         Vec::new(),
+        0,
         (super::container::MAX_STRIPE_ROWS as u64) + 1,
     );
     assert!(matches!(

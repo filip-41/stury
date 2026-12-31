@@ -9,6 +9,69 @@ pub mod parquet_fixture;
 #[cfg(feature = "cli")]
 pub mod cli;
 
+#[cfg(feature = "cst")]
+pub mod cst;
+
+#[cfg(feature = "__columnar")]
+pub mod columnar;
+
+#[cfg(all(feature = "std", feature = "query-core"))]
+pub mod sql;
+
+/// Simple `Vec<u8>` sink implementing [`stury::host::ByteWrite`].
+#[derive(Default, Debug, Clone)]
+pub struct VecByteWrite(pub Vec<u8>);
+
+impl VecByteWrite {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn into_string(self) -> String {
+        String::from_utf8(self.0).expect("utf8 ByteWrite output")
+    }
+
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.0).expect("utf8 ByteWrite output")
+    }
+}
+
+impl stury::host::ByteWrite for VecByteWrite {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, stury::host::IoError> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> Result<(), stury::host::IoError> {
+        Ok(())
+    }
+}
+
+pub fn compact_write_opts() -> stury::model::write::WriteOptions {
+    let mut o = stury::model::write::WriteOptions::default();
+    o.compact = true;
+    o
+}
+
+pub fn sorted_compact_write_opts() -> stury::model::write::WriteOptions {
+    let mut o = stury::model::write::WriteOptions::default();
+    o.compact = true;
+    o.sort_keys = true;
+    o
+}
+
+pub fn ascii_write_opts() -> stury::model::write::WriteOptions {
+    let mut o = stury::model::write::WriteOptions::default();
+    o.ascii = true;
+    o
+}
+
+pub fn tab_write_opts() -> stury::model::write::WriteOptions {
+    let mut o = stury::model::write::WriteOptions::default();
+    o.tab = true;
+    o
+}
+
 #[cfg(all(feature = "std", feature = "fmt-json"))]
 mod json_find_key {
     use stury::formats::json::{ParseOptions, parse_with_tier};

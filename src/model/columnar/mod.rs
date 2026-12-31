@@ -69,7 +69,8 @@ pub use dynamic_filter::{
 #[allow(unused_imports)]
 pub(crate) use dynamic_filter::{
     SELECTIVITY_WINDOW, Sbbf256, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, TIER2_MAX_KEYS,
-    TIER3_MAX_KEYS, eval_between_is_tautology, intersect_dict_bitset, ln_f64, prefetch_read,
+    TIER3_MAX_KEYS, eval_between_is_tautology, intersect_dict_bitset, ln_f64,
+    parquet_sbbf_block_contains, parquet_sbbf_block_offset, prefetch_read,
 };
 #[allow(unused_imports)]
 pub(crate) use hash::{DEFAULT_HASH_SEED, cmp_i64_f64, mersenne_residue_u64};
@@ -332,7 +333,8 @@ fn can_coerce_logical_type(src: &LogicalType, dst: &LogicalType) -> bool {
 }
 
 #[cfg(feature = "__columnar")]
-fn coerce_column_for_stream(
+#[allow(dead_code)]
+pub(crate) fn coerce_column_for_stream(
     col: ColumnVector<'_>,
     target: &LogicalType,
     raw_len: usize,
@@ -682,6 +684,83 @@ pub(crate) fn col_spec_for_logical_type(ty: &LogicalType, adaptive_ints: bool) -
         L::Float64 => ColSpec::Float64,
         L::Utf8 => ColSpec::Utf8,
         _ => ColSpec::Dynamic,
+    }
+}
+
+/// Shared atomic [`BudgetAccount`] test mock supporting optional caps and drop/denial counters.
+#[cfg(test)]
+pub(crate) struct TestBudget {
+    limit: usize,
+    used: core::sync::atomic::AtomicUsize,
+    released_bytes: core::sync::atomic::AtomicUsize,
+    releases: core::sync::atomic::AtomicUsize,
+    denied: core::sync::atomic::AtomicBool,
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+impl TestBudget {
+    pub(crate) fn unlimited() -> Arc<Self> {
+        Self::with_limit(usize::MAX)
+    }
+
+    pub(crate) fn with_limit(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            used: core::sync::atomic::AtomicUsize::new(0),
+            released_bytes: core::sync::atomic::AtomicUsize::new(0),
+            releases: core::sync::atomic::AtomicUsize::new(0),
+            denied: core::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn as_account(self: &Arc<Self>) -> Arc<dyn BudgetAccount> {
+        Arc::clone(self) as Arc<dyn BudgetAccount>
+    }
+
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn released_bytes(&self) -> usize {
+        self.released_bytes
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn releases(&self) -> usize {
+        self.releases.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn was_denied(&self) -> bool {
+        self.denied.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+impl BudgetAccount for TestBudget {
+    fn try_reserve(&self, bytes: usize) -> bool {
+        use core::sync::atomic::Ordering;
+        let mut cur = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = cur.checked_add(bytes).filter(|&n| n <= self.limit) else {
+                self.denied.store(true, Ordering::Release);
+                return false;
+            };
+            match self
+                .used
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn release(&self, bytes: usize) {
+        use core::sync::atomic::Ordering;
+        self.used.fetch_sub(bytes, Ordering::AcqRel);
+        self.released_bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.releases.fetch_add(1, Ordering::AcqRel);
     }
 }
 

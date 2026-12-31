@@ -42,12 +42,11 @@ const fn crc32c_table() -> [u32; 256] {
 
 const CRC32C_TABLE: [u32; 256] = crc32c_table();
 
-fn crc32c_bytes(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
         crc = CRC32C_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
 }
 
 #[inline]
@@ -56,22 +55,36 @@ fn mask_crc32c(crc: u32) -> u32 {
 }
 
 fn masked_crc32c(data: &[u8]) -> u32 {
-    mask_crc32c(crc32c_bytes(data))
+    mask_crc32c(!crc32c_update(0xFFFF_FFFF, data))
+}
+
+fn rd_u16(buf: &[u8], off: usize) -> usize {
+    u16::from_le_bytes([buf[off], buf[off + 1]]) as usize
+}
+
+fn rd_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap())
+}
+
+fn rd_u64(buf: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes(buf[off..off + 8].try_into().unwrap())
+}
+
+fn wr_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn wr_crc(buf: &mut [u8], dst: usize, src: std::ops::Range<usize>) {
+    let crc = masked_crc32c(&buf[src]);
+    wr_u32(buf, dst, crc);
 }
 
 fn recompute_page_crc(page: &mut [u8]) {
     if page.len() < 64 {
         return;
     }
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in &page[..60] {
-        crc = CRC32C_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    for &b in &page[64..] {
-        crc = CRC32C_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    let masked = mask_crc32c(!crc);
-    page[60..64].copy_from_slice(&masked.to_le_bytes());
+    let crc = crc32c_update(crc32c_update(0xFFFF_FFFF, &page[..60]), &page[64..]);
+    wr_u32(page, 60, mask_crc32c(!crc));
 }
 
 // ============================================================================
@@ -89,6 +102,32 @@ impl FuzzVfsState {
     fn total_bytes(&self) -> usize {
         self.files.values().map(Vec::len).sum()
     }
+
+    fn reserve_len(
+        &mut self,
+        name: &str,
+        target: usize,
+        grow_only: bool,
+    ) -> Result<&mut Vec<u8>, IoError> {
+        if target > MAX_SINGLE_FILE_BYTES {
+            return Err(IoError::StorageFull);
+        }
+        let cur_total = self.total_bytes();
+        let old_len = self.files.get(name).ok_or(IoError::NotFound)?.len();
+        let new_len = if grow_only {
+            target.max(old_len)
+        } else {
+            target
+        };
+        if cur_total.saturating_add(new_len.saturating_sub(old_len)) > MAX_VFS_TOTAL_BYTES {
+            return Err(IoError::StorageFull);
+        }
+        let data = self.files.get_mut(name).ok_or(IoError::NotFound)?;
+        if data.len() != new_len {
+            data.resize(new_len, 0);
+        }
+        Ok(data)
+    }
 }
 
 #[derive(Clone)]
@@ -101,14 +140,46 @@ impl FuzzStoreVfs {
         Self {
             state: Arc::new(Mutex::new(FuzzVfsState {
                 files,
-                exclusive_locks: BTreeSet::new(),
-                shared_locks: BTreeMap::new(),
+                ..Default::default()
             })),
         }
     }
 
     fn snapshot_files(&self) -> BTreeMap<String, Vec<u8>> {
         self.state.lock().unwrap().files.clone()
+    }
+
+    fn open_existing(&self, name: &str) -> Result<FuzzFile, IoError> {
+        let g = self.state.lock().unwrap();
+        if !g.files.contains_key(name) {
+            return Err(IoError::NotFound);
+        }
+        Ok(FuzzFile {
+            name: String::from(name),
+            state: Arc::clone(&self.state),
+        })
+    }
+
+    fn try_lock(&self, name: &str, shared: bool) -> Result<Box<dyn StoreLock>, IoError> {
+        let mut g = self.state.lock().unwrap();
+        if g.exclusive_locks.contains(name)
+            || (!shared && g.shared_locks.get(name).copied().unwrap_or(0) > 0)
+        {
+            return Err(IoError::WouldBlock);
+        }
+        if shared {
+            *g.shared_locks.entry(String::from(name)).or_insert(0) += 1;
+        } else {
+            g.exclusive_locks.insert(String::from(name));
+        }
+        g.files.entry(String::from(name)).or_default();
+        Ok(Box::new(FuzzLock {
+            file: FuzzFile {
+                name: String::from(name),
+                state: Arc::clone(&self.state),
+            },
+            shared,
+        }))
     }
 }
 
@@ -132,30 +203,17 @@ impl ReadAt for FuzzFile {
         let data = g.files.get(&self.name).ok_or(IoError::NotFound)?;
         let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
         let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-        let slice = data.get(start..end).ok_or(IoError::UnexpectedEof)?;
-        buf.copy_from_slice(slice);
+        buf.copy_from_slice(data.get(start..end).ok_or(IoError::UnexpectedEof)?);
         Ok(())
     }
 }
 
 impl WriteAt for FuzzFile {
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
-        let mut g = self.state.lock().unwrap();
-        let cur_total = g.total_bytes();
-        let old_len = g.files.get(&self.name).ok_or(IoError::NotFound)?.len();
         let start = usize::try_from(offset).map_err(|_| IoError::InvalidInput)?;
         let end = start.checked_add(buf.len()).ok_or(IoError::InvalidInput)?;
-        if end > MAX_SINGLE_FILE_BYTES {
-            return Err(IoError::StorageFull);
-        }
-        let growth = end.saturating_sub(old_len);
-        if cur_total.saturating_add(growth) > MAX_VFS_TOTAL_BYTES {
-            return Err(IoError::StorageFull);
-        }
-        let data = g.files.get_mut(&self.name).ok_or(IoError::NotFound)?;
-        if end > data.len() {
-            data.resize(end, 0);
-        }
+        let mut g = self.state.lock().unwrap();
+        let data = g.reserve_len(&self.name, end, true)?;
         data[start..end].copy_from_slice(buf);
         Ok(buf.len())
     }
@@ -163,26 +221,16 @@ impl WriteAt for FuzzFile {
 
 impl StoreFile for FuzzFile {
     fn set_len(&self, new_len: u64) -> Result<(), IoError> {
-        let mut g = self.state.lock().unwrap();
         let target = usize::try_from(new_len).map_err(|_| IoError::StorageFull)?;
-        if target > MAX_SINGLE_FILE_BYTES {
-            return Err(IoError::StorageFull);
-        }
-        let cur_total = g.total_bytes();
-        let old_len = g.files.get(&self.name).ok_or(IoError::NotFound)?.len();
-        let growth = target.saturating_sub(old_len);
-        if cur_total.saturating_add(growth) > MAX_VFS_TOTAL_BYTES {
-            return Err(IoError::StorageFull);
-        }
-        let data = g.files.get_mut(&self.name).ok_or(IoError::NotFound)?;
-        data.resize(target, 0);
+        self.state
+            .lock()
+            .unwrap()
+            .reserve_len(&self.name, target, false)?;
         Ok(())
     }
-
     fn sync_data(&self) -> Result<(), IoError> {
         Ok(())
     }
-
     fn sync_all(&self) -> Result<(), IoError> {
         Ok(())
     }
@@ -201,13 +249,11 @@ impl ReadAt for FuzzLock {
         self.file.read_exact_at(offset, buf)
     }
 }
-
 impl WriteAt for FuzzLock {
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
         self.file.write_at(offset, buf)
     }
 }
-
 impl StoreFile for FuzzLock {
     fn set_len(&self, new_len: u64) -> Result<(), IoError> {
         self.file.set_len(new_len)
@@ -219,7 +265,6 @@ impl StoreFile for FuzzLock {
         Ok(())
     }
 }
-
 impl StoreLock for FuzzLock {}
 
 impl Drop for FuzzLock {
@@ -241,27 +286,11 @@ impl Drop for FuzzLock {
 
 impl StoreVfs for FuzzStoreVfs {
     fn open_file(&self, name: &str) -> Result<Box<dyn StoreFile>, IoError> {
-        let g = self.state.lock().unwrap();
-        if !g.files.contains_key(name) {
-            return Err(IoError::NotFound);
-        }
-        Ok(Box::new(FuzzFile {
-            name: String::from(name),
-            state: Arc::clone(&self.state),
-        }))
+        Ok(Box::new(self.open_existing(name)?))
     }
-
     fn open_read_only(&self, name: &str) -> Result<Box<dyn ReadAt>, IoError> {
-        let g = self.state.lock().unwrap();
-        if !g.files.contains_key(name) {
-            return Err(IoError::NotFound);
-        }
-        Ok(Box::new(FuzzFile {
-            name: String::from(name),
-            state: Arc::clone(&self.state),
-        }))
+        Ok(Box::new(self.open_existing(name)?))
     }
-
     fn create_file(&self, name: &str) -> Result<Box<dyn StoreFile>, IoError> {
         let mut g = self.state.lock().unwrap();
         if g.files.contains_key(name) {
@@ -276,58 +305,32 @@ impl StoreVfs for FuzzStoreVfs {
             state: Arc::clone(&self.state),
         }))
     }
-
     fn rename(&self, from: &str, to: &str) -> Result<(), IoError> {
         let mut g = self.state.lock().unwrap();
         let data = g.files.remove(from).ok_or(IoError::NotFound)?;
         g.files.insert(String::from(to), data);
         Ok(())
     }
-
     fn remove_file(&self, name: &str) -> Result<(), IoError> {
-        let mut g = self.state.lock().unwrap();
-        g.files.remove(name).ok_or(IoError::NotFound)?;
+        self.state
+            .lock()
+            .unwrap()
+            .files
+            .remove(name)
+            .ok_or(IoError::NotFound)?;
         Ok(())
     }
-
     fn read_dir_names(&self) -> Result<Vec<String>, IoError> {
         Ok(self.state.lock().unwrap().files.keys().cloned().collect())
     }
-
     fn sync_dir(&self) -> Result<(), IoError> {
         Ok(())
     }
-
     fn try_lock_exclusive(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
-        let mut g = self.state.lock().unwrap();
-        if g.exclusive_locks.contains(name) || g.shared_locks.get(name).copied().unwrap_or(0) > 0 {
-            return Err(IoError::WouldBlock);
-        }
-        g.exclusive_locks.insert(String::from(name));
-        g.files.entry(String::from(name)).or_default();
-        Ok(Box::new(FuzzLock {
-            file: FuzzFile {
-                name: String::from(name),
-                state: Arc::clone(&self.state),
-            },
-            shared: false,
-        }))
+        self.try_lock(name, false)
     }
-
     fn try_lock_shared(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
-        let mut g = self.state.lock().unwrap();
-        if g.exclusive_locks.contains(name) {
-            return Err(IoError::WouldBlock);
-        }
-        *g.shared_locks.entry(String::from(name)).or_insert(0) += 1;
-        g.files.entry(String::from(name)).or_default();
-        Ok(Box::new(FuzzLock {
-            file: FuzzFile {
-                name: String::from(name),
-                state: Arc::clone(&self.state),
-            },
-            shared: true,
-        }))
+        self.try_lock(name, true)
     }
 }
 
@@ -348,33 +351,30 @@ fn baseline_dbsty_files() -> &'static BTreeMap<String, Vec<u8>> {
 
         let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
         let mut w = db.begin_write().unwrap();
+        let col = |name: &str, logical_type, nullable| ColumnSpec {
+            name: String::from(name),
+            logical_type,
+            nullable,
+        };
         let _ = w
             .create_table(
                 "t",
                 vec![
-                    ColumnSpec {
-                        name: String::from("id"),
-                        logical_type: LogicalType::Int64,
-                        nullable: false,
-                    },
-                    ColumnSpec {
-                        name: String::from("val"),
-                        logical_type: LogicalType::Utf8,
-                        nullable: true,
-                    },
-                    ColumnSpec {
-                        name: String::from("amt"),
-                        logical_type: LogicalType::Decimal {
+                    col("id", LogicalType::Int64, false),
+                    col("val", LogicalType::Utf8, true),
+                    col(
+                        "amt",
+                        LogicalType::Decimal {
                             precision: 10,
                             scale: 2,
                         },
-                        nullable: true,
-                    },
-                    ColumnSpec {
-                        name: String::from("tags"),
-                        logical_type: LogicalType::List(Box::new(LogicalType::Int32)),
-                        nullable: true,
-                    },
+                        true,
+                    ),
+                    col(
+                        "tags",
+                        LogicalType::List(Box::new(LogicalType::Int32)),
+                        true,
+                    ),
                 ],
                 vec![0],
             )
@@ -494,9 +494,9 @@ fn exercise_open_verify_and_scan(files: BTreeMap<String, Vec<u8>>, try_rw: bool,
                 let _ = rtx.scan_table(&t.name, None, &NeverCancel);
                 let _ = rtx.scan_table(&t.name, Some(&[0]), &NeverCancel);
                 let _ = rtx.scan_rows(&t.name);
-                let _ = rtx.get(&t.name, &[ScalarValue::Int64(1)]);
-                let _ = rtx.get(&t.name, &[ScalarValue::Int64(16)]);
-                let _ = rtx.get(&t.name, &[ScalarValue::Int64(65)]);
+                for id in [1, 16, 65] {
+                    let _ = rtx.get(&t.name, &[ScalarValue::Int64(id)]);
+                }
                 for idx in indexes.iter().filter(|i| i.table_id == t.table_id).take(4) {
                     match idx.kind {
                         IndexKind::Unique | IndexKind::Secondary => {
@@ -529,19 +529,14 @@ fn exercise_open_verify_and_scan(files: BTreeMap<String, Vec<u8>>, try_rw: bool,
                         &NeverCancel,
                     );
                     let qe = QueryEngine::new().with_table(&t.name, src as Arc<dyn TableSource>);
-                    let _ = qe.query_sql_serial(&format!("SELECT COUNT(*) FROM {}", t.name));
-                    let _ = qe.query_sql_serial(&format!(
-                        "SELECT * FROM {} WHERE search(val, '{}')",
-                        t.name, re_pat
-                    ));
-                    let _ = qe.query_sql_serial(&format!(
-                        "SELECT * FROM {} WHERE val LIKE '{}'",
-                        t.name, like_pat
-                    ));
-                    let _ = qe.query_sql_serial(&format!(
-                        "SELECT * FROM {} WHERE val ILIKE '{}'",
-                        t.name, like_pat
-                    ));
+                    for sql in [
+                        format!("SELECT COUNT(*) FROM {}", t.name),
+                        format!("SELECT * FROM {} WHERE search(val, '{}')", t.name, re_pat),
+                        format!("SELECT * FROM {} WHERE val LIKE '{}'", t.name, like_pat),
+                        format!("SELECT * FROM {} WHERE val ILIKE '{}'", t.name, like_pat),
+                    ] {
+                        let _ = qe.query_sql_serial(&sql);
+                    }
                 }
             }
         }
@@ -621,32 +616,26 @@ fn fuzz_mutated_baseline(data: &[u8], reforge_crc: bool) {
         ops += 1;
 
         match op {
-            0 => {
-                // XOR-flip 1..=8 bytes inside the file.
+            0 | 1 => {
                 if let Some(buf) = files.get_mut(fname)
                     && !buf.is_empty()
                 {
                     let start = off_raw % buf.len();
-                    let n = ((data.get(pos).copied().unwrap_or(1) as usize) & 7) + 1;
+                    let raw_n = data.get(pos).copied().unwrap_or(1) as usize;
                     pos = (pos + 1).min(data.len());
-                    for i in 0..n {
-                        if start + i < buf.len() && pos < data.len() {
-                            buf[start + i] ^= data[pos];
-                            pos += 1;
-                        }
-                    }
-                }
-            }
-            1 => {
-                // Overwrite a slice with fuzzer bytes.
-                if let Some(buf) = files.get_mut(fname)
-                    && !buf.is_empty()
-                {
-                    let start = off_raw % buf.len();
-                    let n = ((data.get(pos).copied().unwrap_or(1) as usize) % 32) + 1;
-                    pos = (pos + 1).min(data.len());
+                    let n = if op == 0 {
+                        (raw_n & 7) + 1
+                    } else {
+                        (raw_n % 32) + 1
+                    };
                     let take = n.min(buf.len() - start).min(data.len() - pos);
-                    buf[start..start + take].copy_from_slice(&data[pos..pos + take]);
+                    if op == 0 {
+                        for i in 0..take {
+                            buf[start + i] ^= data[pos + i];
+                        }
+                    } else {
+                        buf[start..start + take].copy_from_slice(&data[pos..pos + take]);
+                    }
                     pos += take;
                 }
             }
@@ -681,59 +670,46 @@ fn fuzz_mutated_baseline(data: &[u8], reforge_crc: bool) {
                     recompute_page_crc(page);
                 }
             } else if name.starts_with("VLOG-") {
-                let mut off = 0usize;
-                let mut n = 0usize;
+                let (mut off, mut n) = (0usize, 0usize);
                 while off + 32 <= buf.len() && n < 8 {
-                    let klen = u16::from_le_bytes([buf[off + 6], buf[off + 7]]) as usize;
-                    let slen =
-                        u32::from_le_bytes(buf[off + 16..off + 20].try_into().unwrap()) as usize;
+                    let klen = rd_u16(buf, off + 6);
+                    let slen = rd_u32(buf, off + 16) as usize;
                     if let Some(pend) = off.checked_add(32 + klen).and_then(|v| v.checked_add(slen))
                         && pend <= buf.len()
                     {
-                        let pcrc = masked_crc32c(&buf[off + 32..pend]);
-                        buf[off + 24..off + 28].copy_from_slice(&pcrc.to_le_bytes());
-                        let hcrc = masked_crc32c(&buf[off..off + 28]);
-                        buf[off + 28..off + 32].copy_from_slice(&hcrc.to_le_bytes());
+                        wr_crc(buf, off + 24, off + 32..pend);
+                        wr_crc(buf, off + 28, off..off + 28);
                         off = (pend + 7) & !7;
                         n += 1;
                     } else {
-                        let hcrc = masked_crc32c(&buf[off..off + 28]);
-                        buf[off + 28..off + 32].copy_from_slice(&hcrc.to_le_bytes());
+                        wr_crc(buf, off + 28, off..off + 28);
                         break;
                     }
                 }
             } else if name.starts_with("SRCH-") && buf.len() >= 128 {
-                let flen = buf.len();
-                let hcrc = masked_crc32c(&buf[..60]);
-                buf[60..64].copy_from_slice(&hcrc.to_le_bytes());
-                let tbase = flen - 64;
+                let tbase = buf.len() - 64;
+                wr_crc(buf, 60, 0..60);
                 for s in 0..4 {
                     let off = tbase + s * 12;
-                    let blk64 = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-                    let blen =
-                        u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
+                    let (blk64, blen) = (rd_u32(buf, off) as usize, rd_u32(buf, off + 4) as usize);
                     if blen > 0
                         && let Some(start) = blk64.checked_mul(64)
                         && let Some(end) = start.checked_add(blen)
                         && end <= tbase
                     {
-                        let scrc = masked_crc32c(&buf[start..end]);
-                        buf[off + 8..off + 12].copy_from_slice(&scrc.to_le_bytes());
+                        wr_crc(buf, off + 8, start..end);
                     }
                 }
-                let tcrc = masked_crc32c(&buf[tbase..tbase + 56]);
-                buf[tbase + 56..tbase + 60].copy_from_slice(&tcrc.to_le_bytes());
+                wr_crc(buf, tbase + 56, tbase..tbase + 56);
             } else if (name.starts_with("WAL-") || name.starts_with("MANIFEST-")) && buf.len() >= 16
             {
-                let mut off = 0usize;
-                let mut n = 0usize;
+                let (mut off, mut n) = (0usize, 0usize);
                 while off + 16 <= buf.len() && n < 8 {
-                    let plen = u16::from_le_bytes([buf[off + 4], buf[off + 5]]) as usize;
+                    let plen = rd_u16(buf, off + 4);
                     if let Some(end) = off.checked_add(16 + plen)
                         && end <= buf.len()
                     {
-                        let fcrc = masked_crc32c(&buf[off + 4..end]);
-                        buf[off..off + 4].copy_from_slice(&fcrc.to_le_bytes());
+                        wr_crc(buf, off, off + 4..end);
                         off = end;
                         n += 1;
                     } else {
@@ -744,50 +720,44 @@ fn fuzz_mutated_baseline(data: &[u8], reforge_crc: bool) {
         }
         // Dynamically find active CURRENT slot, sync active_manifest_crc & root_crcs, and reforge both slots.
         let active_off = files.get("CURRENT").filter(|c| c.len() == 8192).map(|c| {
-            let g0 = u64::from_le_bytes(c[16..24].try_into().unwrap());
-            let g1 = u64::from_le_bytes(c[4096 + 16..4096 + 24].try_into().unwrap());
-            if g1 > g0 { 4096usize } else { 0usize }
+            if rd_u64(c, 4096 + 16) > rd_u64(c, 16) {
+                4096
+            } else {
+                0
+            }
         });
         if let Some(soff) = active_off {
             let m_crc = files.get("CURRENT").and_then(|c| {
-                let mid = u64::from_le_bytes(c[soff + 0x40..soff + 0x48].try_into().ok()?);
-                let mlen =
-                    u64::from_le_bytes(c[soff + 0x48..soff + 0x50].try_into().ok()?) as usize;
-                let mname = format!("MANIFEST-{mid:016x}.mnf");
-                files.get(&mname)?.get(..mlen).map(masked_crc32c)
+                let (mid, mlen) = (rd_u64(c, soff + 0x40), rd_u64(c, soff + 0x48) as usize);
+                files
+                    .get(&format!("MANIFEST-{mid:016x}.mnf"))?
+                    .get(..mlen)
+                    .map(masked_crc32c)
             });
             let idx_crcs: Option<[u32; 5]> = files.get("CURRENT").and_then(|c| {
-                let iid = u64::from_le_bytes(c[soff + 0x60..soff + 0x68].try_into().ok()?);
-                let ibuf = files.get(&format!("INDEX-{iid:016x}.idx"))?;
+                let ibuf = files.get(&format!("INDEX-{:016x}.idx", rd_u64(c, soff + 0x60)))?;
                 let mut out = [0u32; 5];
                 for (i, slot) in out.iter_mut().enumerate() {
-                    let pid = u64::from_le_bytes(
-                        c[soff + 0x70 + i * 8..soff + 0x78 + i * 8]
-                            .try_into()
-                            .ok()?,
-                    ) as usize;
+                    let pid = rd_u64(c, soff + 0x70 + i * 8) as usize;
                     if pid > 0
                         && let Some(pg) = ibuf.get(pid * 4096..(pid + 1) * 4096)
                     {
-                        *slot = u32::from_le_bytes(pg[60..64].try_into().ok()?);
+                        *slot = rd_u32(pg, 60);
                     }
                 }
                 Some(out)
             });
             if let Some(cur) = files.get_mut("CURRENT") {
                 if let Some(mc) = m_crc {
-                    cur[soff + 0x50..soff + 0x54].copy_from_slice(&mc.to_le_bytes());
+                    wr_u32(cur, soff + 0x50, mc);
                 }
                 if let Some(rc) = idx_crcs {
                     for (i, &crc) in rc.iter().enumerate() {
-                        cur[soff + 0x98 + i * 4..soff + 0x9C + i * 4]
-                            .copy_from_slice(&crc.to_le_bytes());
+                        wr_u32(cur, soff + 0x98 + i * 4, crc);
                     }
                 }
-                let c0 = masked_crc32c(&cur[0..0xFFC]);
-                cur[0xFFC..0x1000].copy_from_slice(&c0.to_le_bytes());
-                let c1 = masked_crc32c(&cur[0x1000..0x1FFC]);
-                cur[0x1FFC..0x2000].copy_from_slice(&c1.to_le_bytes());
+                wr_crc(cur, 0xFFC, 0..0xFFC);
+                wr_crc(cur, 0x1FFC, 0x1000..0x1FFC);
             }
         }
     }

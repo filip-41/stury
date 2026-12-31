@@ -1910,14 +1910,10 @@ mod tests {
 
     use super::super::super::budget::BudgetPool;
     use super::*;
-    use crate::engine::test_util::make_outline_utf8_col;
+    use crate::engine::test_util::{col_f64, col_i64, make_outline_utf8_col};
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, ColumnVector, StringView, ValidityBitmap,
     };
-
-    fn col_i64(vals: Vec<i64>) -> ColumnVector<'static> {
-        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals))
-    }
 
     fn i64_batch(vals: Vec<i64>, seq: u64) -> OwnedBatch {
         let len = vals.len();
@@ -1944,8 +1940,8 @@ mod tests {
                 col_i64(
                     (0..count)
                         .map(|r| {
-                            let key = start + (count - 1 - r) as i64;
-                            if c == 0 { key } else { key * mult + c as i64 }
+                            let k = start + (count - 1 - r) as i64;
+                            if c == 0 { k } else { k * mult + c as i64 }
                         })
                         .collect(),
                 )
@@ -1972,6 +1968,17 @@ mod tests {
 
     fn col_utf8_str(b: &[u8]) -> ScalarValue {
         ScalarValue::Utf8(alloc::string::String::from_utf8(b.to_vec()).unwrap())
+    }
+
+    fn col0_i64s(out: &[OwnedBatch]) -> Vec<i64> {
+        out.iter()
+            .flat_map(|b| {
+                (0..b.len()).map(|r| match b.columns[0].slice_row_typed_scalar(r) {
+                    ScalarValue::Int64(v) => v,
+                    other => panic!("unexpected {other:?}"),
+                })
+            })
+            .collect()
     }
 
     fn assert_4col_rows(out: &[OwnedBatch], expected: &[(i64, &[u8], &[u8])]) {
@@ -2017,15 +2024,10 @@ mod tests {
         let strs =
             (0..n).map(|i| alloc::format!("k{:02}_suffix_{:04}", (i * 13) % 11, (i * 37) % 199));
         let batch = VectorBatch::dense(
-            vec![
-                col_i64(i64s),
-                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(f64s)),
-                make_outline_utf8_col(strs),
-            ],
+            vec![col_i64(i64s), col_f64(f64s), make_outline_utf8_col(strs)],
             n,
             0,
         );
-        // Also prepend a batch containing NULLs to verify NULL worst-cutoff fallback.
         let mut bm = ValidityBitmap::all_valid(2);
         bm.set_null(0);
         let nb = VectorBatch::dense(
@@ -2053,7 +2055,7 @@ mod tests {
             0,
         );
 
-        for col in [0usize, 1, 2] {
+        for col in 0..3usize {
             for desc in [false, true] {
                 for nulls_first in [false, true] {
                     let key = SortKey {
@@ -2064,27 +2066,23 @@ mod tests {
                     let got =
                         topk_batches(&[nb.clone(), batch.clone()], &[key], 7, CmpMode::Sql3vl)
                             .unwrap();
-                    let mut all_vals: Vec<ScalarValue> = [&nb, &batch]
+                    let mut want: Vec<_> = [&nb, &batch]
                         .iter()
                         .flat_map(|b| {
                             (0..b.len()).map(|r| b.columns[col].slice_row_typed_scalar(r))
                         })
                         .collect();
-                    all_vals.sort_by(|a, b| cmp_scalars(a, b, &key, CmpMode::Sql3vl));
-                    all_vals.truncate(7);
-                    let got_vals: Vec<ScalarValue> = got
+                    want.sort_by(|a, b| cmp_scalars(a, b, &key, CmpMode::Sql3vl));
+                    want.truncate(7);
+                    let got_vals: Vec<_> = got
                         .iter()
                         .flat_map(|b| {
                             (0..b.len()).map(|r| b.columns[col].slice_row_typed_scalar(r))
                         })
                         .collect();
-                    assert_eq!(got_vals.len(), all_vals.len());
-                    for (g, w) in got_vals.iter().zip(all_vals.iter()) {
-                        assert_eq!(
-                            cmp_scalars(g, w, &key, CmpMode::Sql3vl),
-                            Ordering::Equal,
-                            "TopK mismatch col={col} desc={desc} nf={nulls_first}: got={got_vals:?} want={all_vals:?}"
-                        );
+                    assert_eq!(got_vals.len(), want.len());
+                    for (g, w) in got_vals.iter().zip(&want) {
+                        assert_eq!(cmp_scalars(g, w, &key, CmpMode::Sql3vl), Ordering::Equal);
                     }
                 }
             }
@@ -2093,7 +2091,7 @@ mod tests {
 
     #[test]
     fn topk_compaction_budget_error_leaves_no_torn_row() {
-        let make_batch = |keys: &[i64], tags: &[u8]| -> OwnedBatch {
+        let mk = |keys: &[i64], tags: &[u8]| {
             VectorBatch::dense(
                 vec![
                     col_i64(keys.to_vec()),
@@ -2107,55 +2105,47 @@ mod tests {
         let schema = vec![LogicalType::Int64, LogicalType::Utf8, LogicalType::Int64];
         let key = SortKey::asc(0);
 
-        // Case 1: limit=1, 2 KiB strings, 10 KiB cap -> row 4 fails compaction peak atomically.
-        let batch1 = make_batch(&[100, 90, 80, 70, 60], b"abcde");
-        let pool1 = BudgetPool::new(10 * 1024, None);
-        let mut c1 = new_budgeted(schema.clone(), vec![key], 1, &pool1);
-        assert_eq!(c1.push_batch(&batch1), Err(EngineError::OutOfMemory));
-        assert_eq!(
-            c1.reservation.as_ref().unwrap().used(),
-            c1.estimated_bytes()
-        );
-        let out1 = c1.finish().unwrap();
-        assert_eq!((out1.len(), out1[0].len()), (1, 1));
-        assert_eq!(
-            out1[0].columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Int64(60)
-        );
-        assert_eq!(
-            out1[0].columns[2].slice_row_typed_scalar(0),
-            ScalarValue::Int64(60)
-        );
-        assert_eq!(
-            out1[0].columns[1].slice_row_typed_scalar(0),
-            col_utf8_str(&[b'e'; 2048])
-        );
-
-        // Case 2: limit=2, 2 KiB strings, 14 KiB cap -> row 6 sifts down & fails compaction peak.
-        let batch2 = make_batch(&[100, 90, 80, 70, 60, 50, 40], b"abcdefg");
-        let pool2 = BudgetPool::new(14 * 1024, None);
-        let mut c2 = new_budgeted(schema, vec![key], 2, &pool2);
-        assert_eq!(c2.push_batch(&batch2), Err(EngineError::OutOfMemory));
-        assert_eq!(
-            c2.reservation.as_ref().unwrap().used(),
-            c2.estimated_bytes()
-        );
-        assert_heap_root_gt_child1(&c2);
-        let out2 = c2.finish().unwrap();
-        assert_eq!((out2.len(), out2[0].len()), (1, 2));
-        for (row, (want_k, want_ch)) in [(40i64, b'g'), (50i64, b'f')].into_iter().enumerate() {
-            assert_eq!(
-                out2[0].columns[0].slice_row_typed_scalar(row),
-                ScalarValue::Int64(want_k)
-            );
-            assert_eq!(
-                out2[0].columns[2].slice_row_typed_scalar(row),
-                ScalarValue::Int64(want_k)
-            );
-            assert_eq!(
-                out2[0].columns[1].slice_row_typed_scalar(row),
-                col_utf8_str(&[want_ch; 2048])
-            );
+        for (keys, tags, cap, k, expect_heap, want) in [
+            (
+                &[100i64, 90, 80, 70, 60][..],
+                &b"abcde"[..],
+                10 * 1024,
+                1usize,
+                false,
+                &[(60i64, b'e')][..],
+            ),
+            (
+                &[100, 90, 80, 70, 60, 50, 40],
+                &b"abcdefg"[..],
+                14 * 1024,
+                2,
+                true,
+                &[(40, b'g'), (50, b'f')],
+            ),
+        ] {
+            let pool = BudgetPool::new(cap, None);
+            let mut c = new_budgeted(schema.clone(), vec![key], k, &pool);
+            assert_eq!(c.push_batch(&mk(keys, tags)), Err(EngineError::OutOfMemory));
+            assert_eq!(c.reservation.as_ref().unwrap().used(), c.estimated_bytes());
+            if expect_heap {
+                assert_heap_root_gt_child1(&c);
+            }
+            let out = c.finish().unwrap();
+            assert_eq!((out.len(), out[0].len()), (1, want.len()));
+            for (row, &(wk, wch)) in want.iter().enumerate() {
+                assert_eq!(
+                    out[0].columns[0].slice_row_typed_scalar(row),
+                    ScalarValue::Int64(wk)
+                );
+                assert_eq!(
+                    out[0].columns[2].slice_row_typed_scalar(row),
+                    ScalarValue::Int64(wk)
+                );
+                assert_eq!(
+                    out[0].columns[1].slice_row_typed_scalar(row),
+                    col_utf8_str(&[wch; 2048])
+                );
+            }
         }
     }
 
@@ -2164,39 +2154,42 @@ mod tests {
         let key = SortKey::asc(0);
         let mut c =
             TopKCollector::new(vec![LogicalType::Int64], vec![key], 4, CmpMode::Sql3vl).unwrap();
-        let bad_batch = VectorBatch::dense(vec![col_i64(vec![1, 2]), col_i64(vec![3, 4])], 2, 0);
-        assert!(matches!(
-            c.push_batch(&bad_batch),
-            Err(EngineError::InvalidPlan(_))
-        ));
-
-        for other_schema in [
-            vec![LogicalType::Int64, LogicalType::Utf8],
-            vec![LogicalType::Float64],
+        for bad in [
+            VectorBatch::dense(vec![col_i64(vec![1, 2]), col_i64(vec![3, 4])], 2, 0),
+            VectorBatch::dense(vec![col_f64(vec![1.0, 2.0])], 2, 0),
+            VectorBatch::dense(vec![make_outline_utf8_col([b"a".as_slice()])], 1, 0),
         ] {
-            let other = TopKCollector::new(other_schema, vec![key], 4, CmpMode::Sql3vl).unwrap();
+            assert!(matches!(
+                c.push_batch(&bad),
+                Err(EngineError::InvalidPlan(_))
+            ));
+        }
+        for other in [
+            TopKCollector::new(
+                vec![LogicalType::Int64, LogicalType::Utf8],
+                vec![key],
+                4,
+                CmpMode::Sql3vl,
+            )
+            .unwrap(),
+            TopKCollector::new(vec![LogicalType::Float64], vec![key], 4, CmpMode::Sql3vl).unwrap(),
+            TopKCollector::new(
+                vec![LogicalType::Int64],
+                vec![SortKey::desc(0)],
+                4,
+                CmpMode::Sql3vl,
+            )
+            .unwrap(),
+            TopKCollector::new(
+                vec![LogicalType::Int64],
+                vec![key],
+                4,
+                CmpMode::JqTotalOrder,
+            )
+            .unwrap(),
+        ] {
             assert!(matches!(c.merge(other), Err(EngineError::InvalidPlan(_))));
         }
-
-        let bad_float_batch = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vec![1.0, 2.0]),
-            )],
-            2,
-            0,
-        );
-        assert!(matches!(
-            c.push_batch(&bad_float_batch),
-            Err(EngineError::InvalidPlan(_))
-        ));
-
-        let bad_utf8_batch =
-            VectorBatch::dense(vec![make_outline_utf8_col([b"a".as_slice()])], 1, 0);
-        assert!(matches!(
-            c.push_batch(&bad_utf8_batch),
-            Err(EngineError::InvalidPlan(_))
-        ));
 
         let mut c_dec = TopKCollector::new(
             vec![LogicalType::Decimal {
@@ -2208,7 +2201,7 @@ mod tests {
             CmpMode::Sql3vl,
         )
         .unwrap();
-        let bad_dec_batch = VectorBatch::dense(
+        let bad_dec = VectorBatch::dense(
             vec![ColumnVector::new(
                 LogicalType::Decimal {
                     precision: 18,
@@ -2220,11 +2213,10 @@ mod tests {
             0,
         );
         assert!(matches!(
-            c_dec.push_batch(&bad_dec_batch),
+            c_dec.push_batch(&bad_dec),
             Err(EngineError::InvalidPlan(_))
         ));
 
-        // Variant slots accept Variant and Null columns, but reject non-Variant typed columns.
         let mut c_var =
             TopKCollector::new(vec![LogicalType::Variant], vec![key], 4, CmpMode::Sql3vl).unwrap();
         assert!(matches!(
@@ -2236,18 +2228,18 @@ mod tests {
         let mut vc = crate::model::columnar::VariantColumn::new();
         vc.values
             .push(crate::model::columnar::VariantColumn::null_view());
-        let var_batch = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Variant,
-                ColumnData::Variant(alloc::boxed::Box::new(vc)),
-            )],
-            1,
-            0,
-        );
-        c_var.push_batch(&var_batch).unwrap();
+        c_var
+            .push_batch(&VectorBatch::dense(
+                vec![ColumnVector::new(
+                    LogicalType::Variant,
+                    ColumnData::Variant(alloc::boxed::Box::new(vc)),
+                )],
+                1,
+                0,
+            ))
+            .unwrap();
         c.push_batch(&nb).unwrap();
 
-        // Dictionary column is accepted into its unwrapped flat schema.
         let mut c_utf8 =
             TopKCollector::new(vec![LogicalType::Utf8], vec![key], 4, CmpMode::Sql3vl).unwrap();
         let dict_vals = Arc::new(make_outline_utf8_col([b"beta".as_slice(), b"alpha"]));
@@ -2267,31 +2259,13 @@ mod tests {
         );
         c_utf8.push_batch(&dict_batch).unwrap();
         let dict_out = c_utf8.finish().unwrap();
-        assert_eq!(dict_out[0].len(), 2);
         assert_eq!(
-            dict_out[0].columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Utf8(alloc::string::String::from("alpha"))
+            (
+                dict_out[0].len(),
+                dict_out[0].columns[0].slice_row_typed_scalar(0)
+            ),
+            (2, ScalarValue::Utf8("alpha".into()))
         );
-
-        // Merge rejects keys and cmp_mode mismatches.
-        for other in [
-            TopKCollector::new(
-                vec![LogicalType::Int64],
-                vec![SortKey::desc(0)],
-                4,
-                CmpMode::Sql3vl,
-            )
-            .unwrap(),
-            TopKCollector::new(
-                vec![LogicalType::Int64],
-                vec![key],
-                4,
-                CmpMode::JqTotalOrder,
-            )
-            .unwrap(),
-        ] {
-            assert!(matches!(c.merge(other), Err(EngineError::InvalidPlan(_))));
-        }
     }
 
     #[test]
@@ -2303,9 +2277,10 @@ mod tests {
             CmpMode::Sql3vl,
         )
         .unwrap();
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].columns[0].logical_type, LogicalType::Int64);
-        assert_eq!(out[0].len(), 4);
+        assert_eq!(
+            (out.len(), out[0].len(), &out[0].columns[0].logical_type),
+            (1, 4, &LogicalType::Int64)
+        );
         let got: Vec<_> = (0..4)
             .map(|r| out[0].columns[0].slice_row_typed_scalar(r))
             .collect();
@@ -2315,7 +2290,7 @@ mod tests {
                 ScalarValue::Int64(10),
                 ScalarValue::Int64(20),
                 ScalarValue::Int64(30),
-                ScalarValue::Null,
+                ScalarValue::Null
             ]
         );
     }
@@ -2328,7 +2303,7 @@ mod tests {
                 core::slice::from_ref(&int_batch),
                 &[SortKey::asc(0)],
                 0,
-                CmpMode::Sql3vl,
+                CmpMode::Sql3vl
             )
             .unwrap()
             .is_empty()
@@ -2338,32 +2313,24 @@ mod tests {
                 core::slice::from_ref(&int_batch),
                 &[SortKey::asc(1)],
                 0,
-                CmpMode::Sql3vl,
+                CmpMode::Sql3vl
             )
             .unwrap_err(),
             EngineError::ColumnOutOfBounds {
                 index: 1,
-                num_columns: 1,
+                num_columns: 1
             }
         );
-
-        let two_col_batch =
-            VectorBatch::dense(vec![col_i64(vec![4, 5]), col_i64(vec![6, 7])], 2, 1);
-        let float_batch = VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vec![1.5, 2.5]),
-            )],
-            2,
-            1,
-        );
-        for bad in [two_col_batch, float_batch] {
+        for bad in [
+            VectorBatch::dense(vec![col_i64(vec![4, 5]), col_i64(vec![6, 7])], 2, 1),
+            VectorBatch::dense(vec![col_f64(vec![1.5, 2.5])], 2, 1),
+        ] {
             assert!(matches!(
                 topk_batches(
                     &[int_batch.clone(), bad],
                     &[SortKey::asc(0)],
                     0,
-                    CmpMode::Sql3vl,
+                    CmpMode::Sql3vl
                 ),
                 Err(EngineError::InvalidPlan(_))
             ));
@@ -3085,18 +3052,9 @@ mod tests {
         assert!(pool.peak() <= limit);
         assert_eq!(c0.heap_len(), 406);
         let out = c0.finish().unwrap();
-        let got: Vec<i64> = out
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| match b.columns[0].slice_row_typed_scalar(r) {
-                    ScalarValue::Int64(v) => v,
-                    other => panic!("unexpected {other:?}"),
-                })
-            })
-            .collect();
         let mut want: Vec<i64> = (0..170).chain(1000..1236).collect();
         want.sort_unstable();
-        assert_eq!(got, want);
+        assert_eq!(col0_i64s(&out), want);
         assert_eq!(pool.used(), 0);
     }
 }

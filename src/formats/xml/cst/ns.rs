@@ -382,6 +382,13 @@ pub(crate) fn validate_ns_decl_bytes(prefix: &[u8], uri: &[u8]) -> Result<(), EE
 mod cst_ns {
     use super::*;
 
+    pub(crate) fn decoded_attr_value(tree: &CstTree, attr: NodeId) -> Result<Vec<u8>, EE> {
+        Ok(
+            decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EE::InvalidTarget)?)?
+                .into_owned(),
+        )
+    }
+
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub(crate) struct EffectiveNsScope {
         pub default_ns: Option<Vec<u8>>,
@@ -403,9 +410,7 @@ mod cst_ns {
                 else {
                     continue;
                 };
-                let dec =
-                    decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EE::InvalidTarget)?)?
-                        .into_owned();
+                let dec = decoded_attr_value(tree, attr)?;
                 if pfx.is_empty() {
                     self.default_ns = (!dec.is_empty()).then_some(dec);
                 } else if pfx != b"xml" {
@@ -451,9 +456,7 @@ mod cst_ns {
             NamespaceTable::split_qname(element_tag_name(tree, elem).ok_or(EE::InvalidTarget)?);
         for attr in element_attrs(tree, elem) {
             if attr_name_bytes(tree, attr).and_then(NamespaceTable::xmlns_prefix) == Some(pfx) {
-                let dec =
-                    decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EE::InvalidTarget)?)?
-                        .into_owned();
+                let dec = decoded_attr_value(tree, attr)?;
                 let uri = if pfx.is_empty() {
                     (!dec.is_empty()).then_some(dec)
                 } else {
@@ -486,10 +489,7 @@ mod cst_ns {
                 let an = attr_name_bytes(tree, attr)
                     .ok_or(EE::InvalidTarget)?
                     .to_vec();
-                let av =
-                    decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EE::InvalidTarget)?)?
-                        .into_owned();
-                Ok((an, av))
+                Ok((an, decoded_attr_value(tree, attr)?))
             })
             .collect()
     }

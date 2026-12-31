@@ -407,6 +407,7 @@ impl<'a> ZipArchive<'a> {
     ) -> Result<Vec<u8>, ZipError> {
         self.check_budget(entry, budget_cap)?;
         let already = self.cumulative_inflated.get();
+        let charge = |n: usize| self.cumulative_inflated.set(already.saturating_add(n));
         // `check_budget` guarantees `entry.uncomp_size <= cap - used <= usize::MAX`.
         let entry_uncomp = entry.uncomp_size as usize;
         let raw = self.raw_entry_bytes(entry);
@@ -416,18 +417,15 @@ impl<'a> ZipArchive<'a> {
         {
             return match err {
                 CompressError::OutOfMemory => {
-                    self.cumulative_inflated
-                        .set(already.saturating_add(out.len()));
+                    charge(out.len());
                     Err(ZipError::OutOfMemory)
                 }
                 CompressError::Corrupt(msg @ "DEFLATE exceeded declared size") => {
-                    self.cumulative_inflated
-                        .set(already.saturating_add(out.len().saturating_add(1).max(raw.len())));
+                    charge(out.len().saturating_add(1).max(raw.len()));
                     Err(ZipError::Invalid(msg))
                 }
                 other => {
-                    self.cumulative_inflated
-                        .set(already.saturating_add(out.len().max(raw.len())));
+                    charge(out.len().max(raw.len()));
                     let msg = match other {
                         CompressError::Corrupt(msg) => msg,
                         _ => "raw DEFLATE failed",
@@ -437,17 +435,14 @@ impl<'a> ZipArchive<'a> {
             };
         }
         if out.len() as u64 != entry.uncomp_size {
-            self.cumulative_inflated
-                .set(already.saturating_add(out.len().max(raw.len())));
+            charge(out.len().max(raw.len()));
             return Err(ZipError::Invalid("ZIP entry size mismatches header"));
         }
         if crc32_ieee(&out) != entry.crc32 {
-            self.cumulative_inflated
-                .set(already.saturating_add(out.len().max(raw.len())));
+            charge(out.len().max(raw.len()));
             return Err(ZipError::Invalid("ZIP entry CRC-32 mismatch"));
         }
-        self.cumulative_inflated
-            .set(already.saturating_add(out.len()));
+        charge(out.len());
         Ok(out)
     }
 
@@ -828,6 +823,7 @@ fn encode_central_dir(
             out,
             e,
             ver,
+            e.crc32,
             e.comp_size.min(0xFFFF_FFFF) as u32,
             e.uncomp_size.min(0xFFFF_FFFF) as u32,
             name_len,
@@ -905,18 +901,15 @@ fn encode_lfh(e: &mut ZipEntry, lfh_extra_base: &[u8], out: &mut Vec<u8>) -> Res
     } else {
         (e.crc32, lim(e.comp_size), lim(e.uncomp_size))
     };
-    push_le!(
+    push_common_hdr(
         out,
+        e,
         e.version_needed,
-        e.flags,
-        e.method,
-        e.mod_time,
-        e.mod_date,
         crc,
         comp32,
         uncomp32,
         name_len,
-        lfh_extra_len
+        lfh_extra_len,
     );
     out.extend_from_slice(e.name.as_bytes());
     out.extend_from_slice(&lfh_extra);
@@ -1227,17 +1220,19 @@ impl ZipWriter {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_common_hdr(
     buf: &mut Vec<u8>,
     e: &ZipEntry,
     ver: u16,
+    crc32: u32,
     comp32: u32,
     uncomp32: u32,
     name_len: u16,
     extra_len: u16,
 ) {
     push_le!(
-        buf, ver, e.flags, e.method, e.mod_time, e.mod_date, e.crc32, comp32, uncomp32, name_len,
+        buf, ver, e.flags, e.method, e.mod_time, e.mod_date, crc32, comp32, uncomp32, name_len,
         extra_len
     );
 }
@@ -1560,48 +1555,34 @@ mod tests {
         );
 
         // 4. CD vs LFH mismatches rejected.
-        let mut m_crc = base_zip.clone();
-        m_crc[14] ^= 0xFF;
-        assert!(matches!(
-            ZipArchive::open(&m_crc, ZipLimits::default()),
-            Err(ZipError::Invalid(_))
-        ));
-        let mut m_method = base_zip.clone();
-        m_method[8..10].copy_from_slice(&METHOD_DEFLATE.to_le_bytes());
-        assert!(matches!(
-            ZipArchive::open(&m_method, ZipLimits::default()),
-            Err(ZipError::Invalid(_))
-        ));
-        let mut m_flag = base_zip.clone();
-        m_flag[6..8].copy_from_slice(&FLAG_DATA_DESC.to_le_bytes());
-        assert!(matches!(
-            ZipArchive::open(&m_flag, ZipLimits::default()),
-            Err(ZipError::Invalid(_))
-        ));
-        let mut m_enc = base_zip.clone();
-        m_enc[6..8].copy_from_slice(&FLAG_ENCRYPTED.to_le_bytes());
-        assert!(matches!(
-            ZipArchive::open(&m_enc, ZipLimits::default()),
-            Err(ZipError::Unsupported(_))
-        ));
-        let mut m_name = base_zip.clone();
-        m_name[30] = b'X';
-        assert!(matches!(
-            ZipArchive::open(&m_name, ZipLimits::default()),
-            Err(ZipError::Invalid(_))
-        ));
-        let mut m_comp = base_zip.clone();
-        m_comp[18..22].copy_from_slice(&5u32.to_le_bytes());
-        assert_eq!(
-            ZipArchive::open(&m_comp, ZipLimits::default()).err(),
-            Some(ZipError::Invalid("LFH/CD metadata mismatch"))
-        );
-        let mut m_uncomp = base_zip.clone();
-        m_uncomp[22..26].copy_from_slice(&5u32.to_le_bytes());
-        assert_eq!(
-            ZipArchive::open(&m_uncomp, ZipLimits::default()).err(),
-            Some(ZipError::Invalid("LFH/CD metadata mismatch"))
-        );
+        let flipped_crc = [base_zip[14] ^ 0xFF];
+        let deflate_le = METHOD_DEFLATE.to_le_bytes();
+        let dd_le = FLAG_DATA_DESC.to_le_bytes();
+        let enc_le = FLAG_ENCRYPTED.to_le_bytes();
+        for (off, patch, exp_unsup) in [
+            (14usize, flipped_crc.as_slice(), false),
+            (8, deflate_le.as_slice(), false),
+            (6, dd_le.as_slice(), false),
+            (6, enc_le.as_slice(), true),
+            (30, b"X".as_slice(), false),
+        ] {
+            let mut m = base_zip.clone();
+            m[off..off + patch.len()].copy_from_slice(patch);
+            let res = ZipArchive::open(&m, ZipLimits::default());
+            if exp_unsup {
+                assert!(matches!(res, Err(ZipError::Unsupported(_))));
+            } else {
+                assert!(matches!(res, Err(ZipError::Invalid(_))));
+            }
+        }
+        for off in [18usize, 22] {
+            let mut m = base_zip.clone();
+            m[off..off + 4].copy_from_slice(&5u32.to_le_bytes());
+            assert_eq!(
+                ZipArchive::open(&m, ZipLimits::default()).err(),
+                Some(ZipError::Invalid("LFH/CD metadata mismatch"))
+            );
+        }
 
         // 5. Trailing garbage after DEFLATE StreamEnd rejected.
         let mut dw = ZipWriter::new();
@@ -1612,17 +1593,7 @@ mod tests {
         let de = darc.find_entry("d.txt").unwrap();
         let mut raw_plus = darc.raw_entry_bytes(de).to_vec();
         raw_plus.push(0xAA);
-        let mut tw = ZipWriter::new();
-        tw.add_stored("d.txt", &raw_plus).unwrap();
-        let mut tzip = tw.finish().unwrap();
-        let tcds = find_cd_positions(&tzip);
-        // Switch method to DEFLATE and restore original CRC/uncomp_size.
-        tzip[8..10].copy_from_slice(&METHOD_DEFLATE.to_le_bytes());
-        tzip[14..18].copy_from_slice(&de.crc32.to_le_bytes());
-        tzip[22..26].copy_from_slice(&(de.uncomp_size as u32).to_le_bytes());
-        tzip[tcds[0] + 10..tcds[0] + 12].copy_from_slice(&METHOD_DEFLATE.to_le_bytes());
-        tzip[tcds[0] + 16..tcds[0] + 20].copy_from_slice(&de.crc32.to_le_bytes());
-        tzip[tcds[0] + 24..tcds[0] + 28].copy_from_slice(&(de.uncomp_size as u32).to_le_bytes());
+        let tzip = make_custom_deflate_zip("d.txt", &raw_plus, de.uncomp_size as u32, de.crc32);
         let tarc = ZipArchive::open(&tzip, ZipLimits::default()).unwrap();
         assert!(matches!(
             tarc.read_entry_by_name("d.txt"),
@@ -1633,45 +1604,36 @@ mod tests {
     #[test]
     fn parse_lfh_zip64_extra_matches_cd_and_rejects_truncation_or_mismatch() {
         let mut extra = Vec::new();
-        extra.extend_from_slice(&EXTRA_ZIP64.to_le_bytes());
-        extra.extend_from_slice(&16u16.to_le_bytes());
-        extra.extend_from_slice(&5u64.to_le_bytes());
-        extra.extend_from_slice(&5u64.to_le_bytes());
+        push_le!(&mut extra, EXTRA_ZIP64, 16u16, 5u64, 5u64);
 
-        let (mut uncomp, mut comp) = (0xFFFF_FFFFu64, 0xFFFF_FFFFu64);
-        parse_lfh_zip64_extra(&extra, &mut uncomp, &mut comp).unwrap();
-        assert_eq!((uncomp, comp), (5, 5));
-
-        for (mut u, mut c) in [(0xFFFF_FFFFu64, 5u64), (5u64, 0xFFFF_FFFFu64)] {
+        for (mut u, mut c) in [
+            (0xFFFF_FFFFu64, 0xFFFF_FFFFu64),
+            (0xFFFF_FFFF, 5),
+            (5, 0xFFFF_FFFF),
+        ] {
             parse_lfh_zip64_extra(&extra, &mut u, &mut c).unwrap();
             assert_eq!((u, c), (5, 5));
         }
 
-        let (mut bad_uncomp, mut bad_comp) = (4u64, 0xFFFF_FFFFu64);
-        assert!(matches!(
-            parse_lfh_zip64_extra(&extra, &mut bad_uncomp, &mut bad_comp),
-            Err(ZipError::Invalid(_))
-        ));
-        assert_eq!((bad_uncomp, bad_comp), (4, 0xFFFF_FFFF));
-        let (mut bad_uncomp, mut bad_comp) = (0xFFFF_FFFFu64, 4u64);
-        assert!(matches!(
-            parse_lfh_zip64_extra(&extra, &mut bad_uncomp, &mut bad_comp),
-            Err(ZipError::Invalid(_))
-        ));
-        assert_eq!((bad_uncomp, bad_comp), (0xFFFF_FFFF, 4));
+        for (u0, c0) in [(4u64, 0xFFFF_FFFFu64), (0xFFFF_FFFF, 4)] {
+            let (mut u, mut c) = (u0, c0);
+            assert!(matches!(
+                parse_lfh_zip64_extra(&extra, &mut u, &mut c),
+                Err(ZipError::Invalid(_))
+            ));
+            assert_eq!((u, c), (u0, c0));
+        }
 
         let mut trunc = Vec::new();
-        trunc.extend_from_slice(&EXTRA_ZIP64.to_le_bytes());
-        trunc.extend_from_slice(&15u16.to_le_bytes());
-        trunc.extend_from_slice(&[0u8; 15]);
-        assert!(matches!(
-            parse_lfh_zip64_extra(&trunc, &mut uncomp, &mut comp),
-            Err(ZipError::Invalid(_))
-        ));
-        assert!(matches!(
-            parse_lfh_zip64_extra(&[], &mut uncomp, &mut comp),
-            Err(ZipError::Invalid(_))
-        ));
+        push_le!(&mut trunc, EXTRA_ZIP64, 15u16);
+        trunc.resize(trunc.len() + 15, 0);
+        let (mut u, mut c) = (0xFFFF_FFFFu64, 0xFFFF_FFFFu64);
+        for bad in [trunc.as_slice(), &[]] {
+            assert!(matches!(
+                parse_lfh_zip64_extra(bad, &mut u, &mut c),
+                Err(ZipError::Invalid(_))
+            ));
+        }
 
         let build_zip_with_lfh_zip64 =
             |lfh_comp: u32, lfh_uncomp: u32, lfh_extra: &[u8]| -> Vec<u8> {
@@ -1707,31 +1669,20 @@ mod tests {
                 z
             };
 
-        // Valid 16-byte LFH ZIP64 extra matching CD opens and reads back payload.
         let valid_zip = build_zip_with_lfh_zip64(0xFFFF_FFFF, 0xFFFF_FFFF, &extra);
         let arc = ZipArchive::open(&valid_zip, ZipLimits::default()).unwrap();
         assert_eq!(arc.read_entry_by_name("a.txt").unwrap().unwrap(), b"hello");
 
-        // Truncated < 16-byte LFH ZIP64 extra rejected.
-        let trunc_zip = build_zip_with_lfh_zip64(0xFFFF_FFFF, 0xFFFF_FFFF, &trunc);
-        assert!(matches!(
-            ZipArchive::open(&trunc_zip, ZipLimits::default()),
-            Err(ZipError::Invalid(_))
-        ));
-
-        // LFH-vs-CD 64-bit size mismatch rejected.
         let mut mismatch = Vec::new();
-        mismatch.extend_from_slice(&EXTRA_ZIP64.to_le_bytes());
-        mismatch.extend_from_slice(&16u16.to_le_bytes());
-        mismatch.extend_from_slice(&6u64.to_le_bytes());
-        mismatch.extend_from_slice(&5u64.to_le_bytes());
-        let mismatch_zip = build_zip_with_lfh_zip64(0xFFFF_FFFF, 0xFFFF_FFFF, &mismatch);
-        assert!(matches!(
-            ZipArchive::open(&mismatch_zip, ZipLimits::default()),
-            Err(ZipError::Invalid(_))
-        ));
+        push_le!(&mut mismatch, EXTRA_ZIP64, 16u16, 6u64, 5u64);
+        for bad_extra in [&trunc, &mismatch] {
+            let z = build_zip_with_lfh_zip64(0xFFFF_FFFF, 0xFFFF_FFFF, bad_extra);
+            assert!(matches!(
+                ZipArchive::open(&z, ZipLimits::default()),
+                Err(ZipError::Invalid(_))
+            ));
+        }
 
-        // Single-sentinel conflicting LFH ZIP64 field rejected at archive open.
         for (lfh_comp, lfh_uncomp) in [(0xFFFF_FFFFu32, 4u32), (4u32, 0xFFFF_FFFFu32)] {
             let conflict_zip = build_zip_with_lfh_zip64(lfh_comp, lfh_uncomp, &extra);
             assert_eq!(
@@ -1745,6 +1696,16 @@ mod tests {
         written: usize,
         remaining: usize,
         err: IoError,
+    }
+
+    impl FailAfterWriter {
+        const fn new(remaining: usize, err: IoError) -> Self {
+            Self {
+                written: 0,
+                remaining,
+                err,
+            }
+        }
     }
 
     impl ByteWrite for FailAfterWriter {
@@ -1761,6 +1722,26 @@ mod tests {
         fn flush(&mut self) -> Result<(), IoError> {
             Ok(())
         }
+    }
+
+    fn pump_random_until_err(
+        sw: &mut ZipStreamWriter,
+        out: &mut dyn ByteWrite,
+        mut state: u64,
+    ) -> Option<ZipError> {
+        let mut chunk = vec![0u8; 8192];
+        for _ in 0..64 {
+            for b in &mut chunk {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *b = state as u8;
+            }
+            if let Err(err) = sw.write_chunk(&chunk, out) {
+                return Some(err);
+            }
+        }
+        None
     }
 
     fn assert_stream_writer_poisoned(
@@ -1807,10 +1788,8 @@ mod tests {
         let src_arc = ZipArchive::open(&src_zip, ZipLimits::default()).unwrap();
         let src_entry = &src_arc.entries()[0];
 
-        // 1. Uncompressed size reaching 0xFFFF_FFFF rejected in write_chunk before mutation
-        //    (non-poisoning: active entry remains intact and finishable).
-        let mut out = Vec::new();
-        let mut sw = ZipStreamWriter::new();
+        // 1. Uncompressed size reaching 0xFFFF_FFFF rejected before mutation (non-poisoning).
+        let (mut out, mut sw) = (Vec::new(), ZipStreamWriter::new());
         sw.begin_deflated("uncomp.bin", &mut out).unwrap();
         sw.active.as_mut().unwrap().meta.uncomp_size = 0xFFFF_FFFE;
         assert_eq!(sw.write_chunk(b"x", &mut out), Err(LIMIT_ERR));
@@ -1822,34 +1801,18 @@ mod tests {
         sw.finish_entry(&mut out).unwrap();
         sw.finish(&mut out).unwrap();
 
-        // 2. Compressed size reaching 0xFFFF_FFFF rejected in write_chunk once deflater flushes,
-        //    poisoning the writer so every subsequent call returns the latched error.
-        let mut out = Vec::new();
-        let mut sw = ZipStreamWriter::new();
+        // 2. Compressed size reaching 0xFFFF_FFFF rejected in write_chunk (poisoning).
+        let (mut out, mut sw) = (Vec::new(), ZipStreamWriter::new());
         sw.begin_deflated("comp_chunk.bin", &mut out).unwrap();
         sw.active.as_mut().unwrap().meta.comp_size = 0xFFFF_FFFE;
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let mut chunk = vec![0u8; 8192];
-        let mut hit = None;
-        for _ in 0..64 {
-            for b in &mut chunk {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                *b = state as u8;
-            }
-            if let Err(err) = sw.write_chunk(&chunk, &mut out) {
-                hit = Some(err);
-                break;
-            }
-        }
-        assert_eq!(hit, Some(LIMIT_ERR));
+        assert_eq!(
+            pump_random_until_err(&mut sw, &mut out, 0x9E37_79B9_7F4A_7C15),
+            Some(LIMIT_ERR)
+        );
         assert_stream_writer_poisoned(sw, LIMIT_ERR, &src_arc, src_entry);
 
-        // 3. Compressed size reaching 0xFFFF_FFFF rejected during finish_entry flush,
-        //    poisoning the writer so every subsequent call returns the latched error.
-        let mut out = Vec::new();
-        let mut sw = ZipStreamWriter::new();
+        // 3. Compressed size reaching 0xFFFF_FFFF rejected during finish_entry flush (poisoning).
+        let (mut out, mut sw) = (Vec::new(), ZipStreamWriter::new());
         sw.begin_deflated("comp_finish.bin", &mut out).unwrap();
         sw.write_chunk(b"hello", &mut out).unwrap();
         sw.active.as_mut().unwrap().meta.comp_size = 0xFFFF_FFFE;
@@ -1864,8 +1827,7 @@ mod tests {
         let src_entry = &src_arc.entries()[0];
 
         // 1. Pre-mutation validation errors never poison the writer.
-        let mut out = Vec::new();
-        let mut sw = ZipStreamWriter::new();
+        let (mut out, mut sw) = (Vec::new(), ZipStreamWriter::new());
         assert_eq!(
             sw.finish_entry(&mut out),
             Err(ZipError::Invalid("no active streaming ZIP entry"))
@@ -1933,13 +1895,9 @@ mod tests {
             b"done"
         );
 
-        // 2. add_entry failing mid-payload write_bytes after LFH latches the I/O error.
+        // 2–4. Mid-write I/O errors in add_stored, copy_raw_entry, begin_deflated latch and poison.
         let mut sw = ZipStreamWriter::new();
-        let mut fail_out = FailAfterWriter {
-            written: 0,
-            remaining: 30 + "a.txt".len() + 2, // full LFH + 2 payload bytes
-            err: IoError::BrokenPipe,
-        };
+        let mut fail_out = FailAfterWriter::new(30 + "a.txt".len() + 2, IoError::BrokenPipe);
         assert_eq!(
             sw.add_stored("a.txt", b"0123456789", &mut fail_out),
             Err(ZipError::Io(IoError::BrokenPipe))
@@ -1947,79 +1905,45 @@ mod tests {
         assert_eq!(fail_out.written, 37);
         assert_stream_writer_poisoned(sw, ZipError::Io(IoError::BrokenPipe), &src_arc, src_entry);
 
-        // 3. copy_raw_entry failing mid-raw-payload write_bytes after LFH latches the I/O error.
         let mut sw = ZipStreamWriter::new();
-        let mut fail_out = FailAfterWriter {
-            written: 0,
-            remaining: 30 + src_entry.name.len() + 3, // full LFH + 3 raw bytes
-            err: IoError::StorageFull,
-        };
+        let mut fail_out =
+            FailAfterWriter::new(30 + src_entry.name.len() + 3, IoError::StorageFull);
         assert_eq!(
             sw.copy_raw_entry(&src_arc, src_entry, &mut fail_out),
             Err(ZipError::Io(IoError::StorageFull))
         );
         assert_stream_writer_poisoned(sw, ZipError::Io(IoError::StorageFull), &src_arc, src_entry);
 
-        // 4. begin_deflated failing mid-LFH write_bytes latches the I/O error.
         let mut sw = ZipStreamWriter::new();
-        let mut fail_out = FailAfterWriter {
-            written: 0,
-            remaining: 10,
-            err: IoError::BrokenPipe,
-        };
+        let mut fail_out = FailAfterWriter::new(10, IoError::BrokenPipe);
         assert_eq!(
             sw.begin_deflated("stream.bin", &mut fail_out),
             Err(ZipError::Io(IoError::BrokenPipe))
         );
         assert_stream_writer_poisoned(sw, ZipError::Io(IoError::BrokenPipe), &src_arc, src_entry);
 
-        // 5. write_chunk failing inside deflater pump on ByteWrite error latches the I/O error.
-        let mut out = Vec::new();
-        let mut sw = ZipStreamWriter::new();
+        // 5–6. Pump I/O errors during write_chunk and finish_entry latch and poison.
+        let (mut out, mut sw) = (Vec::new(), ZipStreamWriter::new());
         sw.begin_deflated("pump_io.bin", &mut out).unwrap();
-        let mut fail_out = FailAfterWriter {
-            written: 0,
-            remaining: 4,
-            err: IoError::BrokenPipe,
-        };
-        let mut state = 0xD1B5_4A32_D192_ED03u64;
-        let mut chunk = vec![0u8; 8192];
-        let mut hit = None;
-        for _ in 0..64 {
-            for b in &mut chunk {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                *b = state as u8;
-            }
-            if let Err(err) = sw.write_chunk(&chunk, &mut fail_out) {
-                hit = Some(err);
-                break;
-            }
-        }
-        assert_eq!(hit, Some(ZipError::Io(IoError::BrokenPipe)));
+        let mut fail_out = FailAfterWriter::new(4, IoError::BrokenPipe);
+        assert_eq!(
+            pump_random_until_err(&mut sw, &mut fail_out, 0xD1B5_4A32_D192_ED03),
+            Some(ZipError::Io(IoError::BrokenPipe))
+        );
         assert_stream_writer_poisoned(sw, ZipError::Io(IoError::BrokenPipe), &src_arc, src_entry);
 
-        // 6. finish_entry failing inside pump flush on ByteWrite error latches the I/O error.
-        let mut out = Vec::new();
-        let mut sw = ZipStreamWriter::new();
+        let (mut out, mut sw) = (Vec::new(), ZipStreamWriter::new());
         sw.begin_deflated("finish_pump.bin", &mut out).unwrap();
         sw.write_chunk(b"hello", &mut out).unwrap();
-        let mut fail_out = FailAfterWriter {
-            written: 0,
-            remaining: 0,
-            err: IoError::BrokenPipe,
-        };
+        let mut fail_out = FailAfterWriter::new(0, IoError::BrokenPipe);
         assert_eq!(
             sw.finish_entry(&mut fail_out),
             Err(ZipError::Io(IoError::BrokenPipe))
         );
         assert_stream_writer_poisoned(sw, ZipError::Io(IoError::BrokenPipe), &src_arc, src_entry);
 
-        // 7. finish_entry failing in write_bytes(&dd, out) after pump succeeds latches the error
-        //    (including IoError::OutOfMemory -> ZipError::OutOfMemory mapping).
-        let mut ref_out = Vec::new();
-        let mut ref_sw = ZipStreamWriter::new();
+        // 7. finish_entry failing mid data-descriptor maps IoError::OutOfMemory -> ZipError::OutOfMemory.
+        let (mut ref_out, mut ref_sw) = (Vec::new(), ZipStreamWriter::new());
         ref_sw.begin_deflated("dd.bin", &mut ref_out).unwrap();
         ref_sw.write_chunk(b"hello", &mut ref_out).unwrap();
         let before_finish = ref_out.len();
@@ -2028,57 +1952,38 @@ mod tests {
         assert!(finish_bytes > 16);
         let compressed_flush_bytes = finish_bytes - 16;
 
-        let mut out = Vec::new();
-        let mut sw = ZipStreamWriter::new();
+        let (mut out, mut sw) = (Vec::new(), ZipStreamWriter::new());
         sw.begin_deflated("dd.bin", &mut out).unwrap();
         sw.write_chunk(b"hello", &mut out).unwrap();
-        let mut fail_out = FailAfterWriter {
-            written: 0,
-            remaining: compressed_flush_bytes + 4, // flush succeeds, fails 4 bytes into 16-byte DD
-            err: IoError::OutOfMemory,
-        };
+        let mut fail_out = FailAfterWriter::new(compressed_flush_bytes + 4, IoError::OutOfMemory);
         assert_eq!(sw.finish_entry(&mut fail_out), Err(ZipError::OutOfMemory));
         assert_eq!(fail_out.written, compressed_flush_bytes + 4);
         assert_stream_writer_poisoned(sw, ZipError::OutOfMemory, &src_arc, src_entry);
 
-        // 8. finish() implicitly calls finish_entry() when an entry is still active (success).
-        let mut out = Vec::new();
-        let mut sw = ZipStreamWriter::new();
+        // 8–10. finish() implicitly closes active entry (ok & fail) and propagates CD write I/O error.
+        let (mut out, mut sw) = (Vec::new(), ZipStreamWriter::new());
         sw.begin_deflated("implicit.txt", &mut out).unwrap();
         sw.write_chunk(b"implicit finish payload", &mut out)
             .unwrap();
-        let total = sw.finish(&mut out).unwrap();
-        assert_eq!(total, out.len() as u64);
+        assert_eq!(sw.finish(&mut out).unwrap(), out.len() as u64);
         let imp_arc = ZipArchive::open(&out, ZipLimits::default()).unwrap();
         assert_eq!(
             imp_arc.read_entry_by_name("implicit.txt").unwrap().unwrap(),
             b"implicit finish payload"
         );
 
-        // 9. finish() implicitly calling finish_entry() propagates I/O failure.
-        let mut out = Vec::new();
-        let mut sw = ZipStreamWriter::new();
+        let (mut out, mut sw) = (Vec::new(), ZipStreamWriter::new());
         sw.begin_deflated("implicit_fail.txt", &mut out).unwrap();
         sw.write_chunk(b"hello", &mut out).unwrap();
-        let mut fail_out = FailAfterWriter {
-            written: 0,
-            remaining: 0,
-            err: IoError::BrokenPipe,
-        };
+        let mut fail_out = FailAfterWriter::new(0, IoError::BrokenPipe);
         assert_eq!(
             sw.finish(&mut fail_out),
             Err(ZipError::Io(IoError::BrokenPipe))
         );
 
-        // 10. finish() failing mid-CD/EOCD in write_bytes(&cd, out) propagates I/O failure.
-        let mut out = Vec::new();
-        let mut sw = ZipStreamWriter::new();
+        let (mut out, mut sw) = (Vec::new(), ZipStreamWriter::new());
         sw.add_stored("cd.txt", b"hello", &mut out).unwrap();
-        let mut fail_out = FailAfterWriter {
-            written: 0,
-            remaining: 10,
-            err: IoError::StorageFull,
-        };
+        let mut fail_out = FailAfterWriter::new(10, IoError::StorageFull);
         assert_eq!(
             sw.finish(&mut fail_out),
             Err(ZipError::Io(IoError::StorageFull))

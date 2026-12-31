@@ -370,10 +370,9 @@ impl SpillCtx<'_, '_> {
 mod tests {
     use super::*;
     use crate::engine::pipeline::CollectBatchSink;
-    use crate::engine::test_util::CancelAfterN;
+    use crate::engine::test_util::{CancelAfterN, i64_pair_batch, total_rows};
     use crate::host::{MemSpillIo, NeverCancel, SpillIo};
     use crate::ir::{FrameBound, FrameKind, SortKey, WindowFrame, WindowOp};
-    use crate::model::columnar::{ColumnData, ColumnVector, VectorBatch};
     use alloc::sync::Arc;
     use core::sync::atomic::Ordering as AtomicOrdering;
 
@@ -390,18 +389,6 @@ mod tests {
                 exclude: crate::ir::FrameExclude::NoOthers,
             },
             vec![WindowOp::RowNumber],
-        )
-    }
-
-    fn i64_pair_batch(pkeys: Vec<i64>, ords: Vec<i64>) -> OwnedBatch {
-        let len = pkeys.len();
-        VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
-            ],
-            len,
-            0,
         )
     }
 
@@ -439,18 +426,15 @@ mod tests {
         if cfg!(miri) {
             return;
         }
-        let seed = 0x517c_c1b7_2722_0a95u64;
-        let total_rows = 3 * BATCH_SIZE;
+        let total = 3 * BATCH_SIZE;
         let spec = rn_spec();
         let batch = i64_pair_batch(
-            (0..total_rows).map(|i| (i % 4) as i64).collect(),
-            (0..total_rows).map(|i| (total_rows - i) as i64).collect(),
+            (0..total).map(|i| (i % 4) as i64).collect(),
+            (0..total).map(|i| (total - i) as i64).collect(),
         );
-        let (in_w, out_w) = (16usize, 24usize);
         let bb = estimate_batch_untracked_bytes(&batch);
-        let max_out_est = partition_out_est(bb, total_rows / 4, total_rows, in_w, out_w);
         let limit = bb + 16 * 1024;
-        assert!(bb + max_out_est > limit);
+        assert!(bb + partition_out_est(bb, total / 4, total, 16, 24) > limit);
 
         let spill = Arc::new(MemSpillIo::new(16 << 20));
         let budget = BudgetPool::new(limit, Some(Arc::clone(&spill) as _));
@@ -460,30 +444,25 @@ mod tests {
 
         let cancel = CancelAfterN::new(1);
         let mut sink = CollectBatchSink::new();
-        let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = mk_sctx(
-            &spec,
-            &budget,
-            in_w,
-            out_w,
-            Some(&spilled),
-            &cancel,
-            &locked_sink,
-        );
-        let mut sc = BucketScratch::default();
+        let locked = SyncLock::new(LockedSeqSink::new(&mut sink));
+        let sctx = mk_sctx(&spec, &budget, 16, 24, Some(&spilled), &cancel, &locked);
         let err = sctx
-            .eval_checked(batch, res, seed, 0, true, None, &mut sc)
+            .eval_checked(
+                batch,
+                res,
+                0x517c_c1b7_2722_0a95,
+                0,
+                true,
+                None,
+                &mut BucketScratch::default(),
+            )
             .unwrap_err();
         assert_eq!(err, EngineError::Cancelled);
         assert_eq!(cancel.calls.load(AtomicOrdering::Relaxed), 2);
-        assert!(
-            spilled.load(AtomicOrdering::Relaxed) > 0,
-            "slice 1 must spill before slice 2 observes cancellation"
-        );
+        assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
         assert!(sink.batches().is_empty());
         assert!(budget.peak() <= limit);
-        assert_eq!(budget.used(), 0);
-        assert_eq!(spill.spill_bytes(), 0);
+        assert_eq!((budget.used(), spill.spill_bytes()), (0, 0));
     }
 
     #[test]
@@ -492,10 +471,9 @@ mod tests {
         let spill = Arc::new(MemSpillIo::new(16 << 20));
         let budget = BudgetPool::new(128 * 1024, Some(Arc::clone(&spill) as _));
         let mut sink = CollectBatchSink::new();
-        let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-        let sctx = mk_sctx(&spec, &budget, 16, 24, None, &NeverCancel, &locked_sink);
+        let locked = SyncLock::new(LockedSeqSink::new(&mut sink));
+        let sctx = mk_sctx(&spec, &budget, 16, 24, None, &NeverCancel, &locked);
 
-        let mut sc = BucketScratch::default();
         sctx.eval_checked(
             i64_pair_batch(Vec::new(), Vec::new()),
             budget.register_reservation(0),
@@ -503,7 +481,7 @@ mod tests {
             0,
             true,
             None,
-            &mut sc,
+            &mut BucketScratch::default(),
         )
         .unwrap();
         assert_eq!(budget.used(), 0);
@@ -514,24 +492,24 @@ mod tests {
             mk_mod_batch(128, 64, 4),
         ];
         let mut res = budget.register_reservation(0);
-        let total_b: usize = batches.iter().map(estimate_batch_untracked_bytes).sum();
-        res.set_usage(total_b).unwrap();
+        res.set_usage(batches.iter().map(estimate_batch_untracked_bytes).sum())
+            .unwrap();
         let cancel = CancelAfterN::new(1);
-        let cancel_ctx = SpillCtx {
+        let err = match (SpillCtx {
             cancel: &cancel,
             ..sctx
-        };
-        let err = match cancel_ctx.drain_mem_to_repart(batches, &mut res, 0x5678) {
+        })
+        .drain_mem_to_repart(batches, &mut res, 0x5678)
+        {
             Ok(_) => panic!("expected Cancelled"),
             Err(e) => e,
         };
         assert_eq!(err, EngineError::Cancelled);
         assert_eq!(cancel.calls.load(AtomicOrdering::Relaxed), 2);
-        let _ = locked_sink.into_inner();
+        let _ = locked.into_inner();
         assert!(sink.batches().is_empty());
         drop(res);
-        assert_eq!(budget.used(), 0);
-        assert_eq!(spill.spill_bytes(), 0);
+        assert_eq!((budget.used(), spill.spill_bytes()), (0, 0));
     }
 
     #[test]
@@ -539,17 +517,15 @@ mod tests {
         let spec = rn_spec();
         let mk_batches = || vec![mk_mod_batch(0, 32, 4), mk_mod_batch(32, 32, 4)];
         let run_eval = |budget: &BudgetPool,
-                        in_w: usize,
-                        out_w: usize,
+                        w: (usize, usize),
                         batches: Vec<OwnedBatch>,
                         held: MemoryReservation,
                         total: usize,
                         seed: u64,
                         can_repart: bool| {
             let mut sink = CollectBatchSink::new();
-            let locked_sink = SyncLock::new(LockedSeqSink::new(&mut sink));
-            let sctx = mk_sctx(&spec, budget, in_w, out_w, None, &NeverCancel, &locked_sink);
-            let mut sc = BucketScratch::default();
+            let locked = SyncLock::new(LockedSeqSink::new(&mut sink));
+            let sctx = mk_sctx(&spec, budget, w.0, w.1, None, &NeverCancel, &locked);
             sctx.eval_batches(
                 batches,
                 Some(held),
@@ -558,14 +534,14 @@ mod tests {
                 0,
                 can_repart,
                 None,
-                &mut sc,
+                &mut BucketScratch::default(),
             )
             .unwrap();
-            let _ = locked_sink.into_inner();
-            sink.batches().iter().map(VectorBatch::len).sum::<usize>()
+            let _ = locked.into_inner();
+            total_rows(sink.batches())
         };
 
-        // Case 1: `held_res` registered on a distinct `BudgetPool`.
+        // Case 1: distinct `BudgetPool`. Case 2: same-pool pinned `held_res`.
         let (pool_src, pool_dst) = (
             BudgetPool::new(1 << 20, None),
             BudgetPool::new(1 << 20, None),
@@ -576,18 +552,33 @@ mod tests {
         held_distinct.set_usage(total_b).unwrap();
         assert!(pool_src.used() >= total_b);
         assert_eq!(
-            run_eval(&pool_dst, 16, 24, batches, held_distinct, 64, 0x1234, true),
+            run_eval(
+                &pool_dst,
+                (16, 24),
+                batches,
+                held_distinct,
+                64,
+                0x1234,
+                true
+            ),
             64
         );
         assert_eq!((pool_src.used(), pool_dst.used()), (0, 0));
 
-        // Case 2: pinned (non-spillable) `held_res` on the same `BudgetPool`.
         let budget = BudgetPool::new(1 << 20, None);
         let mut held_pinned = budget.register_pinned_reservation();
         held_pinned.set_usage(total_b).unwrap();
         assert!(budget.used() >= total_b);
         assert_eq!(
-            run_eval(&budget, 16, 24, mk_batches(), held_pinned, 64, 0x5678, true),
+            run_eval(
+                &budget,
+                (16, 24),
+                mk_batches(),
+                held_pinned,
+                64,
+                0x5678,
+                true
+            ),
             64
         );
         assert_eq!(budget.used(), 0);
@@ -596,19 +587,14 @@ mod tests {
         let tight_batch = mk_mod_batch(0, 256, 8);
         let bb = estimate_batch_untracked_bytes(&tight_batch);
         let tight_limit = bb.saturating_add(partition_out_est(bb, 32, 256, 16, 24));
-        assert!(
-            tight_limit < bb.saturating_mul(2),
-            "tight_limit ({tight_limit}) must sit below 2*bb ({}) to catch a double-count spike",
-            bb.saturating_mul(2)
-        );
+        assert!(tight_limit < bb.saturating_mul(2));
         let tight_budget = BudgetPool::new(tight_limit, None);
         let mut tight_held = tight_budget.register_pinned_reservation();
         tight_held.set_usage(bb).unwrap();
         assert_eq!(
             run_eval(
                 &tight_budget,
-                16,
-                24,
+                (16, 24),
                 vec![tight_batch],
                 tight_held,
                 256,
@@ -627,17 +613,20 @@ mod tests {
             mk_mod_batch(128, 64, 8),
         ];
         let b0_bytes = estimate_batch_untracked_bytes(&spill_batches[0]);
-        let total3: usize = spill_batches
-            .iter()
-            .map(estimate_batch_untracked_bytes)
-            .sum();
         let src_pool = BudgetPool::new(1 << 20, None);
         let mut held3 = src_pool.register_default_reservation();
-        held3.set_usage(total3).unwrap();
+        held3
+            .set_usage(
+                spill_batches
+                    .iter()
+                    .map(estimate_batch_untracked_bytes)
+                    .sum(),
+            )
+            .unwrap();
         let spill = Arc::new(MemSpillIo::new(4 << 20));
         let dst_pool = BudgetPool::new(b0_bytes + b0_bytes / 2, Some(Arc::clone(&spill) as _));
         assert_eq!(
-            run_eval(&dst_pool, 1, 1, spill_batches, held3, 192, 0xdef0, true),
+            run_eval(&dst_pool, (1, 1), spill_batches, held3, 192, 0xdef0, true),
             192
         );
         assert_eq!(

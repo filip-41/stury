@@ -76,12 +76,12 @@ pub(crate) fn run_relational_passes(
 // Shared plan / expression helpers
 // ---------------------------------------------------------------------------
 
-fn map_node_children(
+fn map_node_children<E>(
     plan: &mut PlanArena,
     id: PlanId,
     op: PlanOp,
-    mut f: impl FnMut(&mut PlanArena, PlanId) -> Result<PlanId, EngineError>,
-) -> Result<PlanId, EngineError> {
+    mut f: impl FnMut(&mut PlanArena, PlanId) -> Result<PlanId, E>,
+) -> Result<PlanId, E> {
     let mapped = op.try_map_children(&mut |c| f(plan, c))?;
     if let Some(n) = plan.node_mut(id) {
         n.op = mapped;
@@ -216,34 +216,13 @@ fn child_demand(
                 return ChildDemand::Binary(None, None);
             };
             let ll = plan.node(*left).map_or(0, |n| n.output_schema.len());
-            let mut ln: BTreeSet<usize> = spec.left_keys.iter().copied().collect();
-            let mut rn: BTreeSet<usize> = spec.right_keys.iter().copied().collect();
-            if let Some(asof) = spec.asof {
-                ln.insert(asof.left_col);
-                rn.insert(asof.right_col);
-            }
-            if let Some(range) = spec.range {
-                match range {
-                    crate::ir::RangeJoinSpec::Between {
-                        left_col,
-                        right_lo,
-                        right_hi,
-                        ..
-                    } => {
-                        ln.insert(left_col);
-                        rn.insert(right_lo);
-                        rn.insert(right_hi);
-                    }
-                    crate::ir::RangeJoinSpec::Inequality {
-                        left_col,
-                        right_col,
-                        ..
-                    } => {
-                        ln.insert(left_col);
-                        rn.insert(right_col);
-                    }
-                }
-            }
+            let (mut ln, mut rn) = (BTreeSet::new(), BTreeSet::new());
+            spec.for_each_side_col(true, |c| {
+                ln.insert(c);
+            });
+            spec.for_each_side_col(false, |c| {
+                rn.insert(c);
+            });
             let mut add = |c: usize, allow_right: bool| {
                 if c < ll {
                     ln.insert(c);
@@ -1551,33 +1530,35 @@ fn eliminate_redundant_sorts(
     let Some(node) = plan.node(id).cloned() else {
         return id;
     };
-    let Ok(op) = node
-        .op
-        .try_map_children(&mut |c| Ok::<_, ()>(eliminate_redundant_sorts(plan, c, cfg, changed)))
-    else {
-        return id;
-    };
-    match op {
-        PlanOp::Sort { input, keys } if is_input_sorted_by(plan, input, &keys, cfg) => {
-            *changed = true;
-            return input;
+    let _ = map_node_children(plan, id, node.op, |p, c| {
+        Ok::<_, ()>(eliminate_redundant_sorts(p, c, cfg, changed))
+    });
+    let replacement = match plan.node(id).map(|n| &n.op) {
+        Some(PlanOp::Sort { input, keys }) if is_input_sorted_by(plan, *input, keys, cfg) => {
+            Some((*input, None))
         }
-        PlanOp::TopK { input, keys, limit } if is_input_sorted_by(plan, input, &keys, cfg) => {
-            *changed = true;
-            if let Some(n) = plan.node_mut(id) {
-                n.op = PlanOp::Limit {
-                    input,
-                    limit: Some(limit),
+        Some(PlanOp::TopK { input, keys, limit })
+            if is_input_sorted_by(plan, *input, keys, cfg) =>
+        {
+            Some((
+                id,
+                Some(PlanOp::Limit {
+                    input: *input,
+                    limit: Some(*limit),
                     offset: 0,
-                };
-            }
-            return id;
+                }),
+            ))
         }
-        other => {
-            if let Some(n) = plan.node_mut(id) {
-                n.op = other;
-            }
+        _ => None,
+    };
+    if let Some((ret, new_op)) = replacement {
+        *changed = true;
+        if let Some(op) = new_op
+            && let Some(n) = plan.node_mut(id)
+        {
+            n.op = op;
         }
+        return ret;
     }
     id
 }
@@ -1623,14 +1604,7 @@ fn pushdown_scan_limits(plan: &mut PlanArena, root: PlanId) -> PlanId {
             set_unary_input(plan, id, input, ni);
             return id;
         }
-        let mapped = node
-            .op
-            .try_map_children(&mut |c| Ok::<_, ()>(rewrite(plan, c, refs)))
-            .unwrap();
-        if let Some(s) = plan.node_mut(id) {
-            s.op = mapped;
-        }
-        id
+        map_node_children(plan, id, node.op, |p, c| Ok::<_, ()>(rewrite(p, c, refs))).unwrap()
     }
     let refs = count_plan_refs(plan, root);
     rewrite(plan, root, &refs)
@@ -2569,46 +2543,13 @@ fn apply_pruning(
     }
     let node = plan.node(id).cloned()?;
     let res = match node.op {
-        PlanOp::Scan {
-            source,
-            projection: None,
-            mut pushed_predicates,
-            limit,
-        } => {
-            let mut need = live.get(&id).cloned().unwrap_or_default();
-            need.extend(pushed_predicates.iter().map(|sp| sp.col));
-            if need.len() < node.output_schema.len() {
-                let kept: Vec<usize> = need.into_iter().collect();
-                let mut map = alloc::vec![None; node.output_schema.len()];
-                for (new_i, &old_i) in kept.iter().enumerate() {
-                    map[old_i] = Some(new_i);
-                }
-                pushed_predicates
-                    .iter_mut()
-                    .for_each(|sp| sp.col = remap_col(&map, sp.col));
-                let new_schema = kept
-                    .iter()
-                    .map(|&c| node.output_schema[c].clone())
-                    .collect();
-                let new_names = kept
-                    .iter()
-                    .filter_map(|&c| node.output_names.get(c).cloned())
-                    .collect();
-                if let Some(n) = plan.node_mut(id) {
-                    n.op = PlanOp::Scan {
-                        source,
-                        projection: Some(kept),
-                        pushed_predicates,
-                        limit,
-                    };
-                    n.output_schema = new_schema;
-                    n.output_names = new_names;
-                }
+        PlanOp::Scan { .. } => {
+            let need = live.get(&id).cloned().unwrap_or_default();
+            let map = plan.prune_scan_columns(id, need, false, true);
+            if map.is_some() {
                 stats.scans_pruned += 1;
-                Some(map)
-            } else {
-                None
             }
+            map
         }
         PlanOp::Filter { input, .. }
         | PlanOp::Sort { input, .. }
@@ -2782,41 +2723,10 @@ fn apply_pruning(
                 None
             } else {
                 if let Some(ref lm) = lmap {
-                    spec.left_keys
-                        .iter_mut()
-                        .for_each(|k| *k = remap_col(lm, *k));
-                    if let Some(ref mut asof) = spec.asof {
-                        asof.left_col = remap_col(lm, asof.left_col);
-                    }
-                    if let Some(ref mut range) = spec.range {
-                        match range {
-                            crate::ir::RangeJoinSpec::Between { left_col, .. }
-                            | crate::ir::RangeJoinSpec::Inequality { left_col, .. } => {
-                                *left_col = remap_col(lm, *left_col);
-                            }
-                        }
-                    }
+                    spec.for_each_side_col_mut(true, |c| *c = remap_col(lm, *c));
                 }
                 if let Some(ref rm) = rmap {
-                    spec.right_keys
-                        .iter_mut()
-                        .for_each(|k| *k = remap_col(rm, *k));
-                    if let Some(ref mut asof) = spec.asof {
-                        asof.right_col = remap_col(rm, asof.right_col);
-                    }
-                    if let Some(ref mut range) = spec.range {
-                        match range {
-                            crate::ir::RangeJoinSpec::Between {
-                                right_lo, right_hi, ..
-                            } => {
-                                *right_lo = remap_col(rm, *right_lo);
-                                *right_hi = remap_col(rm, *right_hi);
-                            }
-                            crate::ir::RangeJoinSpec::Inequality { right_col, .. } => {
-                                *right_col = remap_col(rm, *right_col);
-                            }
-                        }
-                    }
+                    spec.for_each_side_col_mut(false, |c| *c = remap_col(rm, *c));
                 }
                 if let Some((ref mut ra, ref mut rid)) = spec.residual {
                     *rid = ra.remap_cols(*rid, |c| {
@@ -3266,6 +3176,12 @@ mod tests {
         projection.as_deref()
     }
 
+    fn run_passes(plan: &mut PlanArena, cfg: &OptimizerConfig) -> OptStats {
+        let mut stats = OptStats::default();
+        run_relational_passes(plan, cfg, &mut stats).unwrap();
+        stats
+    }
+
     fn make_join_plan(
         left_ty: LogicalType,
         right_ty: LogicalType,
@@ -3297,32 +3213,24 @@ mod tests {
             ..OptimizerConfig::default()
         };
 
-        // 1. Matching Int64 keys + direct comparison transfers to right scan.
-        let (mut plan, _l, r) = make_join_plan(LogicalType::Int64, LogicalType::Int64, |a| {
-            let (c0, ten) = (a.col(ColId(0)), a.lit_expr(ScalarValue::Int64(10)));
-            a.binary(BinaryOp::Gt, c0, ten)
-        });
-        run_relational_passes(&mut plan, &cfg, &mut OptStats::default()).unwrap();
-        assert_eq!(scan_preds(&plan, r).len(), 1);
-
-        // 2. Heterogeneous Int64 vs Float64 keys must NOT transfer predicate across keys.
-        let (mut het_plan, _l2, r2) =
-            make_join_plan(LogicalType::Int64, LogicalType::Float64, |a| {
+        // 1. Matching Int64 keys transfers; 2. Heterogeneous Int64 vs Float64 does NOT.
+        for (rt, want_len) in [(LogicalType::Int64, 1usize), (LogicalType::Float64, 0)] {
+            let (mut plan, _, r) = make_join_plan(LogicalType::Int64, rt, |a| {
                 let (c0, ten) = (a.col(ColId(0)), a.lit_expr(ScalarValue::Int64(10)));
                 a.binary(BinaryOp::Gt, c0, ten)
             });
-        run_relational_passes(&mut het_plan, &cfg, &mut OptStats::default()).unwrap();
-        assert!(scan_preds(&het_plan, r2).is_empty());
+            run_passes(&mut plan, &cfg);
+            assert_eq!(scan_preds(&plan, r).len(), want_len);
+        }
 
         // 3. Float64 CAST predicate (sensitive to -0.0 vs +0.0) must NOT transfer to right side.
-        let (mut f_plan, _l3, r3) =
-            make_join_plan(LogicalType::Float64, LogicalType::Float64, |a| {
-                let c0 = a.col(ColId(0));
-                let cast = a.cast(c0, LogicalType::Utf8);
-                let neg_zero = a.lit_expr(ScalarValue::Utf8(String::from("-0.0")));
-                a.binary(BinaryOp::Eq, cast, neg_zero)
-            });
-        run_relational_passes(&mut f_plan, &cfg, &mut OptStats::default()).unwrap();
+        let (mut f_plan, _, r3) = make_join_plan(LogicalType::Float64, LogicalType::Float64, |a| {
+            let c0 = a.col(ColId(0));
+            let cast = a.cast(c0, LogicalType::Utf8);
+            let neg_zero = a.lit_expr(ScalarValue::Utf8(String::from("-0.0")));
+            a.binary(BinaryOp::Eq, cast, neg_zero)
+        });
+        run_passes(&mut f_plan, &cfg);
         let PlanOp::HashJoin { right, .. } = f_plan.node(f_plan.root().unwrap()).unwrap().op else {
             panic!("expected HashJoin root");
         };
@@ -3352,9 +3260,7 @@ mod tests {
             vec![String::from("cnt")],
         );
         plan.set_root(agg);
-
-        let mut stats = OptStats::default();
-        run_relational_passes(&mut plan, &OptimizerConfig::default(), &mut stats).unwrap();
+        let stats = run_passes(&mut plan, &OptimizerConfig::default());
         assert_eq!(stats.scans_pruned, 1);
         assert_eq!(scan_proj(&plan, scan), Some(&[][..]));
         assert!(plan.node(scan).unwrap().output_schema.is_empty());
@@ -3375,7 +3281,7 @@ mod tests {
                 exprs: vec![add],
             },
             vec![LogicalType::Int64],
-            vec![String::from("x")],
+            vec!["x".into()],
         );
         let lim = p.add_named_node(
             EvalDialect::Sql3vl,
@@ -3385,11 +3291,10 @@ mod tests {
                 offset: 0,
             },
             vec![LogicalType::Int64],
-            vec![String::from("x")],
+            vec!["x".into()],
         );
         p.set_root(lim);
-        let mut stats = OptStats::default();
-        run_relational_passes(&mut p, &OptimizerConfig::default(), &mut stats).unwrap();
+        run_passes(&mut p, &OptimizerConfig::default());
         assert_eq!(p.root(), Some(pr));
         assert!(matches!(
             p.node(sc).unwrap().op,
@@ -3407,10 +3312,10 @@ mod tests {
                 offset: 10,
             },
             vec![LogicalType::Int64],
-            vec![String::from("a")],
+            vec!["a".into()],
         );
         p2.set_root(lim2);
-        run_relational_passes(&mut p2, &OptimizerConfig::default(), &mut stats).unwrap();
+        run_passes(&mut p2, &OptimizerConfig::default());
         assert_eq!(p2.root(), Some(lim2));
         assert!(matches!(
             p2.node(sc2).unwrap().op,
@@ -3421,12 +3326,12 @@ mod tests {
         ));
 
         // 3. TableStats drives join reorder (swaps small-left / large-right).
-        let (mut jp, _l, _r) = make_join_plan(LogicalType::Int64, LogicalType::Int64, |a| {
+        let (mut jp, _, _) = make_join_plan(LogicalType::Int64, LogicalType::Int64, |a| {
             a.lit_expr(ScalarValue::Bool(true))
         });
         let mut cfg = OptimizerConfig::default();
         cfg.table_stats.insert(
-            String::from("l"),
+            "l".into(),
             TableStats {
                 row_count: 100,
                 columns: vec![ColumnStats {
@@ -3437,22 +3342,20 @@ mod tests {
                 }],
                 sorted_prefix: vec![0],
                 indexes: vec![IndexStats {
-                    name: String::from("pk_l"),
+                    name: "pk_l".into(),
                     cols: vec![0],
                     unique: true,
                 }],
             },
         );
         cfg.table_stats.insert(
-            String::from("r"),
+            "r".into(),
             TableStats {
                 row_count: 100_000,
                 ..TableStats::default()
             },
         );
-        let mut jstats = OptStats::default();
-        run_relational_passes(&mut jp, &cfg, &mut jstats).unwrap();
-        assert_eq!(jstats.joins_reordered, 1);
+        assert_eq!(run_passes(&mut jp, &cfg).joins_reordered, 1);
     }
 
     #[test]
@@ -3496,12 +3399,9 @@ mod tests {
 
         let mut cfg = OptimizerConfig::default();
         for (n, est) in [("a", 1_000_000), ("b", 10_000), ("c", 10)] {
-            cfg.source_row_estimates.insert(String::from(n), est);
+            cfg.source_row_estimates.insert(n.into(), est);
         }
-        let mut stats = OptStats::default();
-        run_relational_passes(&mut plan, &cfg, &mut stats).unwrap();
-        assert_eq!(stats.joins_reordered, 1);
-
+        assert_eq!(run_passes(&mut plan, &cfg).joins_reordered, 1);
         let root_id = plan.root().unwrap();
         let top_join = match &plan.node(root_id).unwrap().op {
             PlanOp::Project { input, .. } => *input,
@@ -3516,28 +3416,26 @@ mod tests {
             PlanOp::HashJoin { .. }
         ));
 
-        // Large 14-relation chain triggers connected greedy fallback (> DPHYP_MAX_RELS).
         let n_large = 14usize;
         let (mut lp, mut lcfg) = (PlanArena::new(), OptimizerConfig::default());
         let mut cur = make_scan(&mut lp, "t0");
-        lcfg.source_row_estimates
-            .insert(String::from("t0"), 1_000_000);
+        lcfg.source_row_estimates.insert("t0".into(), 1_000_000);
         for i in 1..n_large {
             let name = alloc::format!("t{i}");
             let sc = make_scan(&mut lp, &name);
-            let rows = if i == n_large - 1 {
-                5
-            } else {
-                (n_large - i) * 5_000
-            };
-            lcfg.source_row_estimates.insert(name, rows);
+            lcfg.source_row_estimates.insert(
+                name,
+                if i == n_large - 1 {
+                    5
+                } else {
+                    (n_large - i) * 5_000
+                },
+            );
             let prev_len = lp.node(cur).unwrap().output_schema.len();
             cur = join_inner(&mut lp, cur, sc, prev_len - 1);
         }
         lp.set_root(cur);
-        let mut lstats = OptStats::default();
-        run_relational_passes(&mut lp, &lcfg, &mut lstats).unwrap();
-        assert_eq!(lstats.joins_reordered, 1);
+        assert_eq!(run_passes(&mut lp, &lcfg).joins_reordered, 1);
         assert_eq!(
             lp.node(lp.root().unwrap()).unwrap().output_schema.len(),
             n_large * 2
@@ -3547,8 +3445,9 @@ mod tests {
     #[test]
     fn pushdown_through_window_union_distinct_and_sort() {
         use crate::ir::{SortKey, WindowFrame, WindowSpec};
+        let def = OptimizerConfig::default();
 
-        // 1. Window: partition_by predicate pushes into Scan; non-partition predicate stays above.
+        // 1. Window: partition_by predicate pushes into Scan; non-partition stays above.
         let mut pw = PlanArena::new();
         let sc = mk_scan(
             &mut pw,
@@ -3569,20 +3468,18 @@ mod tests {
             vec![LogicalType::Int64; 3],
             vec!["dept".into(), "sal".into(), "rn".into()],
         );
-        let p_dept = col_cmp_i64(&mut pw, 0, BinaryOp::Eq, 5);
-        let p_sal = col_cmp_i64(&mut pw, 1, BinaryOp::Gt, 100);
+        let (p_dept, p_sal) = (
+            col_cmp_i64(&mut pw, 0, BinaryOp::Eq, 5),
+            col_cmp_i64(&mut pw, 1, BinaryOp::Gt, 100),
+        );
         let both = pw.exprs_mut().binary(BinaryOp::And, p_dept, p_sal);
         let flt = mk_filter(&mut pw, win, both);
         pw.set_root(flt);
-        run_relational_passes(
-            &mut pw,
-            &OptimizerConfig::default(),
-            &mut OptStats::default(),
-        )
-        .unwrap();
-        let sp = scan_preds(&pw, sc);
-        assert_eq!(sp.len(), 1);
-        assert_eq!(sp[0].col, 0);
+        run_passes(&mut pw, &def);
+        assert_eq!(
+            (scan_preds(&pw, sc).len(), scan_preds(&pw, sc)[0].col),
+            (1, 0)
+        );
         assert!(matches!(
             pw.node(pw.root().unwrap()).unwrap().op,
             PlanOp::Filter { .. }
@@ -3603,24 +3500,20 @@ mod tests {
                 all: true,
             },
             vec![LogicalType::Int64],
-            vec![String::from("x")],
+            vec!["x".into()],
         );
         let px = col_cmp_i64(&mut pu, 0, BinaryOp::Gt, 10);
         let fu = mk_filter(&mut pu, un, px);
         pu.set_root(fu);
-        run_relational_passes(
-            &mut pu,
-            &OptimizerConfig::default(),
-            &mut OptStats::default(),
-        )
-        .unwrap();
+        run_passes(&mut pu, &def);
         assert!(matches!(
             pu.node(pu.root().unwrap()).unwrap().op,
             PlanOp::SetOp { .. }
         ));
-        for sid in [s1, s2] {
-            assert_eq!(scan_preds(&pu, sid).len(), 1);
-        }
+        assert_eq!(
+            (scan_preds(&pu, s1).len(), scan_preds(&pu, s2).len()),
+            (1, 1)
+        );
 
         // 3. Distinct + Sort: predicate pushes all the way into Scan.
         let mut pds = PlanArena::new();
@@ -3650,12 +3543,7 @@ mod tests {
         let pk = col_cmp_i64(&mut pds, 0, BinaryOp::Ge, 7);
         let fds = mk_filter(&mut pds, srt, pk);
         pds.set_root(fds);
-        run_relational_passes(
-            &mut pds,
-            &OptimizerConfig::default(),
-            &mut OptStats::default(),
-        )
-        .unwrap();
+        run_passes(&mut pds, &def);
         assert!(matches!(
             pds.node(pds.root().unwrap()).unwrap().op,
             PlanOp::Sort { .. }
@@ -3666,8 +3554,9 @@ mod tests {
     #[test]
     fn top_n_window_elim_handles_payloads_distinct_on_and_refuses_rank() {
         use crate::ir::{SortKey, WindowFrame, WindowSpec};
+        let def = OptimizerConfig::default();
 
-        // 1. Unpartitioned ROW_NUMBER() <= 5 with payload columns and dead `rn` drops Window completely.
+        // 1. Unpartitioned ROW_NUMBER() <= 5 with dead `rn` -> TopK.
         let mut p1 = PlanArena::new();
         let sc1 = mk_scan(
             &mut p1,
@@ -3707,9 +3596,7 @@ mod tests {
             vec!["k".into(), "name".into(), "score".into()],
         );
         p1.set_root(pr1);
-        let mut st1 = OptStats::default();
-        run_relational_passes(&mut p1, &OptimizerConfig::default(), &mut st1).unwrap();
-        assert_eq!(st1.top_n_windows_eliminated, 1);
+        assert_eq!(run_passes(&mut p1, &def).top_n_windows_eliminated, 1);
         assert!(matches!(
             p1.node(p1.root().unwrap()).unwrap().op,
             PlanOp::TopK { limit: 5, .. }
@@ -3753,9 +3640,7 @@ mod tests {
             vec!["k".into(), "o1".into()],
         );
         p2.set_root(pr2);
-        let mut st2 = OptStats::default();
-        run_relational_passes(&mut p2, &OptimizerConfig::default(), &mut st2).unwrap();
-        assert_eq!(st2.top_n_windows_eliminated, 1);
+        assert_eq!(run_passes(&mut p2, &def).top_n_windows_eliminated, 1);
         assert!(matches!(
             p2.node(p2.root().unwrap()).unwrap().op,
             PlanOp::HashAggregate { .. }
@@ -3782,14 +3667,14 @@ mod tests {
             let pred_r = col_cmp_i64(&mut pr, 1, BinaryOp::Le, 5);
             let fr = mk_filter(&mut pr, wr, pred_r);
             pr.set_root(fr);
-            let mut strk = OptStats::default();
-            run_relational_passes(&mut pr, &OptimizerConfig::default(), &mut strk).unwrap();
-            assert_eq!(strk.top_n_windows_eliminated, 0);
+            assert_eq!(run_passes(&mut pr, &def).top_n_windows_eliminated, 0);
         }
     }
 
     #[test]
     fn dynamic_and_wide_pivot_push_streaming_preagg_and_prune_scan_cols() {
+        let def = OptimizerConfig::default();
+
         // 1. Dynamic PIVOT with SUM pushes HashAggregate and prunes unused scan columns.
         let mut p = PlanArena::new();
         let scan = mk_scan(
@@ -3810,16 +3695,14 @@ mod tests {
                 on_col: 3,
                 in_values: Vec::new(),
                 group_by: vec![1],
-                aggs: vec![(AggOp::Sum(4), String::from("sum"))],
+                aggs: vec![(AggOp::Sum(4), "sum".into())],
                 dynamic: true,
             },
             vec![LogicalType::Int64],
-            vec![String::from("cat")],
+            vec!["cat".into()],
         );
         p.set_root(piv);
-        let mut st = OptStats::default();
-        run_relational_passes(&mut p, &OptimizerConfig::default(), &mut st).unwrap();
-        assert_eq!(st.scans_pruned, 1);
+        assert_eq!(run_passes(&mut p, &def).scans_pruned, 1);
         let PlanOp::Pivot {
             input: agg_id,
             on_col,
@@ -3838,8 +3721,10 @@ mod tests {
         else {
             panic!("expected pushed HashAggregate below Pivot");
         };
-        assert_eq!(spec.group_by.len(), 2);
-        assert_eq!(scan_proj(&p, *sc_id), Some(&[1, 3, 4][..]));
+        assert_eq!(
+            (spec.group_by.len(), scan_proj(&p, *sc_id)),
+            (2, Some(&[1, 3, 4][..]))
+        );
 
         // 2. Dynamic PIVOT with COUNT(*) stays Pivot over Scan while pruning unused columns.
         let mut p2 = PlanArena::new();
@@ -3860,23 +3745,21 @@ mod tests {
                 on_col: 3,
                 in_values: Vec::new(),
                 group_by: vec![1],
-                aggs: vec![(AggOp::CountStar, String::from("cnt"))],
+                aggs: vec![(AggOp::CountStar, "cnt".into())],
                 dynamic: true,
             },
             vec![LogicalType::Int64],
-            vec![String::from("cat")],
+            vec!["cat".into()],
         );
         p2.set_root(piv2);
-        let mut st2 = OptStats::default();
-        run_relational_passes(&mut p2, &OptimizerConfig::default(), &mut st2).unwrap();
-        assert_eq!(st2.scans_pruned, 1);
+        assert_eq!(run_passes(&mut p2, &def).scans_pruned, 1);
         assert_eq!(scan_proj(&p2, sc2), Some(&[1, 3][..]));
 
         // 3. Programmatic static wide COUNT(*) Pivot with empty vs named out_names.
         let in_vals: Vec<ScalarValue> = (0..3).map(ScalarValue::Int64).collect();
         let cfg1 = OptimizerConfig {
             pivot_static_limit: 1,
-            ..OptimizerConfig::default()
+            ..def
         };
         let mut p3 = PlanArena::new();
         let sc3 = mk_scan(
@@ -3891,13 +3774,13 @@ mod tests {
                 on_col: 1,
                 in_values: in_vals.clone(),
                 group_by: vec![0],
-                aggs: vec![(AggOp::CountStar, String::from("cnt"))],
+                aggs: vec![(AggOp::CountStar, "cnt".into())],
                 dynamic: true,
             },
             vec![LogicalType::Int64; 4],
         );
         p3.set_root(piv3);
-        run_relational_passes(&mut p3, &cfg1, &mut OptStats::default()).unwrap();
+        run_passes(&mut p3, &cfg1);
         assert!(matches!(
             p3.node(p3.root().unwrap()).unwrap().op,
             PlanOp::Pivot { .. }
@@ -3918,14 +3801,14 @@ mod tests {
                 on_col: 1,
                 in_values: in_vals,
                 group_by: vec![0],
-                aggs: vec![(AggOp::CountStar, String::from("cnt"))],
+                aggs: vec![(AggOp::CountStar, "cnt".into())],
                 dynamic: true,
             },
             vec![LogicalType::Int64; 4],
             expected_names.clone(),
         );
         p4.set_root(piv4);
-        run_relational_passes(&mut p4, &cfg1, &mut OptStats::default()).unwrap();
+        run_passes(&mut p4, &cfg1);
         let r4 = p4.node(p4.root().unwrap()).unwrap();
         assert!(matches!(r4.op, PlanOp::Project { .. }));
         assert_eq!(r4.output_names, expected_names);
@@ -3934,7 +3817,7 @@ mod tests {
     #[test]
     fn greedy_join_solver_scales_to_512_relations_and_typecheck_is_linear() {
         let n = if cfg!(miri) { 32 } else { 512 };
-        let leaves: Vec<JoinGraphLeaf> = (0..n)
+        let leaves: Vec<_> = (0..n)
             .map(|i| JoinGraphLeaf {
                 plan_id: PlanId(i as u32),
                 n_cols: 2,
@@ -3943,7 +3826,7 @@ mod tests {
                 col_ndvs: vec![Some(500.0), Some(500.0)],
             })
             .collect();
-        let edges: Vec<JoinGraphEdge> = (0..n - 1)
+        let edges: Vec<_> = (0..n - 1)
             .map(|i| JoinGraphEdge {
                 a_rel: i,
                 a_col: 1,
@@ -3958,7 +3841,6 @@ mod tests {
         assert_eq!(all.len(), n);
         assert!((cost - eval_cost).abs() <= cost * 1e-9 + 1e-6);
 
-        // Verify O(N) typecheck_plan on an 800-deep fused arithmetic expression tree.
         let depth = if cfg!(miri) { 64 } else { 800 };
         let mut p = PlanArena::new();
         let sc = mk_scan(&mut p, "t", &[("a", LogicalType::Int64)]);
@@ -3974,7 +3856,7 @@ mod tests {
                 exprs: vec![expr],
             },
             vec![LogicalType::Int64],
-            vec![String::from("a")],
+            vec!["a".into()],
         );
         p.set_root(proj);
         super::super::typecheck_plan(&mut p);
@@ -4044,22 +3926,30 @@ mod tests {
         p.set_root(outer_proj);
 
         prune_unused_scan_columns(&mut p, outer_proj, &mut OptStats::default());
-
         let inner = p.node(inner_proj).unwrap();
         let PlanOp::Project { exprs, .. } = &inner.op else {
             panic!("expected Project");
         };
-        assert_eq!(inner.output_schema[1], LogicalType::Null);
-        assert_eq!(p.node(lim).unwrap().output_schema[1], LogicalType::Null);
-        assert!(matches!(
-            p.exprs().node(exprs[1]),
-            Some(ExprNode::Lit(lid)) if p.exprs().lit(lid) == Some(&ScalarValue::Null)
-        ));
+        assert_eq!(
+            (
+                &inner.output_schema[1],
+                &p.node(lim).unwrap().output_schema[1]
+            ),
+            (&LogicalType::Null, &LogicalType::Null)
+        );
+        assert!(
+            matches!(p.exprs().node(exprs[1]), Some(ExprNode::Lit(lid)) if p.exprs().lit(lid) == Some(&ScalarValue::Null))
+        );
         let PlanOp::HashJoin { spec, .. } = &p.node(join).unwrap().op else {
             panic!("expected HashJoin");
         };
-        assert_eq!(spec.left_output_live.as_deref(), Some(&[false, true][..]));
-        assert_eq!(spec.right_output_live.as_deref(), Some(&[false][..]));
+        assert_eq!(
+            (
+                spec.left_output_live.as_deref(),
+                spec.right_output_live.as_deref()
+            ),
+            (Some(&[false, true][..]), Some(&[false][..]))
+        );
     }
 
     #[test]
@@ -4070,7 +3960,7 @@ mod tests {
         let make_cfg = |null_count: Option<u64>, with_sec_idx: bool| {
             let mut cfg = OptimizerConfig::default();
             cfg.table_stats.insert(
-                String::from("t"),
+                "t".into(),
                 TableStats {
                     row_count: 100,
                     columns: vec![
@@ -4083,7 +3973,7 @@ mod tests {
                     sorted_prefix: vec![0],
                     indexes: if with_sec_idx {
                         vec![IndexStats {
-                            name: String::from("idx_b"),
+                            name: "idx_b".into(),
                             cols: vec![1],
                             unique: false,
                         }]
@@ -4100,7 +3990,7 @@ mod tests {
                 let sc = p.add_named_node(
                     EvalDialect::Sql3vl,
                     PlanOp::Scan {
-                        source: ScanSourceId::Named(String::from("t")),
+                        source: ScanSourceId::Named("t".into()),
                         projection: None,
                         pushed_predicates: preds,
                         limit: None,
@@ -4133,46 +4023,46 @@ mod tests {
                 (p, changed)
             };
 
-        // 1. `WHERE pk_col = a AND sec_col = b ORDER BY pk_col` must KEEP Sort.
-        let cfg_sec = make_cfg(Some(0), true);
-        let (_, c1) = run(
-            vec![
-                ScanPredicate {
+        let (cfg_sec, cfg_plain, cfg_null) = (
+            make_cfg(Some(0), true),
+            make_cfg(Some(0), false),
+            make_cfg(None, false),
+        );
+        assert!(
+            !run(
+                vec![
+                    ScanPredicate {
+                        col: 0,
+                        op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(1))
+                    },
+                    ScanPredicate {
+                        col: 1,
+                        op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(2))
+                    }
+                ],
+                SortKey::asc(0),
+                false,
+                &cfg_sec
+            )
+            .1
+        );
+        assert!(
+            !run(
+                vec![ScanPredicate {
                     col: 0,
-                    op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(1)),
-                },
-                ScanPredicate {
-                    col: 1,
-                    op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(2)),
-                },
-            ],
-            SortKey::asc(0),
-            false,
-            &cfg_sec,
+                    op: PredicateOp::InList(vec![ScalarValue::Int64(1), ScalarValue::Int64(2)])
+                }],
+                SortKey::asc(0),
+                false,
+                &cfg_plain
+            )
+            .1
         );
-        assert!(!c1);
-
-        // 2. `WHERE pk_col IN (...) ORDER BY pk_col` must KEEP Sort.
-        let cfg_plain = make_cfg(Some(0), false);
-        let (_, c2) = run(
-            vec![ScanPredicate {
-                col: 0,
-                op: PredicateOp::InList(vec![ScalarValue::Int64(1), ScalarValue::Int64(2)]),
-            }],
-            SortKey::asc(0),
-            false,
-            &cfg_plain,
-        );
-        assert!(!c2);
-
-        // 3. Nullable PK with `NULLS LAST` must KEEP Sort; `NULLS FIRST` may eliminate.
-        let cfg_null = make_cfg(None, false);
         assert!(!run(Vec::new(), SortKey::asc(0), false, &cfg_null).1);
         let mut nf = SortKey::asc(0);
         nf.nulls_first = true;
         assert!(run(Vec::new(), nf, false, &cfg_null).1);
 
-        // 4. `TopK -> Limit` followed by `pushdown_scan_limits` pushes limit cleanly.
         let (mut p4, c4) = run(Vec::new(), SortKey::asc(0), true, &cfg_plain);
         assert!(c4);
         assert!(matches!(
@@ -4194,10 +4084,15 @@ mod tests {
 
     #[test]
     fn pushdown_respects_filter_dialect_shared_scan_and_join_key_types() {
-        // 1. Filter dialect mismatch (`Sql3vl` over `Jq2vl`) must NOT be merged into one Filter.
+        let mut st = OptStats::default();
+
+        // 1. Filter dialect mismatch (`Sql3vl` over `Jq2vl`) must NOT be merged.
         let mut p1 = PlanArena::new();
         let sc = mk_scan(&mut p1, "t", &[("x", LogicalType::Int64)]);
-        let p_jq = col_cmp_i64(&mut p1, 0, BinaryOp::Eq, 1);
+        let (p_jq, p_sql) = (
+            col_cmp_i64(&mut p1, 0, BinaryOp::Eq, 1),
+            col_cmp_i64(&mut p1, 0, BinaryOp::Lt, 2),
+        );
         let f_jq = p1.add_node(
             EvalDialect::Jq2vl,
             PlanOp::Filter {
@@ -4206,7 +4101,6 @@ mod tests {
             },
             vec![LogicalType::Int64],
         );
-        let p_sql = col_cmp_i64(&mut p1, 0, BinaryOp::Lt, 2);
         let f_sql = p1.add_node(
             EvalDialect::Sql3vl,
             PlanOp::Filter {
@@ -4216,12 +4110,10 @@ mod tests {
             vec![LogicalType::Int64],
         );
         p1.set_root(f_sql);
-        let mut st = OptStats::default();
         let refs = count_plan_refs(&p1, f_sql);
         let r = pushdown_predicates_and_transfer(&mut p1, f_sql, &refs, &mut st).unwrap();
-        let n = p1.node(r).unwrap();
-        assert_eq!(n.dialect, EvalDialect::Sql3vl);
-        assert!(matches!(n.op, PlanOp::Filter { .. }));
+        assert_eq!(p1.node(r).unwrap().dialect, EvalDialect::Sql3vl);
+        assert!(matches!(p1.node(r).unwrap().op, PlanOp::Filter { .. }));
 
         // 2. Shared `Scan` (`refs > 1`) must NOT be mutated in-place by one branch's filter.
         let mut p2 = PlanArena::new();
@@ -4241,10 +4133,7 @@ mod tests {
         p2.set_root(u);
         let refs2 = count_plan_refs(&p2, u);
         let _ = pushdown_predicates_and_transfer(&mut p2, u, &refs2, &mut st).unwrap();
-        assert!(
-            scan_preds(&p2, sc2).is_empty(),
-            "shared Scan must not be mutated in-place"
-        );
+        assert!(scan_preds(&p2, sc2).is_empty());
 
         // 3. `push_join_conjuncts` declines incompatible key types (`Int64 = Utf8`).
         let (mut p3, _, _) = make_join_plan(LogicalType::Int64, LogicalType::Utf8, |e| {
@@ -4257,10 +4146,6 @@ mod tests {
         let PlanOp::HashJoin { spec, .. } = &p3.node(PlanId(2)).unwrap().op else {
             panic!("expected HashJoin");
         };
-        assert_eq!(
-            spec.left_keys.len(),
-            1,
-            "incompatible Int64 = Utf8 must not be added to join keys"
-        );
+        assert_eq!(spec.left_keys.len(), 1);
     }
 }

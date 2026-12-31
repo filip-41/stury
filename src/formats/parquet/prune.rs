@@ -9,9 +9,11 @@ use alloc::vec::Vec;
 
 use crate::model::columnar::{
     CmpOp, DynamicFilter, LogicalType, PredicateOp, ScalarValue, ScanPredicate,
-    eval_between_is_tautology, eval_stats_may_match,
+    eval_between_is_tautology, eval_stats_may_match, parquet_sbbf_block_contains,
+    parquet_sbbf_block_offset,
 };
 use crate::model::wire::decode_be_decimal_i128;
+pub(crate) use crate::model::wire::format_uuid_rfc4122;
 
 use super::thrift::{
     ColumnIndex, ColumnMetaData, CompactReader, OffsetIndex, PhysicalType, RowGroup, Statistics,
@@ -83,23 +85,6 @@ pub(crate) fn is_uuid_col(meta: &ColumnMeta) -> bool {
     meta.physical_type == PhysicalType::FixedLenByteArray
         && meta.logical_type == LogicalType::Utf8
         && meta.type_length == Some(16)
-}
-
-/// Formats 16 big-endian UUID bytes as lowercase RFC 4122 (`8-4-4-4-12`), preserving unsigned
-/// 16-byte lexicographic order.
-#[inline]
-pub(crate) fn format_uuid_rfc4122(raw: &[u8; 16], out: &mut [u8; 36]) {
-    const H: &[u8; 16] = b"0123456789abcdef";
-    let mut o = 0usize;
-    for (i, &b) in raw.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            out[o] = b'-';
-            o += 1;
-        }
-        out[o] = H[(b >> 4) as usize];
-        out[o + 1] = H[(b & 0xF) as usize];
-        o += 2;
-    }
 }
 
 /// Decodes raw Parquet statistics min/max bytes into a [`ScalarValue`].
@@ -478,41 +463,10 @@ pub(crate) fn split_row_ranges(ranges: &[RowRange], max_rows: u64) -> Vec<Vec<Ro
     morsels
 }
 
-/// Apache Parquet Split Block Bloom Filter (`SBBF`) salt constants (8 lanes × 32 bits).
-const PARQUET_SBBF_SALT: [u32; 8] = [
-    0x47b6_137b,
-    0x4497_4d91,
-    0x8824_ad5b,
-    0xa2b7_289d,
-    0x7054_95c7,
-    0x2df1_424b,
-    0x9efc_4947,
-    0x5c6b_fb31,
-];
-
 /// Standard XXH64 (`seed = 0`) defined by the Apache Parquet Bloom Filter specification.
 #[inline]
 pub(crate) fn parquet_xxh64(input: &[u8]) -> u64 {
     crate::io::checksum::xxh64_seed0(input)
-}
-
-#[inline]
-fn sbbf_block_contains(block_bytes: &[u8; 32], hash: u64) -> bool {
-    let key = hash as u32;
-    for (i, &salt) in PARQUET_SBBF_SALT.iter().enumerate() {
-        let word = u32::from_le_bytes(block_bytes[i * 4..i * 4 + 4].try_into().unwrap());
-        let bit = 1u32 << (key.wrapping_mul(salt) >> 27);
-        if (word & bit) == 0 {
-            return false;
-        }
-    }
-    true
-}
-
-#[inline]
-const fn sbbf_block_offset(bitset_offset: u64, num_blocks: u64, hash: u64) -> u64 {
-    let block_idx = ((hash >> 32).wrapping_mul(num_blocks)) >> 32;
-    bitset_offset + block_idx * 32
 }
 
 /// Parses and validates the Parquet Thrift `BloomFilterHeader` (confirming `BLOCK`, `XXHASH`,
@@ -805,11 +759,11 @@ pub(crate) fn column_bloom_may_match_slice(
     for group in &groups {
         let mut group_hit = false;
         for &h in group {
-            let off = sbbf_block_offset(bitset_off, num_blocks, h) as usize;
+            let off = parquet_sbbf_block_offset(bitset_off, num_blocks, h) as usize;
             let Ok(blk) = file_bytes[off..off + 32].try_into() else {
                 return true;
             };
-            if sbbf_block_contains(&blk, h) {
+            if parquet_sbbf_block_contains(&blk, h) {
                 group_hit = true;
                 break;
             }
@@ -1152,12 +1106,22 @@ mod tests {
     #[test]
     fn sbbf_validates_thrift_header_and_probes_single_32b_block() {
         // Build a 16 KiB (512 blocks) Parquet SBBF preceded by a 17-byte Thrift BloomFilterHeader.
+        const PARQUET_SBBF_SALT: [u32; 8] = [
+            0x47b6_137b,
+            0x4497_4d91,
+            0x8824_ad5b,
+            0xa2b7_289d,
+            0x7054_95c7,
+            0x2df1_424b,
+            0x9efc_4947,
+            0x5c6b_fb31,
+        ];
         const NUM_BYTES: usize = 16 * 1024;
         const NUM_BLOCKS: u64 = (NUM_BYTES / 32) as u64;
         let mut bitset = vec![0u8; NUM_BYTES];
         for v in [42i64, 1337, -999_999] {
             let h = parquet_xxh64(&v.to_le_bytes());
-            let blk_off = sbbf_block_offset(0, NUM_BLOCKS, h) as usize;
+            let blk_off = parquet_sbbf_block_offset(0, NUM_BLOCKS, h) as usize;
             let key = h as u32;
             for (i, &salt) in PARQUET_SBBF_SALT.iter().enumerate() {
                 let mut w = u32::from_le_bytes(

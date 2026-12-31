@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 
-use crate::engine::auto::{PegEngine, PegLimits, PegScratch, RegexCache};
+use crate::engine::auto::{PegLimits, RegexCache};
 use crate::engine::vm::{
     DEFAULT_MAX_STEPS, JqRunConfig, JqRuntimeHooks, JqSession, SqHostHook, ValueHandle, ValueTag,
     VmConstWatermark, VmStore, handle_to_scalar, handle_to_scalar_checked,
@@ -40,7 +40,7 @@ use crate::ops::edit::fast_json::{
 #[cfg(feature = "cst")]
 use crate::ops::edit::{CommitResult, EditOptions, EditSession};
 
-use super::embed::RegistryEmbedHook;
+use super::embed::{CachedPegRunner, RegistryEmbedHook};
 use super::jq_wire::{batch_row_handle, default_json_parse_hook, intern_col_keys};
 use super::sources::TableSource;
 use super::sq_update::{apply_intent_in_memory, collect_existing_keys_scalar, record_intent};
@@ -1161,8 +1161,7 @@ impl QueryEngine {
 struct SqEvalHostCore {
     max_steps: u64,
     regex_cache: RegexCache,
-    peg_cache: BTreeMap<String, PegEngine>,
-    peg_scratch: PegScratch,
+    peg: CachedPegRunner,
 }
 
 #[cfg(feature = "cst")]
@@ -1192,8 +1191,7 @@ impl<'a> SqDocHost<'a> {
             eval: SqEvalHostCore {
                 max_steps: max_steps.max(1),
                 regex_cache: RegexCache::new(32),
-                peg_cache: BTreeMap::new(),
-                peg_scratch: PegScratch::new(),
+                peg: CachedPegRunner::default(),
             },
             intents: None,
             #[cfg(feature = "cst")]
@@ -1239,28 +1237,9 @@ impl SqHostHook for SqDocHost<'_> {
         partial: bool,
         store: &mut VmStore<'_>,
     ) -> Result<Option<(ValueHandle, usize)>, String> {
-        let ev = &mut self.eval;
-        if !ev.peg_cache.contains_key(src) {
-            if ev.peg_cache.len() >= 16 {
-                ev.peg_cache.clear();
-            }
-            let p = crate::lang::peg::compile(src)
-                .map_err(|e| alloc::format!("PEG compile error: {e}"))?;
-            let eng = PegEngine::new(p).map_err(|e| alloc::format!("PEG engine error: {e}"))?;
-            ev.peg_cache.insert(String::from(src), eng);
-        }
-        let (eng, lim) = (&ev.peg_cache[src], PegLimits::default());
-        let tr = match rule {
-            Some(r) => eng.parse_to_tape_with_rule(input, r, partial, &lim, &mut ev.peg_scratch),
-            None => eng.parse_to_tape(input, partial, &lim, &mut ev.peg_scratch),
-        };
-        let Ok(tr) = tr else { return Ok(None) };
-        let vh = if !tr.tape.nodes().is_empty() {
-            store.from_scalar(&tr.tape.to_scalar(0))
-        } else {
-            store.alloc_owned_str(&input[..tr.end_pos])
-        };
-        Ok(Some((vh, tr.end_pos)))
+        self.eval
+            .peg
+            .eval_to_handle(src, input, rule, partial, &PegLimits::default(), store)
     }
 
     fn eval_window(

@@ -4,6 +4,9 @@
 use std::sync::Arc;
 
 use crate::common::mocks::{TempFileGuard, duckdb_bin, run_duckdb};
+use crate::common::{
+    ascii_write_opts, compact_write_opts, sorted_compact_write_opts, tab_write_opts,
+};
 
 use stury::formats::parquet::write::{ParquetBatchWriter, ParquetWriteOptions};
 use stury::formats::parquet::{CompressionCodec, ParquetSource, read_parquet_batches};
@@ -24,8 +27,8 @@ use stury::io::stream::{
 use stury::model::NodeKind;
 use stury::model::columnar::{
     BufferBacking, BufferBackingList, CmpOp, ColumnData, ColumnVector, DictKeys, LogicalType,
-    OwnedBatch, PredicateOp, ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap,
-    VariantColumn, VariantSubtreeEncoder, VectorBatch,
+    PredicateOp, ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap, VariantColumn,
+    VariantSubtreeEncoder, VectorBatch,
 };
 use stury::model::cst::source::SourceBuf;
 use stury::model::facts::FactMask;
@@ -38,20 +41,20 @@ fn yaml_to_json(src: &str) -> String {
     String::from_utf8(json).unwrap()
 }
 
-fn collect_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
-    let mut rows = Vec::new();
-    for b in batches {
-        for r in 0..b.len() {
-            rows.push(
-                b.columns
-                    .iter()
-                    .map(|c| c.slice_row_typed_scalar(r))
-                    .collect(),
-            );
-        }
-    }
-    rows
+fn render_tree(
+    fmt: FormatId,
+    opts: WriteOptions,
+    tape: &stury::model::TreeTape<'_>,
+    facts: Option<&stury::model::facts::TreeFacts>,
+) -> String {
+    let mut out = Vec::new();
+    let mut w = make_tree_writer(fmt, opts).unwrap();
+    w.write_tree(tape, facts, &mut out).unwrap();
+    w.finish(&mut out).unwrap();
+    String::from_utf8(out).unwrap()
 }
+
+use crate::common::columnar::collect_rows_typed as collect_rows;
 
 // ============================================================================
 // 1. Streaming YAML 1.2 Writer Conformance
@@ -95,56 +98,36 @@ nested:
     let cst = parse_yaml_cst(SourceBuf::from_utf8(input.as_bytes().to_vec()).unwrap()).unwrap();
     let (tape, facts, _) = project_yaml_tape(&cst).unwrap();
 
-    // Block style round-trip via `make_tree_writer`.
-    let mut out_block = Vec::new();
-    let mut w = make_tree_writer(FormatId::Yaml, WriteOptions::default()).unwrap();
-    w.write_tree(&tape, facts.as_ref(), &mut out_block).unwrap();
-    w.finish(&mut out_block).unwrap();
-    let rendered_block = String::from_utf8(out_block).unwrap();
+    // Block, compact/flow, and sorted-keys flow round-trips via `make_tree_writer`.
+    let rendered_block = render_tree(
+        FormatId::Yaml,
+        WriteOptions::default(),
+        &tape,
+        facts.as_ref(),
+    );
     assert_eq!(yaml_to_json(&rendered_block), yaml_to_json(input));
     assert!(
         rendered_block.contains("multiline: |"),
         "expected literal block scalar in:\n{rendered_block}"
     );
 
-    // Compact / flow style round-trip (preserving key order).
-    let mut out_flow = Vec::new();
-    let mut wf = make_tree_writer(FormatId::Yaml, {
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap();
-    wf.write_tree(&tape, facts.as_ref(), &mut out_flow).unwrap();
-    wf.finish(&mut out_flow).unwrap();
-    let rendered_flow = String::from_utf8(out_flow).unwrap();
+    let rendered_flow = render_tree(FormatId::Yaml, compact_write_opts(), &tape, facts.as_ref());
     assert!(!rendered_flow.trim_end().contains('\n'));
     assert_eq!(yaml_to_json(&rendered_flow), yaml_to_json(input));
 
-    // Sorted-keys flow style round-trip.
-    let mut out_sorted = Vec::new();
-    let mut ws = make_tree_writer(FormatId::Yaml, {
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o.sort_keys = true;
-        __o
-    })
-    .unwrap();
-    ws.write_tree(&tape, facts.as_ref(), &mut out_sorted)
-        .unwrap();
-    ws.finish(&mut out_sorted).unwrap();
-    let rendered_sorted = String::from_utf8(out_sorted).unwrap();
+    let rendered_sorted = render_tree(
+        FormatId::Yaml,
+        sorted_compact_write_opts(),
+        &tape,
+        facts.as_ref(),
+    );
     assert!(rendered_sorted.starts_with("{bool_f: "));
 
     // ASCII escaping (`-a`) round-trip.
     let mut out_ascii = Vec::new();
-    let mut wa = YamlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.ascii = true;
-        __o
-    })
-    .unwrap();
-    wa.write_scalar(&ScalarValue::Utf8(String::from("café 🚀")), &mut out_ascii)
+    YamlWriter::new(ascii_write_opts())
+        .unwrap()
+        .write_scalar(&ScalarValue::Utf8(String::from("café 🚀")), &mut out_ascii)
         .unwrap();
     let rendered_ascii = String::from_utf8(out_ascii).unwrap();
     assert!(rendered_ascii.is_ascii());
@@ -152,11 +135,7 @@ nested:
 
     // Tab indentation is forbidden in YAML 1.2.
     assert!(matches!(
-        YamlWriter::new({
-            let mut __o = WriteOptions::default();
-            __o.tab = true;
-            __o
-        }),
+        YamlWriter::new(tab_write_opts()),
         Err(WriteError::BadOption(_))
     ));
 }
@@ -266,12 +245,7 @@ fn yaml_batch_writer_streams_rows() {
     let s = String::from_utf8(out).unwrap();
     assert!(s.contains("id: 10\nlabel: \"true\"\n---\nid: 20\nlabel: hello\n"));
 
-    let mut bw2 = YamlBatchWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap();
+    let mut bw2 = YamlBatchWriter::new(crate::common::compact_write_opts()).unwrap();
     let mut out2 = Vec::new();
     bw2.begin(&["id", "label"], &[], &mut out2).unwrap();
     bw2.write_batch(&batch, &mut out2).unwrap();
@@ -383,12 +357,7 @@ fn xml_roundtrip_attrs_namespaces_cdata_pis_doctype_and_comments() {
     let dt_tree = b.finish().unwrap();
     let (dt_tape, dt_facts, _) = project_xml_tape(&dt_tree).unwrap();
     let mut dt_out = Vec::new();
-    let mut dw = XmlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap();
+    let mut dw = XmlWriter::new(crate::common::compact_write_opts()).unwrap();
     dw.write_tree(&dt_tape, dt_facts.as_ref(), &mut dt_out)
         .unwrap();
     assert_eq!(
@@ -1700,35 +1669,24 @@ fn yaml_sort_keys_redefined_anchors_facts_policy_batch_and_complex_keys() {
     );
 
     // Compact mode drops comments -> `dropped_facts` records COMMENT and `FactsPolicy::Refuse` errs.
-    let commented = "# important comment\na: 1\n";
     let ccst =
-        parse_yaml_cst(SourceBuf::from_utf8(commented.as_bytes().to_vec()).unwrap()).unwrap();
+        parse_yaml_cst(SourceBuf::from_utf8(b"# important comment\na: 1\n".to_vec()).unwrap())
+            .unwrap();
     let (ctape, cfacts, _) = project_yaml_tape(&ccst).unwrap();
-    let mut drop_out = Vec::new();
-    let mut wd = YamlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap();
-    let drep = wd
-        .write_tree(&ctape, cfacts.as_ref(), &mut drop_out)
+    let drep = YamlWriter::new(compact_write_opts())
+        .unwrap()
+        .write_tree(&ctape, cfacts.as_ref(), &mut Vec::new())
         .unwrap();
     assert!(drep.dropped_facts.contains(FactMask::COMMENT));
 
-    let mut ref_out = Vec::new();
     let mut wr = YamlWriter::with_options(YamlWriteOptions {
-        base: {
-            let mut __o = WriteOptions::default();
-            __o.compact = true;
-            __o
-        },
+        base: compact_write_opts(),
         facts_policy: FactsPolicy::Refuse,
         ..YamlWriteOptions::default()
     })
     .unwrap();
     assert!(
-        wr.write_tree(&ctape, cfacts.as_ref(), &mut ref_out)
+        wr.write_tree(&ctape, cfacts.as_ref(), &mut Vec::new())
             .is_err()
     );
 
@@ -1923,16 +1881,7 @@ fn xml_ncname_validation_root_cardinality_attrs_cdata_space_and_nested_lists() {
 
     // Nested lists `{"m": [[1, 2], [3, 4]]}` must preserve 2D structure, not flatten to 4 `<m>`s.
     let nested_tape = stury::formats::json::build(br#"{"m":[[1,2],[3,4]]}"#).unwrap();
-    let mut out_nested = Vec::new();
-    let mut wn = XmlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap();
-    wn.write_tree(&nested_tape, None, &mut out_nested).unwrap();
-    wn.finish(&mut out_nested).unwrap();
-    let xml_nested = String::from_utf8(out_nested).unwrap();
+    let xml_nested = render_tree(FormatId::Xml, compact_write_opts(), &nested_tape, None);
     assert_eq!(
         xml_nested.trim(),
         "<root><m><item>1</item><item>2</item></m><m><item>3</item><item>4</item></m></root>"
@@ -1948,12 +1897,7 @@ fn xml_ncname_validation_root_cardinality_attrs_cdata_space_and_nested_lists() {
         ]),
     )]);
     let mut out_sc = Vec::new();
-    let mut wsc = XmlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap();
+    let mut wsc = XmlWriter::new(compact_write_opts()).unwrap();
     wsc.write_scalar(&nested_sc, &mut out_sc).unwrap();
     wsc.finish(&mut out_sc).unwrap();
     assert_eq!(String::from_utf8(out_sc).unwrap().trim(), xml_nested.trim());
@@ -2179,12 +2123,7 @@ fn yaml_long_alias_key_in_flow_and_long_scalar_batch_keys() {
     let cst = parse_yaml_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()).unwrap();
     let (tape, facts, _) = project_yaml_tape(&cst).unwrap();
     let mut out = Vec::new();
-    let mut w = YamlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap();
+    let mut w = YamlWriter::new(crate::common::compact_write_opts()).unwrap();
     w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
     w.finish(&mut out).unwrap();
     let rendered = String::from_utf8(out).unwrap();
@@ -2281,12 +2220,7 @@ fn xml_unbound_namespace_prefix_and_doctype_internal_subset_comments() {
     let (ntape, nfacts) = parse_xml_to_tape(valid_ns).unwrap();
     for pass_facts in [true, false] {
         let mut out = Vec::new();
-        let mut w = XmlWriter::new({
-            let mut __o = WriteOptions::default();
-            __o.compact = true;
-            __o
-        })
-        .unwrap();
+        let mut w = XmlWriter::new(crate::common::compact_write_opts()).unwrap();
         w.write_tree(
             &ntape,
             if pass_facts { nfacts.as_ref() } else { None },
@@ -2354,12 +2288,7 @@ fn xml_unbound_namespace_prefix_and_doctype_internal_subset_comments() {
         let tree = make_doctype_tree(ok_dt);
         let (tape, facts, _) = project_xml_tape(&tree).unwrap();
         let mut out = Vec::new();
-        let mut w = XmlWriter::new({
-            let mut __o = WriteOptions::default();
-            __o.compact = true;
-            __o
-        })
-        .unwrap();
+        let mut w = XmlWriter::new(crate::common::compact_write_opts()).unwrap();
         w.write_tree(&tape, facts.as_ref(), &mut out).unwrap();
         let rendered = String::from_utf8(out).unwrap();
         assert_eq!(

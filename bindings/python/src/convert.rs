@@ -555,25 +555,29 @@ pub fn scalar_to_py(py: Python<'_>, val: &ScalarValue) -> PyResult<Py<PyAny>> {
     scalar_to_py_with_tz(py, val, None)
 }
 
-/// Parses a decimal string (possibly in scientific notation) into `ScalarValue::Decimal128`,
-/// returning `SturyTypeError` if precision exceeds 38 digits or scale overflows `[-38, 38]`.
-pub(crate) fn parse_decimal_to_scalar128(s: &str) -> PyResult<ScalarValue> {
+/// Splits a decimal string into `(is_neg, int_part, frac_part, exp_str)`.
+pub(crate) fn split_decimal_str(s: &str) -> (bool, &str, &str, Option<&str>) {
     let (neg, rest) = match s.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
-    let (mant, exp) = match rest.find(['e', 'E']) {
-        Some(idx) => {
-            let e: i64 = rest[idx + 1..].parse().map_err(|_| {
-                crate::error::SturyTypeError::new_err("Decimal exponent out of range")
-            })?;
-            (&rest[..idx], e)
-        }
-        None => (rest, 0i64),
+    let (mant, exp_str) = match rest.find(['e', 'E']) {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
     };
-    let (int_part, frac_part) = match mant.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (mant, ""),
+    let (ip, fp) = mant.split_once('.').unwrap_or((mant, ""));
+    (neg, ip, fp, exp_str)
+}
+
+/// Parses a decimal string (possibly in scientific notation) into `ScalarValue::Decimal128`,
+/// returning `SturyTypeError` if precision exceeds 38 digits or scale overflows `[-38, 38]`.
+pub(crate) fn parse_decimal_to_scalar128(s: &str) -> PyResult<ScalarValue> {
+    let (neg, int_part, frac_part, exp_str) = split_decimal_str(s);
+    let exp = match exp_str {
+        Some(es) => es
+            .parse::<i64>()
+            .map_err(|_| SturyTypeError::new_err("Decimal exponent out of range"))?,
+        None => 0i64,
     };
     let mut digits = String::with_capacity(int_part.len() + frac_part.len());
     digits.push_str(int_part);
@@ -581,23 +585,21 @@ pub(crate) fn parse_decimal_to_scalar128(s: &str) -> PyResult<ScalarValue> {
     let trimmed = digits.trim_start_matches('0');
     let sig_digits = trimmed.len();
     if sig_digits > 38 {
-        return Err(crate::error::SturyTypeError::new_err(
+        return Err(SturyTypeError::new_err(
             "Decimal exceeds 38-digit precision",
         ));
     }
     let scale_i64 = (frac_part.len() as i64)
         .checked_sub(exp)
         .filter(|&sc| (-38..=38).contains(&sc))
-        .ok_or_else(|| {
-            crate::error::SturyTypeError::new_err("Decimal scale exceeds [-38, 38] range")
-        })?;
+        .ok_or_else(|| SturyTypeError::new_err("Decimal scale exceeds [-38, 38] range"))?;
     let scale = scale_i64 as i8;
     let abs_val: i128 = if trimmed.is_empty() {
         0
     } else {
         trimmed
             .parse()
-            .map_err(|_| crate::error::SturyTypeError::new_err("Decimal exceeds 128-bit range"))?
+            .map_err(|_| SturyTypeError::new_err("Decimal exceeds 128-bit range"))?
     };
     let value = if neg { -abs_val } else { abs_val };
     let precision = sig_digits.max(1).max(scale.max(0) as usize).min(38) as u8;

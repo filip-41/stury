@@ -226,7 +226,7 @@ impl<'a> LeCursor<'a> {
     }
 }
 
-pub(crate) fn write_lock_frame_opt_sync(
+pub(crate) fn write_lock_frame(
     lock: &dyn StoreLock,
     db_uuid: [u8; 16],
     holder_nonce: u64,
@@ -245,23 +245,6 @@ pub(crate) fn write_lock_frame_opt_sync(
         lock.sync_data()?;
     }
     Ok(())
-}
-
-pub(crate) fn write_lock_frame(
-    lock: &dyn StoreLock,
-    db_uuid: [u8; 16],
-    holder_nonce: u64,
-    opened_generation: u64,
-    logical_epoch: u64,
-) -> Result<(), DbError> {
-    write_lock_frame_opt_sync(
-        lock,
-        db_uuid,
-        holder_nonce,
-        opened_generation,
-        logical_epoch,
-        true,
-    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -559,30 +542,59 @@ fn push_tagged(out: &mut Vec<u8>, tag: u8, payload: &[u8]) -> Result<(), DbError
     Ok(())
 }
 
-pub(crate) fn encode_pk_scalar(val: &ScalarValue, out: &mut Vec<u8>) -> Result<(), DbError> {
+#[inline(always)]
+fn encode_pk_fixed(val: &ScalarValue, buf: &mut [u8; 17]) -> Result<Option<usize>, DbError> {
+    buf[0] = KEY_TAG_NON_NULL;
     match val {
-        ScalarValue::Null | ScalarValue::Absent => push_checked(out, &[KEY_TAG_NULL]),
-        ScalarValue::Bool(b) => push_tagged(out, KEY_TAG_NON_NULL, &[u8::from(*b)]),
-        ScalarValue::Int32(v) | ScalarValue::Date32(v) => push_tagged(
-            out,
-            KEY_TAG_NON_NULL,
-            &((*v as u32) ^ (1u32 << 31)).to_be_bytes(),
-        ),
-        ScalarValue::Int64(v) | ScalarValue::Timestamp64 { ticks: v, .. } => push_tagged(
-            out,
-            KEY_TAG_NON_NULL,
-            &((*v as u64) ^ (1u64 << 63)).to_be_bytes(),
-        ),
-        ScalarValue::UInt64(v) => push_tagged(out, KEY_TAG_NON_NULL, &v.to_be_bytes()),
-        ScalarValue::Int128(v) | ScalarValue::Decimal128 { value: v, .. } => push_tagged(
-            out,
-            KEY_TAG_NON_NULL,
-            &((*v as u128) ^ (1u128 << 127)).to_be_bytes(),
-        ),
-        ScalarValue::Float64(v) => push_tagged(out, KEY_TAG_NON_NULL, &encode_f64_ordered(*v)),
-        ScalarValue::Utf8(s) => encode_escaped_bytes(s.as_bytes(), out),
-        ScalarValue::Binary(b) => encode_escaped_bytes(b, out),
+        ScalarValue::Null | ScalarValue::Absent => {
+            buf[0] = KEY_TAG_NULL;
+            Ok(Some(1))
+        }
+        ScalarValue::Bool(b) => {
+            buf[1] = u8::from(*b);
+            Ok(Some(2))
+        }
+        ScalarValue::Int32(v) | ScalarValue::Date32(v) => {
+            buf[1..5].copy_from_slice(&((*v as u32) ^ (1u32 << 31)).to_be_bytes());
+            Ok(Some(5))
+        }
+        ScalarValue::Int64(v) | ScalarValue::Timestamp64 { ticks: v, .. } => {
+            buf[1..9].copy_from_slice(&((*v as u64) ^ (1u64 << 63)).to_be_bytes());
+            Ok(Some(9))
+        }
+        ScalarValue::UInt64(v) => {
+            buf[1..9].copy_from_slice(&v.to_be_bytes());
+            Ok(Some(9))
+        }
+        ScalarValue::Float64(v) => {
+            buf[1..9].copy_from_slice(&encode_f64_ordered(*v));
+            Ok(Some(9))
+        }
+        ScalarValue::Int128(v) | ScalarValue::Decimal128 { value: v, .. } => {
+            buf[1..17].copy_from_slice(&((*v as u128) ^ (1u128 << 127)).to_be_bytes());
+            Ok(Some(17))
+        }
+        ScalarValue::Utf8(_) | ScalarValue::Binary(_) => Ok(None),
         _ => Err(DbError::InvalidArgument("unsupported scalar type in PK")),
+    }
+}
+
+#[inline(always)]
+fn pk_var_bytes(val: &ScalarValue) -> &[u8] {
+    match val {
+        ScalarValue::Utf8(s) => s.as_bytes(),
+        ScalarValue::Binary(b) => b.as_slice(),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(always)]
+pub(crate) fn encode_pk_scalar(val: &ScalarValue, out: &mut Vec<u8>) -> Result<(), DbError> {
+    let mut tmp = [0u8; 17];
+    if let Some(n) = encode_pk_fixed(val, &mut tmp)? {
+        push_checked(out, &tmp[..n])
+    } else {
+        encode_escaped_bytes(pk_var_bytes(val), out)
     }
 }
 
@@ -605,22 +617,33 @@ fn pk_scalar_encoded_len(val: &ScalarValue) -> Option<usize> {
     })
 }
 
+#[inline]
+fn encode_pk_key_iter<'a>(
+    table_id: TableId,
+    vals: impl ExactSizeIterator<Item = &'a ScalarValue> + Clone,
+    out: &mut Vec<u8>,
+) -> Result<(), DbError> {
+    ensure!(
+        vals.len() > 0,
+        DbError::InvalidArgument("PK cannot be empty")
+    );
+    let est = vals.clone().fold(4usize, |acc, v| {
+        acc.saturating_add(pk_scalar_encoded_len(v).unwrap_or(0))
+    });
+    try_reserve_exact_checked(out, est)?;
+    out.extend_from_slice(&table_id.to_be_bytes());
+    for v in vals {
+        encode_pk_scalar(v, out)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_pk_key(
     table_id: TableId,
     pk_vals: &[ScalarValue],
     out: &mut Vec<u8>,
 ) -> Result<(), DbError> {
-    ensure!(
-        !pk_vals.is_empty(),
-        DbError::InvalidArgument("PK cannot be empty")
-    );
-    let mut est = 4usize;
-    for v in pk_vals {
-        est = est.saturating_add(pk_scalar_encoded_len(v).unwrap_or(0));
-    }
-    try_reserve_exact_checked(out, est)?;
-    out.extend_from_slice(&table_id.to_be_bytes());
-    pk_vals.iter().try_for_each(|v| encode_pk_scalar(v, out))
+    encode_pk_key_iter(table_id, pk_vals.iter(), out)
 }
 
 pub(crate) fn encode_pk_key_from_row(
@@ -629,51 +652,19 @@ pub(crate) fn encode_pk_key_from_row(
     row: &[ScalarValue],
     out: &mut Vec<u8>,
 ) -> Result<(), DbError> {
-    ensure!(
-        !pk_cols.is_empty(),
-        DbError::InvalidArgument("PK cannot be empty")
-    );
-    let mut est = 4usize;
-    for &i in pk_cols {
-        est = est.saturating_add(pk_scalar_encoded_len(&row[i]).unwrap_or(0));
-    }
-    try_reserve_exact_checked(out, est)?;
-    out.extend_from_slice(&table_id.to_be_bytes());
-    pk_cols
-        .iter()
-        .try_for_each(|&i| encode_pk_scalar(&row[i], out))
+    encode_pk_key_iter(table_id, pk_cols.iter().map(|&i| &row[i]), out)
 }
 
 /// Encodes a single-column `Int64` primary key and its MVCC probe suffix (`!seq`) into one
 /// 21-byte stack array (`user_key = &buf[..13]`, `mvcc_probe = &buf[..21]`).
 #[inline(always)]
 pub(crate) fn encode_i64_pk_probe(table_id: TableId, val: i64, seq: CommitSeq) -> [u8; 21] {
-    let tid = table_id.to_be_bytes();
-    let k = ((val as u64) ^ (1u64 << 63)).to_be_bytes();
-    let s = (!seq).to_be_bytes();
-    [
-        tid[0],
-        tid[1],
-        tid[2],
-        tid[3],
-        KEY_TAG_NON_NULL,
-        k[0],
-        k[1],
-        k[2],
-        k[3],
-        k[4],
-        k[5],
-        k[6],
-        k[7],
-        s[0],
-        s[1],
-        s[2],
-        s[3],
-        s[4],
-        s[5],
-        s[6],
-        s[7],
-    ]
+    let mut out = [0u8; 21];
+    out[0..4].copy_from_slice(&table_id.to_be_bytes());
+    out[4] = KEY_TAG_NON_NULL;
+    out[5..13].copy_from_slice(&((val as u64) ^ (1u64 << 63)).to_be_bytes());
+    out[13..21].copy_from_slice(&(!seq).to_be_bytes());
+    out
 }
 
 /// Encodes a primary key and its 8-byte inverted MVCC sequence into one 72-byte stack buffer
@@ -697,7 +688,7 @@ pub(crate) fn encode_pk_probe_inline(
 
 /// Encodes a primary key directly into a 64-byte stack buffer when it fits, avoiding heap allocation.
 /// Returns `Ok(Some(len))` on fit, `Ok(None)` when caller must fall back to `encode_pk_key`.
-#[inline]
+#[inline(always)]
 pub(crate) fn encode_pk_key_inline(
     table_id: TableId,
     pk_vals: &[ScalarValue],
@@ -709,88 +700,25 @@ pub(crate) fn encode_pk_key_inline(
     );
     buf[0..4].copy_from_slice(&table_id.to_be_bytes());
     let mut pos = 4usize;
+    let mut tmp = [0u8; 17];
     for val in pk_vals {
-        match val {
-            ScalarValue::Null | ScalarValue::Absent => {
-                if pos + 1 > 64 {
-                    return Ok(None);
-                }
-                buf[pos] = KEY_TAG_NULL;
-                pos += 1;
+        if let Some(n) = encode_pk_fixed(val, &mut tmp)? {
+            if pos + n > 64 {
+                return Ok(None);
             }
-            ScalarValue::Bool(b) => {
-                if pos + 2 > 64 {
-                    return Ok(None);
-                }
-                buf[pos] = KEY_TAG_NON_NULL;
-                buf[pos + 1] = u8::from(*b);
-                pos += 2;
+            buf[pos..pos + n].copy_from_slice(&tmp[..n]);
+            pos += n;
+        } else {
+            let b = pk_var_bytes(val);
+            if b.len() > 61 || pos + b.len() + 3 > 64 || b.contains(&KEY_BYTES_ESC) {
+                return Ok(None);
             }
-            ScalarValue::Int32(v) | ScalarValue::Date32(v) => {
-                if pos + 5 > 64 {
-                    return Ok(None);
-                }
-                buf[pos] = KEY_TAG_NON_NULL;
-                buf[pos + 1..pos + 5].copy_from_slice(&((*v as u32) ^ (1u32 << 31)).to_be_bytes());
-                pos += 5;
-            }
-            ScalarValue::Int64(v) | ScalarValue::Timestamp64 { ticks: v, .. } => {
-                if pos + 9 > 64 {
-                    return Ok(None);
-                }
-                buf[pos] = KEY_TAG_NON_NULL;
-                buf[pos + 1..pos + 9].copy_from_slice(&((*v as u64) ^ (1u64 << 63)).to_be_bytes());
-                pos += 9;
-            }
-            ScalarValue::UInt64(v) => {
-                if pos + 9 > 64 {
-                    return Ok(None);
-                }
-                buf[pos] = KEY_TAG_NON_NULL;
-                buf[pos + 1..pos + 9].copy_from_slice(&v.to_be_bytes());
-                pos += 9;
-            }
-            ScalarValue::Float64(v) => {
-                if pos + 9 > 64 {
-                    return Ok(None);
-                }
-                buf[pos] = KEY_TAG_NON_NULL;
-                buf[pos + 1..pos + 9].copy_from_slice(&encode_f64_ordered(*v));
-                pos += 9;
-            }
-            ScalarValue::Int128(v) | ScalarValue::Decimal128 { value: v, .. } => {
-                if pos + 17 > 64 {
-                    return Ok(None);
-                }
-                buf[pos] = KEY_TAG_NON_NULL;
-                buf[pos + 1..pos + 17]
-                    .copy_from_slice(&((*v as u128) ^ (1u128 << 127)).to_be_bytes());
-                pos += 17;
-            }
-            ScalarValue::Utf8(s) => {
-                let b = s.as_bytes();
-                let need = b.len() + 3;
-                if pos + need > 64 || b.contains(&KEY_BYTES_ESC) {
-                    return Ok(None);
-                }
-                buf[pos] = KEY_TAG_NON_NULL;
-                buf[pos + 1..pos + 1 + b.len()].copy_from_slice(b);
-                buf[pos + 1 + b.len()] = KEY_BYTES_ESC;
-                buf[pos + 2 + b.len()] = KEY_BYTES_ESC_TERM;
-                pos += need;
-            }
-            ScalarValue::Binary(b) => {
-                let need = b.len() + 3;
-                if pos + need > 64 || b.contains(&KEY_BYTES_ESC) {
-                    return Ok(None);
-                }
-                buf[pos] = KEY_TAG_NON_NULL;
-                buf[pos + 1..pos + 1 + b.len()].copy_from_slice(b);
-                buf[pos + 1 + b.len()] = KEY_BYTES_ESC;
-                buf[pos + 2 + b.len()] = KEY_BYTES_ESC_TERM;
-                pos += need;
-            }
-            _ => return Err(DbError::InvalidArgument("unsupported scalar type in PK")),
+            let end = pos + 1 + b.len();
+            buf[pos] = KEY_TAG_NON_NULL;
+            buf[pos + 1..end].copy_from_slice(b);
+            buf[end] = KEY_BYTES_ESC;
+            buf[end + 1] = KEY_BYTES_ESC_TERM;
+            pos = end + 2;
         }
     }
     Ok(Some(pos))
@@ -1339,93 +1267,7 @@ pub(crate) fn decode_index_def(c: &mut LeCursor<'_>) -> Result<IndexDef, DbError
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::ReadAt;
     use alloc::vec;
-
-    const LOCK_MODE_READ_ONLY_VERIFY: u32 = 2;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    struct AdvisoryLockFrame {
-        lock_mode: u32,
-        db_uuid: [u8; 16],
-        holder_nonce: u64,
-        opened_generation: u64,
-        logical_epoch: u64,
-    }
-    impl AdvisoryLockFrame {
-        fn encode(&self) -> [u8; LOCK_FRAME_LEN] {
-            let mut v = Vec::with_capacity(LOCK_FRAME_LEN);
-            v.extend_from_slice(&LOCK_MAGIC);
-            push_le!(v, LOCK_FORMAT_VERSION, self.lock_mode);
-            v.extend_from_slice(&self.db_uuid);
-            push_le!(
-                v,
-                self.holder_nonce,
-                self.opened_generation,
-                self.logical_epoch,
-                0u32
-            );
-            push_le!(v, compute_masked_crc(&v));
-            v.as_chunks::<LOCK_FRAME_LEN>().0[0]
-        }
-        fn write_and_sync(&self, lock: &dyn StoreLock) -> Result<(), DbError> {
-            write_lock_frame(
-                lock,
-                self.db_uuid,
-                self.holder_nonce,
-                self.opened_generation,
-                self.logical_epoch,
-            )
-        }
-        fn decode(buf: &[u8]) -> Result<Self, DbError> {
-            if buf.len() != LOCK_FRAME_LEN {
-                return Err(DbError::CorruptSuperblock("invalid LOCK frame length"));
-            }
-            let expected_crc = u32::from_le_bytes(buf[60..64].as_chunks::<4>().0[0]);
-            verify_masked_crc(&buf[..60], expected_crc, "LOCK frame")?;
-            let mut c = LeCursor::new(buf, DbError::CorruptSuperblock);
-            if c.array::<8>("LOCK magic")? != LOCK_MAGIC
-                || c.u32("LOCK version")? != LOCK_FORMAT_VERSION
-            {
-                return Err(DbError::CorruptSuperblock("invalid LOCK header"));
-            }
-            let lock_mode = c.u32("LOCK mode")?;
-            if lock_mode != LOCK_MODE_EXCLUSIVE_WRITER && lock_mode != LOCK_MODE_READ_ONLY_VERIFY {
-                return Err(DbError::CorruptSuperblock("invalid LOCK mode"));
-            }
-            let db_uuid = c.array::<16>("LOCK db_uuid")?;
-            let holder_nonce = c.u64("LOCK holder_nonce")?;
-            let opened_generation = c.u64("LOCK opened_generation")?;
-            let logical_epoch = c.u64("LOCK logical_epoch")?;
-            c.check_zeros(4, "LOCK reserved_zero")?;
-            Ok(Self {
-                lock_mode,
-                db_uuid,
-                holder_nonce,
-                opened_generation,
-                logical_epoch,
-            })
-        }
-
-        fn read_from(file: &dyn ReadAt) -> Result<Self, DbError> {
-            let mut buf = [0u8; LOCK_FRAME_LEN];
-            file.read_exact_at(0, &mut buf)?;
-            Self::decode(&buf)
-        }
-    }
-
-    fn decode_f64_ordered(raw: [u8; 8]) -> f64 {
-        let enc = u64::from_be_bytes(raw);
-        if enc == 0 {
-            return f64::NAN;
-        }
-        let bits = if (enc & (1u64 << 63)) == 0 {
-            !enc
-        } else {
-            enc ^ (1u64 << 63)
-        };
-        f64::from_bits(bits)
-    }
 
     fn decode_escaped_bytes(bytes: &[u8], pos: &mut usize) -> Result<Vec<u8>, DbError> {
         let mut out = Vec::new();
@@ -1472,81 +1314,54 @@ mod tests {
                 vals.push(ScalarValue::Null);
                 continue;
             }
-            if tag != KEY_TAG_NON_NULL {
-                return Err(DbError::CorruptIndex("invalid PK null tag"));
-            }
+            ensure!(
+                tag == KEY_TAG_NON_NULL,
+                DbError::CorruptIndex("invalid PK null tag")
+            );
             let val = match ty.unwrap_dict() {
-                LogicalType::Bool => match take_arr::<1>(bytes, &mut pos)?[0] {
-                    0 => ScalarValue::Bool(false),
-                    1 => ScalarValue::Bool(true),
-                    _ => return Err(DbError::CorruptIndex("invalid Bool PK byte")),
-                },
-                LogicalType::Int32 => ScalarValue::Int32(
-                    (u32::from_be_bytes(take_arr::<4>(bytes, &mut pos)?) ^ (1u32 << 31)) as i32,
-                ),
-                LogicalType::Date32 => ScalarValue::Date32(
-                    (u32::from_be_bytes(take_arr::<4>(bytes, &mut pos)?) ^ (1u32 << 31)) as i32,
-                ),
                 LogicalType::Int64 => ScalarValue::Int64(
                     (u64::from_be_bytes(take_arr::<8>(bytes, &mut pos)?) ^ (1u64 << 63)) as i64,
                 ),
-                LogicalType::UInt64 => {
-                    ScalarValue::UInt64(u64::from_be_bytes(take_arr::<8>(bytes, &mut pos)?))
-                }
-                LogicalType::Timestamp64 { unit, tz_id } => ScalarValue::Timestamp64 {
-                    ticks: (u64::from_be_bytes(take_arr::<8>(bytes, &mut pos)?) ^ (1u64 << 63))
-                        as i64,
-                    tz_id: *tz_id,
-                    unit: *unit,
-                },
-                LogicalType::Decimal { precision, scale } => ScalarValue::Decimal128 {
-                    value: (u128::from_be_bytes(take_arr::<16>(bytes, &mut pos)?) ^ (1u128 << 127))
-                        as i128,
-                    precision: *precision,
-                    scale: *scale,
-                },
-                LogicalType::Float64 => {
-                    ScalarValue::Float64(decode_f64_ordered(take_arr::<8>(bytes, &mut pos)?))
-                }
-                LogicalType::Utf8 => {
-                    let raw = decode_escaped_bytes(bytes, &mut pos)?;
-                    ScalarValue::Utf8(
-                        String::from_utf8(raw)
-                            .map_err(|_| DbError::CorruptIndex("invalid UTF-8 in PK"))?,
-                    )
-                }
-                LogicalType::Binary => ScalarValue::Binary(decode_escaped_bytes(bytes, &mut pos)?),
+                LogicalType::Utf8 => ScalarValue::Utf8(
+                    String::from_utf8(decode_escaped_bytes(bytes, &mut pos)?)
+                        .map_err(|_| DbError::CorruptIndex("invalid UTF-8 in PK"))?,
+                ),
                 _ => return Err(DbError::InvalidArgument("unsupported PK type")),
             };
             vals.push(val);
         }
-        if pos != bytes.len() {
-            return Err(DbError::CorruptIndex("trailing bytes in encoded PK"));
-        }
+        ensure!(
+            pos == bytes.len(),
+            DbError::CorruptIndex("trailing bytes in encoded PK")
+        );
         Ok((table_id, vals))
     }
 
     #[test]
     fn advisory_lock_and_superblock_roundtrip_and_tamper() {
-        let lock = AdvisoryLockFrame {
-            lock_mode: LOCK_MODE_EXCLUSIVE_WRITER,
-            db_uuid: derive_db_uuid(42),
-            holder_nonce: 0xDEAD_BEEF_CAFE_BABE,
-            opened_generation: 7,
-            logical_epoch: 1234,
-        };
-        let mut raw = lock.encode();
-        assert_eq!(AdvisoryLockFrame::decode(&raw).unwrap(), lock);
-        raw[20] ^= 0x01;
-        assert!(matches!(
-            AdvisoryLockFrame::decode(&raw),
-            Err(DbError::ChecksumMismatch(_))
-        ));
-
+        let db_uuid = derive_db_uuid(42);
+        let (nonce, gen_id, epoch) = (0xDEAD_BEEF_CAFE_BABEu64, 7u64, 1234u64);
         let vfs = crate::ops::store::test_vfs::MemStoreVfs::new();
         let handle = crate::host::StoreVfs::try_lock_exclusive(&vfs, "LOCK").unwrap();
-        lock.write_and_sync(handle.as_ref()).unwrap();
-        assert_eq!(AdvisoryLockFrame::read_from(handle.as_ref()).unwrap(), lock);
+        write_lock_frame(handle.as_ref(), db_uuid, nonce, gen_id, epoch, true).unwrap();
+        let mut raw = [0u8; LOCK_FRAME_LEN];
+        handle.read_exact_at(0, &mut raw).unwrap();
+        let crc = u32::from_le_bytes(raw[60..64].as_chunks::<4>().0[0]);
+        verify_masked_crc(&raw[..60], crc, "LOCK frame").unwrap();
+        let mut c = LeCursor::new(&raw[..60], DbError::CorruptSuperblock);
+        assert_eq!(c.array::<8>("m").unwrap(), LOCK_MAGIC);
+        assert_eq!(c.u32("v").unwrap(), LOCK_FORMAT_VERSION);
+        assert_eq!(c.u32("mode").unwrap(), LOCK_MODE_EXCLUSIVE_WRITER);
+        assert_eq!(c.array::<16>("u").unwrap(), db_uuid);
+        assert_eq!(c.u64("n").unwrap(), nonce);
+        assert_eq!(c.u64("g").unwrap(), gen_id);
+        assert_eq!(c.u64("e").unwrap(), epoch);
+        c.check_zeros(4, "r").unwrap();
+        raw[20] ^= 0x01;
+        assert!(matches!(
+            verify_masked_crc(&raw[..60], crc, "LOCK frame"),
+            Err(DbError::ChecksumMismatch(_))
+        ));
         assert_eq!(
             crate::host::StoreVfs::try_lock_exclusive(&vfs, "LOCK").err(),
             Some(crate::host::IoError::WouldBlock)

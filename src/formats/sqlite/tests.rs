@@ -36,6 +36,47 @@ fn minimal_db(page_size: u32) -> Vec<u8> {
     db
 }
 
+fn write_table_leaf_cell(db: &mut [u8], ps: usize, page_no: usize, rowid: u8, rec: &[u8]) {
+    let base = (page_no - 1) * ps;
+    let hdr = if page_no == 1 { 100 } else { base };
+    db[hdr] = btree::PAGE_LEAF_TABLE;
+    let off = ps - (2 + rec.len());
+    db[hdr + 3..hdr + 5].copy_from_slice(&1u16.to_be_bytes());
+    db[hdr + 5..hdr + 7].copy_from_slice(&(off as u16).to_be_bytes());
+    db[hdr + 8..hdr + 10].copy_from_slice(&(off as u16).to_be_bytes());
+    db[base + off] = rec.len() as u8;
+    db[base + off + 1] = rowid;
+    db[base + off + 2..base + off + 2 + rec.len()].copy_from_slice(rec);
+}
+
+fn write_schema_row(db: &mut [u8], ps: usize, name: &str, root_page: u8, ddl: &str) {
+    let nb = name.as_bytes();
+    let ddl_b = ddl.as_bytes();
+    let name_st = (nb.len() * 2 + 13) as u8;
+    let ddl_st = (ddl_b.len() * 2 + 13) as u8;
+    let mut rec = vec![6, 23, name_st, name_st, 1, ddl_st];
+    rec.extend_from_slice(b"table");
+    rec.extend_from_slice(nb);
+    rec.extend_from_slice(nb);
+    rec.push(root_page);
+    rec.extend_from_slice(ddl_b);
+    write_table_leaf_cell(db, ps, 1, 1, &rec);
+}
+
+struct TwoWorkerExec(usize);
+
+impl crate::host::Executor for TwoWorkerExec {
+    fn parallelism(&self) -> usize {
+        self.0
+    }
+    fn run_parallel(&self, workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
+        let n = workers.clamp(1, self.0);
+        for wid in 0..n {
+            task(wid, n);
+        }
+    }
+}
+
 #[test]
 fn format_id_aliases_and_header_validation() {
     assert_eq!(FormatId::from_name("sqlite"), Some(FormatId::Sqlite));
@@ -251,19 +292,8 @@ fn adversarial_corrupt_btree_and_overflow_chains() {
     assert!(alloc::format!("{err}").contains("depth"), "got: {err}");
 
     // sqlite_schema table claiming root_page == 1 (sqlite_schema itself) must be rejected.
-    let mut rp1 = vec![0u8; 512];
-    rp1[..512].copy_from_slice(&minimal_db(512));
-    let ddl = b"CREATE TABLE t (a INT)";
-    let mut rec = alloc::vec![6, 23, 15, 15, 9, (ddl.len() * 2 + 13) as u8]; // st=9 -> integer 1
-    rec.extend_from_slice(b"tablett");
-    rec.extend_from_slice(ddl);
-    let off = 512 - (2 + rec.len());
-    rp1[103..105].copy_from_slice(&1u16.to_be_bytes());
-    rp1[105..107].copy_from_slice(&(off as u16).to_be_bytes());
-    rp1[108..110].copy_from_slice(&(off as u16).to_be_bytes());
-    rp1[off] = rec.len() as u8;
-    rp1[off + 1] = 1;
-    rp1[off + 2..off + 2 + rec.len()].copy_from_slice(&rec);
+    let mut rp1 = minimal_db(512);
+    write_schema_row(&mut rp1, 512, "t", 1, "CREATE TABLE t (a INT)");
     let err = SqliteReader::open(OwnedReadAt::from_vec(rp1))
         .err()
         .expect("rootpage 1 must error");
@@ -474,18 +504,7 @@ fn partition_root_subtrees_and_parallel_projected_scan() {
     db[..ps].copy_from_slice(&minimal_db(ps as u32));
     db[28..32].copy_from_slice(&4u32.to_be_bytes());
     // sqlite_schema row for table `t (id INT, val INT)` with rootpage = 2.
-    let ddl = b"CREATE TABLE t (id INT, val INT)";
-    let mut srec = alloc::vec![6, 23, 15, 15, 1, (ddl.len() * 2 + 13) as u8];
-    srec.extend_from_slice(b"tablett");
-    srec.push(2); // rootpage = 2
-    srec.extend_from_slice(ddl);
-    let soff = ps - (2 + srec.len());
-    db[103..105].copy_from_slice(&1u16.to_be_bytes());
-    db[105..107].copy_from_slice(&(soff as u16).to_be_bytes());
-    db[108..110].copy_from_slice(&(soff as u16).to_be_bytes());
-    db[soff] = srec.len() as u8;
-    db[soff + 1] = 1; // rowid = 1
-    db[soff + 2..soff + 2 + srec.len()].copy_from_slice(&srec);
+    write_schema_row(&mut db, ps, "t", 2, "CREATE TABLE t (id INT, val INT)");
 
     // Page 2: interior table page with 1 cell (left_child=3, key=1) and right_child=4.
     let p2 = ps;
@@ -498,21 +517,8 @@ fn partition_root_subtrees_and_parallel_projected_scan() {
     db[p2 + c2..p2 + c2 + 4].copy_from_slice(&3u32.to_be_bytes()); // left_child = 3
     db[p2 + c2 + 4] = 1; // key = 1
 
-    // Helper to write a 2-column (id, val) row into a leaf page.
-    let write_leaf = |buf: &mut [u8], page_no: usize, rowid: u8, id: u8, val: u8| {
-        let base = (page_no - 1) * ps;
-        buf[base] = btree::PAGE_LEAF_TABLE;
-        let rec = [3u8, 1, 1, id, val];
-        let off = ps - (2 + rec.len());
-        buf[base + 3..base + 5].copy_from_slice(&1u16.to_be_bytes());
-        buf[base + 5..base + 7].copy_from_slice(&(off as u16).to_be_bytes());
-        buf[base + 8..base + 10].copy_from_slice(&(off as u16).to_be_bytes());
-        buf[base + off] = rec.len() as u8;
-        buf[base + off + 1] = rowid;
-        buf[base + off + 2..base + off + 2 + rec.len()].copy_from_slice(&rec);
-    };
-    write_leaf(&mut db, 3, 1, 10, 100);
-    write_leaf(&mut db, 4, 2, 20, 120);
+    write_table_leaf_cell(&mut db, ps, 3, 1, &[3, 1, 1, 10, 100]);
+    write_table_leaf_cell(&mut db, ps, 4, 2, &[3, 1, 1, 20, 120]);
 
     let reader = SqliteReader::open(OwnedReadAt::from_vec(db)).unwrap();
     let tbl = reader.resolve_table(Some("t")).unwrap();
@@ -532,20 +538,13 @@ fn partition_root_subtrees_and_parallel_projected_scan() {
     assert_eq!(part.subtrees[0].root_page, 3);
     assert_eq!(part.subtrees[1].root_page, 4);
 
-    struct TwoWorkerExec;
-    impl crate::host::Executor for TwoWorkerExec {
-        fn parallelism(&self) -> usize {
-            2
-        }
-        fn run_parallel(&self, workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
-            let n = workers.clamp(1, 2);
-            for wid in 0..n {
-                task(wid, n);
-            }
-        }
-    }
     let (names, schema, batches) = reader
-        .read_table_batches_projected(tbl, Some(&[1]), &TwoWorkerExec, &crate::host::NeverCancel)
+        .read_table_batches_projected(
+            tbl,
+            Some(&[1]),
+            &TwoWorkerExec(2),
+            &crate::host::NeverCancel,
+        )
         .unwrap();
     assert_eq!(names, vec!["val"]);
     assert_eq!(schema, vec![LogicalType::Int64]);
@@ -572,18 +571,13 @@ fn without_rowid_two_level_partition_trailing_order_and_cap() {
     let mut db = vec![0u8; ps * 6];
     db[..ps].copy_from_slice(&minimal_db(ps as u32));
     db[28..32].copy_from_slice(&6u32.to_be_bytes());
-    let ddl = b"CREATE TABLE kv (k INT PRIMARY KEY, v INT) WITHOUT ROWID";
-    let mut srec = alloc::vec![6, 23, 17, 17, 1, (ddl.len() * 2 + 13) as u8];
-    srec.extend_from_slice(b"tablekvkv");
-    srec.push(2); // rootpage = 2
-    srec.extend_from_slice(ddl);
-    let soff = ps - (2 + srec.len());
-    db[103..105].copy_from_slice(&1u16.to_be_bytes());
-    db[105..107].copy_from_slice(&(soff as u16).to_be_bytes());
-    db[108..110].copy_from_slice(&(soff as u16).to_be_bytes());
-    db[soff] = srec.len() as u8;
-    db[soff + 1] = 1;
-    db[soff + 2..soff + 2 + srec.len()].copy_from_slice(&srec);
+    write_schema_row(
+        &mut db,
+        ps,
+        "kv",
+        2,
+        "CREATE TABLE kv (k INT PRIMARY KEY, v INT) WITHOUT ROWID",
+    );
 
     let write_interior_idx =
         |buf: &mut [u8], page_no: usize, left: u32, right: u32, k: u8, v: u8| {
@@ -653,20 +647,8 @@ fn without_rowid_two_level_partition_trailing_order_and_cap() {
     assert!(part.subtrees[1].trailing_cell.is_some());
     assert!(part.subtrees[2].trailing_cell.is_none());
 
-    struct ThreeWorkerExec;
-    impl crate::host::Executor for ThreeWorkerExec {
-        fn parallelism(&self) -> usize {
-            3
-        }
-        fn run_parallel(&self, workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
-            let n = workers.clamp(1, 3);
-            for wid in 0..n {
-                task(wid, n);
-            }
-        }
-    }
     let (_, _, batches) = reader
-        .read_table_batches_projected(tbl, None, &ThreeWorkerExec, &crate::host::NeverCancel)
+        .read_table_batches_projected(tbl, None, &TwoWorkerExec(3), &crate::host::NeverCancel)
         .unwrap();
     let mut keys = Vec::new();
     for b in &batches {
@@ -691,18 +673,13 @@ fn base_sets_catch_back_edge_to_root_and_shared_trailing_overflow() {
     let mut db = vec![0u8; ps * 5];
     db[..ps].copy_from_slice(&minimal_db(ps as u32));
     db[28..32].copy_from_slice(&5u32.to_be_bytes());
-    let ddl = b"CREATE TABLE kv (k BLOB PRIMARY KEY) WITHOUT ROWID";
-    let mut srec = alloc::vec![6, 23, 17, 17, 1, (ddl.len() * 2 + 13) as u8];
-    srec.extend_from_slice(b"tablekvkv");
-    srec.push(2);
-    srec.extend_from_slice(ddl);
-    let soff = ps - (2 + srec.len());
-    db[103..105].copy_from_slice(&1u16.to_be_bytes());
-    db[105..107].copy_from_slice(&(soff as u16).to_be_bytes());
-    db[108..110].copy_from_slice(&(soff as u16).to_be_bytes());
-    db[soff] = srec.len() as u8;
-    db[soff + 1] = 1;
-    db[soff + 2..soff + 2 + srec.len()].copy_from_slice(&srec);
+    write_schema_row(
+        &mut db,
+        ps,
+        "kv",
+        2,
+        "CREATE TABLE kv (k BLOB PRIMARY KEY) WITHOUT ROWID",
+    );
 
     // For usable=512, index local M=39, X=103. payload_len=150 -> varint [0x81, 0x16], local=39.
     // Page 2: interior index with trailing_cell overflowing to page 5.
@@ -966,22 +943,9 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
     db[p2 + 12..p2 + 14].copy_from_slice(&(c2 as u16).to_be_bytes());
     db[p2 + c2..p2 + c2 + 4].copy_from_slice(&3u32.to_be_bytes());
     db[p2 + c2 + 4] = 1;
-    // Page 3: leaf with rowid 1
-    let p3 = ps * 2;
-    db[p3] = btree::PAGE_LEAF_TABLE;
-    db[p3 + 3..p3 + 5].copy_from_slice(&1u16.to_be_bytes());
-    let c3 = ps - 4;
-    db[p3 + 5..p3 + 7].copy_from_slice(&(c3 as u16).to_be_bytes());
-    db[p3 + 8..p3 + 10].copy_from_slice(&(c3 as u16).to_be_bytes());
-    db[p3 + c3..p3 + c3 + 4].copy_from_slice(&[2, 1, 2, 9]);
-    // Page 4: leaf with rowid 2
-    let p4 = ps * 3;
-    db[p4] = btree::PAGE_LEAF_TABLE;
-    db[p4 + 3..p4 + 5].copy_from_slice(&1u16.to_be_bytes());
-    let c4 = ps - 4;
-    db[p4 + 5..p4 + 7].copy_from_slice(&(c4 as u16).to_be_bytes());
-    db[p4 + 8..p4 + 10].copy_from_slice(&(c4 as u16).to_be_bytes());
-    db[p4 + c4..p4 + c4 + 4].copy_from_slice(&[2, 2, 2, 9]);
+    // Page 3 & 4: leaves with rowids 1 and 2
+    write_table_leaf_cell(&mut db, ps, 3, 1, &[2, 9]);
+    write_table_leaf_cell(&mut db, ps, 4, 2, &[2, 9]);
 
     let hdr = SqliteHeader::parse(&db).unwrap();
     let reader = NonSliceReader {
@@ -1034,12 +998,7 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
     let mut db64 = vec![0u8; ps64 * 2];
     db64[..ps64].copy_from_slice(&minimal_db(ps64 as u32));
     db64[28..32].copy_from_slice(&2u32.to_be_bytes());
-    db64[ps64] = btree::PAGE_LEAF_TABLE;
-    db64[ps64 + 3..ps64 + 5].copy_from_slice(&1u16.to_be_bytes());
-    let c64 = ps64 - 4;
-    db64[ps64 + 5..ps64 + 7].copy_from_slice(&(c64 as u16).to_be_bytes());
-    db64[ps64 + 8..ps64 + 10].copy_from_slice(&(c64 as u16).to_be_bytes());
-    db64[ps64 + c64..ps64 + c64 + 4].copy_from_slice(&[2, 7, 2, 9]);
+    write_table_leaf_cell(&mut db64, ps64, 2, 7, &[2, 9]);
     let hdr64 = SqliteHeader::parse(&db64).unwrap();
     let reader64 = NonSliceReader {
         data: db64,

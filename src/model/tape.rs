@@ -278,6 +278,18 @@ impl Node {
     pub const fn is_ws_only(self) -> bool {
         self.kind == NodeKind::Text as u8 && (self.flags & node_flags::IS_WS_ONLY) != 0
     }
+    /// Unpacks `(ticks, unit_code, tz_id)` for a [`NodeKind::Timestamp64`] node.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn timestamp_parts(self) -> (i64, u8, u16) {
+        (self.lo as i64, ((self.n >> 16) & 3) as u8, self.n as u16)
+    }
+    /// Unpacks the decimal scale (`i8`) for a [`NodeKind::Decimal64`] node.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn decimal_scale(self) -> i8 {
+        ((self.n >> 8) & 0xFF) as i8
+    }
 }
 
 /// Cardinality of direct content children under a [`NodeKind::Document`] node.
@@ -503,17 +515,18 @@ impl<'src> TreeTape<'src> {
         }
     }
 
-    /// Resolves a markup `Document` (`is_doc = true`) or `Element` (`is_doc = false`) into either
-    /// leaf text bytes (when it has no attributes and no child elements) or structured object
-    /// components (`attrs`, optional non-whitespace `#text`, and grouped `children`), plus
-    /// whether any `Comment` child was seen.
-    pub(crate) fn resolve_markup_object<'a>(
+    /// Projects a markup `Document` (`is_doc = true`) or `Element` (`is_doc = false`) into either
+    /// `Err(leaf_text)` (when it has neither attributes nor child elements) or `Ok(fields)`
+    /// containing `@attr`, optional `#text`, and grouped child-element [`MarkupField`]s, paired
+    /// with whether any `Comment` child was seen.
+    pub(crate) fn collect_markup_fields<'a>(
         &'a self,
         idx: usize,
         is_doc: bool,
         fallback_tag: Option<&'a [u8]>,
         strip_ws_leaf: bool,
-    ) -> (MarkupObject<'a>, bool) {
+        sort_children: bool,
+    ) -> (Result<Vec<MarkupField<'a>>, Vec<u8>>, bool) {
         let m = self.collect_markup_entries(idx, is_doc, fallback_tag);
         let (mut all_text, mut non_ws_text) = (Vec::new(), Vec::new());
         let need_all = !is_doc && !strip_ws_leaf && m.attrs.is_empty() && m.children.is_empty();
@@ -528,16 +541,38 @@ impl<'src> TreeTape<'src> {
                 }
             }
         }
-        let obj = if m.attrs.is_empty() && m.children.is_empty() {
-            MarkupObject::Text(if need_all { all_text } else { non_ws_text })
-        } else {
-            MarkupObject::Object {
-                attrs: m.attrs,
-                text: (!non_ws_text.is_empty()).then_some(non_ws_text),
-                children: m.children,
-            }
-        };
-        (obj, m.has_comment)
+        if m.attrs.is_empty() && m.children.is_empty() {
+            return (
+                Err(if need_all { all_text } else { non_ws_text }),
+                m.has_comment,
+            );
+        }
+        let mut children = m.children;
+        if sort_children {
+            children.sort_by(|a, b| a.0.cmp(b.0));
+        }
+        let mut fields = Vec::with_capacity(
+            m.attrs.len() + usize::from(!non_ws_text.is_empty()) + children.len(),
+        );
+        let mut buf = Vec::new();
+        for (ki, vi) in m.attrs {
+            fields.push(MarkupField::Attr {
+                key: alloc::format!("@{}", self.decode_string_lossy(self.nodes[ki], &mut buf)),
+                val_idx: vi,
+                raw: self.raw_bytes(self.nodes[vi]).unwrap_or(&[]),
+            });
+        }
+        if !non_ws_text.is_empty() {
+            fields.push(MarkupField::Text(non_ws_text));
+        }
+        for (tag, list) in children {
+            fields.push(if list.len() == 1 {
+                MarkupField::Child(tag, list[0])
+            } else {
+                MarkupField::Children(tag, list)
+            });
+        }
+        (Ok(fields), m.has_comment)
     }
 
     /// Collects direct `Element` children of a multi-root `Document` (grouped in first-seen tag
@@ -840,22 +875,19 @@ impl<'src> TreeTape<'src> {
             Some(NodeKind::Bytes) => ScalarValue::Binary(self.raw_bytes(n).unwrap_or(&[]).to_vec()),
             Some(NodeKind::Date32) => ScalarValue::Date32(n.lo() as i32),
             Some(NodeKind::Timestamp64) => {
-                let unit = match (n.n() >> 16) & 3 {
+                let (ticks, unit_code, tz_id) = n.timestamp_parts();
+                let unit = match unit_code {
                     0 => super::columnar::TimeUnit::Second,
                     1 => super::columnar::TimeUnit::Millisecond,
                     2 => super::columnar::TimeUnit::Microsecond,
                     _ => super::columnar::TimeUnit::Nanosecond,
                 };
-                ScalarValue::Timestamp64 {
-                    ticks: n.lo() as i64,
-                    unit,
-                    tz_id: n.n() as u16,
-                }
+                ScalarValue::Timestamp64 { ticks, unit, tz_id }
             }
             Some(NodeKind::Decimal64) => ScalarValue::Decimal128 {
                 value: i128::from(n.lo() as i64),
                 precision: n.n() as u8,
-                scale: (n.n() >> 8) as i8,
+                scale: n.decimal_scale(),
             },
             Some(NodeKind::Array) => {
                 let end = idx.saturating_add(n.n() as usize).min(self.nodes.len());
@@ -907,67 +939,58 @@ impl<'src> TreeTape<'src> {
         use alloc::boxed::Box;
         use alloc::string::String;
 
-        let (obj, _) = self.resolve_markup_object(idx, is_doc, Some(&[]), false);
-        let MarkupObject::Object {
-            attrs,
-            text,
-            children,
-        } = obj
-        else {
-            let MarkupObject::Text(t) = obj else {
-                unreachable!()
-            };
-            return ScalarValue::Utf8(String::from_utf8_lossy(&t).into_owned());
-        };
-        let mut fields =
-            Vec::with_capacity(attrs.len() + children.len() + usize::from(text.is_some()));
-        let mut buf = Vec::new();
-        for (ki, vi) in attrs {
-            let mut k = String::from("@");
-            k.push_str(&self.decode_string_lossy(self.nodes[ki], &mut buf));
-            let v = self
-                .raw_bytes(self.nodes[vi])
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default();
-            fields.push((k.into_boxed_str(), ScalarValue::Utf8(v)));
+        match self
+            .collect_markup_fields(idx, is_doc, Some(&[]), false, false)
+            .0
+        {
+            Err(t) => ScalarValue::Utf8(String::from_utf8_lossy(&t).into_owned()),
+            Ok(fields) => ScalarValue::Struct(
+                fields
+                    .into_iter()
+                    .map(|f| match f {
+                        MarkupField::Attr { key, raw, .. } => (
+                            key.into_boxed_str(),
+                            ScalarValue::Utf8(String::from_utf8_lossy(raw).into_owned()),
+                        ),
+                        MarkupField::Text(t) => (
+                            Box::from("#text"),
+                            ScalarValue::Utf8(String::from_utf8_lossy(&t).into_owned()),
+                        ),
+                        MarkupField::Child(tag, ci) => (
+                            String::from_utf8_lossy(tag).into_owned().into_boxed_str(),
+                            self.to_scalar_depth(ci, depth + 1),
+                        ),
+                        MarkupField::Children(tag, ls) => (
+                            String::from_utf8_lossy(tag).into_owned().into_boxed_str(),
+                            ScalarValue::List(
+                                ls.into_iter()
+                                    .map(|ci| self.to_scalar_depth(ci, depth + 1))
+                                    .collect(),
+                            ),
+                        ),
+                    })
+                    .collect(),
+            ),
         }
-        if let Some(t) = text {
-            fields.push((
-                Box::from("#text"),
-                ScalarValue::Utf8(String::from_utf8_lossy(&t).into_owned()),
-            ));
-        }
-        for (tag, indices) in children {
-            let val = if indices.len() == 1 {
-                self.to_scalar_depth(indices[0], depth + 1)
-            } else {
-                ScalarValue::List(
-                    indices
-                        .into_iter()
-                        .map(|ci| self.to_scalar_depth(ci, depth + 1))
-                        .collect(),
-                )
-            };
-            fields.push((
-                String::from_utf8_lossy(tag).into_owned().into_boxed_str(),
-                val,
-            ));
-        }
-        ScalarValue::Struct(fields)
     }
 }
 
-/// Resolved object-or-text projection of a markup `Document` or `Element` node produced by
-/// [`TreeTape::resolve_markup_object`].
-pub(crate) enum MarkupObject<'a> {
-    /// Leaf text bytes when the node has neither attributes nor child elements.
-    Text(Vec<u8>),
-    /// Structured object entries (`@attr` pairs, optional non-whitespace `#text`, grouped children).
-    Object {
-        attrs: Vec<(usize, usize)>,
-        text: Option<Vec<u8>>,
-        children: TagGroupList<'a>,
+/// Single projected field of a markup `Document` or `Element` node produced by
+/// [`TreeTape::collect_markup_fields`].
+#[allow(dead_code)]
+pub(crate) enum MarkupField<'a> {
+    /// Attribute (`@name` key string, value node index, raw value bytes).
+    Attr {
+        key: alloc::string::String,
+        val_idx: usize,
+        raw: &'a [u8],
     },
+    /// Non-whitespace `#text` content bytes.
+    Text(Vec<u8>),
+    /// Single child element (`tag`, `node_idx`).
+    Child(&'a [u8], usize),
+    /// Repeated child elements (`tag`, `node_indices` with `len >= 2`).
+    Children(&'a [u8], Vec<usize>),
 }
 
 /// Direct children collected from a markup `Document` or `Element` node by

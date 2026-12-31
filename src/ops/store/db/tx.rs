@@ -857,9 +857,7 @@ impl DbEngine {
         col_weights: Vec<u16>,
     ) -> Result<IndexId, TxError> {
         let mut w = self.begin_write()?;
-        let id =
-            w.overlay
-                .create_index(tx_env!(w, true), table, (name, cols, kind, col_weights))?;
+        let id = w.create_index_with_weights(table, name, cols, kind, col_weights)?;
         w.commit()?;
         Ok(id)
     }
@@ -1097,8 +1095,24 @@ impl DbEngine {
         let mut bumps: BTreeMap<SegmentId, u64> = BTreeMap::new();
         for &(vid, d) in extra_dead {
             if d > 0 {
-                *bumps.entry(vid).or_insert(0) =
-                    bumps.get(&vid).copied().unwrap_or(0).saturating_add(d);
+                let e = bumps.entry(vid).or_insert(0);
+                *e = e.saturating_add(d);
+            }
+        }
+        let active = if sync_active
+            && let Some(ref vw) = ws.rt.active_vlog
+            && !skip_vids.contains(&vw.file_id())
+        {
+            self.guard_sync(vw.sync_data())?;
+            let (vid, nlen) = (vw.file_id(), vw.len());
+            bumps.entry(vid).or_insert(0);
+            Some((vid, nlen))
+        } else {
+            None
+        };
+        if persist_all {
+            for &vid in ws.catalog.vlogs.keys() {
+                bumps.entry(vid).or_insert(0);
             }
         }
         let latest_meta = |vid: SegmentId, edits: &[VersionEdit]| -> Option<VLogFileMeta> {
@@ -1114,52 +1128,24 @@ impl DbEngine {
             }
             ws.catalog.vlogs.get(&vid).copied()
         };
-
-        let mut handled_active: Option<SegmentId> = None;
-        if sync_active
-            && let Some(ref vw) = ws.rt.active_vlog
-            && !skip_vids.contains(&vw.file_id())
-        {
-            self.guard_sync(vw.sync_data())?;
-            let (vid, nlen) = (vw.file_id(), vw.len());
-            let bump = bumps.remove(&vid).unwrap_or(0);
-            let base_dead = latest_meta(vid, edits).map_or(0, |m| m.dead_bytes);
-            let dead = base_dead.saturating_add(bump).min(nlen);
-            edits.push(VersionEdit::UpdateVLogStats(VLogFileMeta {
-                vlog_id: vid,
-                total_bytes: nlen,
-                dead_bytes: dead,
-            }));
-            handled_active = Some(vid);
-        }
-
-        if persist_all {
-            for (&vid, meta) in &ws.catalog.vlogs {
-                if handled_active == Some(vid) || skip_vids.contains(&vid) {
-                    continue;
-                }
-                let bump = bumps.remove(&vid).unwrap_or(0);
-                let cur = latest_meta(vid, edits).unwrap_or(*meta);
-                let dead = cur.dead_bytes.saturating_add(bump).min(cur.total_bytes);
-                if bump > 0 || dead > 0 {
-                    edits.push(VersionEdit::UpdateVLogStats(VLogFileMeta {
-                        vlog_id: vid,
-                        total_bytes: cur.total_bytes,
-                        dead_bytes: dead,
-                    }));
-                }
-            }
-        }
-
         for (vid, bump) in bumps {
             if skip_vids.contains(&vid) {
                 continue;
             }
-            if let Some(cur) = latest_meta(vid, edits) {
-                let dead = cur.dead_bytes.saturating_add(bump).min(cur.total_bytes);
+            let cur = latest_meta(vid, edits);
+            let is_active = active.is_some_and(|(a, _)| a == vid);
+            let Some((total, base_dead)) = active
+                .filter(|&(a, _)| a == vid)
+                .map(|(_, nlen)| (nlen, cur.map_or(0, |m| m.dead_bytes)))
+                .or_else(|| cur.map(|m| (m.total_bytes, m.dead_bytes)))
+            else {
+                continue;
+            };
+            let dead = base_dead.saturating_add(bump).min(total);
+            if is_active || bump > 0 || dead > 0 {
                 edits.push(VersionEdit::UpdateVLogStats(VLogFileMeta {
                     vlog_id: vid,
-                    total_bytes: cur.total_bytes,
+                    total_bytes: total,
                     dead_bytes: dead,
                 }));
             }

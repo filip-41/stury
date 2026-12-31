@@ -18,10 +18,31 @@ pub(crate) use css::{is_html_ci_attr, match_attr_value, matches_an_plus_b};
 pub(crate) use jsonpath::{eval_json_pred, json_array_nth, match_json_key};
 pub(crate) use xpath::{XPathVal, eval_xpath_expr, eval_xpath_pred};
 
+#[cfg(not(feature = "__columnar"))]
+pub(crate) fn no_columnar_embed_err() -> super::NavError {
+    super::NavError::Embed(alloc::string::String::from(
+        "embedded query requires columnar runtime support",
+    ))
+}
+
 #[cfg(feature = "__columnar")]
-#[inline]
-pub(crate) fn is_markup_embed_lang(lang: &str) -> bool {
-    matches!(lang, "xpath" | "css")
+pub(crate) fn node_to_embed_scalar(
+    idx: &TapeIndex<'_, '_>,
+    h: u32,
+    lang: &str,
+    xpath_string: bool,
+) -> crate::model::columnar::ScalarValue {
+    use crate::model::columnar::ScalarValue;
+    let tape = idx.tape();
+    match tape.nodes().get(h as usize).and_then(|nd| nd.kind()) {
+        Some(NodeKind::Element) if matches!(lang, "xpath" | "css") => {
+            ScalarValue::Utf8(super::display::node_html(tape, h as usize))
+        }
+        Some(
+            NodeKind::Element | NodeKind::Text | NodeKind::Attr | NodeKind::Comment | NodeKind::Pi,
+        ) if xpath_string => ScalarValue::Utf8(idx.xpath_string_value(h)),
+        _ => tape.to_scalar(h as usize),
+    }
 }
 
 #[cfg(feature = "__columnar")]

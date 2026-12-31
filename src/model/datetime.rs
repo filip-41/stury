@@ -218,41 +218,73 @@ pub fn parse_iso_timestamp_us(s: &str) -> Option<i64> {
         .checked_sub(tz_us)
 }
 
-/// Parses a strict RFC 3339 / RFC 8949 §3.4.1 date-time byte slice into `(ticks, unit_code, tz_id)`
-/// where `unit_code` is `0 = s`, `2 = us`, or `3 = ns`.
+/// Parsed components of an RFC 3339 date-time byte slice.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Rfc3339Parts<'a> {
+    /// Proleptic Gregorian year (`0000..=9999`).
+    pub year: i64,
+    /// Month (`1..=12`).
+    pub month: u32,
+    /// Day of month (`1..=days_in_month(year, month)`).
+    pub day: u32,
+    /// Hour (`0..=23`).
+    pub hour: u32,
+    /// Minute (`0..=59`).
+    pub minute: u32,
+    /// Second (`0..=60`, where `60` is a leap second).
+    pub second: u32,
+    /// Raw ASCII fractional-second digit slice (empty when no `.` fraction is present).
+    pub frac_digits: &'a [u8],
+    /// Timezone offset east of UTC in seconds (`-86_340..=86_340`).
+    pub tz_offset_secs: i64,
+}
+
+/// Parses an RFC 3339 date-time byte slice into [`Rfc3339Parts`].
+///
+/// When `strict_case` is `true` (RFC 8949 §3.4.1), requires uppercase `'T'` separator and
+/// uppercase `'Z'` UTC designator; when `false`, accepts `'T'`/`'t'`/`' '` and `'Z'`/`'z'`.
 #[must_use]
-pub fn parse_rfc3339_timestamp64(b: &[u8]) -> Option<(i64, u32, u16)> {
-    if b.len() < 20 || [b[4], b[7], b[10], b[13], b[16]] != *b"--T::" {
+pub(crate) fn parse_rfc3339_parts(b: &[u8], strict_case: bool) -> Option<Rfc3339Parts<'_>> {
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[13] != b':'
+        || b[16] != b':'
+        || !(b[10] == b'T' || (!strict_case && matches!(b[10], b't' | b' ')))
+    {
         return None;
     }
-    let (y, mo, d) = (
+    let (year, month, day) = (
         i64::from(parse_ascii_u32(&b[0..4])?),
         parse_ascii_u32(&b[5..7])?,
         parse_ascii_u32(&b[8..10])?,
     );
-    let (h, mi, s) = (
+    let (hour, minute, second) = (
         parse_ascii_u32(&b[11..13])?,
         parse_ascii_u32(&b[14..16])?,
         parse_ascii_u32(&b[17..19])?,
     );
-    if d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || s > 60 {
+    if day < 1 || day > days_in_month(year, month) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
-    let (mut pos, mut nanos) = (19usize, 0u32);
-    if b.get(pos) == Some(&b'.') {
+    let mut pos = 19usize;
+    let frac_digits = if b.get(pos) == Some(&b'.') {
         pos += 1;
-        let (st, mut sc) = (pos, 100_000_000u32);
+        let st = pos;
         while b.get(pos).is_some_and(u8::is_ascii_digit) {
-            nanos += u32::from(b[pos] - b'0') * sc;
-            sc /= 10;
             pos += 1;
         }
         if pos == st {
             return None;
         }
-    }
-    let tz_off: i64 = match *b.get(pos)? {
+        &b[st..pos]
+    } else {
+        &[]
+    };
+    let tz_offset_secs = match *b.get(pos)? {
         b'Z' if pos + 1 == b.len() => 0,
+        b'z' if !strict_case && pos + 1 == b.len() => 0,
         sg @ (b'+' | b'-') if pos + 6 == b.len() && b[pos + 3] == b':' => {
             let (th, tm) = (
                 parse_ascii_u32(&b[pos + 1..pos + 3])?,
@@ -265,19 +297,44 @@ pub fn parse_rfc3339_timestamp64(b: &[u8]) -> Option<(i64, u32, u16)> {
         }
         _ => return None,
     };
-    if s == 60 && (i64::from(h) * 60 + i64::from(mi) - tz_off / 60).rem_euclid(1440) != 1439 {
+    Some(Rfc3339Parts {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        frac_digits,
+        tz_offset_secs,
+    })
+}
+
+/// Parses a strict RFC 3339 / RFC 8949 §3.4.1 date-time byte slice into `(ticks, unit_code, tz_id)`
+/// where `unit_code` is `0 = s`, `2 = us`, or `3 = ns`.
+#[must_use]
+pub fn parse_rfc3339_timestamp64(b: &[u8]) -> Option<(i64, u32, u16)> {
+    let p = parse_rfc3339_parts(b, true)?;
+    let (mut nanos, mut sc) = (0u32, 100_000_000u32);
+    for &c in p.frac_digits {
+        nanos += u32::from(c - b'0') * sc;
+        sc /= 10;
+    }
+    if p.second == 60
+        && (i64::from(p.hour) * 60 + i64::from(p.minute) - p.tz_offset_secs / 60).rem_euclid(1440)
+            != 1439
+    {
         return None;
     }
-    let (adj_s, adj_ns) = if s == 60 {
+    let (adj_s, adj_ns) = if p.second == 60 {
         (59i64, 999_999_999)
     } else {
-        (i64::from(s), nanos)
+        (i64::from(p.second), nanos)
     };
-    let sec = i128::from(days_from_civil_i64(y, mo, d)) * 86_400
-        + i128::from(h) * 3600
-        + i128::from(mi) * 60
+    let sec = i128::from(days_from_civil_i64(p.year, p.month, p.day)) * 86_400
+        + i128::from(p.hour) * 3600
+        + i128::from(p.minute) * 60
         + i128::from(adj_s)
-        - i128::from(tz_off);
+        - i128::from(p.tz_offset_secs);
     epoch_to_timestamp64(sec, adj_ns)
 }
 
@@ -369,6 +426,33 @@ pub fn valid_date(s: &str, xsd: bool) -> bool {
     matches!(
         (parse_ascii_u32(&b[y_end + 1..y_end + 3]), parse_ascii_u32(&b[y_end + 4..])),
         (Some(m @ 1..=12), Some(d)) if d >= 1 && d <= days_in_month(y_eff, m)
+    )
+}
+
+/// Validates an ISO-8601 / RFC 3339 time string (`HH:MM:SS[.frac][Z|±HH:MM]`) with an optional
+/// timezone suffix (`ss <= 60`).
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn valid_iso_time(s: &str) -> bool {
+    let Some((c, _)) = strip_tz(s, false, false) else {
+        return false;
+    };
+    let (hms, frac) = c.split_once('.').map_or((c, None), |(a, b)| (a, Some(b)));
+    let b = hms.as_bytes();
+    if frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|x| x.is_ascii_digit()))
+        || b.len() != 8
+        || b[2] != b':'
+        || b[5] != b':'
+    {
+        return false;
+    }
+    matches!(
+        (
+            parse_ascii_u32(&b[0..2]),
+            parse_ascii_u32(&b[3..5]),
+            parse_ascii_u32(&b[6..8]),
+        ),
+        (Some(hh), Some(mm), Some(ss)) if hh <= 23 && mm <= 59 && ss <= 60
     )
 }
 

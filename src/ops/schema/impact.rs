@@ -34,6 +34,17 @@ pub enum CompatMode {
 }
 
 impl CompatMode {
+    /// Parses a case-insensitive compatibility mode (`backward`, `forward`, `full`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "backward" => Some(Self::Backward),
+            "forward" => Some(Self::Forward),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
     /// Returns the canonical lowercase identifier for this compatibility mode.
     #[inline]
     #[must_use]
@@ -152,6 +163,60 @@ impl ImpactReport {
                 }
             });
         })
+    }
+
+    /// Converts this impact report into a structured [`crate::model::columnar::ScalarValue::Struct`].
+    ///
+    /// When `hyphenate_review` is `true`, [`CompatVerdict::ReviewRequired`] is formatted as
+    /// `"review-required"` (MCP wire format); otherwise canonical `"review_required"` is used.
+    #[cfg(feature = "__columnar")]
+    #[must_use]
+    pub fn to_scalar(&self, hyphenate_review: bool) -> crate::model::columnar::ScalarValue {
+        use crate::model::columnar::ScalarValue as SV;
+        use alloc::boxed::Box;
+        let vstr = |v: CompatVerdict| match v {
+            CompatVerdict::ReviewRequired if hyphenate_review => "review-required",
+            _ => v.as_str(),
+        };
+        let findings = self
+            .findings
+            .iter()
+            .map(|f| {
+                let mut fs = vec![
+                    (Box::from("pointer"), SV::Utf8(f.pointer.clone())),
+                    (Box::from("change_kind"), SV::Utf8(f.change_kind.clone())),
+                    (
+                        Box::from("classification"),
+                        SV::Utf8(String::from(vstr(f.classification))),
+                    ),
+                    (Box::from("summary"), SV::Utf8(f.summary.clone())),
+                ];
+                if let SubsumptionVerdict::No(ce) = &f.verdict {
+                    fs.push((Box::from("witness"), SV::Utf8(ce.witness_json.clone())));
+                    fs.push((
+                        Box::from("violated_rule"),
+                        SV::Utf8(ce.violated_rule.clone()),
+                    ));
+                    fs.push((Box::from("failing_path"), SV::Utf8(ce.failing_path.clone())));
+                }
+                SV::Struct(fs)
+            })
+            .collect();
+        SV::Struct(vec![
+            (
+                Box::from("mode"),
+                SV::Utf8(String::from(self.mode.as_str())),
+            ),
+            (
+                Box::from("verdict"),
+                SV::Utf8(String::from(vstr(self.verdict))),
+            ),
+            (
+                Box::from("requires_data_scan"),
+                SV::Bool(self.migration.requires_data_scan),
+            ),
+            (Box::from("findings"), SV::List(findings)),
+        ])
     }
 }
 

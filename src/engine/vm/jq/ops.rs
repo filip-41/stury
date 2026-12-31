@@ -700,16 +700,17 @@ fn eval_jq_mul(
         promote_container(rhs, store)?,
     );
     if lp.tag() == VT::ArenaObj && rp.tag() == VT::ArenaObj {
-        return deep_merge_objects_iter(lp, rp, store, limits);
+        return deep_merge_objects_iter(lp, rp, store, limits, false);
     }
     Err(err_bin(lhs, rhs, store, "cannot be multiplied"))
 }
 
-fn deep_merge_objects_iter(
+pub(crate) fn deep_merge_objects_iter(
     root_l: VH,
     root_r: VH,
     store: &mut VmStore<'_>,
     limits: EvalLimits<'_>,
+    rfc7396: bool,
 ) -> Result<VH, String> {
     let pend_of = |rhs: VH, st: &mut VmStore<'_>| {
         object_entries_shared(rhs, st)
@@ -727,14 +728,28 @@ fn deep_merge_objects_iter(
         if let Some((kh, rv)) = stack.last_mut().unwrap().1.pop() {
             let cur_obj = stack.last().unwrap().0;
             let kb = store.str_bytes(&kh).to_vec();
-            if let Some(ev) = store.get_object_field(cur_obj.arena_slot().unwrap(), &kb) {
-                let (ep, rvp) = (promote_container(ev, store)?, promote_container(rv, store)?);
-                if ep.tag() == VT::ArenaObj && rvp.tag() == VT::ArenaObj {
+            if rfc7396 && unbox_primitive(rv, store).tag() == VT::Null {
+                stack.last_mut().unwrap().0 =
+                    store.remove_object_field_bytes(cur_obj.arena_slot().unwrap(), &kb);
+                continue;
+            }
+            let rvp = promote_container(rv, store)?;
+            if rvp.tag() == VT::ArenaObj {
+                let existing = store
+                    .get_object_field(cur_obj.arena_slot().unwrap(), &kb)
+                    .map(|ev| promote_container(ev, store))
+                    .transpose()?;
+                let base_child = match existing {
+                    Some(ep) if ep.tag() == VT::ArenaObj => Some(ep),
+                    _ if rfc7396 => Some(store.alloc_object(Vec::new())),
+                    _ => None,
+                };
+                if let Some(child_l) = base_child {
                     if stack.len() > MAX_JSON_DEPTH {
                         return Err(String::from("Object merge too deep"));
                     }
                     let pend = pend_of(rvp, store);
-                    stack.push((ep, pend, Some(kh)));
+                    stack.push((child_l, pend, Some(kh)));
                     continue;
                 }
             }

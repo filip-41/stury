@@ -420,8 +420,6 @@ fn batch_writer_selection_vector_no_header_and_html_escaping() {
 #[cfg(feature = "cli")]
 #[test]
 fn cli_markdown_e2e_fmt_inspect_strict_and_from() {
-    use std::process::Command;
-    let bin = env!("CARGO_BIN_EXE_stury");
     let dir = std::env::temp_dir().join(format!("stury_md_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -445,106 +443,49 @@ fn cli_markdown_e2e_fmt_inspect_strict_and_from() {
     )
     .unwrap();
 
-    // fmt doc.html --to markdown
-    let out = Command::new(bin)
-        .args(["fmt", html.to_str().unwrap(), "--to", "markdown"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        s.contains("# Title") && s.contains("[site](https://example.com)"),
-        "{s}"
+    use crate::common::cli::cli_ok_contains;
+    let (html_s, json_s, md_s) = (
+        html.to_str().unwrap(),
+        json.to_str().unwrap(),
+        md.to_str().unwrap(),
     );
 
-    // fmt data.json --to markdown --max-width 36
-    let out = Command::new(bin)
-        .args([
-            "fmt",
-            json.to_str().unwrap(),
-            "--to",
-            "markdown",
-            "--max-width",
-            "36",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8(out.stdout).unwrap();
-    assert!(s.contains("| name") && s.contains('…'), "{s}");
-
-    // fmt doc.md --facts-policy strict
-    let out = Command::new(bin)
-        .args(["fmt", md.to_str().unwrap(), "--facts-policy", "strict"])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        s.contains("---\ntitle: Demo\n---") && s.contains("```rust"),
-        "{s}"
-    );
-
-    // inspect doc.md
-    let out = Command::new(bin)
-        .args(["inspect", md.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8(out.stdout).unwrap();
-    assert!(
-        s.contains("\"format\": \"markdown\"") && s.contains("\"frontmatter\": \"yaml\""),
-        "{s}"
-    );
-    assert!(s.contains("\"tables\": 1") && s.contains("\"rust\""), "{s}");
-
-    // --from markdown (explicit) + stdin sniff
-    let out = Command::new(bin)
-        .args([
-            "--from",
-            "markdown",
-            "--css",
-            "pre > code.language-rust",
-            md.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8(out.stdout).unwrap();
-    assert!(s.contains("fn main() {}"), "{s}");
-
-    // .md auto-detect with --css
-    let out = Command::new(bin)
-        .args(["--css", "h2", md.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8(out.stdout).unwrap();
-    assert!(s.contains("Two"), "{s}");
+    for (args, needles) in [
+        (
+            vec!["fmt", html_s, "--to", "markdown"],
+            vec!["# Title", "[site](https://example.com)"],
+        ),
+        (
+            vec!["fmt", json_s, "--to", "markdown", "--max-width", "36"],
+            vec!["| name", "…"],
+        ),
+        (
+            vec!["fmt", md_s, "--facts-policy", "strict"],
+            vec!["---\ntitle: Demo\n---", "```rust"],
+        ),
+        (
+            vec!["inspect", md_s],
+            vec![
+                "\"format\": \"markdown\"",
+                "\"frontmatter\": \"yaml\"",
+                "\"tables\": 1",
+                "\"rust\"",
+            ],
+        ),
+        (
+            vec![
+                "--from",
+                "markdown",
+                "--css",
+                "pre > code.language-rust",
+                md_s,
+            ],
+            vec!["fn main() {}"],
+        ),
+        (vec!["--css", "h2", md_s], vec!["Two"]),
+    ] {
+        cli_ok_contains(&args, None, &needles);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2012,11 +1953,9 @@ fn markdown_dos_guards_fence_space_and_outline_fm_quoting() {
     );
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn cli_md_view_all_views_frontmatter_fmt_conflicts_and_completions() {
-    use std::process::Command;
-
-    let bin = env!("CARGO_BIN_EXE_stury");
     let dir = std::env::temp_dir().join(format!("stury-md-view-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -2058,203 +1997,123 @@ SELECT 1;
     .unwrap();
     let md_str = md_path.to_str().unwrap();
 
-    // 1. `--md-view sections` via `--sql` (including nested YAML frontmatter JSON override parity).
-    let out = Command::new(bin)
-        .args([
-            "--md-view",
-            "sections",
-            "--sql",
-            "SELECT level, heading, frontmatter FROM _ ORDER BY section_idx",
-            md_str,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "sections --sql failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        s.contains("Overview") && s.contains("Metrics") && s.contains("Examples"),
-        "{s}"
-    );
-    assert!(
-        s.contains(r#"\"meta\":{\"owner\":\"platform\",\"tags\":[\"core\",\"docs\"]}"#),
-        "expected nested YAML frontmatter JSON override in sections view:\n{s}"
-    );
+    use crate::common::cli::{cli_err_contains, cli_ok, cli_ok_contains};
 
-    // 2. `--md-view tables` via `--sql`, `--jq`, and `fmt --to csv`.
-    let out = Command::new(bin)
-        .args([
-            "--md-view",
-            "tables",
-            "--sheet",
-            "0",
-            "--sql",
-            "SELECT service, qps FROM _ WHERE qps > 200",
-            md_str,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        s.contains("api") && s.contains("420") && !s.contains("worker"),
-        "{s}"
-    );
-
-    let out = Command::new(bin)
-        .args(["--md-view", "tables", "--jq", "-r", ".service", md_str])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(s.lines().collect::<Vec<_>>(), vec!["api", "worker"]);
-
-    let out = Command::new(bin)
-        .args(["fmt", "--md-view", "tables", "--to", "csv", md_str])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        s.contains("service,qps") && s.contains("api,420") && s.contains("worker,180"),
-        "{s}"
-    );
-
-    // 3. `--md-view code` via `--sql`, `--jq`, and `fmt --to csv`.
-    let out = Command::new(bin)
-        .args([
-            "--md-view",
-            "code",
-            "--sql",
-            "SELECT lang, body FROM _ ORDER BY block_idx",
-            md_str,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        s.contains("rust") && s.contains("fn greet()") && s.contains("sql"),
-        "{s}"
-    );
-
-    let out = Command::new(bin)
-        .args([
-            "--md-view",
-            "code",
-            "--jq",
-            "-r",
-            "select(.lang == \"rust\") | .body",
-            md_str,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("fn greet()"));
-
-    let out = Command::new(bin)
-        .args(["fmt", "--md-view", "code", "--to", "csv", md_str])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        s.contains("block_idx,lang,info,body") && s.contains("rust") && s.contains("sql"),
-        "{s}"
-    );
-
-    // 4. `--md-view links` via `--sql`, `--jq`, and `fmt --to csv`.
-    let out = Command::new(bin)
-        .args([
-            "--md-view",
-            "links",
-            "--sql",
-            "SELECT text, href, title FROM _ ORDER BY link_idx",
-            md_str,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        s.contains("https://example.com/docs") && s.contains("https://example.com/api"),
-        "{s}"
-    );
-
-    let out = Command::new(bin)
-        .args(["--md-view", "links", "--jq", "-r", ".href", md_str])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    // 1-4. `--md-view` (`sections`, `tables`, `code`, `links`) via `--sql`, `--jq`, and `fmt --to csv`.
+    let md_s = md_str;
+    for (args, must_have, must_not) in [
+        (
+            vec![
+                "--md-view",
+                "sections",
+                "--sql",
+                "SELECT level, heading, frontmatter FROM _ ORDER BY section_idx",
+                md_s,
+            ],
+            vec![
+                "Overview",
+                "Metrics",
+                "Examples",
+                r#"\"meta\":{\"owner\":\"platform\",\"tags\":[\"core\",\"docs\"]}"#,
+            ],
+            vec![],
+        ),
+        (
+            vec![
+                "--md-view",
+                "tables",
+                "--sheet",
+                "0",
+                "--sql",
+                "SELECT service, qps FROM _ WHERE qps > 200",
+                md_s,
+            ],
+            vec!["api", "420"],
+            vec!["worker"],
+        ),
+        (
+            vec!["fmt", "--md-view", "tables", "--to", "csv", md_s],
+            vec!["service,qps", "api,420", "worker,180"],
+            vec![],
+        ),
+        (
+            vec![
+                "--md-view",
+                "code",
+                "--sql",
+                "SELECT lang, body FROM _ ORDER BY block_idx",
+                md_s,
+            ],
+            vec!["rust", "fn greet()", "sql"],
+            vec![],
+        ),
+        (
+            vec![
+                "--md-view",
+                "code",
+                "--jq",
+                "-r",
+                "select(.lang == \"rust\") | .body",
+                md_s,
+            ],
+            vec!["fn greet()"],
+            vec![],
+        ),
+        (
+            vec!["fmt", "--md-view", "code", "--to", "csv", md_s],
+            vec!["block_idx,lang,info,body", "rust", "sql"],
+            vec![],
+        ),
+        (
+            vec![
+                "--md-view",
+                "links",
+                "--sql",
+                "SELECT text, href, title FROM _ ORDER BY link_idx",
+                md_s,
+            ],
+            vec!["https://example.com/docs", "https://example.com/api"],
+            vec![],
+        ),
+        (
+            vec!["fmt", "--md-view", "links", "--to", "csv", md_s],
+            vec!["link_idx,kind,text,href", "https://example.com/docs"],
+            vec![],
+        ),
+    ] {
+        let s = cli_ok_contains(&args, None, &must_have);
+        for neg in must_not {
+            assert!(
+                !s.contains(neg),
+                "unexpected {neg:?} in stdout for {args:?}:\n{s}"
+            );
+        }
+    }
+    assert_eq!(
+        cli_ok(
+            &["--md-view", "tables", "--jq", "-r", ".service", md_s],
+            None
+        )
+        .lines()
+        .collect::<Vec<_>>(),
+        vec!["api", "worker"]
     );
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout)
+        cli_ok(&["--md-view", "links", "--jq", "-r", ".href", md_s], None)
             .lines()
             .collect::<Vec<_>>(),
         vec!["https://example.com/docs", "https://example.com/api"]
     );
 
-    let out = Command::new(bin)
-        .args(["fmt", "--md-view", "links", "--to", "csv", md_str])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let s = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        s.contains("link_idx,kind,text,href") && s.contains("https://example.com/docs"),
-        "{s}"
-    );
-
     // 5. Conflict errors (exit code 2).
     for (args, expected_err) in [
+        (vec!["--md-view", "bogus", ".", md_s], "--md-view: expected"),
         (
-            vec!["--md-view", "bogus", ".", md_str],
-            "--md-view: expected",
-        ),
-        (
-            vec!["--md-view", "sections", "--xpath", "//h1", md_str],
+            vec!["--md-view", "sections", "--xpath", "//h1", md_s],
             "--md-view cannot be combined with --xpath or --css",
         ),
         (
-            vec!["--md-view", "code", "--css", "h1", md_str],
+            vec!["--md-view", "code", "--css", "h1", md_s],
             "--md-view cannot be combined with --xpath or --css",
         ),
         (
@@ -2265,7 +2124,7 @@ SELECT 1;
                 "0",
                 "--sql",
                 "SELECT * FROM _",
-                md_str,
+                md_s,
             ],
             "--sheet/--all-sheets with --md-view requires '--md-view tables'",
         ),
@@ -2276,51 +2135,30 @@ SELECT 1;
                 "--all-sheets",
                 "--sql",
                 "SELECT * FROM _",
-                md_str,
+                md_s,
             ],
             "--sheet/--all-sheets with --md-view requires '--md-view tables'",
         ),
         (
-            vec!["edit", "--md-view", "sections", ".a = 1", md_str],
+            vec!["edit", "--md-view", "sections", ".a = 1", md_s],
             "--md-view is only supported with query or 'fmt'",
         ),
     ] {
-        let out = Command::new(bin).args(&args).output().unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "args={args:?} stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let err = String::from_utf8_lossy(&out.stderr);
-        assert!(err.contains(expected_err), "args={args:?} stderr={err}");
+        cli_err_contains(&args, None, 2, &[expected_err]);
     }
 
     // 6. Shell completions advertise `--md-view` and all 4 view values.
     for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
-        let out = Command::new(bin)
-            .args(["completions", shell])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{shell}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let script = String::from_utf8_lossy(&out.stdout);
         let flag_tok = if shell == "fish" {
             "-l md-view"
         } else {
             "--md-view"
         };
-        assert!(script.contains(flag_tok), "{shell} missing {flag_tok}");
-        for view in ["sections", "tables", "code", "links"] {
-            assert!(
-                script.contains(view),
-                "{shell} missing md-view choice {view}"
-            );
-        }
+        cli_ok_contains(
+            &["completions", shell],
+            None,
+            &[flag_tok, "sections", "tables", "code", "links"],
+        );
     }
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -2491,15 +2329,14 @@ fn lossless_markdown_cst_edit_session_preserves_untouched_prose_byte_for_byte() 
 #[cfg(feature = "cli")]
 #[test]
 fn cli_markdown_edit_patch_merge_atomic_verify_query_and_mcp() {
-    use std::io::Write as _;
-    use std::process::{Command, Stdio};
+    use crate::common::cli::{cli_err, cli_ok, cli_ok_contains};
 
-    let bin = env!("CARGO_BIN_EXE_stury");
     let dir = std::env::temp_dir().join(format!("stury_md_cst_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
     let toml_md = dir.join("toml_doc.md");
+    let toml_s = toml_md.to_str().unwrap();
     let initial_toml_md = concat!(
         "+++\n",
         "# Keep comment\n",
@@ -2518,48 +2355,40 @@ fn cli_markdown_edit_patch_merge_atomic_verify_query_and_mcp() {
     std::fs::write(&toml_md, initial_toml_md).unwrap();
 
     // 1. `stury edit` with dot-paths (`set`, `add()`, `del()`) and `--verify`
-    let out = Command::new(bin)
-        .args([
+    let edited = cli_ok_contains(
+        &[
             "edit",
             "--verify",
             ".frontmatter.title = \"Beta\" | add(.frontmatter.tag; \"v2\") | del(.frontmatter.draft) | .tasks[0] = true | .links[0].href = \"https://new.example\" | .tables[0].rows[0].V = \"2\"",
-            toml_md.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "stury edit failed: {}",
-        String::from_utf8_lossy(&out.stderr)
+            toml_s,
+        ],
+        None,
+        &[
+            "# Keep comment\n",
+            "title = \"Beta\"",
+            "tag = \"v2\"",
+            "- [x] Ship feature\n",
+            "[Docs](https://new.example)",
+            "| a | 2 |\n",
+        ],
     );
-    let edited = String::from_utf8(out.stdout).unwrap();
-    assert!(edited.contains("# Keep comment\n"), "{edited}");
-    assert!(edited.contains("title = \"Beta\""), "{edited}");
-    assert!(edited.contains("tag = \"v2\""), "{edited}");
     assert!(!edited.contains("draft"), "{edited}");
-    assert!(edited.contains("- [x] Ship feature\n"), "{edited}");
-    assert!(edited.contains("[Docs](https://new.example)"), "{edited}");
-    assert!(edited.contains("| a | 2 |\n"), "{edited}");
     assert!(
         edited.ends_with("## Extra\n\nKeep this prose untouched.\n"),
         "{edited}"
     );
 
     // 2. `stury edit --atomic --verify-query` failing invariant rolls back (file untouched)!
-    let fail_atomic = Command::new(bin)
-        .args([
+    cli_err(
+        &[
             "edit",
             "--atomic",
             "--verify-query",
             ".section.ul.li.\"@data-task\" == \"unchecked\"",
             ".tasks[0] = true",
-            toml_md.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        !fail_atomic.status.success(),
-        "failing --verify-query must reject atomic commit"
+            toml_s,
+        ],
+        None,
     );
     assert_eq!(
         std::fs::read_to_string(&toml_md).unwrap(),
@@ -2568,51 +2397,37 @@ fn cli_markdown_edit_patch_merge_atomic_verify_query_and_mcp() {
     );
 
     // 3. `stury edit --atomic --verify-query` passing invariant commits atomically!
-    let ok_atomic = Command::new(bin)
-        .args([
+    cli_ok(
+        &[
             "edit",
             "--atomic",
             "--verify-query",
             ".section.ul.li.\"@data-task\" == \"checked\"",
             ".tasks[0] = true | .sections.extra.body = \"Updated extra prose.\"",
-            toml_md.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        ok_atomic.status.success(),
-        "atomic edit failed: {}",
-        String::from_utf8_lossy(&ok_atomic.stderr)
+            toml_s,
+        ],
+        None,
     );
     let after_atomic = std::fs::read_to_string(&toml_md).unwrap();
-    assert!(
-        after_atomic.contains("- [x] Ship feature\n"),
-        "{after_atomic}"
-    );
-    assert!(
-        after_atomic.contains("## Extra\n\nUpdated extra prose.\n"),
-        "{after_atomic}"
-    );
-    assert!(after_atomic.contains("# Keep comment\n"), "{after_atomic}");
+    for needle in [
+        "- [x] Ship feature\n",
+        "## Extra\n\nUpdated extra prose.\n",
+        "# Keep comment\n",
+    ] {
+        assert!(after_atomic.contains(needle), "{after_atomic}");
+    }
 
     // 4. `stury patch` (RFC 6902 JSON Patch) on Markdown.
-    let patch_out = Command::new(bin)
-        .args([
+    cli_ok_contains(
+        &[
             "patch",
             "--verify",
             r#"[{"op":"replace","path":"/frontmatter/title","value":"Gamma"},{"op":"replace","path":"/tables/0/tbody/tr/0/td/1","value":"99"}]"#,
-            toml_md.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        patch_out.status.success(),
-        "stury patch failed: {}",
-        String::from_utf8_lossy(&patch_out.stderr)
+            toml_s,
+        ],
+        None,
+        &["title = \"Gamma\"", "| a | 99 |\n"],
     );
-    let patched = String::from_utf8(patch_out.stdout).unwrap();
-    assert!(patched.contains("title = \"Gamma\""), "{patched}");
-    assert!(patched.contains("| a | 99 |\n"), "{patched}");
 
     // 5. `stury merge` (3-way lossless merge) on Markdown.
     let base_f = dir.join("base.md");
@@ -2626,24 +2441,16 @@ fn cli_markdown_edit_patch_merge_atomic_verify_query_and_mcp() {
     std::fs::write(&base_f, base_md).unwrap();
     std::fs::write(&ours_f, &ours_md).unwrap();
     std::fs::write(&theirs_f, &theirs_md).unwrap();
-    let merge_out = Command::new(bin)
-        .args([
+    cli_ok_contains(
+        &[
             "merge",
             base_f.to_str().unwrap(),
             ours_f.to_str().unwrap(),
             theirs_f.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        merge_out.status.success(),
-        "stury merge failed: {}",
-        String::from_utf8_lossy(&merge_out.stderr)
+        ],
+        None,
+        &["| x | 2 |", "https://new.example", "- [ ] One\n- [x] Two\n"],
     );
-    let merged = String::from_utf8(merge_out.stdout).unwrap();
-    assert!(merged.contains("| x | 2 |"), "{merged}");
-    assert!(merged.contains("https://new.example"), "{merged}");
-    assert!(merged.contains("- [ ] One\n- [x] Two\n"), "{merged}");
 
     // 6. `stury mcp` (`stury_edit`, `stury_patch`, `stury_edit_batch`) on Markdown workspace files.
     let mcp_md = dir.join("mcp.md");
@@ -2652,32 +2459,20 @@ fn cli_markdown_edit_patch_merge_atomic_verify_query_and_mcp() {
         "---\ntitle: MCP\n---\n\n# Guide\n\nSee [ref](https://old.mcp).\n\n- [ ] Step 1\n",
     )
     .unwrap();
-    let mut child = Command::new(bin)
-        .args(["mcp", "--baseline-root", dir.to_str().unwrap()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        let reqs = [
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_edit","arguments":{"path":"mcp.md","filter":".frontmatter.title = \"MCP Updated\" | .tasks[0] = true","verify":true,"in_place":true}}}"#,
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_patch","arguments":{"path":"mcp.md","patch":[{"op":"replace","path":"/links/0/href","value":"https://new.mcp"}],"verify":true,"in_place":true}}}"#,
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["mcp.md"],"filter":".sections.guide.heading = \"MCP Guide\"","verify":true,"in_place":true}}}"#,
-        ];
-        for r in reqs {
-            writeln!(stdin, "{r}").unwrap();
-        }
-    }
-    let mcp_out = child.wait_with_output().unwrap();
-    assert!(
-        mcp_out.status.success(),
-        "stury mcp failed: {}",
-        String::from_utf8_lossy(&mcp_out.stderr)
+    let reqs = concat!(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"stury_edit","arguments":{"path":"mcp.md","filter":".frontmatter.title = \"MCP Updated\" | .tasks[0] = true","verify":true,"in_place":true}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"stury_patch","arguments":{"path":"mcp.md","patch":[{"op":"replace","path":"/links/0/href","value":"https://new.mcp"}],"verify":true,"in_place":true}}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"stury_edit_batch","arguments":{"files":["mcp.md"],"filter":".sections.guide.heading = \"MCP Guide\"","verify":true,"in_place":true}}}"#,
+        "\n",
     );
-    let mcp_stdout = String::from_utf8(mcp_out.stdout).unwrap();
+    let mcp_stdout = cli_ok(
+        &["mcp", "--baseline-root", dir.to_str().unwrap()],
+        Some(reqs.as_bytes()),
+    );
     assert!(
         !mcp_stdout.contains("\"isError\":true"),
         "MCP tool call returned error:\n{mcp_stdout}"

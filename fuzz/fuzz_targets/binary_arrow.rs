@@ -20,18 +20,18 @@ use stury::formats::msgpack::{
 };
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt};
 use stury::model::columnar::{LogicalType, MorselSource, ScalarValue, VectorBatch};
-use stury::model::write::{FormatBatchWriter, FormatWriter, WriteOptions};
-use stury_fuzz::{ChunkedReader, FuzzBatchConfig, build_fuzz_batch, build_scalar};
+use stury::model::write::WriteOptions;
+use stury_fuzz::{
+    ChunkedReader, FuzzBatchConfig, batch_row_count, build_fuzz_batch, build_scalar,
+    write_and_finish_batches, write_and_finish_scalar, write_and_finish_tree,
+};
 
 const MAX_FUZZ_INPUT: usize = 32_768;
 const MAX_DECODE_BYTES: usize = 128 * 1024;
 const MAX_ARROW_BUFFER_BYTES: usize = 256 * 1024;
 
 fn encode_cbor_doc(doc: &CborDocument<'_>, opts: CborWriteOptions) -> Option<Vec<u8>> {
-    let mut w = CborWriter::new(opts);
-    let mut out = Vec::new();
-    (w.write_tree(&doc.tape, Some(&doc.facts), &mut out).is_ok() && w.finish(&mut out).is_ok())
-        .then_some(out)
+    write_and_finish_tree(&mut CborWriter::new(opts), &doc.tape, Some(&doc.facts))
 }
 
 fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
@@ -104,11 +104,10 @@ fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
     // Structured ScalarValue round-trip through CborWriter (non-det & deterministic).
     let mut cbor_wo = WriteOptions::default();
     cbor_wo.sort_keys = (flags & 8) != 0;
-    if let Ok(mut w) = CborWriter::from_write_options(cbor_wo) {
-        let mut out = Vec::new();
-        if w.write_scalar(scalar, &mut out).is_ok() && w.finish(&mut out).is_ok() {
-            parse_cbor(&out).expect("CborWriter::write_scalar output must parse");
-        }
+    if let Ok(mut w) = CborWriter::from_write_options(cbor_wo)
+        && let Some(out) = write_and_finish_scalar(&mut w, scalar)
+    {
+        parse_cbor(&out).expect("CborWriter::write_scalar output must parse");
     }
 
     let det_opts = CborWriteOptions {
@@ -116,9 +115,7 @@ fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
         legacy_length_first_keys: (flags & 16) != 0,
         max_depth: 64,
     };
-    let mut det_w1 = CborWriter::new(det_opts);
-    let mut det1 = Vec::new();
-    if det_w1.write_scalar(scalar, &mut det1).is_ok() && det_w1.finish(&mut det1).is_ok() {
+    if let Some(det1) = write_and_finish_scalar(&mut CborWriter::new(det_opts), scalar) {
         let reparsed1 = parse_cbor(&det1)
             .expect("deterministic CborWriter::write_scalar output must parse cleanly");
         if let Some(det2) = encode_cbor_doc(&reparsed1, det_opts) {
@@ -176,12 +173,8 @@ fn fuzz_msgpack(payload: &[u8], flags: u8, scalar: &ScalarValue) {
             compact_floats: (flags & 8) != 0,
             max_depth: 64,
         };
-        let mut writer = MsgPackWriter::new(wopts);
-        let mut out = Vec::new();
-        if writer
-            .write_tree(&doc.tape, Some(&doc.facts), &mut out)
-            .is_ok()
-            && writer.finish(&mut out).is_ok()
+        if let Some(out) =
+            write_and_finish_tree(&mut MsgPackWriter::new(wopts), &doc.tape, Some(&doc.facts))
         {
             parse_msgpack(&out).expect("MsgPackWriter::write_tree output must re-parse");
         }
@@ -193,19 +186,16 @@ fn fuzz_msgpack(payload: &[u8], flags: u8, scalar: &ScalarValue) {
         compact_floats: (flags & 32) != 0,
         max_depth: 64,
     };
-    let mut writer = MsgPackWriter::new(wopts);
-    let mut out = Vec::new();
-    if writer.write_scalar(scalar, &mut out).is_ok() && writer.finish(&mut out).is_ok() {
+    if let Some(out) = write_and_finish_scalar(&mut MsgPackWriter::new(wopts), scalar) {
         parse_msgpack(&out).expect("MsgPackWriter::write_scalar output must parse");
     }
 
     let mut mp_wo = WriteOptions::default();
     mp_wo.sort_keys = (flags & 64) != 0;
-    if let Ok(mut w) = MsgPackWriter::from_write_options(mp_wo) {
-        let mut out2 = Vec::new();
-        if w.write_scalar(scalar, &mut out2).is_ok() && w.finish(&mut out2).is_ok() {
-            parse_msgpack(&out2).expect("MsgPackWriter::from_write_options output must parse");
-        }
+    if let Ok(mut w) = MsgPackWriter::from_write_options(mp_wo)
+        && let Some(out2) = write_and_finish_scalar(&mut w, scalar)
+    {
+        parse_msgpack(&out2).expect("MsgPackWriter::from_write_options output must parse");
     }
 }
 
@@ -239,13 +229,11 @@ fn write_arrow_batches(
     batch1: &VectorBatch<'_>,
     batch2: Option<&VectorBatch<'_>>,
 ) -> Option<Vec<u8>> {
-    let mut w = ArrowBatchWriter::new(opts);
-    let mut out = Vec::new();
-    (w.begin(names, schema, &mut out).is_ok()
-        && w.write_batch(batch1, &mut out).is_ok()
-        && batch2.is_none_or(|b2| w.write_batch(b2, &mut out).is_ok())
-        && w.finish(&mut out).is_ok())
-    .then_some(out)
+    let mut batches = vec![batch1];
+    if let Some(b2) = batch2 {
+        batches.push(b2);
+    }
+    write_and_finish_batches(&mut ArrowBatchWriter::new(opts), names, schema, &batches)
 }
 
 fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) {
@@ -344,9 +332,9 @@ fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) 
         )
         .expect("read_arrow_file must read back valid ArrowBatchWriter File output");
         assert_eq!(rd_schema.fields.len(), schema.len());
-        let got_rows: usize = batches.iter().map(VectorBatch::len).sum();
         assert_eq!(
-            got_rows, expected_rows,
+            batch_row_count(&batches),
+            expected_rows,
             "Arrow File round-trip row count mismatch"
         );
 
@@ -403,9 +391,9 @@ fn fuzz_arrow(payload: &[u8], b0: u8, b1: u8, b2: u8, u: &mut Unstructured<'_>) 
         )
         .expect("read_arrow_stream must read back valid ArrowBatchWriter Stream output");
         assert_eq!(rd_schema.fields.len(), schema.len());
-        let got_rows: usize = batches.iter().map(VectorBatch::len).sum();
         assert_eq!(
-            got_rows, expected_rows,
+            batch_row_count(&batches),
+            expected_rows,
             "Arrow Stream round-trip row count mismatch"
         );
 
@@ -441,20 +429,16 @@ fn fuzz_detect(payload: &[u8], b0: u8, b1: u8, b2: u8) {
     let peek_b = usize::from(b0) * 4 + usize::from(b1 & 3);
 
     let mut pr = PeekReader::with_limit(ChunkedReader::new(payload, in_chunk), max_peek);
-
-    let p1 = pr.peek(peek_a).expect("in-memory PeekReader::peek failed");
-    assert_eq!(
-        p1,
-        &payload[..p1.len()],
-        "PeekReader initial peek must match payload prefix"
-    );
-
-    let p2 = pr.peek(peek_b).expect("second PeekReader::peek failed");
-    assert_eq!(
-        p2,
-        &payload[..p2.len()],
-        "PeekReader second peek must match payload prefix"
-    );
+    for (target, label) in [(peek_a, "initial"), (peek_b, "second")] {
+        let p = pr
+            .peek(target)
+            .unwrap_or_else(|e| panic!("PeekReader {label} peek failed: {e:?}"));
+        assert_eq!(
+            p,
+            &payload[..p.len()],
+            "PeekReader {label} peek must match payload prefix"
+        );
+    }
 
     let _ = pr.sniff().expect("PeekReader::sniff failed");
 

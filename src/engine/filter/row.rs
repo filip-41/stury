@@ -11,7 +11,6 @@ use crate::model::columnar::{
 };
 
 use super::super::EngineError;
-use super::super::eval_ops::scalar_logical_type;
 use super::super::row_store::append_arena_view;
 use super::super::stdlib::{mark_absent, mark_null};
 use super::{ErrorMask, ErrorPolicy, EvalErrorCode};
@@ -43,7 +42,7 @@ pub(crate) fn const_col_for_scalar<'src>(val: ScalarValue, len: usize) -> Column
         _ => (None, None),
     };
     ColumnVector::with_validity_and_absent(
-        scalar_logical_type(&val),
+        val.logical_type(),
         ColumnData::Constant { value: val, len },
         validity,
         absent,

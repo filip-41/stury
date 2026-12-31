@@ -9,10 +9,28 @@ pub mod regex_schema;
 pub mod storage;
 pub mod tabular;
 
+use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+
+use stury::host::{OwnedReadAt, ReadAt};
+use stury::model::columnar::{ScalarValue, VectorBatch};
 
 use crate::model::{CaseRecord, ToolMeasurement};
 use crate::timing::{BenchConfig, check_case_parity};
+
+type SuiteFn = fn(&Path, BenchConfig) -> Result<Vec<CaseRecord>, String>;
+
+const SUITES: &[(&str, SuiteFn)] = &[
+    ("json", json::run),
+    ("tabular", tabular::run),
+    ("markup_config", markup_config::run),
+    ("binary_sheet", binary_sheet::run),
+    ("compression", compression::run),
+    ("regex_schema", regex_schema::run),
+    ("storage", storage::run),
+    ("edit_diff", edit_diff::run),
+];
 
 /// Known library benchmark suite names.
 pub const ALL_SUITES: &[&str] = &[
@@ -40,39 +58,40 @@ pub fn run_suites(
     };
 
     let mut cases = Vec::new();
-    if want("json") {
-        eprintln!("[lib] running suite: json");
-        cases.extend(json::run(fixtures_dir, cfg)?);
-    }
-    if want("tabular") {
-        eprintln!("[lib] running suite: tabular");
-        cases.extend(tabular::run(fixtures_dir, cfg)?);
-    }
-    if want("markup_config") {
-        eprintln!("[lib] running suite: markup_config");
-        cases.extend(markup_config::run(fixtures_dir, cfg)?);
-    }
-    if want("binary_sheet") {
-        eprintln!("[lib] running suite: binary_sheet");
-        cases.extend(binary_sheet::run(fixtures_dir, cfg)?);
-    }
-    if want("compression") {
-        eprintln!("[lib] running suite: compression");
-        cases.extend(compression::run(fixtures_dir, cfg)?);
-    }
-    if want("regex_schema") {
-        eprintln!("[lib] running suite: regex_schema");
-        cases.extend(regex_schema::run(fixtures_dir, cfg)?);
-    }
-    if want("storage") {
-        eprintln!("[lib] running suite: storage");
-        cases.extend(storage::run(fixtures_dir, cfg)?);
-    }
-    if want("edit_diff") {
-        eprintln!("[lib] running suite: edit_diff");
-        cases.extend(edit_diff::run(fixtures_dir, cfg)?);
+    for &(name, run_fn) in SUITES {
+        if want(name) {
+            eprintln!("[lib] running suite: {name}");
+            cases.extend(run_fn(fixtures_dir, cfg)?);
+        }
     }
     Ok(cases)
+}
+
+pub(super) fn read_fixture(dir: &Path, rel: &str) -> Result<Vec<u8>, String> {
+    fs::read(dir.join(rel)).map_err(|e| format!("read {rel}: {e}"))
+}
+
+pub(super) fn shared_read_at(bytes: &[u8]) -> Arc<dyn ReadAt> {
+    Arc::new(OwnedReadAt::new(Arc::from(bytes)))
+}
+
+#[inline(always)]
+pub(super) fn scalar_to_u64(v: Option<&ScalarValue>) -> u64 {
+    match v {
+        Some(ScalarValue::Int64(v)) => *v as u64,
+        Some(ScalarValue::Int128(v)) => *v as u64,
+        Some(ScalarValue::UInt64(v)) => *v,
+        Some(ScalarValue::Decimal128 {
+            value, scale: 0, ..
+        }) => *value as u64,
+        Some(ScalarValue::Float64(v)) => v.round() as u64,
+        _ => 0,
+    }
+}
+
+#[inline(always)]
+pub(super) fn sum_batches_len(batches: &[VectorBatch<'_>]) -> u64 {
+    batches.iter().map(|b| b.len() as u64).sum()
 }
 
 pub(super) fn compile_proto_message(

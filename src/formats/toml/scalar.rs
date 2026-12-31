@@ -659,19 +659,17 @@ pub(crate) fn format_toml_scalar(
             if *v >= 0
                 && let Some(raw) = ex_b
             {
-                if raw.starts_with(b"0x") {
-                    let s = if raw[2..].iter().any(|b| matches!(b, b'A'..=b'F')) {
-                        format!("0x{v:X}")
-                    } else {
-                        format!("0x{v:x}")
-                    };
+                let styled = match raw.get(..2) {
+                    Some(b"0x") if raw[2..].iter().any(|b| matches!(b, b'A'..=b'F')) => {
+                        Some(format!("0x{v:X}"))
+                    }
+                    Some(b"0x") => Some(format!("0x{v:x}")),
+                    Some(b"0o") => Some(format!("0o{v:o}")),
+                    Some(b"0b") => Some(format!("0b{v:b}")),
+                    _ => None,
+                };
+                if let Some(s) = styled {
                     return Ok((TK::NUMBER, 0, s.into_bytes()));
-                }
-                if raw.starts_with(b"0o") {
-                    return Ok((TK::NUMBER, 0, format!("0o{v:o}").into_bytes()));
-                }
-                if raw.starts_with(b"0b") {
-                    return Ok((TK::NUMBER, 0, format!("0b{v:b}").into_bytes()));
                 }
             }
             write_i64_bytes(*v, &mut out);

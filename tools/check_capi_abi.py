@@ -13,50 +13,35 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
-import re
 import shutil
 import subprocess
-import sys
 import tempfile
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+from _repo_checks import REPO_ROOT, read_header_api_symbols
+
 INCLUDE_DIR = REPO_ROOT / "bindings" / "c" / "include"
 DEFAULT_LIB = REPO_ROOT / "target" / "release" / "libstury_c.so"
 
-HEADER_PROBE_C = r"""
-#define STURY_BUILD_DLL 1
-#include "stury.h"
-
-STURY_API const stury_err_t *stury_abi_probe_err(const stury_err_t *p) { return p; }
-STURY_API const stury_bytes_t *stury_abi_probe_bytes(const stury_bytes_t *p) { return p; }
-STURY_API const stury_format_t *stury_abi_probe_format(const stury_format_t *p) { return p; }
-STURY_API const stury_caps_t *stury_abi_probe_caps(const stury_caps_t *p) { return p; }
-STURY_API const stury_facts_t *stury_abi_probe_facts(const stury_facts_t *p) { return p; }
-STURY_API const stury_node_kind_t *stury_abi_probe_node_kind(const stury_node_kind_t *p) { return p; }
-STURY_API const stury_lang_t *stury_abi_probe_lang(const stury_lang_t *p) { return p; }
-STURY_API const stury_schema_dialect_t *stury_abi_probe_schema_dialect(const stury_schema_dialect_t *p) { return p; }
-STURY_API const stury_compat_mode_t *stury_abi_probe_compat_mode(const stury_compat_mode_t *p) { return p; }
-STURY_API const stury_db_index_kind_t *stury_abi_probe_db_index_kind(const stury_db_index_kind_t *p) { return p; }
-STURY_API stury_emit_fn stury_abi_probe_emit_fn(stury_emit_fn p) { return p; }
-STURY_API stury_html_el_fn stury_abi_probe_html_el_fn(stury_html_el_fn p) { return p; }
-STURY_API const stury_html_pos_t *stury_abi_probe_html_pos(const stury_html_pos_t *p) { return p; }
-STURY_API const stury_codec_t *stury_abi_probe_codec(const stury_codec_t *p) { return p; }
-STURY_API const struct ArrowSchema *stury_abi_probe_arrow_schema(const struct ArrowSchema *p) { return p; }
-STURY_API const struct ArrowArray *stury_abi_probe_arrow_array(const struct ArrowArray *p) { return p; }
-STURY_API const struct ArrowArrayStream *stury_abi_probe_arrow_stream(const struct ArrowArrayStream *p) { return p; }
-STURY_API const stury_doc_t *stury_abi_probe_doc(const stury_doc_t *p) { return p; }
-STURY_API const StuCursorV1 *stury_abi_probe_cursor(const StuCursorV1 *p) { return p; }
-STURY_API const stury_cursor_t *stury_abi_probe_cursor_alias(const stury_cursor_t *p) { return p; }
-STURY_API const stury_edit_t *stury_abi_probe_edit(const stury_edit_t *p) { return p; }
-STURY_API const stury_schema_t *stury_abi_probe_schema(const stury_schema_t *p) { return p; }
-STURY_API const stury_query_t *stury_abi_probe_query(const stury_query_t *p) { return p; }
-STURY_API const stury_html_rewriter_t *stury_abi_probe_html_rewriter(const stury_html_rewriter_t *p) { return p; }
-STURY_API const stury_html_el_t *stury_abi_probe_html_el(const stury_html_el_t *p) { return p; }
-STURY_API const stury_partial_t *stury_abi_probe_partial(const stury_partial_t *p) { return p; }
-STURY_API const stury_db_t *stury_abi_probe_db(const stury_db_t *p) { return p; }
-STURY_API const stury_db_read_t *stury_abi_probe_db_read(const stury_db_read_t *p) { return p; }
-STURY_API const stury_db_write_t *stury_abi_probe_db_write(const stury_db_write_t *p) { return p; }
-"""
+_PTR_PROBES = (
+    ("err", "stury_err_t"), ("bytes", "stury_bytes_t"), ("format", "stury_format_t"),
+    ("caps", "stury_caps_t"), ("facts", "stury_facts_t"), ("node_kind", "stury_node_kind_t"),
+    ("lang", "stury_lang_t"), ("schema_dialect", "stury_schema_dialect_t"),
+    ("compat_mode", "stury_compat_mode_t"), ("db_index_kind", "stury_db_index_kind_t"),
+    ("html_pos", "stury_html_pos_t"), ("codec", "stury_codec_t"),
+    ("arrow_schema", "struct ArrowSchema"), ("arrow_array", "struct ArrowArray"),
+    ("arrow_stream", "struct ArrowArrayStream"), ("doc", "stury_doc_t"),
+    ("cursor", "StuCursorV1"), ("cursor_alias", "stury_cursor_t"),
+    ("edit", "stury_edit_t"), ("schema", "stury_schema_t"), ("query", "stury_query_t"),
+    ("html_rewriter", "stury_html_rewriter_t"), ("html_el", "stury_html_el_t"),
+    ("partial", "stury_partial_t"), ("db", "stury_db_t"), ("db_read", "stury_db_read_t"),
+    ("db_write", "stury_db_write_t"),
+)
+HEADER_PROBE_C = (
+    '#define STURY_BUILD_DLL 1\n#include "stury.h"\n\n'
+    + "".join(f"STURY_API const {ty} *stury_abi_probe_{name}(const {ty} *p) {{ return p; }}\n" for name, ty in _PTR_PROBES)
+    + "STURY_API stury_emit_fn stury_abi_probe_emit_fn(stury_emit_fn p) { return p; }\n"
+    + "STURY_API stury_html_el_fn stury_abi_probe_html_el_fn(stury_html_el_fn p) { return p; }\n"
+)
 
 
 def run(cmd: list[str], *, label: str) -> None:
@@ -66,30 +51,20 @@ def run(cmd: list[str], *, label: str) -> None:
         raise SystemExit(f"FAIL ({r.returncode}): {label}")
 
 
-def header_exported_symbols(hdr_path: pathlib.Path) -> set[str]:
-    hdr_text = hdr_path.read_text(encoding="utf-8")
-    return set(re.findall(r"\bSTURY_API\b[^;()]*?\b(stury_[a-z0-9_]+)\s*\(", hdr_text))
-
-
 def check_shared_lib_exports(lib_path: pathlib.Path, hdr_path: pathlib.Path) -> None:
     nm = shutil.which("nm")
     if not nm:
         print("== note: nm not found; skipping shared-library symbol check")
         return
-    cmd = [nm, "-g", "--defined-only", str(lib_path)]
-    if ".so" in lib_path.name:
-        cmd = [nm, "-D", "--defined-only", str(lib_path)]
+    cmd = [nm, "-D" if ".so" in lib_path.name else "-g", "--defined-only", str(lib_path)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit(f"FAIL: nm failed on {lib_path}: {r.stderr.strip()}")
-    exported: set[str] = set()
-    for line in r.stdout.splitlines():
-        parts = line.split()
-        if parts:
-            sym = parts[-1].lstrip("_")
-            if sym.startswith("stury_"):
-                exported.add(sym)
-    expected = header_exported_symbols(hdr_path)
+    exported = {
+        sym for line in r.stdout.splitlines() if (parts := line.split())
+        and (sym := parts[-1].lstrip("_")).startswith("stury_")
+    }
+    expected = read_header_api_symbols(hdr_path)
     missing = sorted(expected - exported)
     if missing:
         raise SystemExit(

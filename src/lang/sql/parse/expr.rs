@@ -4,10 +4,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::{format, vec, vec::Vec};
 
-use crate::ir::{
-    BinaryOp, FrameBound, FrameExclude, FrameInterval, FrameKind, NullTreatment, UnaryOp,
-    WindowFrame,
-};
+use crate::ir::{BinaryOp, FrameBound, FrameInterval, NullTreatment, UnaryOp};
 use crate::lang::CompileErrorKind;
 use crate::model::columnar::{LogicalType, ScalarValue, TimeUnit};
 
@@ -387,69 +384,40 @@ impl<'a> Parser<'a> {
             if p.is_kw("order") {
                 clause.order_by = p.parse_order_by()?;
             }
-            if let Some(ki) = p.eat_any_kw(&["rows", "range", "groups"]) {
-                let kind = [FrameKind::Rows, FrameKind::Range, FrameKind::Groups][ki];
-                let (start, end) = if p.eat_kw("between") {
-                    let s = p.parse_frame_bound()?;
-                    p.expect_kw("and")?;
-                    (s, p.parse_frame_bound()?)
-                } else {
-                    (p.parse_frame_bound()?, FrameBound::CurrentRow)
-                };
-                let exclude = if p.eat_kw("exclude") {
-                    match p.eat_any_kw(&["current", "group", "ties", "no"]) {
-                        Some(0) => {
-                            p.expect_kw("row")?;
-                            FrameExclude::CurrentRow
-                        }
-                        Some(1) => FrameExclude::Group,
-                        Some(2) => FrameExclude::Ties,
-                        Some(3) => {
-                            p.expect_kw("others")?;
-                            FrameExclude::NoOthers
-                        }
-                        _ => return Err(p.err_here("invalid window EXCLUDE clause")),
-                    }
-                } else {
-                    FrameExclude::NoOthers
-                };
-                clause.frame = Some(WindowFrame::new(kind, start, end).with_exclude(exclude));
-            }
+            clause.frame = crate::lang::parse_window_frame(
+                p,
+                Self::eat_kw,
+                Self::expect_kw,
+                Self::parse_frame_bound,
+                |p, m| p.err_here(m),
+            )?;
             Ok(clause)
         })
     }
 
     fn parse_frame_bound(&mut self) -> Result<FrameBound, SqlError> {
-        if self.eat_kw("current") {
-            self.expect_kw("row")?;
-            return Ok(FrameBound::CurrentRow);
-        }
-        let (prec, foll) = if self.eat_kw("unbounded") {
-            (
-                FrameBound::UnboundedPreceding,
-                FrameBound::UnboundedFollowing,
-            )
-        } else if self.eat_kw("interval") {
-            let iv = self.parse_interval_lit()?;
-            (
-                FrameBound::PrecedingInterval(iv),
-                FrameBound::FollowingInterval(iv),
-            )
-        } else if let Tok::Int(n) = self.cur().kind {
-            self.pos += 1;
-            (FrameBound::Preceding(n), FrameBound::Following(n))
-        } else if matches!(self.cur().kind, Tok::Float(_)) {
-            return Err(self.err_here("fractional float window frame bounds are not supported"));
-        } else {
-            return Err(self.err_here("expected integer or INTERVAL frame bound"));
-        };
-        if self.eat_kw("preceding") {
-            Ok(prec)
-        } else if self.eat_kw("following") {
-            Ok(foll)
-        } else {
-            Err(self.err_here("expected PRECEDING or FOLLOWING"))
-        }
+        crate::lang::parse_frame_bound(
+            self,
+            Self::eat_kw,
+            Self::expect_kw,
+            |p| {
+                if p.eat_kw("interval") {
+                    let iv = p.parse_interval_lit()?;
+                    Ok((
+                        FrameBound::PrecedingInterval(iv),
+                        FrameBound::FollowingInterval(iv),
+                    ))
+                } else if let Tok::Int(n) = p.cur().kind {
+                    p.pos += 1;
+                    Ok((FrameBound::Preceding(n), FrameBound::Following(n)))
+                } else if matches!(p.cur().kind, Tok::Float(_)) {
+                    Err(p.err_here("fractional float window frame bounds are not supported"))
+                } else {
+                    Err(p.err_here("expected integer or INTERVAL frame bound"))
+                }
+            },
+            |p, m| p.err_here(m),
+        )
     }
 
     fn parse_interval_lit(&mut self) -> Result<FrameInterval, SqlError> {

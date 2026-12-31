@@ -49,9 +49,7 @@ use crate::model::{Node, NodeKind, ParseError, TreeTape, node_flags};
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{ScalarValue, VariantRef};
 #[cfg(feature = "__columnar")]
-use crate::model::value_view::ValueView;
-#[cfg(feature = "__columnar")]
-use crate::model::write::write_timestamp64_bytes;
+use crate::model::write::scalar_to_tape;
 
 /// Largest exact contiguous integer representable in IEEE-754 binary64 (`2^53`).
 const MAX_SAFE_INT_U64: u64 = 1u64 << 53; // 9_007_199_254_740_992
@@ -812,15 +810,9 @@ impl FormatWriter for JcsWriter {
         value: &ScalarValue,
         out: &mut dyn ByteWrite,
     ) -> Result<WriteReport, WriteError> {
-        self.buf.clear();
-        write_jcs_scalar(value, self.opts, &mut self.buf)?;
-        out.write_all(&self.buf)?;
-        let written = self.buf.len() as u64;
-        self.bytes_written += written;
-        Ok(WriteReport {
-            bytes_written: written,
-            dropped_facts: FactMask::NONE,
-        })
+        validate_jcs_variants(value)?;
+        let tape = scalar_to_tape(value, true)?;
+        self.write_tree(&tape, None, out)
     }
 
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {
@@ -833,214 +825,23 @@ impl FormatWriter for JcsWriter {
 }
 
 #[cfg(feature = "__columnar")]
-#[derive(Clone, Copy)]
-enum JcsNode<'a> {
-    Scalar(&'a ScalarValue),
-    Variant(VariantRef<'a>),
-}
-
-#[cfg(feature = "__columnar")]
-enum JcsFrame<'a> {
-    ScalarList(&'a [ScalarValue], usize),
-    VariantArray(crate::model::columnar::VariantArrayRef<'a>, usize),
-    Object(ObjPoolFrame),
-}
-
-#[cfg(feature = "__columnar")]
-fn write_jcs_int128(n: i128, out: &mut Vec<u8>) -> Result<(), WriteError> {
-    if (-i128::from(MAX_SAFE_INT_I64)..=i128::from(MAX_SAFE_INT_I64)).contains(&n) {
-        write_i64_bytes(n as i64, out);
-        Ok(())
-    } else {
-        write_jcs_f64(n as f64, out)
+fn validate_jcs_variants(root: &ScalarValue) -> Result<(), WriteError> {
+    let mut stack = alloc::vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            ScalarValue::Variant(_) => {
+                let (meta, vbytes) = v
+                    .variant_parts()
+                    .ok_or(WriteError::UnsupportedValue("invalid framed variant"))?;
+                VariantRef::decode(meta, vbytes)
+                    .ok_or(WriteError::UnsupportedValue("malformed variant payload"))?;
+            }
+            ScalarValue::List(items) => stack.extend(items.iter()),
+            ScalarValue::Struct(fields) => stack.extend(fields.iter().map(|(_, f)| f)),
+            _ => {}
+        }
     }
-}
-
-#[cfg(feature = "__columnar")]
-fn write_jcs_scratch_str(scratch: &[u8], out: &mut Vec<u8>) -> Result<(), WriteError> {
-    let s = core::str::from_utf8(scratch)
-        .map_err(|_| WriteError::UnsupportedValue("invalid UTF-8 string"))?;
-    write_jcs_str(s, out);
     Ok(())
-}
-
-#[cfg(feature = "__columnar")]
-fn write_jcs_value_view_scalar(
-    view: ValueView<'_>,
-    out: &mut Vec<u8>,
-    scratch: &mut Vec<u8>,
-) -> Result<bool, WriteError> {
-    match view {
-        ValueView::Null | ValueView::Absent => out.extend_from_slice(b"null"),
-        ValueView::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
-        ValueView::Int32(v) => write_i64_bytes(i64::from(v), out),
-        ValueView::Int64(v) => write_jcs_i64(v, out)?,
-        ValueView::UInt64(v) => write_jcs_u64(v, out)?,
-        ValueView::Int128(v) => write_jcs_int128(v.get(), out)?,
-        ValueView::Decimal128 { value, scale, .. } => {
-            scratch.clear();
-            write_decimal128_bytes(value.get(), scale, scratch);
-            write_jcs_number_raw(scratch, out)?;
-        }
-        ValueView::Date32(d) => {
-            scratch.clear();
-            write_date32_bytes(d, scratch);
-            write_jcs_scratch_str(scratch, out)?;
-        }
-        ValueView::Timestamp64 { ticks, unit, tz_id } => {
-            scratch.clear();
-            write_timestamp64_bytes(ticks, unit, tz_id, scratch);
-            write_jcs_scratch_str(scratch, out)?;
-        }
-        ValueView::Float64(f) => write_jcs_f64(f, out)?,
-        ValueView::Utf8(b) => write_jcs_scratch_str(b, out)?,
-        ValueView::Binary(b) => {
-            let mut b64 = String::new();
-            encode_base64_std(b, &mut b64);
-            write_jcs_str(&b64, out);
-        }
-        ValueView::BigInt { .. }
-        | ValueView::Variant(_)
-        | ValueView::List(_)
-        | ValueView::Struct(_) => return Ok(false),
-    }
-    Ok(true)
-}
-
-#[cfg(feature = "__columnar")]
-fn write_jcs_scalar(
-    root: &ScalarValue,
-    opts: JcsOptions,
-    out: &mut Vec<u8>,
-) -> Result<(), WriteError> {
-    let mut stack: Vec<JcsFrame<'_>> = Vec::new();
-    let mut pool: Vec<(&str, JcsNode<'_>)> = Vec::new();
-    let mut scratch: Vec<u8> = Vec::new();
-    let mut pending: Option<JcsNode<'_>> = Some(JcsNode::Scalar(root));
-
-    loop {
-        if let Some(node) = pending.take() {
-            match node {
-                JcsNode::Scalar(val) => {
-                    if write_jcs_value_view_scalar(val.as_view(), out, &mut scratch)? {
-                        continue;
-                    }
-                    match val {
-                        ScalarValue::Variant(_) => {
-                            let (meta, vbytes) = val
-                                .variant_parts()
-                                .ok_or(WriteError::UnsupportedValue("invalid framed variant"))?;
-                            let vref = VariantRef::decode(meta, vbytes)
-                                .ok_or(WriteError::UnsupportedValue("malformed variant payload"))?;
-                            pending = Some(JcsNode::Variant(vref));
-                        }
-                        ScalarValue::List(items) if items.is_empty() => {
-                            out.extend_from_slice(b"[]");
-                        }
-                        ScalarValue::List(items) => {
-                            out.push(b'[');
-                            stack.push(JcsFrame::ScalarList(items, 0));
-                        }
-                        ScalarValue::Struct(fields) if fields.is_empty() => {
-                            out.extend_from_slice(b"{}");
-                        }
-                        ScalarValue::Struct(fields) => {
-                            let pool_start = pool.len();
-                            pool.extend(
-                                fields.iter().map(|(k, v)| (k.as_ref(), JcsNode::Scalar(v))),
-                            );
-                            if let Some(frame) =
-                                prepare_jcs_object(&mut pool, pool_start, opts, out)?
-                            {
-                                stack.push(JcsFrame::Object(frame));
-                            }
-                        }
-                        _ => {
-                            return Err(WriteError::UnsupportedValue(
-                                "scalar value cannot be represented in JCS",
-                            ));
-                        }
-                    }
-                }
-                JcsNode::Variant(vref) => {
-                    if let Some(view) = vref.as_value_view()
-                        && write_jcs_value_view_scalar(view, out, &mut scratch)?
-                    {
-                        continue;
-                    }
-                    match vref {
-                        VariantRef::Array(arr) if arr.is_empty() => out.extend_from_slice(b"[]"),
-                        VariantRef::Array(arr) => {
-                            out.push(b'[');
-                            stack.push(JcsFrame::VariantArray(arr, 0));
-                        }
-                        VariantRef::Object(obj) if obj.is_empty() => out.extend_from_slice(b"{}"),
-                        VariantRef::Object(obj) => {
-                            let pool_start = pool.len();
-                            for i in 0..obj.len() {
-                                if let Some((kb, val)) = obj.get_at(i) {
-                                    let k = core::str::from_utf8(kb).map_err(|_| {
-                                        WriteError::UnsupportedValue("invalid UTF-8 variant key")
-                                    })?;
-                                    pool.push((k, JcsNode::Variant(val)));
-                                }
-                            }
-                            if let Some(frame) =
-                                prepare_jcs_object(&mut pool, pool_start, opts, out)?
-                            {
-                                stack.push(JcsFrame::Object(frame));
-                            }
-                        }
-                        _ => {
-                            return Err(WriteError::UnsupportedValue(
-                                "variant value cannot be represented in JCS",
-                            ));
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-
-        match stack.last_mut() {
-            None => return Ok(()),
-            Some(JcsFrame::ScalarList(items, pos)) => {
-                if *pos >= items.len() {
-                    out.push(b']');
-                    stack.pop();
-                } else {
-                    if *pos > 0 {
-                        out.push(b',');
-                    }
-                    pending = Some(JcsNode::Scalar(&items[*pos]));
-                    *pos += 1;
-                }
-            }
-            Some(JcsFrame::VariantArray(arr, idx)) => {
-                if *idx >= arr.len() {
-                    out.push(b']');
-                    stack.pop();
-                } else {
-                    if *idx > 0 {
-                        out.push(b',');
-                    }
-                    let i = *idx;
-                    *idx += 1;
-                    match arr.get(i) {
-                        Some(elem) => pending = Some(JcsNode::Variant(elem)),
-                        None => out.extend_from_slice(b"null"),
-                    }
-                }
-            }
-            Some(JcsFrame::Object(frame)) => {
-                if let Some(next) = step_jcs_object(frame, &mut pool, out) {
-                    pending = Some(next);
-                } else {
-                    stack.pop();
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]

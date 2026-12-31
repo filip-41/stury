@@ -79,7 +79,6 @@ impl CowRoots {
 }
 
 type WriteCtx = (PageDomain, CommitSeq);
-type SlotEntry = (u16, u16, u32);
 
 #[derive(Clone, Copy)]
 struct PageHeader {
@@ -319,34 +318,6 @@ impl PageHeader {
         ensure_idx(s >= PAGE_HEADER_LEN && s + len <= page.len(), "span OOB")?;
         Ok(&page[s..s + len])
     }
-
-    fn slot(&self, page: &[u8], idx: usize) -> Result<SlotEntry, DbError> {
-        ensure_idx(idx < usize::from(self.slot_count), "DBPG slot OOB")?;
-        let sl = &page[PAGE_HEADER_LEN + idx * SLOT_LEN..PAGE_HEADER_LEN + (idx + 1) * SLOT_LEN];
-        Ok((
-            u16::from_le_bytes([sl[0], sl[1]]),
-            u16::from_le_bytes([sl[2], sl[3]]),
-            u32::from_be_bytes([sl[4], sl[5], sl[6], sl[7]]),
-        ))
-    }
-}
-
-fn leaf_slot(page: &[u8], (off, klen, _): SlotEntry) -> Result<(&[u8], &[u8]), DbError> {
-    let (st, ke) = (usize::from(off), usize::from(off) + usize::from(klen));
-    ensure_idx(st >= PAGE_HEADER_LEN && ke + 2 <= page.len(), "leaf OOB")?;
-    let ve = ke + 2 + usize::from(u16::from_le_bytes([page[ke], page[ke + 1]]));
-    ensure_idx(ve <= page.len(), "leaf val OOB")?;
-    Ok((&page[st..ke], &page[ke + 2..ve]))
-}
-
-fn branch_slot(page: &[u8], (off, klen, _): SlotEntry) -> Result<(PageId, u32, &[u8]), DbError> {
-    let st = usize::from(off);
-    let (ks, ke) = (st + BRANCH_PTR_LEN, st + BRANCH_PTR_LEN + usize::from(klen));
-    ensure_idx(st >= PAGE_HEADER_LEN && ke <= page.len(), "branch OOB")?;
-    let mut c = LeCursor::new(&page[st..ks], DbError::CorruptIndex);
-    let (cp, cc, res) = (c.u64("cp")?, c.u32("cc")?, c.u32("res")?);
-    ensure_idx(cp != 0 && res == 0, "bad branch child")?;
-    Ok((cp, cc, &page[ks..ke]))
 }
 
 #[inline(always)]
@@ -807,22 +778,23 @@ fn branch_fit_len(ps: usize, s: &[BuiltNode]) -> usize {
 }
 
 fn decode_leaf_all(hdr: &PageHeader, page: &[u8]) -> Result<Vec<KvEntry>, DbError> {
-    let (pfx, n) = (hdr.common_prefix(page)?, usize::from(hdr.slot_count));
+    let (pfx, slots) = (hdr.common_prefix(page)?, page_slots(hdr, page)?);
     let mut out = Vec::new();
-    try_reserve_exact_checked(&mut out, n)?;
-    for i in 0..n {
-        let (ks, v) = leaf_slot(page, hdr.slot(page, i)?)?;
+    try_reserve_exact_checked(&mut out, slots.len())?;
+    for slot in slots {
+        let (ks, v) = leaf_slot_raw(page, slot)?;
         out.push((join_bytes(pfx, ks)?, copy_vec(v)?));
     }
     Ok(out)
 }
 
 fn decode_branch_all(hdr: &PageHeader, page: &[u8]) -> Result<BranchContents, DbError> {
-    let (pfx, n) = (hdr.common_prefix(page)?, usize::from(hdr.slot_count));
+    let (pfx, slots) = (hdr.common_prefix(page)?, page_slots(hdr, page)?);
     let mut seps = Vec::new();
-    try_reserve_exact_checked(&mut seps, n)?;
-    for i in 0..n {
-        let (cp, cc, ks) = branch_slot(page, hdr.slot(page, i)?)?;
+    try_reserve_exact_checked(&mut seps, slots.len())?;
+    for slot in slots {
+        let (cp, cc) = branch_child_from_slot(page, slot)?;
+        let ks = branch_key_suffix(page, slot)?;
         seps.push((cp, cc, join_bytes(pfx, ks)?));
     }
     Ok((seps, hdr.right_most))
@@ -1175,7 +1147,8 @@ impl BTreeRangeState {
                 if self.leaf_slot < self.leaf_count {
                     let i = self.leaf_slot;
                     self.leaf_slot += 1;
-                    let (ks, v) = leaf_slot(&self.buf, hdr.slot(&self.buf, i)?)?;
+                    let slots = page_slots(&hdr, &self.buf)?;
+                    let (ks, v) = leaf_slot_raw(&self.buf, &slots[i])?;
                     let key = join_bytes(&self.leaf_pfx, ks)?;
                     ensure_idx(
                         !self.has_leaf_prev || key.as_slice() > self.leaf_prev.as_slice(),
@@ -1221,22 +1194,22 @@ impl BTreeRangeState {
                     self.branch_prev.clear();
                     let mut has_prev = false;
                     let mut ch = Vec::with_capacity(last - first + 1);
-                    for ci in first..=last {
-                        let ptr = if ci < n {
-                            let (p, c, ks) = branch_slot(&self.buf, hdr.slot(&self.buf, ci)?)?;
-                            let sep = join_bytes(pfx, ks)?;
-                            ensure_idx(
-                                !has_prev || sep.as_slice() > self.branch_prev.as_slice(),
-                                "branch sep order",
-                            )?;
-                            self.branch_prev.clear();
-                            self.branch_prev.extend_from_slice(&sep);
-                            has_prev = true;
-                            (p, c)
-                        } else {
-                            hdr.right_most
-                        };
-                        ch.push(ptr);
+                    let slots = page_slots(&hdr, &self.buf)?;
+                    for slot in slots.iter().take(last + 1).skip(first) {
+                        let (p, c) = branch_child_from_slot(&self.buf, slot)?;
+                        let ks = branch_key_suffix(&self.buf, slot)?;
+                        let sep = join_bytes(pfx, ks)?;
+                        ensure_idx(
+                            !has_prev || sep.as_slice() > self.branch_prev.as_slice(),
+                            "branch sep order",
+                        )?;
+                        self.branch_prev.clear();
+                        self.branch_prev.extend_from_slice(&sep);
+                        has_prev = true;
+                        ch.push((p, c));
+                    }
+                    if last >= n {
+                        ch.push(hdr.right_most);
                     }
                     for (cp, cc) in ch.into_iter().rev() {
                         self.stack.push((cp, cc, depth + 1, Some(hdr.level - 1)));
@@ -1756,9 +1729,11 @@ fn find_max_key(
                 cur = hdr.right_most;
             }
             KIND_LEAF => {
-                let n = usize::from(hdr.slot_count);
-                ensure_idx(n > 0, "empty leaf under branch")?;
-                let (ks, _) = leaf_slot(&buf, hdr.slot(&buf, n - 1)?)?;
+                let slots = page_slots(&hdr, &buf)?;
+                let last = slots
+                    .last()
+                    .ok_or(DbError::CorruptIndex("empty leaf under branch"))?;
+                let (ks, _) = leaf_slot_raw(&buf, last)?;
                 return join_bytes(hdr.common_prefix(&buf)?, ks);
             }
             _ => return Err(DbError::CorruptIndex("invalid page kind in max_key")),
@@ -2020,16 +1995,6 @@ impl CowBTreeStore {
             roots,
             2,
         ))
-    }
-
-    /// Bootstraps a fresh `INDEX-*.idx` with Page 0 header and Page 1 `FreeBitmap` (`alloc = 2`).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn bootstrap(
-        file: Arc<dyn StoreFile>,
-        reader: Arc<dyn ReadAt>,
-        page_size_exp: u8,
-    ) -> Result<(Self, CowRoots, u64), DbError> {
-        Self::bootstrap_opt_sync(file, reader, page_size_exp, true)
     }
 
     /// Opens an existing `INDEX-*.idx`, truncating any uncheckpointed CoW tail (crash-recovery phase P2) and verifying roots.
@@ -2351,45 +2316,18 @@ mod tests {
         reader: &dyn ReadAt,
         exp: u8,
         domain: PageDomain,
-        mut cur: PagePtr,
+        root: PagePtr,
         probe: &[u8],
     ) -> Result<Option<KvEntry>, DbError> {
-        if cur.0 == 0 {
-            return Ok(None);
-        }
-        let ps = page_size_from_exp(exp)?;
-        let max_pages = reader.len() / (ps as u64);
-        let mut buf = Vec::new();
-        let mut exp_lvl = None::<u8>;
-        for _ in 0..=MAX_TREE_LEVEL {
-            ensure_idx(cur.0 > 0 && cur.0 < max_pages, "B+Tree page_id OOB")?;
-            let hdr = read_verified_page(reader, ps, cur.0, Some(cur.1), &mut buf)?;
-            check_tree_node(&hdr, domain, exp_lvl)?;
-            let idx = lower_bound_slot(&hdr, &buf, probe)?;
-            match hdr.kind {
-                KIND_LEAF => {
-                    if idx >= usize::from(hdr.slot_count) {
-                        return Ok(None);
-                    }
-                    let (ks, val) = leaf_slot(&buf, hdr.slot(&buf, idx)?)?;
-                    return Ok(Some((
-                        join_bytes(hdr.common_prefix(&buf)?, ks)?,
-                        copy_vec(val)?,
-                    )));
-                }
-                KIND_BRANCH => {
-                    let next = if idx < usize::from(hdr.slot_count) {
-                        let (cp, cc, _) = branch_slot(&buf, hdr.slot(&buf, idx)?)?;
-                        (cp, cc)
-                    } else {
-                        hdr.right_most
-                    };
-                    (cur, exp_lvl) = (next, Some(hdr.level - 1));
-                }
-                _ => return Err(DbError::CorruptIndex("unexpected page kind")),
-            }
-        }
-        Err(DbError::CorruptIndex("B+Tree depth exceeded"))
+        let mut st = BTreeRangeState::new(
+            reader.len(),
+            page_size_from_exp(exp)?,
+            domain,
+            root,
+            probe.to_vec(),
+            None,
+        );
+        st.next_entry(reader, &mut |_| {})
     }
     fn seek_mvcc_in(
         reader: &dyn ReadAt,
@@ -2399,9 +2337,6 @@ mod tests {
         user_key: &[u8],
         read_seq: CommitSeq,
     ) -> Result<Option<(CommitSeq, Vec<u8>)>, DbError> {
-        if root.0 == 0 {
-            return Ok(None);
-        }
         let probe = mvcc_key(user_key, read_seq)?;
         let Some((fk, val)) = seek_first_ge(reader, exp, domain, root, &probe)? else {
             return Ok(None);
@@ -2422,16 +2357,6 @@ mod tests {
         ) -> Result<(CowRoots, u64, u64), DbError> {
             self.apply_batches(roots, alloc_pages, commit_seq, &[(domain, ops)], gc_horizon)
         }
-    }
-
-    fn seek_mvcc_from(
-        reader: &dyn ReadAt,
-        exp: u8,
-        root: (PageId, u32),
-        user_key: &[u8],
-        read_seq: CommitSeq,
-    ) -> Result<Option<(CommitSeq, Vec<u8>)>, DbError> {
-        seek_mvcc_in(reader, exp, PageDomain::Pk, root, user_key, read_seq)
     }
 
     fn scan_range_raw_from(
@@ -2505,7 +2430,8 @@ mod tests {
         let f: Arc<dyn StoreFile> =
             Arc::from(vfs.create_file(&SegmentKind::Index.file_name(2)).unwrap());
         let r: Arc<dyn ReadAt> = Arc::clone(&f) as Arc<dyn ReadAt>;
-        let (store, roots, alloc) = CowBTreeStore::bootstrap(f, r, page_size_exp).unwrap();
+        let (store, roots, alloc) =
+            CowBTreeStore::bootstrap_opt_sync(f, r, page_size_exp, true).unwrap();
         (vfs, store, roots, alloc)
     }
 
@@ -2560,7 +2486,15 @@ mod tests {
             Some((count / 2).to_le_bytes().to_vec())
         );
         assert_eq!(
-            seek_mvcc_from(store.reader.as_ref(), 12, roots.root(1), &uk_mid, 1).unwrap(),
+            seek_mvcc_in(
+                store.reader.as_ref(),
+                12,
+                PageDomain::Pk,
+                roots.root(1),
+                &uk_mid,
+                1
+            )
+            .unwrap(),
             Some((1, (count / 2).to_le_bytes().to_vec()))
         );
 
@@ -2841,7 +2775,8 @@ mod tests {
             reads: Arc::clone(&reads),
             len_calls: Arc::clone(&len_calls),
         });
-        let (mut store, roots, alloc) = CowBTreeStore::bootstrap(Arc::clone(&f), r, 12).unwrap();
+        let (mut store, roots, alloc) =
+            CowBTreeStore::bootstrap_opt_sync(Arc::clone(&f), r, 12, true).unwrap();
         let batch: Vec<KvOp> = (0u32..500)
             .map(|i| {
                 (
@@ -2894,7 +2829,8 @@ mod tests {
             Arc::from(vfs.create_file(&SegmentKind::Index.file_name(7)).unwrap());
         let raw_r: Arc<dyn ReadAt> = Arc::clone(&f) as Arc<dyn ReadAt>;
         let (mut store, roots, alloc) =
-            CowBTreeStore::bootstrap(Arc::clone(&f), Arc::clone(&raw_r), 12).unwrap();
+            CowBTreeStore::bootstrap_opt_sync(Arc::clone(&f), Arc::clone(&raw_r), 12, true)
+                .unwrap();
 
         // Build a mixed dataset exercising:
         // 1. Uniform sequential keys
@@ -2982,9 +2918,10 @@ mod tests {
         for _pass in 0..2 {
             for k in &probe_keys {
                 for seq in [0u64, 1, 20, 40, 100] {
-                    let expected = seek_mvcc_from(raw_r.as_ref(), 12, roots.root(1), k, seq)
-                        .unwrap()
-                        .map(|(s, v)| (s, LeafValue::decode(&v).unwrap()));
+                    let expected =
+                        seek_mvcc_in(raw_r.as_ref(), 12, PageDomain::Pk, roots.root(1), k, seq)
+                            .unwrap()
+                            .map(|(s, v)| (s, LeafValue::decode(&v).unwrap()));
                     let probe = mvcc_key(k, seq).unwrap();
                     let got = seek_mvcc_pk_cached_probe(
                         &cache,
@@ -3008,7 +2945,8 @@ mod tests {
             Arc::from(vfs.create_file(&SegmentKind::Index.file_name(9)).unwrap());
         let raw_r: Arc<dyn ReadAt> = Arc::clone(&f) as Arc<dyn ReadAt>;
         let (mut store, roots, alloc) =
-            CowBTreeStore::bootstrap(Arc::clone(&f), Arc::clone(&raw_r), 12).unwrap();
+            CowBTreeStore::bootstrap_opt_sync(Arc::clone(&f), Arc::clone(&raw_r), 12, true)
+                .unwrap();
 
         let mut ops: Vec<KvOp> = Vec::new();
         let mut keys = Vec::new();
@@ -3038,7 +2976,8 @@ mod tests {
         .unwrap();
         assert_eq!(root_hdr.kind, KIND_BRANCH, "expected multi-level B+Tree");
         let pfx = root_hdr.common_prefix(&root_buf).unwrap();
-        let (_, _, ks0) = branch_slot(&root_buf, root_hdr.slot(&root_buf, 0).unwrap()).unwrap();
+        let ks0 =
+            branch_key_suffix(&root_buf, &page_slots(&root_hdr, &root_buf).unwrap()[0]).unwrap();
         let sep = join_bytes(pfx, ks0).unwrap();
 
         let mut cur = BTreeRangeCursor::new(

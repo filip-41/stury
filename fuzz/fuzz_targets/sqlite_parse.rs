@@ -5,7 +5,7 @@ use std::sync::Arc;
 use libfuzzer_sys::fuzz_target;
 use stury::formats::sqlite::{SqliteReader, read_sqlite_batches, read_sqlite_batches_projected};
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
-use stury_fuzz::NonSliceReadAt;
+use stury_fuzz::{NonSliceReadAt, select_projection_bits};
 
 const MAX_FUZZ_INPUT: usize = 65_536;
 const MAX_SCAN_ROWS: usize = 256;
@@ -27,7 +27,7 @@ fuzz_target!(|data: &[u8]| {
             let _ = db.indexes();
             if let Some(table) = db.tables().iter().find(|t| !t.is_virtual) {
                 let _ = db.scan_table(table, None, Some(MAX_SCAN_ROWS), &NeverCancel, |_| Ok(true));
-                let proj = select_projection(table.columns.len(), proj_bits);
+                let proj = select_projection_bits(table.columns.len(), proj_bits, true);
                 let _ = db.read_table_batches_projected(
                     table,
                     proj.as_deref(),
@@ -44,9 +44,10 @@ fuzz_target!(|data: &[u8]| {
                 let _ = read_sqlite_batches_projected(
                     Arc::clone(&reader),
                     None,
-                    select_projection(
+                    select_projection_bits(
                         db.resolve_table(None).map_or(0, |t| t.columns.len()),
                         proj_bits,
+                        true,
                     )
                     .as_deref(),
                     &InlineExecutor,
@@ -57,19 +58,3 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 });
-
-fn select_projection(col_count: usize, bits: u8) -> Option<Vec<usize>> {
-    if col_count == 0 || (bits & 0x80) == 0 {
-        return None;
-    }
-    let mut proj = Vec::new();
-    for i in 0..col_count.min(7) {
-        if (bits & (1u8 << i)) != 0 {
-            proj.push(i);
-        }
-    }
-    if proj.is_empty() {
-        proj.push(0);
-    }
-    Some(proj)
-}

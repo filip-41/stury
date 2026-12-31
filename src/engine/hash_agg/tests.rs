@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::test_util::{col_f64, col_i64, col_u64, make_outline_utf8_col, total_rows};
 use crate::host::{InlineExecutor, MemSpillIo, NeverCancel, SpillIo};
 use crate::model::columnar::{
     BufferBacking, BufferBackingList, ColumnVector, ScalarValue, StringView, ValidityBitmap,
@@ -7,49 +8,76 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use core::cmp::Ordering;
 
+fn agg_inline(
+    batches: &[OwnedBatch],
+    schema: &[LogicalType],
+    spec: &AggregateSpec,
+    budget: &BudgetPool,
+    seed: u64,
+) -> Result<(Vec<OwnedBatch>, u64), EngineError> {
+    aggregate_batches(
+        batches,
+        schema,
+        spec,
+        budget,
+        seed,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+}
+
 fn make_i64_f64_batch(keys: &[Option<i64>], vals: &[Option<f64>]) -> OwnedBatch {
     let n = keys.len();
-    let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Float64], n);
-    let mut kbm = ValidityBitmap::all_valid(n);
-    let mut k_null = false;
-    let mut vbm = ValidityBitmap::all_valid(n);
-    let mut v_null = false;
-    if let ColumnData::FlatI64(kv) = &mut b.columns[0].data {
-        for (i, k) in keys.iter().enumerate() {
-            match k {
-                Some(x) => kv.push(*x),
-                None => {
-                    kv.push(0);
-                    kbm.set_null(i);
-                    k_null = true;
-                }
+    let (mut kbm, mut vbm) = (ValidityBitmap::all_valid(n), ValidityBitmap::all_valid(n));
+    let (mut kn, mut vn) = (false, false);
+    let kv: Vec<i64> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| match k {
+            Some(x) => *x,
+            None => {
+                kbm.set_null(i);
+                kn = true;
+                0
             }
-        }
-    }
-    if let ColumnData::FlatF64(vv) = &mut b.columns[1].data {
-        for (i, v) in vals.iter().enumerate() {
-            match v {
-                Some(x) => vv.push(*x),
-                None => {
-                    vv.push(0.0);
-                    vbm.set_null(i);
-                    v_null = true;
-                }
+        })
+        .collect();
+    let vv: Vec<f64> = vals
+        .iter()
+        .enumerate()
+        .map(|(i, v)| match v {
+            Some(x) => *x,
+            None => {
+                vbm.set_null(i);
+                vn = true;
+                0.0
             }
-        }
-    }
-    b.columns[0].set_arrow_validity(k_null.then_some(kbm));
-    b.columns[1].set_arrow_validity(v_null.then_some(vbm));
-    b.raw_len = n;
-    b
+        })
+        .collect();
+    VectorBatch::dense(
+        vec![
+            ColumnVector::with_validity(
+                LogicalType::Int64,
+                ColumnData::FlatI64(kv),
+                kn.then_some(kbm),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::Float64,
+                ColumnData::FlatF64(vv),
+                vn.then_some(vbm),
+            ),
+        ],
+        n,
+        0,
+    )
 }
 
 #[test]
 fn ungrouped_empty_and_4way_non_null() {
     let schema = [LogicalType::Int64, LogicalType::Float64];
-    let spec = AggregateSpec {
-        group_by: Vec::new(),
-        aggs: vec![
+    let spec = AggregateSpec::new(
+        Vec::new(),
+        vec![
             AggOp::CountStar,
             AggOp::Count(0),
             AggOp::Sum(0),
@@ -57,43 +85,27 @@ fn ungrouped_empty_and_4way_non_null() {
             AggOp::Min(0),
             AggOp::Max(1),
         ],
-        grouping_sets: Vec::new(),
-    };
+    );
     let budget = BudgetPool::new(1 << 20, None);
 
-    // Empty ungrouped input -> 1 row with Count=0, Sum/Avg/Min/Max=NULL.
-    let (empty_out, _) = aggregate_batches(
-        &[],
-        &schema,
-        &spec,
-        &budget,
-        42,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(empty_out.len(), 1);
-    assert_eq!(empty_out[0].len(), 1);
+    let (empty_out, _) = agg_inline(&[], &schema, &spec, &budget, 42).unwrap();
+    assert_eq!((empty_out.len(), empty_out[0].len()), (1, 1));
     assert_eq!(
-        empty_out[0].columns[0].slice_row_scalar(0),
-        ScalarValue::Int64(0)
-    );
-    assert_eq!(
-        empty_out[0].columns[2].slice_row_scalar(0),
-        ScalarValue::Null
+        (
+            empty_out[0].columns[0].slice_row_scalar(0),
+            empty_out[0].columns[2].slice_row_scalar(0)
+        ),
+        (ScalarValue::Int64(0), ScalarValue::Null)
     );
 
     let keys: Vec<Option<i64>> = (1..=100).map(Some).collect();
     let vals: Vec<Option<f64>> = (1..=100).map(|x| Some(x as f64 * 0.5)).collect();
-    let batch = make_i64_f64_batch(&keys, &vals);
-    let (out, _) = aggregate_batches(
-        &[batch],
+    let (out, _) = agg_inline(
+        &[make_i64_f64_batch(&keys, &vals)],
         &schema,
         &spec,
         &budget,
         42,
-        &InlineExecutor,
-        &NeverCancel,
     )
     .unwrap();
     assert_eq!(
@@ -118,292 +130,208 @@ fn ungrouped_empty_and_4way_non_null() {
 #[test]
 fn grouped_null_nan_neg_zero_and_oom_without_spill() {
     let schema = [LogicalType::Float64, LogicalType::Int64];
-    let mut b = VectorBatch::new_with_schema(&schema, 8);
-    if let ColumnData::FlatF64(k) = &mut b.columns[0].data {
-        k.extend_from_slice(&[
-            -0.0,
-            0.0,
-            f64::NAN,
-            f64::from_bits(0xffff_ffff_ffff_ffff), // negative NaN
-            0.0,                                   // NULL slot
-            0.0,                                   // NULL slot
-        ]);
-    }
     let mut bm = ValidityBitmap::all_valid(6);
     bm.set_null(4);
     bm.set_null(5);
-    b.columns[0].set_arrow_validity(Some(bm));
-    if let ColumnData::FlatI64(v) = &mut b.columns[1].data {
-        v.extend_from_slice(&[1, 2, 10, 20, 100, 200]);
-    }
-    b.raw_len = 6;
-
-    let spec = AggregateSpec {
-        group_by: vec![0],
-        aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
-        grouping_sets: Vec::new(),
-    };
-    let budget = BudgetPool::new(1 << 20, None);
-    let (out, _) = aggregate_batches(
-        &[b.clone()],
+    let b = VectorBatch::dense(
+        vec![
+            ColumnVector::with_validity(
+                LogicalType::Float64,
+                ColumnData::FlatF64(vec![
+                    -0.0,
+                    0.0,
+                    f64::NAN,
+                    f64::from_bits(0xffff_ffff_ffff_ffff),
+                    0.0,
+                    0.0,
+                ]),
+                Some(bm),
+            ),
+            col_i64(vec![1, 2, 10, 20, 100, 200]),
+        ],
+        6,
+        0,
+    );
+    let spec = AggregateSpec::new(vec![0], vec![AggOp::CountStar, AggOp::Sum(1)]);
+    let (out, _) = agg_inline(
+        core::slice::from_ref(&b),
         &schema,
         &spec,
-        &budget,
+        &BudgetPool::new(1 << 20, None),
         7,
-        &InlineExecutor,
-        &NeverCancel,
     )
     .unwrap();
-    let total_groups: usize = out.iter().map(VectorBatch::len).sum();
-    // Exactly 3 groups: +0.0 (sum 3), NaN (sum 30), NULL (sum 300).
-    assert_eq!(total_groups, 3);
-
-    // Tiny budget without SpillIo must return OutOfMemory.
-    let tiny = BudgetPool::new(128, None);
-    let err = aggregate_batches(
-        &[b],
-        &schema,
-        &spec,
-        &tiny,
-        7,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap_err();
-    assert_eq!(err, EngineError::OutOfMemory);
+    assert_eq!(total_rows(&out), 3);
+    assert_eq!(
+        agg_inline(&[b], &schema, &spec, &BudgetPool::new(128, None), 7).unwrap_err(),
+        EngineError::OutOfMemory
+    );
 }
 
 #[test]
 fn grouped_spill_and_identical_key_skew_fallback_parity() {
-    // Skewed identical key (key = 42) + distinct keys split across batches so tight budget
-    // forces spills + external k-way merge (smaller row count under Miri for speed).
     let (num_chunks, per_chunk, tight_limit) = if cfg!(miri) {
         (4usize, 100usize, 4 * 1024)
     } else {
         (8usize, 500usize, 24 * 1024)
     };
-    let total_rows = num_chunks * per_chunk;
-    let expected_groups = 1 + total_rows / 2;
-
+    let expected_groups = 1 + (num_chunks * per_chunk) / 2;
     let schema = [LogicalType::Int64, LogicalType::Float64];
-    let mut batches = Vec::new();
-    for chunk in 0..num_chunks {
-        let mut ks = Vec::with_capacity(per_chunk);
-        let mut vs = Vec::with_capacity(per_chunk);
-        for i in 0..per_chunk {
-            let idx = chunk * per_chunk + i;
-            let k = if idx % 2 == 0 {
-                42i64
-            } else {
-                1000 + (idx as i64 / 2)
-            };
-            ks.push(Some(k));
-            vs.push(Some((idx % 100) as f64));
-        }
-        batches.push(make_i64_f64_batch(&ks, &vs));
-    }
-
-    let spec = AggregateSpec {
-        group_by: vec![0],
-        aggs: vec![
+    let batches: Vec<_> = (0..num_chunks)
+        .map(|chunk| {
+            let ks: Vec<_> = (0..per_chunk)
+                .map(|i| {
+                    let idx = chunk * per_chunk + i;
+                    Some(if idx % 2 == 0 {
+                        42
+                    } else {
+                        1000 + (idx as i64 / 2)
+                    })
+                })
+                .collect();
+            let vs: Vec<_> = (0..per_chunk)
+                .map(|i| Some(((chunk * per_chunk + i) % 100) as f64))
+                .collect();
+            make_i64_f64_batch(&ks, &vs)
+        })
+        .collect();
+    let spec = AggregateSpec::new(
+        vec![0],
+        vec![
             AggOp::CountStar,
             AggOp::Sum(1),
             AggOp::Min(1),
             AggOp::Max(1),
         ],
-        grouping_sets: Vec::new(),
-    };
+    );
 
-    // Reference run with generous budget (no spill).
-    let big_budget = BudgetPool::new(64 << 20, None);
-    let (ref_batches, ref_spilled) = aggregate_batches(
+    let (ref_batches, ref_spilled) = agg_inline(
         &batches,
         &schema,
         &spec,
-        &big_budget,
+        &BudgetPool::new(64 << 20, None),
         99,
-        &InlineExecutor,
-        &NeverCancel,
     )
     .unwrap();
     assert_eq!(ref_spilled, 0);
 
-    // Tight budget with MemSpillIo -> MUST spill and match reference bit-for-bit!
     let spill_io = Arc::new(MemSpillIo::new(32 << 20));
     let tight_budget = BudgetPool::new(tight_limit, Some(Arc::clone(&spill_io) as _));
-    let (spill_batches, spilled_bytes) = aggregate_batches(
-        &batches,
-        &schema,
-        &spec,
-        &tight_budget,
-        99,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    assert!(
-        spilled_bytes > 0,
-        "expected tight budget to spill bytes via MemSpillIo"
-    );
-    // All temporary spill handles must be cleaned up on completion!
-    assert_eq!(spill_io.spill_bytes(), 0);
-    assert_eq!(tight_budget.used(), 0);
+    let (spill_batches, spilled_bytes) =
+        agg_inline(&batches, &schema, &spec, &tight_budget, 99).unwrap();
+    assert!(spilled_bytes > 0);
+    assert_eq!((spill_io.spill_bytes(), tight_budget.used()), (0, 0));
 
     let collect = |bs: &[OwnedBatch]| -> Vec<(i64, i64, f64, f64, f64)> {
-        let mut rows = Vec::new();
-        for b in bs {
-            for r in 0..b.len() {
-                let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                    panic!("bad key");
-                };
-                let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r) else {
-                    panic!("bad count");
-                };
-                let ScalarValue::Float64(s) = b.columns[2].slice_row_scalar(r) else {
-                    panic!("bad sum");
-                };
-                let ScalarValue::Float64(mn) = b.columns[3].slice_row_scalar(r) else {
-                    panic!("bad min");
-                };
-                let ScalarValue::Float64(mx) = b.columns[4].slice_row_scalar(r) else {
-                    panic!("bad max");
-                };
-                rows.push((k, c, s, mn, mx));
-            }
-        }
+        let mut rows: Vec<_> = bs
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(move |r| {
+                    match (
+                        b.columns[0].slice_row_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                        b.columns[2].slice_row_scalar(r),
+                        b.columns[3].slice_row_scalar(r),
+                        b.columns[4].slice_row_scalar(r),
+                    ) {
+                        (
+                            ScalarValue::Int64(k),
+                            ScalarValue::Int64(c),
+                            ScalarValue::Float64(s),
+                            ScalarValue::Float64(mn),
+                            ScalarValue::Float64(mx),
+                        ) => (k, c, s, mn, mx),
+                        other => panic!("unexpected {other:?}"),
+                    }
+                })
+            })
+            .collect();
         rows.sort_by_key(|r| r.0);
         rows
     };
-
-    let ref_rows = collect(&ref_batches);
-    let spill_rows = collect(&spill_batches);
-    assert_eq!(ref_rows.len(), expected_groups);
-    assert_eq!(ref_rows, spill_rows);
+    let (ref_rows, spill_rows) = (collect(&ref_batches), collect(&spill_batches));
+    assert_eq!((ref_rows.len(), &ref_rows), (expected_groups, &spill_rows));
 }
 
 #[test]
 fn grouped_string_view_multi_key_and_dictionary_fast_path() {
-    use crate::model::columnar::{BufferBacking, BufferBackingList, DictKeys};
+    use crate::model::columnar::DictKeys;
     use alloc::boxed::Box;
-    use alloc::string::String;
 
     let dict_ty = LogicalType::Dict {
         key_bits: 32,
         value_type: Box::new(LogicalType::Utf8),
     };
     let schema = [dict_ty.clone(), LogicalType::Int64];
-
-    let mut arena = Vec::new();
-    let long_a = b"long_dictionary_category_alpha_01";
-    let long_b = b"long_dictionary_category_beta__02";
-    let off_a = arena.len() as u32;
-    arena.extend_from_slice(long_a);
-    let off_b = arena.len() as u32;
-    arena.extend_from_slice(long_b);
-
-    let dict_vals = ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![
-                StringView::new_inline(b"short"),
-                StringView::new_outline(long_a, 0, off_a),
-                StringView::new_outline(long_b, 0, off_b),
-            ],
-            buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-        },
+    let dict_vals = make_outline_utf8_col([
+        "short",
+        "long_dictionary_category_alpha_01",
+        "long_dictionary_category_beta__02",
+    ]);
+    let batch = VectorBatch::dense(
+        vec![
+            ColumnVector::new(
+                dict_ty,
+                ColumnData::Dictionary {
+                    keys: DictKeys::U32(vec![0, 1, 2, 0, 1, 2, 1]),
+                    values: Arc::new(dict_vals),
+                },
+            ),
+            col_i64(vec![10, 20, 30, 40, 50, 60, 70]),
+        ],
+        7,
+        0,
     );
-    let dict_col = ColumnVector::new(
-        dict_ty,
-        ColumnData::Dictionary {
-            keys: DictKeys::U32(vec![0, 1, 2, 0, 1, 2, 1]),
-            values: Arc::new(dict_vals),
-        },
-    );
-    let val_col = ColumnVector::new(
-        LogicalType::Int64,
-        ColumnData::FlatI64(vec![10, 20, 30, 40, 50, 60, 70]),
-    );
-    let batch = VectorBatch {
-        columns: vec![dict_col, val_col],
-        sel: None,
-        raw_len: 7,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-
-    let spec = AggregateSpec {
-        group_by: vec![0],
-        aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
-        grouping_sets: Vec::new(),
-    };
-    let budget = BudgetPool::new(1 << 20, None);
-    let (out, _) = aggregate_batches(
+    let spec = AggregateSpec::new(vec![0], vec![AggOp::CountStar, AggOp::Sum(1)]);
+    let (out, _) = agg_inline(
         &[batch],
         &schema,
         &spec,
-        &budget,
+        &BudgetPool::new(1 << 20, None),
         13,
-        &InlineExecutor,
-        &NeverCancel,
     )
     .unwrap();
-
-    let mut rows = Vec::new();
-    for b in &out {
-        for r in 0..b.len() {
-            let ScalarValue::Utf8(k) = b.columns[0].slice_row_scalar(r) else {
-                panic!("expected utf8 key");
-            };
-            let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r) else {
-                panic!("expected count");
-            };
-            let ScalarValue::Int128(s) = b.columns[2].slice_row_scalar(r) else {
-                panic!("expected sum");
-            };
-            rows.push((k, c, s));
-        }
-    }
+    let mut rows: Vec<(String, i64, i128)> = out
+        .iter()
+        .flat_map(|b| {
+            (0..b.len()).map(move |r| {
+                match (
+                    b.columns[0].slice_row_scalar(r),
+                    b.columns[1].slice_row_scalar(r),
+                    b.columns[2].slice_row_scalar(r),
+                ) {
+                    (ScalarValue::Utf8(k), ScalarValue::Int64(c), ScalarValue::Int128(s)) => {
+                        (k, c, s)
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            })
+        })
+        .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
         rows,
         vec![
-            (String::from("long_dictionary_category_alpha_01"), 3, 140),
-            (String::from("long_dictionary_category_beta__02"), 2, 90),
-            (String::from("short"), 2, 50),
+            ("long_dictionary_category_alpha_01".into(), 3, 140),
+            ("long_dictionary_category_beta__02".into(), 2, 90),
+            ("short".into(), 2, 50),
         ]
     );
 }
 
 #[test]
 fn dictionary_fast_path_skips_unreferenced_entries_no_phantom_groups() {
-    use crate::model::columnar::{BufferBackingList, DictKeys};
+    use crate::model::columnar::DictKeys;
     use alloc::boxed::Box;
-    use alloc::string::String;
 
     let dict_ty = LogicalType::Dict {
         key_bits: 32,
         value_type: Box::new(LogicalType::Utf8),
     };
     let schema = [dict_ty.clone(), LogicalType::Int64];
-
-    // Dictionary has 4 entries, but surviving compacted rows only reference codes 1 and 3.
-    // Codes 0 and 2 have zero rows and must NOT produce phantom `COUNT(*) = 0` groups.
-    let dict_vals = ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![
-                StringView::new_inline(b"unused_0"),
-                StringView::new_inline(b"used_1"),
-                StringView::new_inline(b"unused_2"),
-                StringView::new_inline(b"used_3"),
-            ],
-            buffers: BufferBackingList::Empty,
-        },
-    );
-    let batch = VectorBatch {
-        columns: vec![
+    let dict_vals = make_outline_utf8_col(["unused_0", "used_1", "unused_2", "used_3"]);
+    let batch = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 dict_ty,
                 ColumnData::Dictionary {
@@ -411,68 +339,45 @@ fn dictionary_fast_path_skips_unreferenced_entries_no_phantom_groups() {
                     values: Arc::new(dict_vals),
                 },
             ),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30])),
+            col_i64(vec![10, 20, 30]),
         ],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-
-    let spec = AggregateSpec {
-        group_by: vec![0],
-        aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
-        grouping_sets: Vec::new(),
-    };
-    let budget = BudgetPool::new(1 << 20, None);
-    let (out, _) = aggregate_batches(
-        &[batch],
-        &schema,
-        &spec,
-        &budget,
-        7,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-
-    let mut rows = Vec::new();
-    for b in &out {
-        for r in 0..b.len() {
-            let ScalarValue::Utf8(k) = b.columns[0].slice_row_scalar(r) else {
-                panic!("expected utf8 key");
-            };
-            let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r) else {
-                panic!("expected count");
-            };
-            let ScalarValue::Int128(s) = b.columns[2].slice_row_scalar(r) else {
-                panic!("expected sum");
-            };
-            rows.push((k, c, s));
-        }
-    }
+        3,
+        0,
+    );
+    let spec = AggregateSpec::new(vec![0], vec![AggOp::CountStar, AggOp::Sum(1)]);
+    let (out, _) =
+        agg_inline(&[batch], &schema, &spec, &BudgetPool::new(1 << 20, None), 7).unwrap();
+    let mut rows: Vec<(String, i64, i128)> = out
+        .iter()
+        .flat_map(|b| {
+            (0..b.len()).map(move |r| {
+                match (
+                    b.columns[0].slice_row_scalar(r),
+                    b.columns[1].slice_row_scalar(r),
+                    b.columns[2].slice_row_scalar(r),
+                ) {
+                    (ScalarValue::Utf8(k), ScalarValue::Int64(c), ScalarValue::Int128(s)) => {
+                        (k, c, s)
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            })
+        })
+        .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(
         rows,
-        vec![
-            (String::from("used_1"), 2, 40),
-            (String::from("used_3"), 1, 20),
-        ]
+        vec![("used_1".into(), 2, 40), ("used_3".into(), 1, 20)]
     );
 }
 
 #[test]
 fn sum_date32_rejected_by_schema_validation() {
-    let schema = [LogicalType::Date32];
-    let spec = AggregateSpec {
-        group_by: Vec::new(),
-        aggs: vec![AggOp::Sum(0)],
-        grouping_sets: Vec::new(),
-    };
     assert!(matches!(
-        aggregate_output_schema(&schema, &spec),
+        aggregate_output_schema(
+            &[LogicalType::Date32],
+            &AggregateSpec::new(Vec::new(), vec![AggOp::Sum(0)])
+        ),
         Err(EngineError::TypeMismatch(_))
     ));
 }
@@ -1413,30 +1318,15 @@ fn extended_aggs_spill_under_tight_budget_and_parallel_parity() {
 fn bit_aggs_uint64_bit63_and_string_agg_binary() {
     let hi = 1u64 << 63;
     let schema = [LogicalType::Int64, LogicalType::UInt64];
-    let batch = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 1])),
-            ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(vec![u64::MAX, hi])),
-        ],
-        2,
-        0,
-    );
+    let batch = VectorBatch::dense(vec![col_i64(vec![1, 1]), col_u64(vec![u64::MAX, hi])], 2, 0);
     let budget = BudgetPool::new(4 << 20, None);
     for gb in [Vec::new(), vec![0]] {
         let spec = AggregateSpec::new(
             gb.clone(),
             vec![AggOp::BitAnd(1), AggOp::BitOr(1), AggOp::BitXor(1)],
         );
-        let (out, _) = aggregate_batches(
-            core::slice::from_ref(&batch),
-            &schema,
-            &spec,
-            &budget,
-            0,
-            &crate::host::InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        let (out, _) =
+            agg_inline(core::slice::from_ref(&batch), &schema, &spec, &budget, 0).unwrap();
         let off = gb.len();
         assert_eq!(
             out[0].columns[off].slice_row_typed_scalar(0),
@@ -1452,8 +1342,6 @@ fn bit_aggs_uint64_bit63_and_string_agg_binary() {
         );
     }
 
-    // STRING_AGG over non-UTF-8 Binary column must produce valid UTF-8 (hex), never raw invalid bytes.
-    let bin_schema = [LogicalType::Binary, LogicalType::Utf8];
     let bin_col = ColumnVector::try_from_scalars(
         LogicalType::Binary,
         &[
@@ -1465,24 +1353,21 @@ fn bit_aggs_uint64_bit63_and_string_agg_binary() {
     let sep_col = ColumnVector::new(
         LogicalType::Utf8,
         ColumnData::Constant {
-            value: ScalarValue::Utf8(String::from(",")),
+            value: ScalarValue::Utf8(",".into()),
             len: 2,
         },
     );
-    let bin_batch = VectorBatch::dense(vec![bin_col, sep_col], 2, 0);
-    let (bout, _) = aggregate_batches(
-        &[bin_batch],
-        &bin_schema,
+    let (bout, _) = agg_inline(
+        &[VectorBatch::dense(vec![bin_col, sep_col], 2, 0)],
+        &[LogicalType::Binary, LogicalType::Utf8],
         &AggregateSpec::new(Vec::new(), vec![AggOp::StringAgg { col: 0, sep: 1 }]),
         &budget,
         0,
-        &crate::host::InlineExecutor,
-        &NeverCancel,
     )
     .unwrap();
     assert_eq!(
         bout[0].columns[0].slice_row_typed_scalar(0),
-        ScalarValue::Utf8(String::from("fffe,00ab"))
+        ScalarValue::Utf8("fffe,00ab".into())
     );
 }
 
@@ -1504,18 +1389,13 @@ fn exact_quantile_cont_infinities_overflow_and_welford_clamp() {
         state::exact_quantile_cont(&mut [f64::NEG_INFINITY, f64::INFINITY], 0.5)
             .is_some_and(f64::is_nan)
     );
-    assert_eq!(
-        state::finalize_welford(2, -1e-18, state::WelfordKind::VarPop),
-        Some(0.0)
-    );
-    assert_eq!(
-        state::finalize_welford(2, -1e-18, state::WelfordKind::VarSamp),
-        Some(0.0)
-    );
-    assert_eq!(
-        state::finalize_welford(2, -1e-18, state::WelfordKind::StddevPop),
-        Some(0.0)
-    );
+    for kind in [
+        state::WelfordKind::VarPop,
+        state::WelfordKind::VarSamp,
+        state::WelfordKind::StddevPop,
+    ] {
+        assert_eq!(state::finalize_welford(2, -1e-18, kind), Some(0.0));
+    }
     assert!(
         state::finalize_welford(2, f64::NAN, state::WelfordKind::VarPop).is_some_and(f64::is_nan)
     );
@@ -1523,16 +1403,11 @@ fn exact_quantile_cont_infinities_overflow_and_welford_clamp() {
 
 #[test]
 fn ungrouped_budget_enforced_for_array_agg_and_median() {
-    let n = 2048usize;
     let batch = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Float64,
-            ColumnData::FlatF64((0..n).map(|i| i as f64).collect()),
-        )],
-        n,
+        vec![col_f64((0..2048).map(|i| i as f64).collect())],
+        2048,
         0,
     );
-    let schema = [LogicalType::Float64];
     for op in [
         AggOp::ArrayAgg {
             col: 0,
@@ -1541,19 +1416,16 @@ fn ungrouped_budget_enforced_for_array_agg_and_median() {
         AggOp::Median(0),
     ] {
         let tight = BudgetPool::new(4096, None);
-        let res = aggregate_batches(
-            core::slice::from_ref(&batch),
-            &schema,
-            &AggregateSpec::new(Vec::new(), vec![op]),
-            &tight,
-            0,
-            &crate::host::InlineExecutor,
-            &NeverCancel,
-        );
-        assert!(
-            matches!(res, Err(EngineError::OutOfMemory)),
-            "expected OutOfMemory for ungrouped {op:?} under 4 KiB budget, got {res:?}"
-        );
+        assert!(matches!(
+            agg_inline(
+                core::slice::from_ref(&batch),
+                &[LogicalType::Float64],
+                &AggregateSpec::new(Vec::new(), vec![op]),
+                &tight,
+                0
+            ),
+            Err(EngineError::OutOfMemory)
+        ));
         assert_eq!(tight.used(), 0);
     }
 }

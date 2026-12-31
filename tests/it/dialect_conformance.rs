@@ -161,9 +161,9 @@ fn three_dialect_matrix_fail_fast_and_try_catch_semantics() {
         assert_eq!(is_nn.slice_row_scalar(2), ScalarValue::Bool(true));
     }
 
-    // 2. FailFast: `WHERE 1/0 = 1` MUST fail immediately (never silently drop rows!).
-    let mut b_div = batch.clone();
+    // 2-4. FailFast: division by zero, `Sq` strict absent/non-bool errors, and integer overflow.
     let mut scratch = Vec::new();
+    let mut b_div = batch.clone();
     assert_eq!(
         apply_filter_arena(
             &mut b_div,
@@ -179,41 +179,30 @@ fn three_dialect_matrix_fail_fast_and_try_catch_semantics() {
         eval_expr_arena(&batch, &a, div_eq_one, EvalDialect::Jq2vl).unwrap_err(),
         EngineError::DivisionByZero
     );
-
-    // 3. FailFast: `Sq` strict `absent` arithmetic/ordering & non-bool filter predicate MUST fail!
-    assert!(matches!(
-        eval_expr_arena(&batch, &a, add_01, EvalDialect::Sq),
-        Err(EngineError::TypeMismatch(_))
-    ));
-    assert!(matches!(
-        eval_expr_arena(&batch, &a, lt_01, EvalDialect::Sq),
-        Err(EngineError::TypeMismatch(_))
-    ));
-    let mut b_sq_ord = batch.clone();
-    assert!(matches!(
-        apply_filter_arena(&mut b_sq_ord, &a, gt_0_5, EvalDialect::Sq, &mut scratch),
-        Err(EngineError::TypeMismatch(_))
-    ));
-    let mut b_nonbool = one_row_batch(vec![col_i64_valid(0)]);
-    assert!(matches!(
-        apply_filter_arena(&mut b_nonbool, &a, l0, EvalDialect::Sq, &mut scratch),
-        Err(EngineError::TypeMismatch(_))
-    ));
-    assert!(matches!(
-        apply_filter_arena(&mut b_nonbool, &a, ac0, EvalDialect::Sq, &mut scratch),
-        Err(EngineError::TypeMismatch(_))
-    ));
-
-    // 4. FailFast integer overflow (`i64::MAX + 1`, `-i64::MIN`).
+    for expr in [add_01, lt_01] {
+        assert!(matches!(
+            eval_expr_arena(&batch, &a, expr, EvalDialect::Sq),
+            Err(EngineError::TypeMismatch(_))
+        ));
+    }
+    for (b_src, expr) in [
+        (batch.clone(), gt_0_5),
+        (one_row_batch(vec![col_i64_valid(0)]), l0),
+        (one_row_batch(vec![col_i64_valid(0)]), ac0),
+    ] {
+        let mut b_tmp = b_src;
+        assert!(matches!(
+            apply_filter_arena(&mut b_tmp, &a, expr, EvalDialect::Sq, &mut scratch),
+            Err(EngineError::TypeMismatch(_))
+        ));
+    }
     let ovf_batch = one_row_batch(vec![col_i64_valid(i64::MAX), col_i64_valid(i64::MIN)]);
-    assert_eq!(
-        eval_expr_arena(&ovf_batch, &a, add_0_1, EvalDialect::Sql3vl).unwrap_err(),
-        EngineError::Overflow
-    );
-    assert_eq!(
-        eval_expr_arena(&ovf_batch, &a, neg_1, EvalDialect::Sq).unwrap_err(),
-        EngineError::Overflow
-    );
+    for (expr, dialect) in [(add_0_1, EvalDialect::Sql3vl), (neg_1, EvalDialect::Sq)] {
+        assert_eq!(
+            eval_expr_arena(&ovf_batch, &a, expr, dialect).unwrap_err(),
+            EngineError::Overflow
+        );
+    }
 
     // 5. `eval_expr_arena_capturing` captures per-row errors into transient `ErrorMask`!
     let (cap_div, div_mask) =

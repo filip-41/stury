@@ -22,9 +22,9 @@ use stury::formats::parquet::{
     CompressionCodec, ParquetBatchWriter, ParquetWriteOptions, read_parquet_batches,
 };
 use stury::formats::sty::{StyReadOptions, StyWriteOptions, read_sty_batches, write_sty_batches};
-use stury::host::{InlineExecutor, NeverCancel, OsStoreVfs, OwnedReadAt, StoreVfs};
+use stury::host::{InlineExecutor, NeverCancel, OsStoreVfs, StoreVfs};
 use stury::model::columnar::{
-    CmpOp, ColumnData, LogicalType, PredicateOp, ScalarValue, ScanPredicate,
+    CmpOp, ColumnData, LogicalType, PredicateOp, ScalarValue, ScanPredicate, VectorBatch,
 };
 use stury::model::write::FormatBatchWriter;
 use stury::ops::query::{QueryEngine, TableSource};
@@ -32,9 +32,40 @@ use stury::ops::store::{
     ColumnSpec, DbEngine, DbOptions, DbTableSource, Durability, IndexKind, SearchOptions,
 };
 
-use super::{push_case, push_case_note};
+use super::{
+    push_case, push_case_note, read_fixture, scalar_to_u64, shared_read_at, sum_batches_len,
+};
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
+
+#[inline(always)]
+fn sum_score_for_id(batches: &[VectorBatch<'_>], target_id: i64) -> u64 {
+    let mut score = 0u64;
+    for vb in batches {
+        if let (ColumnData::FlatI64(ids), ColumnData::FlatI64(scores)) =
+            (&vb.columns[0].data, &vb.columns[1].data)
+        {
+            for row_idx in 0..vb.len() {
+                let phys = vb.sel.as_ref().map_or(row_idx, |s| s[row_idx] as usize);
+                if ids[phys] == target_id {
+                    score += scores[phys] as u64;
+                }
+            }
+        }
+    }
+    score
+}
+
+#[inline(always)]
+fn seed_doc_row(d: &SeedDoc) -> Vec<ScalarValue> {
+    vec![
+        ScalarValue::Int64(d.id),
+        ScalarValue::Utf8(d.category.clone()),
+        ScalarValue::Int64(d.score),
+        ScalarValue::Utf8(d.title.clone()),
+        ScalarValue::Utf8(d.body.clone()),
+    ]
+}
 
 #[derive(Debug, Deserialize)]
 struct SeedDoc {
@@ -59,8 +90,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     // =========================================================================
     // Part A: Native `.sty` vs Parquet vs Arrow IPC (write, file size, scan, pruning)
     // =========================================================================
-    let csv_bytes =
-        fs::read(fixtures_dir.join("table.csv")).map_err(|e| format!("read table.csv: {e}"))?;
+    let csv_bytes = read_fixture(fixtures_dir, "table.csv")?;
     let (csv_schema, csv_batches) = read_csv_batches(
         &csv_bytes,
         CsvOptions::default(),
@@ -152,81 +182,69 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     }
 
     // A2. Full scan & Selective predicate pruning: .sty vs Parquet vs Arrow IPC
-    let sty_bytes =
-        fs::read(fixtures_dir.join("table.sty")).map_err(|e| format!("read table.sty: {e}"))?;
-    let pq_bytes = fs::read(fixtures_dir.join("table.parquet"))
-        .map_err(|e| format!("read table.parquet: {e}"))?;
-    let arrow_bytes =
-        fs::read(fixtures_dir.join("table.arrow")).map_err(|e| format!("read table.arrow: {e}"))?;
+    let sty_bytes = read_fixture(fixtures_dir, "table.sty")?;
+    let pq_bytes = read_fixture(fixtures_dir, "table.parquet")?;
+    let arrow_bytes = read_fixture(fixtures_dir, "table.arrow")?;
 
-    let sty_ra: Arc<dyn stury::host::ReadAt> =
-        Arc::new(OwnedReadAt::new(Arc::from(sty_bytes.as_slice())));
-    let pq_ra: Arc<dyn stury::host::ReadAt> =
-        Arc::new(OwnedReadAt::new(Arc::from(pq_bytes.as_slice())));
-    let arrow_ra: Arc<dyn stury::host::ReadAt> =
-        Arc::new(OwnedReadAt::new(Arc::from(arrow_bytes.as_slice())));
+    let sty_ra = shared_read_at(&sty_bytes);
+    let pq_ra = shared_read_at(&pq_bytes);
+    let arrow_ra = shared_read_at(&arrow_bytes);
     let pq_shared = Bytes::from(pq_bytes.clone());
 
     {
-        let mut entries = Vec::new();
-        entries.push(measure_lib(
-            "stury-sty",
-            Some(stury_ver),
-            sty_bytes.len() as u64,
-            cfg,
-            || {
-                let (_, batches) = read_sty_batches(
-                    Arc::clone(&sty_ra),
-                    StyReadOptions::default(),
-                    &InlineExecutor,
-                    &NeverCancel,
-                )
-                .expect("read sty");
-                let rows: u64 = batches.iter().map(|b| b.len() as u64).sum();
-                ProbeOutcome::count(rows).with_bytes(sty_bytes.len() as u64)
-            },
-        ));
-        entries.push(measure_lib(
-            "stury-parquet",
-            Some(stury_ver),
-            pq_bytes.len() as u64,
-            cfg,
-            || {
-                let batches = read_parquet_batches(
-                    Arc::clone(&pq_ra),
-                    None,
-                    Vec::new(),
-                    &InlineExecutor,
-                    &NeverCancel,
-                )
-                .expect("read parquet");
-                let rows: u64 = batches.iter().map(|b| b.len() as u64).sum();
-                ProbeOutcome::count(rows).with_bytes(pq_bytes.len() as u64)
-            },
-        ));
-        entries.push(measure_lib(
-            "stury-arrow",
-            Some(stury_ver),
-            arrow_bytes.len() as u64,
-            cfg,
-            || {
-                let (_, batches) = read_arrow_file(
-                    Arc::clone(&arrow_ra),
-                    ArrowReadOptions::default(),
-                    &InlineExecutor,
-                    &NeverCancel,
-                )
-                .expect("read arrow");
-                let rows: u64 = batches.iter().map(|b| b.len() as u64).sum();
-                ProbeOutcome::count(rows).with_bytes(arrow_bytes.len() as u64)
-            },
-        ));
-        entries.push(measure_lib(
-            "parquet-rs",
-            Some("60"),
-            pq_bytes.len() as u64,
-            cfg,
-            || {
+        let entries = vec![
+            measure_lib(
+                "stury-sty",
+                Some(stury_ver),
+                sty_bytes.len() as u64,
+                cfg,
+                || {
+                    let (_, batches) = read_sty_batches(
+                        Arc::clone(&sty_ra),
+                        StyReadOptions::default(),
+                        &InlineExecutor,
+                        &NeverCancel,
+                    )
+                    .expect("read sty");
+                    ProbeOutcome::count(sum_batches_len(&batches))
+                        .with_bytes(sty_bytes.len() as u64)
+                },
+            ),
+            measure_lib(
+                "stury-parquet",
+                Some(stury_ver),
+                pq_bytes.len() as u64,
+                cfg,
+                || {
+                    let batches = read_parquet_batches(
+                        Arc::clone(&pq_ra),
+                        None,
+                        Vec::new(),
+                        &InlineExecutor,
+                        &NeverCancel,
+                    )
+                    .expect("read parquet");
+                    ProbeOutcome::count(sum_batches_len(&batches)).with_bytes(pq_bytes.len() as u64)
+                },
+            ),
+            measure_lib(
+                "stury-arrow",
+                Some(stury_ver),
+                arrow_bytes.len() as u64,
+                cfg,
+                || {
+                    let (_, batches) = read_arrow_file(
+                        Arc::clone(&arrow_ra),
+                        ArrowReadOptions::default(),
+                        &InlineExecutor,
+                        &NeverCancel,
+                    )
+                    .expect("read arrow");
+                    ProbeOutcome::count(sum_batches_len(&batches))
+                        .with_bytes(arrow_bytes.len() as u64)
+                },
+            ),
+            measure_lib("parquet-rs", Some("60"), pq_bytes.len() as u64, cfg, || {
                 let reader = ParquetRecordBatchReaderBuilder::try_new(pq_shared.clone())
                     .expect("pq builder")
                     .build()
@@ -236,8 +254,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                     rows += b.expect("pq batch").num_rows() as u64;
                 }
                 ProbeOutcome::count(rows).with_bytes(pq_bytes.len() as u64)
-            },
-        ));
+            }),
+        ];
         push_case(
             &mut cases,
             "storage",
@@ -250,79 +268,48 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // A3. Selective predicate pruning (`id == 42000` with projection of `[id, score]`)
     {
-        let mut entries = Vec::new();
-        entries.push(measure_lib(
-            "stury-sty",
-            Some(stury_ver),
-            sty_bytes.len() as u64,
-            cfg,
-            || {
-                let opts = StyReadOptions {
-                    projection: Some(vec![0, 3]),
-                    predicates: vec![ScanPredicate {
-                        col: 0,
-                        op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42_000)),
-                    }],
-                    ..StyReadOptions::default()
-                };
-                let (_, batches) =
-                    read_sty_batches(Arc::clone(&sty_ra), opts, &InlineExecutor, &NeverCancel)
-                        .expect("sty prune");
-                let mut score = 0u64;
-                for vb in &batches {
-                    if let (ColumnData::FlatI64(ids), ColumnData::FlatI64(scores)) =
-                        (&vb.columns[0].data, &vb.columns[1].data)
-                    {
-                        for row_idx in 0..vb.len() {
-                            let phys = vb.sel.as_ref().map_or(row_idx, |s| s[row_idx] as usize);
-                            if ids[phys] == 42_000 {
-                                score += scores[phys] as u64;
-                            }
-                        }
-                    }
-                }
-                ProbeOutcome::count(score)
-            },
-        ));
-        entries.push(measure_lib(
-            "stury-parquet",
-            Some(stury_ver),
-            pq_bytes.len() as u64,
-            cfg,
-            || {
-                let batches = read_parquet_batches(
-                    Arc::clone(&pq_ra),
-                    Some(&[0, 3]),
-                    vec![ScanPredicate {
-                        col: 0,
-                        op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42_000)),
-                    }],
-                    &InlineExecutor,
-                    &NeverCancel,
-                )
-                .expect("parquet prune");
-                let mut score = 0u64;
-                for vb in &batches {
-                    if let (ColumnData::FlatI64(ids), ColumnData::FlatI64(scores)) =
-                        (&vb.columns[0].data, &vb.columns[1].data)
-                    {
-                        for row_idx in 0..vb.len() {
-                            let phys = vb.sel.as_ref().map_or(row_idx, |s| s[row_idx] as usize);
-                            if ids[phys] == 42_000 {
-                                score += scores[phys] as u64;
-                            }
-                        }
-                    }
-                }
-                ProbeOutcome::count(score)
-            },
-        ));
-        entries.push(measure_lib(
-            "parquet-rs",
-            Some("60"),
-            pq_bytes.len() as u64,
-            cfg,
-            || {
+        let entries = vec![
+            measure_lib(
+                "stury-sty",
+                Some(stury_ver),
+                sty_bytes.len() as u64,
+                cfg,
+                || {
+                    let opts = StyReadOptions {
+                        projection: Some(vec![0, 3]),
+                        predicates: vec![ScanPredicate {
+                            col: 0,
+                            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42_000)),
+                        }],
+                        ..StyReadOptions::default()
+                    };
+                    let (_, batches) =
+                        read_sty_batches(Arc::clone(&sty_ra), opts, &InlineExecutor, &NeverCancel)
+                            .expect("sty prune");
+                    ProbeOutcome::count(sum_score_for_id(&batches, 42_000))
+                },
+            ),
+            measure_lib(
+                "stury-parquet",
+                Some(stury_ver),
+                pq_bytes.len() as u64,
+                cfg,
+                || {
+                    let batches = read_parquet_batches(
+                        Arc::clone(&pq_ra),
+                        Some(&[0, 3]),
+                        vec![ScanPredicate {
+                            col: 0,
+                            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42_000)),
+                        }],
+                        &InlineExecutor,
+                        &NeverCancel,
+                    )
+                    .expect("parquet prune");
+                    ProbeOutcome::count(sum_score_for_id(&batches, 42_000))
+                },
+            ),
+            measure_lib("parquet-rs", Some("60"), pq_bytes.len() as u64, cfg, || {
                 let builder = ParquetRecordBatchReaderBuilder::try_new(pq_shared.clone())
                     .expect("pq builder");
                 let mask = ProjectionMask::roots(builder.parquet_schema(), [0, 3]);
@@ -357,8 +344,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                     }
                 }
                 ProbeOutcome::count(score)
-            },
-        ));
+            }),
+        ];
         push_case(
             &mut cases,
             "storage",
@@ -372,8 +359,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     // =========================================================================
     // Part B: Embedded `.dbsty/` vs SQLite WAL + FTS5 (`rusqlite`)
     // =========================================================================
-    let seed_raw = fs::read(fixtures_dir.join("dbsty_seed.ndjson"))
-        .map_err(|e| format!("read dbsty_seed.ndjson: {e}"))?;
+    let seed_raw = read_fixture(fixtures_dir, "dbsty_seed.ndjson")?;
     let seed_len = seed_raw.len() as u64;
     let docs: Vec<SeedDoc> = seed_raw
         .split(|&b| b == b'\n')
@@ -388,33 +374,20 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     let sqlite_ver = format!("{}-bundled", rusqlite::version());
 
     let doc_cols = || {
-        vec![
-            ColumnSpec {
-                name: "id".into(),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: "category".into(),
-                logical_type: LogicalType::Utf8,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: "score".into(),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: "title".into(),
-                logical_type: LogicalType::Utf8,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: "body".into(),
-                logical_type: LogicalType::Utf8,
-                nullable: false,
-            },
+        [
+            ("id", LogicalType::Int64),
+            ("category", LogicalType::Utf8),
+            ("score", LogicalType::Int64),
+            ("title", LogicalType::Utf8),
+            ("body", LogicalType::Utf8),
         ]
+        .into_iter()
+        .map(|(name, logical_type)| ColumnSpec {
+            name: name.into(),
+            logical_type,
+            nullable: false,
+        })
+        .collect()
     };
 
     // B1. Batch insert (5,000 rows in one transaction): .dbsty/ (Buffered WAL) vs SQLite WAL (SYNCHRONOUS=NORMAL)
@@ -443,17 +416,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 tx.create_table("docs", doc_cols(), vec![0])
                     .expect("create table");
                 for d in &docs {
-                    tx.put(
-                        "docs",
-                        vec![
-                            ScalarValue::Int64(d.id),
-                            ScalarValue::Utf8(d.category.clone()),
-                            ScalarValue::Int64(d.score),
-                            ScalarValue::Utf8(d.title.clone()),
-                            ScalarValue::Utf8(d.body.clone()),
-                        ],
-                    )
-                    .expect("put");
+                    tx.put("docs", seed_doc_row(d)).expect("put");
                 }
                 tx.commit().expect("commit");
                 db.close().expect("close");
@@ -514,17 +477,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         tx.create_table("docs", doc_cols(), vec![0])
             .map_err(|e| format!("create table: {e}"))?;
         for d in &docs {
-            tx.put(
-                "docs",
-                vec![
-                    ScalarValue::Int64(d.id),
-                    ScalarValue::Utf8(d.category.clone()),
-                    ScalarValue::Int64(d.score),
-                    ScalarValue::Utf8(d.title.clone()),
-                    ScalarValue::Utf8(d.body.clone()),
-                ],
-            )
-            .map_err(|e| format!("put: {e}"))?;
+            tx.put("docs", seed_doc_row(d))
+                .map_err(|e| format!("put: {e}"))?;
         }
         tx.commit().map_err(|e| format!("commit: {e}"))?;
         db.create_index("docs", "docs_fts", vec![3, 4], IndexKind::Search)
@@ -623,17 +577,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                     .with_primary(src)
                     .query_sql_serial("SELECT SUM(score) FROM input")
                     .expect("dbsty sql");
-                let sum = match res.rows().first().and_then(|r| r.first()) {
-                    Some(ScalarValue::Int64(v)) => *v as u64,
-                    Some(ScalarValue::Int128(v)) => *v as u64,
-                    Some(ScalarValue::UInt64(v)) => *v,
-                    Some(ScalarValue::Decimal128 {
-                        value, scale: 0, ..
-                    }) => *value as u64,
-                    Some(ScalarValue::Float64(v)) => v.round() as u64,
-                    _ => 0,
-                };
-                ProbeOutcome::count(sum)
+                ProbeOutcome::count(scalar_to_u64(res.rows().first().and_then(|r| r.first())))
             },
         ));
         entries.push(measure_lib(

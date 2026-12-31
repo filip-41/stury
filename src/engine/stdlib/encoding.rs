@@ -147,33 +147,34 @@ pub(super) fn try_eval_view(
             .unwrap_or_default(),
         ),
         B::HtmlEscape => ScalarValue::Utf8(html_escape_str(view_req_str(v)?, "&#x27;")),
-        B::Sha256 => ScalarValue::Utf8(bytes_to_hex(&sha256_bytes(view_req_bytes(v)?))),
+        B::Sha256 => ScalarValue::Utf8(bytes_to_hex(&crate::io::checksum::sha256(view_req_bytes(
+            v,
+        )?))),
         B::Md5 => ScalarValue::Utf8(bytes_to_hex(&md5_bytes(view_req_bytes(v)?))),
         _ => return Ok(None),
     }))
 }
 
-/// Shared Merkle-Damgard 64-byte block padding and compression driver for SHA-256 and MD5.
-fn md_pad_and_compress(data: &[u8], be_len: bool, mut compress: impl FnMut(&[u8; 64])) {
-    let (chunks, rem) = data.as_chunks::<64>();
+/// Shared Merkle-Damgard block padding and compression driver for MD5/SHA-1 (64 B) and
+/// SHA-512 (128 B).
+fn md_pad_and_compress<const B: usize>(
+    data: &[u8],
+    len_bytes: &[u8],
+    mut compress: impl FnMut(&[u8; B]),
+) {
+    let (chunks, rem) = data.as_chunks::<B>();
     for ch in chunks {
         compress(ch);
     }
-    let mut tail = [0u8; 128];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let total = if rem.len() < 56 { 64 } else { 128 };
-    let bits = (data.len() as u64).wrapping_mul(8);
-    let len_bytes = if be_len {
-        bits.to_be_bytes()
-    } else {
-        bits.to_le_bytes()
-    };
-    tail[total - 8..total].copy_from_slice(&len_bytes);
-    compress(tail[..64].try_into().unwrap());
-    if total == 128 {
-        compress(tail[64..128].try_into().unwrap());
+    let mut blk = [0u8; B];
+    blk[..rem.len()].copy_from_slice(rem);
+    blk[rem.len()] = 0x80;
+    if rem.len() >= B - len_bytes.len() {
+        compress(&blk);
+        blk = [0u8; B];
     }
+    blk[B - len_bytes.len()..].copy_from_slice(len_bytes);
+    compress(&blk);
 }
 
 fn words_to_bytes<const N: usize, const B: usize>(
@@ -197,13 +198,6 @@ pub(crate) const fn fnv1a64_bytes(data: &[u8]) -> u64 {
         i += 1;
     }
     h
-}
-
-/// Computes the FIPS 180-4 SHA-256 digest of `data` in pure `no_std`.
-#[inline]
-#[must_use]
-pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    crate::io::checksum::sha256(data)
 }
 
 /// Computes the RFC 1321 MD5 digest of `data` in pure `no_std`.
@@ -282,7 +276,8 @@ pub(crate) fn md5_bytes(data: &[u8]) -> [u8; 16] {
         0xeb86_d391,
     ];
     let mut h = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    md_pad_and_compress(data, false, |blk| {
+    let len_bytes = (data.len() as u64).wrapping_mul(8).to_le_bytes();
+    md_pad_and_compress::<64>(data, &len_bytes, |blk| {
         let mut m = [0u32; 16];
         for i in 0..16 {
             m[i] = u32::from_le_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
@@ -424,7 +419,8 @@ pub(crate) fn sha1_bytes(data: &[u8]) -> [u8; 20] {
         0x1032_5476,
         0xc3d2_e1f0,
     ];
-    md_pad_and_compress(data, true, |blk| {
+    let len_bytes = (data.len() as u64).wrapping_mul(8).to_be_bytes();
+    md_pad_and_compress::<64>(data, &len_bytes, |blk| {
         let mut w = [0u32; 80];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
@@ -550,7 +546,8 @@ pub(crate) fn sha512_bytes(data: &[u8]) -> [u8; 64] {
         0x1f83_d9ab_fb41_bd6b,
         0x5be0_cd19_137e_2179,
     ];
-    let mut compress = |blk: &[u8; 128]| {
+    let len_bytes = (data.len() as u128).wrapping_mul(8).to_be_bytes();
+    md_pad_and_compress::<128>(data, &len_bytes, |blk| {
         let mut w = [0u64; 80];
         for i in 0..16 {
             w[i] = u64::from_be_bytes(blk[i * 8..i * 8 + 8].try_into().unwrap());
@@ -580,21 +577,7 @@ pub(crate) fn sha512_bytes(data: &[u8]) -> [u8; 64] {
         for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *dst = dst.wrapping_add(add);
         }
-    };
-    let (chunks, rem) = data.as_chunks::<128>();
-    for ch in chunks {
-        compress(ch);
-    }
-    let mut tail = [0u8; 256];
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let total = if rem.len() < 112 { 128 } else { 256 };
-    let bits = (data.len() as u128).wrapping_mul(8);
-    tail[total - 16..total].copy_from_slice(&bits.to_be_bytes());
-    compress(tail[..128].try_into().unwrap());
-    if total == 256 {
-        compress(tail[128..256].try_into().unwrap());
-    }
+    });
     let mut out = [0u8; 64];
     for (i, &w) in h.iter().enumerate() {
         out[i * 8..i * 8 + 8].copy_from_slice(&w.to_be_bytes());
@@ -623,12 +606,6 @@ fn hmac<const B: usize, const D: usize>(
     }
     outer[B..B + D].copy_from_slice(&inner_hash);
     hash(&outer[..B + D])
-}
-
-/// Computes the RFC 2104 HMAC-SHA256 digest of `data` using `key`.
-#[must_use]
-pub(crate) fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
-    crate::io::checksum::hmac_sha256(key, data)
 }
 
 /// Computes the RFC 2104 HMAC-SHA512 digest of `data` using `key`.

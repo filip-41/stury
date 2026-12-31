@@ -19,8 +19,9 @@ use crate::host::CancelToken;
 use crate::model::NodeKind as NK;
 use crate::model::columnar::{VariantRef, decode_variant_framed};
 
+use super::arena_kind;
 use super::exec::unbox_primitive;
-use super::store::{MAX_JSON_DEPTH, VmStore};
+use super::store::VmStore;
 use super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueHandle, ValueTag as VT};
 
 pub(crate) use builtins::{BuiltinEnv, BuiltinOutcome, eval_native_builtin_id};
@@ -35,7 +36,9 @@ pub(crate) use json_ser::{
 };
 pub use json_ser::{handle_to_json, write_handle_json_checked, write_handle_json_into};
 pub use ops::jq_equal;
-pub(crate) use ops::{cmp_jq_checked, eval_binop_dialect, eval_jq_binop, eval_neg_dialect};
+pub(crate) use ops::{
+    cmp_jq_checked, deep_merge_objects_iter, eval_binop_dialect, eval_jq_binop, eval_neg_dialect,
+};
 pub(crate) use paths::{eval_delpaths, eval_getpath, eval_jq_index, eval_jq_slice, eval_setpath};
 
 pub(crate) const MAX_GENERATED_STR_BYTES: usize = 16 * 1024 * 1024;
@@ -113,11 +116,6 @@ impl EvalLimits<'_> {
         let rem = self.max_mem_bytes.saturating_sub(owned_bytes) / elem_bytes;
         if rem < max { rem } else { max }
     }
-}
-
-#[inline]
-fn arena_kind<'a>(h: VH, store: &'a VmStore<'_>) -> Option<&'a ASK> {
-    Some(&store.arena.slot(h.arena_slot()?)?.kind)
 }
 
 #[inline]
@@ -268,84 +266,7 @@ pub(crate) fn promote_container(h: VH, store: &mut VmStore<'_>) -> Result<VH, St
     let h = unbox_primitive(h, store);
     match h.tag() {
         VT::TreeNode => store.promote_tree_node_owned(h).map_err(String::from),
-        VT::VariantRef => promote_variant_owned(h, store),
+        VT::VariantRef => store.promote_variant_owned(h).map_err(String::from),
         _ => Ok(h),
-    }
-}
-
-fn promote_variant_owned(h: VH, store: &mut VmStore<'_>) -> Result<VH, String> {
-    let bytes = store.str_bytes(&h).to_vec();
-    let Some(root) = decode_variant_framed(&bytes).and_then(|(m, v)| VariantRef::decode(m, v))
-    else {
-        return Ok(VH::NULL);
-    };
-    enum Frame<'a> {
-        Arr(Vec<VariantRef<'a>>, Vec<VH>),
-        Obj(Vec<(&'a [u8], VariantRef<'a>)>, Vec<(VH, VH)>, VH),
-    }
-    let (mut stack, mut cur): (Vec<Frame<'_>>, _) = (Vec::new(), root);
-    loop {
-        let mut out = if let Some(p) = VmStore::decode_inline_variant_prim(cur) {
-            Some(p)
-        } else {
-            match cur {
-                VariantRef::Decimal16 { value, scale } => {
-                    Some(store.alloc_decimal128(value, 38, scale))
-                }
-                VariantRef::Str(s) => Some(store.alloc_owned_str(s)),
-                VariantRef::Binary(b) => Some(store.alloc_owned_bytes(b)),
-                VariantRef::Array(_) | VariantRef::Object(_) if stack.len() >= MAX_JSON_DEPTH => {
-                    return Err(String::from("Exceeds the depth limit"));
-                }
-                VariantRef::Array(a) => {
-                    stack.push(Frame::Arr(
-                        (0..a.len())
-                            .rev()
-                            .map(|i| a.get(i).unwrap_or(VariantRef::Null))
-                            .collect(),
-                        Vec::with_capacity(a.len()),
-                    ));
-                    None
-                }
-                VariantRef::Object(o) => {
-                    stack.push(Frame::Obj(
-                        (0..o.len()).rev().filter_map(|i| o.get_at(i)).collect(),
-                        Vec::with_capacity(o.len()),
-                        VH::NULL,
-                    ));
-                    None
-                }
-                _ => Some(VH::NULL),
-            }
-        };
-        loop {
-            if let Some(vh) = out.take() {
-                match stack.last_mut() {
-                    None => return Ok(vh),
-                    Some(Frame::Arr(_, es)) => es.push(vh),
-                    Some(Frame::Obj(_, es, pk)) => es.push((*pk, vh)),
-                }
-            }
-            match stack.last_mut() {
-                None => return Ok(VH::NULL),
-                Some(Frame::Arr(pend, _)) => {
-                    if let Some(n) = pend.pop() {
-                        cur = n;
-                        break;
-                    } else if let Some(Frame::Arr(_, es)) = stack.pop() {
-                        out = Some(store.alloc_array(es));
-                    }
-                }
-                Some(Frame::Obj(pend, _, pk)) => {
-                    if let Some((k, n)) = pend.pop() {
-                        *pk = store.alloc_owned_str(k);
-                        cur = n;
-                        break;
-                    } else if let Some(Frame::Obj(_, es, _)) = stack.pop() {
-                        out = Some(store.alloc_object(es));
-                    }
-                }
-            }
-        }
     }
 }

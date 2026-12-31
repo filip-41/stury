@@ -46,10 +46,19 @@ pub(super) fn scope_children(tree: &CstTree, scope: NodeId) -> &[ChildId] {
 }
 
 #[inline]
-pub(super) fn first_child_of_kind(tree: &CstTree, scope: NodeId, kind: SK) -> Option<NodeId> {
+fn scope_children_of_kind(
+    tree: &CstTree,
+    scope: NodeId,
+    kind: SK,
+) -> impl Iterator<Item = NodeId> + '_ {
     scope_children(tree, scope)
         .iter()
-        .find_map(|c| c.as_node().filter(|&n| is_kind(tree, n, kind)))
+        .filter_map(move |c| c.as_node().filter(|&n| is_kind(tree, n, kind)))
+}
+
+#[inline]
+pub(super) fn first_child_of_kind(tree: &CstTree, scope: NodeId, kind: SK) -> Option<NodeId> {
+    scope_children_of_kind(tree, scope, kind).next()
 }
 
 #[inline]
@@ -64,10 +73,7 @@ pub(super) fn first_child_matching(
 }
 
 pub(super) fn direct_children_of_kind(tree: &CstTree, scope: NodeId, kind: SK) -> Vec<NodeId> {
-    scope_children(tree, scope)
-        .iter()
-        .filter_map(|c| c.as_node().filter(|&n| is_kind(tree, n, kind)))
-        .collect()
+    scope_children_of_kind(tree, scope, kind).collect()
 }
 
 /// Iterative preorder walk over descendant nodes of `root` (skipping `SK_SECTION`'s heading
@@ -278,10 +284,7 @@ fn table_header_col_index(tree: &CstTree, row_nid: NodeId, col_name: &str) -> Op
 
 #[inline]
 fn nth_direct_child_of_kind(tree: &CstTree, scope: NodeId, kind: SK, n: usize) -> Option<NodeId> {
-    scope_children(tree, scope)
-        .iter()
-        .filter_map(|c| c.as_node().filter(|&nid| is_kind(tree, nid, kind)))
-        .nth(n)
+    scope_children_of_kind(tree, scope, kind).nth(n)
 }
 
 pub(super) fn resolve_single_node_step(
@@ -552,50 +555,44 @@ pub(crate) fn resolve_md_path(
     let mut cur = MdTarget::Node(doc);
     for (idx, &step) in steps.iter().enumerate() {
         let is_last = idx + 1 == steps.len();
-        cur = match cur {
-            MdTarget::Node(nid) => resolve_single_node_step(tree, nid, step)?,
-            MdTarget::Sections(scope) => match step {
-                EditStep::Index(i) => {
-                    nth_descendant_preorder(tree, scope, i, |n| is_kind(tree, n, SK_SECTION))
-                        .map(MdTarget::Node)
-                        .ok_or(EditError::NotFound)?
-                }
-                EditStep::Key(slug_or_title) => {
-                    find_section_by_slug_or_title(tree, scope, slug_or_title, false)
-                        .map(MdTarget::Node)
-                        .ok_or(EditError::NotFound)?
-                }
-                _ => return Err(EditError::NotFound),
-            },
-            MdTarget::Tables(scope) => match step {
-                EditStep::Index(i) => {
-                    nth_descendant_preorder(tree, scope, i, |n| is_kind(tree, n, SK_TABLE))
-                        .map(MdTarget::Node)
-                        .ok_or(EditError::NotFound)?
-                }
-                _ => return Err(EditError::NotFound),
-            },
-            MdTarget::Tasks(scope) => match step {
-                EditStep::Index(i) => nth_descendant_preorder(tree, scope, i, |n| {
-                    tree.node(n)
-                        .is_some_and(|x| x.syntax_kind() == SK_LIST_ITEM && x.meta != ITEM_PLAIN)
-                })
-                .map(MdTarget::Node)
-                .ok_or(EditError::NotFound)?,
-                _ => return Err(EditError::NotFound),
-            },
-            MdTarget::Links(scope) => match step {
-                EditStep::Index(i) => {
-                    nth_descendant_preorder(tree, scope, i, |n| is_kind(tree, n, SK_LINK))
-                        .map(MdTarget::Node)
-                        .ok_or(EditError::NotFound)?
-                }
-                _ => return Err(EditError::NotFound),
-            },
-            MdTarget::FmLang(_)
-            | MdTarget::LinkAttr { .. }
-            | MdTarget::TaskAttr { .. }
-            | MdTarget::ListItemText(_) => {
+        cur = match (cur, step) {
+            (MdTarget::Node(nid), step) => resolve_single_node_step(tree, nid, step)?,
+            (MdTarget::Sections(scope), EditStep::Key(slug_or_title)) => {
+                find_section_by_slug_or_title(tree, scope, slug_or_title, false)
+                    .map(MdTarget::Node)
+                    .ok_or(EditError::NotFound)?
+            }
+            (
+                MdTarget::Sections(scope)
+                | MdTarget::Tables(scope)
+                | MdTarget::Tasks(scope)
+                | MdTarget::Links(scope),
+                EditStep::Index(i),
+            ) => nth_descendant_preorder(tree, scope, i, |n| match cur {
+                MdTarget::Sections(_) => is_kind(tree, n, SK_SECTION),
+                MdTarget::Tables(_) => is_kind(tree, n, SK_TABLE),
+                MdTarget::Tasks(_) => tree
+                    .node(n)
+                    .is_some_and(|x| x.syntax_kind() == SK_LIST_ITEM && x.meta != ITEM_PLAIN),
+                MdTarget::Links(_) => is_kind(tree, n, SK_LINK),
+                _ => unreachable!(),
+            })
+            .map(MdTarget::Node)
+            .ok_or(EditError::NotFound)?,
+            (
+                MdTarget::Sections(_)
+                | MdTarget::Tables(_)
+                | MdTarget::Tasks(_)
+                | MdTarget::Links(_),
+                _,
+            ) => return Err(EditError::NotFound),
+            (
+                MdTarget::FmLang(_)
+                | MdTarget::LinkAttr { .. }
+                | MdTarget::TaskAttr { .. }
+                | MdTarget::ListItemText(_),
+                _,
+            ) => {
                 if !is_last {
                     return Err(EditError::InvalidTarget);
                 }

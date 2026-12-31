@@ -399,12 +399,76 @@ enum TestInline {
     },
 }
 
-fn parse_inline_tree(
+enum TestSinkEvent<'a> {
+    Open(u64, NodeKind),
+    Close(u64, NodeKind),
+    Scalar(u64, u32, NodeKind, NodeRole),
+    ScalarBytes(&'a [u8], NodeKind, NodeRole),
+}
+
+struct TestDemandSink<F, const CAN_SKIP: bool = true>(F);
+
+impl<F: FnMut(TestSinkEvent<'_>) -> SinkAction, const CAN_SKIP: bool> TestDemandSink<F, CAN_SKIP> {
+    fn new(f: F) -> Self {
+        Self(f)
+    }
+}
+
+impl<F: FnMut(TestSinkEvent<'_>) -> SinkAction, const CAN_SKIP: bool> DemandSink
+    for TestDemandSink<F, CAN_SKIP>
+{
+    const CAN_SKIP: bool = CAN_SKIP;
+    type Regs = ();
+    fn init_regs(&mut self) {}
+    fn finish_regs(&mut self, (): ()) {}
+    fn on_open(&mut self, (): (), off: u64, k: NodeKind, _: NodeRole) -> ((), SinkAction) {
+        ((), (self.0)(TestSinkEvent::Open(off, k)))
+    }
+    fn on_close(&mut self, (): (), off: u64, k: NodeKind) -> ((), SinkAction) {
+        ((), (self.0)(TestSinkEvent::Close(off, k)))
+    }
+    fn on_scalar(
+        &mut self,
+        (): (),
+        off: u64,
+        len: u32,
+        k: NodeKind,
+        r: NodeRole,
+        _: u16,
+    ) -> ((), SinkAction) {
+        ((), (self.0)(TestSinkEvent::Scalar(off, len, k, r)))
+    }
+    fn on_scalar_bytes(
+        &mut self,
+        (): (),
+        b: &[u8],
+        k: NodeKind,
+        r: NodeRole,
+        _: u16,
+    ) -> ((), SinkAction) {
+        ((), (self.0)(TestSinkEvent::ScalarBytes(b, k, r)))
+    }
+}
+
+fn scan_both(src: &[u8]) -> (super::MarkdownIndex, super::MarkdownIndex) {
+    let opts = MarkdownOptions::default();
+    let idx_s = scan_markdown_bytes(src, &opts, &NeverCancel).unwrap();
+    let idx_c = scan_markdown_read_at(&NonSliceReadAt(src.to_vec()), &opts, &NeverCancel).unwrap();
+    (idx_s, idx_c)
+}
+
+fn assert_scan_parity(src: &[u8]) -> super::MarkdownIndex {
+    let (idx_s, idx_c) = scan_both(src);
+    assert_eq!(idx_s, idx_c);
+    idx_s
+}
+
+fn parse_inline_tree_budget(
     input: &str,
-    _in_table_cell: bool,
     refs: Option<&super::inline::RefLinkMap>,
     footnotes: Option<&super::inline::FootnoteDefSet>,
-) -> Vec<TestInline> {
+    budget: Option<usize>,
+) -> (Vec<TestInline>, bool) {
     use super::inline_fast::{InlineEmitSink, InlineScratch, push_normalized_code_span};
 
     enum Frame {
@@ -527,12 +591,92 @@ fn parse_inline_tree(
     }
 
     let mut scratch = InlineScratch::new();
+    if let Some(b) = budget {
+        scratch.set_ref_expand_budget(b);
+    }
     let mut sink = TreeSink {
         root: Vec::new(),
         stack: Vec::new(),
     };
     scratch.parse_and_emit(input, refs, footnotes, &mut sink);
-    sink.root
+    (sink.root, scratch.ref_expand_exceeded())
+}
+
+fn parse_inline_tree(
+    input: &str,
+    refs: Option<&super::inline::RefLinkMap>,
+    footnotes: Option<&super::inline::FootnoteDefSet>,
+) -> Vec<TestInline> {
+    parse_inline_tree_budget(input, refs, footnotes, None).0
+}
+
+fn render_inline_fast(input: &str) -> String {
+    use super::inline_fast::{InlineEmitSink, InlineScratch};
+    struct HtmlSink(String);
+    impl<'a> InlineEmitSink<'a> for HtmlSink {
+        fn on_text(&mut self, s: &'a str) {
+            self.0.push_str(s);
+        }
+        fn on_text_bytes(&mut self, b: &[u8]) {
+            self.0.push_str(core::str::from_utf8(b).unwrap_or(""));
+        }
+        fn on_raw_html(&mut self, s: &'a str) {
+            self.0.push_str(s);
+        }
+        fn on_comment(&mut self, body: &'a str) {
+            self.0.push_str(&format!("<!--{body}-->"));
+        }
+        fn on_hard_break(&mut self) {
+            self.0.push_str("<br />");
+        }
+        fn on_code_span(&mut self, raw: &'a str, trimmed: bool) {
+            let s = if trimmed && raw.len() >= 2 {
+                &raw[1..raw.len() - 1]
+            } else {
+                raw
+            };
+            self.0.push_str(&format!("<code>{s}</code>"));
+        }
+        fn on_open_em(&mut self, _: bool) {
+            self.0.push_str("<em>");
+        }
+        fn on_close_em(&mut self) {
+            self.0.push_str("</em>");
+        }
+        fn on_open_strong(&mut self, _: bool) {
+            self.0.push_str("<strong>");
+        }
+        fn on_close_strong(&mut self) {
+            self.0.push_str("</strong>");
+        }
+        fn on_open_del(&mut self, _: bool) {
+            self.0.push_str("<del>");
+        }
+        fn on_close_del(&mut self) {
+            self.0.push_str("</del>");
+        }
+        fn on_open_link(&mut self, href: &str, title: Option<&str>, _: bool) {
+            self.0.push_str(&format!("<a href=\"{href}\""));
+            if let Some(t) = title {
+                self.0.push_str(&format!(" title=\"{t}\""));
+            }
+            self.0.push('>');
+        }
+        fn on_close_link(&mut self) {
+            self.0.push_str("</a>");
+        }
+        fn on_image(&mut self, src: &str, alt: &str, _: Option<&str>) {
+            self.0
+                .push_str(&format!("<img src=\"{src}\" alt=\"{alt}\" />"));
+        }
+        fn on_footnote_ref(&mut self, label: &'a str, _: &str) {
+            self.0.push_str(&format!("[^{label}]"));
+        }
+    }
+    let mut sc = InlineScratch::new();
+    let mut sink = HtmlSink(String::new());
+    sc.parse_and_emit(input, None, None, &mut sink);
+    sink.0
 }
 
 fn find_elem_style(tape: &TreeTape<'_>, facts: &TreeFacts, tag: &str) -> Option<FactStyle> {
@@ -987,97 +1131,58 @@ fn streaming_scan_and_validate_across_chunk_boundaries_and_exclusion_zones() {
 
 #[test]
 fn generic_demand_sink_skip_stop_abort_and_real_offsets() {
-    #[derive(Default)]
-    struct RecordingSink {
-        mode: u8,
-        events: Vec<(u8, u64, String)>,
-        seen_sections: usize,
-        last_tag_was_h1: bool,
-    }
-    impl DemandSink for RecordingSink {
-        const CAN_SKIP: bool = true;
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(
-            &mut self,
-            (): (),
-            offset: u64,
-            kind: NodeKind,
-            _: NodeRole,
-        ) -> ((), SinkAction) {
-            self.events.push((0, offset, format!("{kind:?}")));
-            if self.mode == 1
-                && kind == NodeKind::Element
-                && self.seen_sections == 1
-                && self.last_tag_was_h1
-            {
-                self.seen_sections += 1;
-                self.last_tag_was_h1 = false;
-                return ((), SinkAction::SkipSubtree);
-            }
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), offset: u64, kind: NodeKind) -> ((), SinkAction) {
-            self.events.push((1, offset, format!("{kind:?}")));
-            if kind == NodeKind::Element && self.last_tag_was_h1 {
-                if self.mode == 2 {
-                    self.last_tag_was_h1 = false;
-                    return ((), SinkAction::Stop);
-                }
-                if self.mode == 4 {
-                    self.last_tag_was_h1 = false;
-                    return ((), SinkAction::SkipRestOfContainer);
-                }
-            }
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            offset: u64,
-            _: u32,
-            _: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            self.events.push((2, offset, String::from("span")));
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar_bytes(
-            &mut self,
-            (): (),
-            bytes: &[u8],
-            kind: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            let s = String::from_utf8_lossy(bytes).into_owned();
-            if kind == NodeKind::String && role == NodeRole::Key {
-                if s == "section" {
-                    self.seen_sections += 1;
-                }
-                if s == "h1" {
-                    self.last_tag_was_h1 = true;
-                }
-                if self.mode == 3 && s == "p" {
-                    return ((), SinkAction::Abort);
-                }
-            }
-            self.events.push((2, 0, s));
-            ((), SinkAction::Continue)
-        }
-    }
-
     let md = b"# One\n\nPara one.\n\n# Two\n\nPara two.\n";
     let opts = MarkdownOptions::default();
     let run = |mode: u8| {
-        let mut s = RecordingSink {
-            mode,
-            ..Default::default()
-        };
+        let mut events = Vec::new();
+        let (mut seen_sections, mut last_tag_was_h1) = (0usize, false);
+        let mut s = TestDemandSink::<_, true>::new(|ev| match ev {
+            TestSinkEvent::Open(offset, kind) => {
+                events.push((0u8, offset, format!("{kind:?}")));
+                if mode == 1 && kind == NodeKind::Element && seen_sections == 1 && last_tag_was_h1 {
+                    seen_sections += 1;
+                    last_tag_was_h1 = false;
+                    return SinkAction::SkipSubtree;
+                }
+                SinkAction::Continue
+            }
+            TestSinkEvent::Close(offset, kind) => {
+                events.push((1, offset, format!("{kind:?}")));
+                if kind == NodeKind::Element && last_tag_was_h1 {
+                    if mode == 2 {
+                        last_tag_was_h1 = false;
+                        return SinkAction::Stop;
+                    }
+                    if mode == 4 {
+                        last_tag_was_h1 = false;
+                        return SinkAction::SkipRestOfContainer;
+                    }
+                }
+                SinkAction::Continue
+            }
+            TestSinkEvent::Scalar(offset, _, _, _) => {
+                events.push((2, offset, String::from("span")));
+                SinkAction::Continue
+            }
+            TestSinkEvent::ScalarBytes(bytes, kind, role) => {
+                let s = String::from_utf8_lossy(bytes).into_owned();
+                if kind == NodeKind::String && role == NodeRole::Key {
+                    if s == "section" {
+                        seen_sections += 1;
+                    }
+                    if s == "h1" {
+                        last_tag_was_h1 = true;
+                    }
+                    if mode == 3 && s == "p" {
+                        return SinkAction::Abort;
+                    }
+                }
+                events.push((2, 0, s));
+                SinkAction::Continue
+            }
+        });
         let res = parse_markdown_with_sink(md, &opts, &NeverCancel, &mut s);
-        (res, s.events)
+        (res, events)
     };
 
     let (res0, ev0) = run(0);
@@ -1424,7 +1529,7 @@ fn markdown_table_source_all_views_empty_preamble_and_projection() {
 #[test]
 fn gfm_autolinks_preserve_underscores_ampersands_tildes_and_bangs() {
     let input = "See https://example.com/a?x=1&y=2 and https://example.com/a_b_c and https://example.com/a~b!c and user_name@example.com done";
-    let hrefs: Vec<String> = parse_inline_tree(input, false, None, None)
+    let hrefs: Vec<String> = parse_inline_tree(input, None, None)
         .into_iter()
         .filter_map(|n| match n {
             TestInline::Link { href, .. } => Some(href),
@@ -1443,7 +1548,6 @@ fn gfm_autolinks_preserve_underscores_ampersands_tildes_and_bangs() {
 
     let nested = parse_inline_tree(
         "*https://example.com/a_b_c* [x](https://outer.test) [https://no.nest](https://outer.test)",
-        false,
         None,
         None,
     );
@@ -1573,13 +1677,8 @@ fn write_wraps_prose_after_bare_lt() {
 
 #[test]
 fn bare_cr_matches_slice_and_streaming_read_at() {
-    let md = b"# One\rBody line\r\n## Two\rMore\nEnd";
-    let opts = MarkdownOptions::default();
-    let idx_slice = scan_markdown_read_at(&SliceReadAt::new(md), &opts, &NeverCancel).unwrap();
-    let idx_stream =
-        scan_markdown_read_at(&NonSliceReadAt(md.to_vec()), &opts, &NeverCancel).unwrap();
-    assert_eq!(idx_slice, idx_stream);
-    assert_eq!((idx_slice.stats.lines, idx_slice.headings.len()), (5, 2));
+    let idx = assert_scan_parity(b"# One\rBody line\r\n## Two\rMore\nEnd");
+    assert_eq!((idx.stats.lines, idx.headings.len()), (5, 2));
 }
 
 #[test]
@@ -1594,64 +1693,18 @@ fn tight_list_item_table_on_line_two_parses_as_table() {
 
 #[test]
 fn empty_attr_does_not_clobber_stop_offset() {
-    #[derive(Default)]
-    struct CaptureEmptyAttr {
-        zero_off_seen: bool,
-        saw_disabled: bool,
-        stop_after_disabled: bool,
-    }
-    impl DemandSink for CaptureEmptyAttr {
-        type Regs = ();
-        const CAN_SKIP: bool = false;
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
+    let (mut zero_off_seen, mut saw_disabled) = (false, false);
+    let mut sink = TestDemandSink::<_, false>::new(|ev| match ev {
+        TestSinkEvent::Scalar(offset, 0, NodeKind::Attr, _) if saw_disabled => {
+            zero_off_seen = offset == 0;
+            SinkAction::Stop
         }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
+        TestSinkEvent::ScalarBytes(b"disabled", _, NodeRole::Key) => {
+            saw_disabled = true;
+            SinkAction::Continue
         }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            offset: u64,
-            len: u32,
-            kind: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            if kind == NodeKind::Attr && len == 0 && self.saw_disabled {
-                self.zero_off_seen = offset == 0;
-                return (
-                    (),
-                    if self.stop_after_disabled {
-                        SinkAction::Stop
-                    } else {
-                        SinkAction::Continue
-                    },
-                );
-            }
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar_bytes(
-            &mut self,
-            (): (),
-            bytes: &[u8],
-            _: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            if role == NodeRole::Key && bytes == b"disabled" {
-                self.saw_disabled = true;
-            }
-            ((), SinkAction::Continue)
-        }
-    }
-
-    let mut sink = CaptureEmptyAttr {
-        stop_after_disabled: true,
-        ..Default::default()
-    };
+        _ => SinkAction::Continue,
+    });
     let consumed = parse_markdown_with_sink(
         b"- [x] done\n",
         &MarkdownOptions::default(),
@@ -1659,7 +1712,7 @@ fn empty_attr_does_not_clobber_stop_offset() {
         &mut sink,
     )
     .unwrap();
-    assert!(sink.zero_off_seen && consumed > 0);
+    assert!(zero_off_seen && consumed > 0);
 }
 
 #[cfg(feature = "__columnar")]
@@ -1799,7 +1852,7 @@ fn split_md_wrap_tokens_linear_and_accurate() {
 #[test]
 fn gfm_autolinks_linear_on_adversarial_inputs() {
     let trail = format!("https://a.b/{}", ").".repeat(50_000));
-    let n1 = parse_inline_tree(&trail, false, None, None);
+    let n1 = parse_inline_tree(&trail, None, None);
     assert!(matches!(&n1[0], TestInline::Link { href, .. } if href == "https://a.b/"));
     for sample in [
         "(http://".repeat(50_000),
@@ -1807,14 +1860,14 @@ fn gfm_autolinks_linear_on_adversarial_inputs() {
         "_www.a_".repeat(50_000),
         "(https://a)".repeat(50_000),
     ] {
-        let nodes = parse_inline_tree(&sample, false, None, None);
+        let nodes = parse_inline_tree(&sample, None, None);
         assert!(!nodes.iter().any(|n| matches!(n, TestInline::Link { .. })));
     }
 }
 
 #[test]
 fn backslash_escapes_suppress_gfm_autolinks() {
-    let text_of = |s: &str| parse_inline_tree(s, false, None, None);
+    let text_of = |s: &str| parse_inline_tree(s, None, None);
     for (src, exp) in [
         (r"https\://example.com", "https://example.com"),
         (r"www\.example.com", "www.example.com"),
@@ -1913,7 +1966,7 @@ fn bare_nested_list_markers_enforced_by_max_depth() {
 #[test]
 fn gfm_autolink_trailing_punct_and_linear_dos_guards() {
     let link_hrefs = |s: &str| -> Vec<String> {
-        parse_inline_tree(s, false, None, None)
+        parse_inline_tree(s, None, None)
             .into_iter()
             .filter_map(|n| match n {
                 TestInline::Link { href, .. } => Some(href),
@@ -1952,7 +2005,6 @@ fn ref_and_footnote_label_999_char_cap_linear() {
     refs.insert(String::from("a"), (String::from("/x"), None));
     let nodes = parse_inline_tree(
         &format!("{}{}", "[".repeat(10_000), "]".repeat(10_000)),
-        false,
         Some(&refs),
         None,
     );
@@ -1962,7 +2014,6 @@ fn ref_and_footnote_label_999_char_cap_linear() {
     fns.insert(String::from("a"));
     let nodes = parse_inline_tree(
         &format!("{}{}", "[^".repeat(10_000), "]".repeat(10_000)),
-        false,
         None,
         Some(&fns),
     );
@@ -1976,7 +2027,7 @@ fn ref_and_footnote_label_999_char_cap_linear() {
 #[test]
 fn escaped_char_before_gfm_autolink_blocks_link() {
     for input in [r"foo\!https://example.com", r"foo\.www.example.com"] {
-        let nodes = parse_inline_tree(input, false, None, None);
+        let nodes = parse_inline_tree(input, None, None);
         assert!(!nodes.iter().any(|n| matches!(n, TestInline::Link { .. })));
     }
 }
@@ -2039,55 +2090,33 @@ fn raw_html_block_inside_blockquote_and_list_no_prefix_leak() {
 
 #[test]
 fn skip_subtree_on_element_tag_skips_attrs_and_children_fires_single_close() {
-    #[derive(Default)]
-    struct TagSkipSink {
-        events: Vec<String>,
-    }
-    impl DemandSink for TagSkipSink {
-        const CAN_SKIP: bool = true;
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, kind: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            self.events.push(format!("open:{kind:?}"));
-            ((), SinkAction::Continue)
+    let mut events = Vec::new();
+    let mut sink = TestDemandSink::<_, true>::new(|ev| match ev {
+        TestSinkEvent::Open(_, kind) => {
+            events.push(format!("open:{kind:?}"));
+            SinkAction::Continue
         }
-        fn on_close(&mut self, (): (), _: u64, kind: NodeKind) -> ((), SinkAction) {
-            self.events.push(format!("close:{kind:?}"));
-            ((), SinkAction::Continue)
+        TestSinkEvent::Close(_, kind) => {
+            events.push(format!("close:{kind:?}"));
+            SinkAction::Continue
         }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            _: u64,
-            _: u32,
-            k: NodeKind,
-            r: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            self.events.push(format!("scalar:{k:?}:{r:?}"));
-            ((), SinkAction::Continue)
+        TestSinkEvent::Scalar(_, _, k, r) => {
+            events.push(format!("scalar:{k:?}:{r:?}"));
+            SinkAction::Continue
         }
-        fn on_scalar_bytes(
-            &mut self,
-            (): (),
-            bytes: &[u8],
-            kind: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            self.events.push(format!(
+        TestSinkEvent::ScalarBytes(bytes, kind, role) => {
+            events.push(format!(
                 "bytes:{kind:?}:{role:?}:{}",
                 String::from_utf8_lossy(bytes)
             ));
             if kind == NodeKind::String && role == NodeRole::Key && bytes == b"pre" {
-                return ((), SinkAction::SkipSubtree);
+                SinkAction::SkipSubtree
+            } else {
+                SinkAction::Continue
             }
-            ((), SinkAction::Continue)
         }
-    }
+    });
 
-    let mut sink = TagSkipSink::default();
     parse_markdown_with_sink(
         b"```rust\nfn hidden() {}\n```\n\nvisible\n",
         &MarkdownOptions::flat(),
@@ -2096,7 +2125,7 @@ fn skip_subtree_on_element_tag_skips_attrs_and_children_fires_single_close() {
     )
     .unwrap();
     assert_eq!(
-        sink.events,
+        events,
         vec![
             "open:Document",
             "open:Element",
@@ -2427,7 +2456,7 @@ fn inline_boundaries_footnotes_and_entity_space_newline() {
         "[^1]https://example.com",
         r"foo\_bar@example.com",
     ] {
-        let nodes = parse_inline_tree(blocked, false, None, Some(&fns));
+        let nodes = parse_inline_tree(blocked, None, Some(&fns));
         assert!(
             !nodes.iter().any(|n| matches!(
                 n,
@@ -2440,7 +2469,7 @@ fn inline_boundaries_footnotes_and_entity_space_newline() {
         );
     }
 
-    let em_mail = parse_inline_tree("_foo@bar.com_", false, None, None);
+    let em_mail = parse_inline_tree("_foo@bar.com_", None, None);
     assert!(matches!(
         &em_mail[0],
         TestInline::Em { children, .. }
@@ -2451,7 +2480,7 @@ fn inline_boundaries_footnotes_and_entity_space_newline() {
         "~~x~~https://example.com",
         "line1  \nhttps://example.com",
     ] {
-        let nodes = parse_inline_tree(allowed, false, None, None);
+        let nodes = parse_inline_tree(allowed, None, None);
         assert!(nodes.iter().any(|n| matches!(
             n,
             TestInline::Link {
@@ -2461,7 +2490,7 @@ fn inline_boundaries_footnotes_and_entity_space_newline() {
         )));
     }
 
-    let nested = parse_inline_tree("[see [^1]](https://example.com)", false, None, Some(&fns));
+    let nested = parse_inline_tree("[see [^1]](https://example.com)", None, Some(&fns));
     fn contains_link_with_fn(nodes: &[TestInline]) -> bool {
         nodes.iter().any(|n| match n {
             TestInline::Link { children, .. } => children
@@ -2480,15 +2509,15 @@ fn inline_boundaries_footnotes_and_entity_space_newline() {
             .any(|n| matches!(n, TestInline::FootnoteRef { label, .. } if label == "1"))
     );
     assert!(
-        matches!(&parse_inline_tree("![alt [^1]](img.png)", false, None, Some(&fns))[0], TestInline::Image { src, .. } if src == "img.png")
+        matches!(&parse_inline_tree("![alt [^1]](img.png)", None, Some(&fns))[0], TestInline::Image { src, .. } if src == "img.png")
     );
 
     assert_eq!(
-        parse_inline_tree("foo&#32;\nbar", false, None, None),
+        parse_inline_tree("foo&#32;\nbar", None, None),
         vec![TestInline::Text(String::from("foo \nbar"))]
     );
     assert_eq!(
-        parse_inline_tree("foo&#32;&#32;\nbar", false, None, None),
+        parse_inline_tree("foo&#32;&#32;\nbar", None, None),
         vec![TestInline::Text(String::from("foo  \nbar"))]
     );
 }
@@ -2633,49 +2662,6 @@ fn cr_lines_tight_list_defs_bq_code_setext_dash_and_stop_offset() {
         );
     }
 
-    struct StopOnOpenNth {
-        target: usize,
-        seen: usize,
-    }
-    impl DemandSink for StopOnOpenNth {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, kind: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            if kind == NodeKind::Element {
-                self.seen += 1;
-                if self.seen == self.target {
-                    return ((), SinkAction::Stop);
-                }
-            }
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            _: u64,
-            _: u32,
-            _: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar_bytes(
-            &mut self,
-            (): (),
-            _: &[u8],
-            _: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-    }
-
     let doc = "First para\n\n```rust\nlet x = 1;\n```\n\n> quoted line\n\n- item one\n";
     for (target, expected_off) in [
         (1, 0),
@@ -2683,7 +2669,16 @@ fn cr_lines_tight_list_defs_bq_code_setext_dash_and_stop_offset() {
         (4, doc.find("> quoted").unwrap()),
         (6, doc.find("- item").unwrap()),
     ] {
-        let mut s = StopOnOpenNth { target, seen: 0 };
+        let mut seen = 0usize;
+        let mut s = TestDemandSink::<_, false>::new(|ev| {
+            if let TestSinkEvent::Open(_, NodeKind::Element) = ev {
+                seen += 1;
+                if seen == target {
+                    return SinkAction::Stop;
+                }
+            }
+            SinkAction::Continue
+        });
         assert_eq!(
             parse_markdown_with_sink(
                 doc.as_bytes(),
@@ -3240,76 +3235,8 @@ fn list_item_lazy_continuation_state_machine() {
 #[test]
 fn block_and_inline_state_machine_edges() {
     use super::block::{LineStartKind, SlugDedupTable, classify_line_start};
-    use super::inline_fast::{InlineEmitSink, InlineScratch};
 
-    struct HtmlSink(String);
-    impl<'a> InlineEmitSink<'a> for HtmlSink {
-        fn on_text(&mut self, s: &'a str) {
-            self.0.push_str(s);
-        }
-        fn on_text_bytes(&mut self, b: &[u8]) {
-            self.0.push_str(core::str::from_utf8(b).unwrap_or(""));
-        }
-        fn on_raw_html(&mut self, s: &'a str) {
-            self.0.push_str(s);
-        }
-        fn on_comment(&mut self, body: &'a str) {
-            self.0.push_str(&format!("<!--{body}-->"));
-        }
-        fn on_hard_break(&mut self) {
-            self.0.push_str("<br />");
-        }
-        fn on_code_span(&mut self, raw: &'a str, trimmed: bool) {
-            let s = if trimmed && raw.len() >= 2 {
-                &raw[1..raw.len() - 1]
-            } else {
-                raw
-            };
-            self.0.push_str(&format!("<code>{s}</code>"));
-        }
-        fn on_open_em(&mut self, _: bool) {
-            self.0.push_str("<em>");
-        }
-        fn on_close_em(&mut self) {
-            self.0.push_str("</em>");
-        }
-        fn on_open_strong(&mut self, _: bool) {
-            self.0.push_str("<strong>");
-        }
-        fn on_close_strong(&mut self) {
-            self.0.push_str("</strong>");
-        }
-        fn on_open_del(&mut self, _: bool) {
-            self.0.push_str("<del>");
-        }
-        fn on_close_del(&mut self) {
-            self.0.push_str("</del>");
-        }
-        fn on_open_link(&mut self, href: &str, title: Option<&str>, _: bool) {
-            self.0.push_str(&format!("<a href=\"{href}\""));
-            if let Some(t) = title {
-                self.0.push_str(&format!(" title=\"{t}\""));
-            }
-            self.0.push('>');
-        }
-        fn on_close_link(&mut self) {
-            self.0.push_str("</a>");
-        }
-        fn on_image(&mut self, src: &str, alt: &str, _: Option<&str>) {
-            self.0
-                .push_str(&format!("<img src=\"{src}\" alt=\"{alt}\" />"));
-        }
-        fn on_footnote_ref(&mut self, label: &'a str, _: &str) {
-            self.0.push_str(&format!("[^{label}]"));
-        }
-    }
-
-    let render_fast = |input: &str| -> String {
-        let mut sc = InlineScratch::new();
-        let mut sink = HtmlSink(String::new());
-        sc.parse_and_emit(input, None, None, &mut sink);
-        sink.0
-    };
+    let render_fast = render_inline_fast;
 
     let (bq_t, _) = parse_flat(b"> # Heading\n\n[!NOTE]\n");
     assert!(
@@ -3451,8 +3378,6 @@ fn block_and_inline_state_machine_edges() {
 
 #[test]
 fn commonmark_and_gfm_edge_cases() {
-    use super::inline_fast::{InlineEmitSink, InlineScratch};
-
     fn list_is_loose(tape: &TreeTape<'_>, facts: Option<&TreeFacts>) -> Vec<bool> {
         tape.nodes()
             .iter()
@@ -3709,32 +3634,11 @@ fn commonmark_and_gfm_edge_cases() {
     assert_eq!((idx_ot.tables.len(), idx_ot.stats.blocks), (1, 1));
 
     // extract_alt_from_marks normalizes `\n`, `\0`, and `\|` in table cells.
-    struct AltCap(String);
-    impl<'a> InlineEmitSink<'a> for AltCap {
-        fn on_text(&mut self, _: &'a str) {}
-        fn on_text_bytes(&mut self, _: &[u8]) {}
-        fn on_raw_html(&mut self, _: &'a str) {}
-        fn on_comment(&mut self, _: &'a str) {}
-        fn on_hard_break(&mut self) {}
-        fn on_code_span(&mut self, _: &'a str, _: bool) {}
-        fn on_open_em(&mut self, _: bool) {}
-        fn on_close_em(&mut self) {}
-        fn on_open_strong(&mut self, _: bool) {}
-        fn on_close_strong(&mut self) {}
-        fn on_open_del(&mut self, _: bool) {}
-        fn on_close_del(&mut self) {}
-        fn on_open_link(&mut self, _: &str, _: Option<&str>, _: bool) {}
-        fn on_close_link(&mut self) {}
-        fn on_image(&mut self, _: &str, alt: &str, _: Option<&str>) {
-            self.0.push_str(alt);
-        }
-        fn on_footnote_ref(&mut self, _: &'a str, _: &str) {}
-    }
-    let mut sc = InlineScratch::new();
-    let mut cap = AltCap(String::new());
     let cell = &super::block::split_table_row("| ![`a\\|b\nc\0d`](img) |")[0];
-    sc.parse_and_emit(cell, None, None, &mut cap);
-    assert_eq!(cap.0, "a|b c\u{FFFD}d");
+    assert!(matches!(
+        parse_inline_tree(cell, None, None).as_slice(),
+        [TestInline::Image { alt, .. }] if alt == "a|b c\u{FFFD}d"
+    ));
 
     // Streaming >64 KiB HTML block lines (top-level, blockquoted, and exiting bq comment into `<pre>`).
     for (prefix, suffix) in [
@@ -3839,7 +3743,7 @@ fn commonmark_and_gfm_edge_cases() {
         ("<a x='<b c=\"1\">' y=\"unclosed", &["<b c=\"1\">"][..]),
         ("<a x=\"<b c='1'>\" y='unclosed", &["<b c='1'>"][..]),
     ] {
-        let nodes = parse_inline_tree(src, false, None, None);
+        let nodes = parse_inline_tree(src, None, None);
         for &r in expected_raw {
             assert!(nodes.contains(&TestInline::RawHtml(String::from(r))));
         }
@@ -3886,7 +3790,7 @@ fn angle_link_dest_linearity_ref_defs_and_inline_declarations() {
         assert!(!parse_flat(adv.as_bytes()).0.nodes().is_empty());
     }
     assert_eq!(
-        parse_inline_tree("[a](<foo>)", false, None, None),
+        parse_inline_tree("[a](<foo>)", None, None),
         vec![TestInline::Link {
             href: String::from("foo"),
             title: None,
@@ -3895,7 +3799,7 @@ fn angle_link_dest_linearity_ref_defs_and_inline_declarations() {
         }]
     );
     assert_eq!(
-        parse_inline_tree("[a](<x\n[b](<ok>)", false, None, None),
+        parse_inline_tree("[a](<x\n[b](<ok>)", None, None),
         vec![
             TestInline::Text(String::from("[a](<x\n")),
             TestInline::Link {
@@ -3940,7 +3844,7 @@ fn angle_link_dest_linearity_ref_defs_and_inline_declarations() {
         ("foo <!A1> bar", Some("<!A1>")),
         ("foo <!1> bar", None),
     ] {
-        let nodes = parse_inline_tree(src, false, None, None);
+        let nodes = parse_inline_tree(src, None, None);
         if let Some(raw) = exp_raw {
             assert_eq!(
                 nodes,
@@ -4115,7 +4019,7 @@ fn code_view_list_indented_blockquote_fence_and_links_nul_sanitization() {
 #[test]
 fn task_refdef_writer_entities_nbsp_short_comments_and_fm_cap() {
     assert_eq!(
-        parse_inline_tree("[a](<x) [b](ok)", false, None, None),
+        parse_inline_tree("[a](<x) [b](ok)", None, None),
         vec![
             TestInline::Text(String::from("[a](<x) ")),
             TestInline::Link {
@@ -4161,7 +4065,7 @@ fn task_refdef_writer_entities_nbsp_short_comments_and_fm_cap() {
     }
 
     assert_eq!(
-        parse_inline_tree("[a](foo\\&\u{00A0})", false, None, None),
+        parse_inline_tree("[a](foo\\&\u{00A0})", None, None),
         vec![TestInline::Link {
             href: String::from("foo&\u{00A0}"),
             title: None,
@@ -4205,15 +4109,12 @@ fn task_refdef_writer_entities_nbsp_short_comments_and_fm_cap() {
 
     let pad_len = super::block::MAX_FRONTMATTER_BYTES - "k: ".len() - "\n---\n".len();
     let fm_doc = format!("---\nk: {}\n---\n# Body\n", "a".repeat(pad_len));
-    let opts = MarkdownOptions::default();
     assert!(
         find_elem_tags(&parse_markdown(fm_doc.as_bytes()).unwrap().0)
             .iter()
             .any(|t| t == "frontmatter")
     );
-    let idx_s = scan_markdown_bytes(fm_doc.as_bytes(), &opts, &NeverCancel).unwrap();
-    let idx_c =
-        scan_markdown_read_at(&NonSliceReadAt(fm_doc.into_bytes()), &opts, &NeverCancel).unwrap();
+    let (idx_s, idx_c) = scan_both(fm_doc.as_bytes());
     assert!(idx_s.frontmatter.is_some() && idx_s.frontmatter == idx_c.frontmatter);
 }
 
@@ -4275,22 +4176,8 @@ fn virtual_tabs_writer_table_delim_nbsp_fm_ref_budget_and_task_table() {
         " ".repeat(super::block::MAX_FRONTMATTER_BYTES + 128)
     );
     let opts = MarkdownOptions::default();
-    assert!(
-        scan_markdown_bytes(long_open_fm.as_bytes(), &opts, &NeverCancel)
-            .unwrap()
-            .frontmatter
-            .is_none()
-    );
-    assert!(
-        scan_markdown_read_at(
-            &NonSliceReadAt(long_open_fm.as_bytes().to_vec()),
-            &opts,
-            &NeverCancel
-        )
-        .unwrap()
-        .frontmatter
-        .is_none()
-    );
+    let (idx_lo_s, idx_lo_c) = scan_both(long_open_fm.as_bytes());
+    assert!(idx_lo_s.frontmatter.is_none() && idx_lo_c.frontmatter.is_none());
     assert!(
         !find_elem_tags(&parse_markdown(long_open_fm.as_bytes()).unwrap().0)
             .iter()
@@ -4364,18 +4251,11 @@ fn links_view_multiline_links_and_multiline_code_spans() {
 #[test]
 fn markdown_block_frontmatter_writer_and_casefold() {
     use super::block::MAX_FRONTMATTER_BYTES;
-    use super::inline_fast::{InlineEmitSink, InlineScratch};
 
     let opts = MarkdownOptions::default();
 
     let bq_tab_html = format!("> \t<!-- {} -->\n# Heading\n", "a".repeat(70_000));
-    let idx_s = scan_markdown_bytes(bq_tab_html.as_bytes(), &opts, &NeverCancel).unwrap();
-    let idx_c = scan_markdown_read_at(
-        &NonSliceReadAt(bq_tab_html.into_bytes()),
-        &opts,
-        &NeverCancel,
-    )
-    .unwrap();
+    let (idx_s, idx_c) = scan_both(bq_tab_html.as_bytes());
     assert_eq!(
         (
             idx_s.headings.len(),
@@ -4442,22 +4322,8 @@ fn markdown_block_frontmatter_writer_and_casefold() {
         "---\nk: {}\n---extra\n# Heading\n",
         "a".repeat(MAX_FRONTMATTER_BYTES - 3 - "k: ".len() - 1)
     );
-    assert!(
-        scan_markdown_bytes(fm_eof.as_bytes(), &opts, &NeverCancel)
-            .unwrap()
-            .frontmatter
-            .is_none()
-    );
-    assert!(
-        scan_markdown_read_at(
-            &NonSliceReadAt(fm_eof.as_bytes().to_vec()),
-            &opts,
-            &NeverCancel
-        )
-        .unwrap()
-        .frontmatter
-        .is_none()
-    );
+    let (idx_eof_s, idx_eof_c) = scan_both(fm_eof.as_bytes());
+    assert!(idx_eof_s.frontmatter.is_none() && idx_eof_c.frontmatter.is_none());
     assert!(
         !find_elem_tags(&parse_markdown(fm_eof.as_bytes()).unwrap().0)
             .iter()
@@ -4468,13 +4334,7 @@ fn markdown_block_frontmatter_writer_and_casefold() {
         "---\nk: {}\n---\r\n# Heading\n",
         "a".repeat(MAX_FRONTMATTER_BYTES - 4 - "k: ".len() - 1)
     );
-    let idx_cr_s = scan_markdown_bytes(fm_cr.as_bytes(), &opts, &NeverCancel).unwrap();
-    let idx_cr_c = scan_markdown_read_at(
-        &NonSliceReadAt(fm_cr.as_bytes().to_vec()),
-        &opts,
-        &NeverCancel,
-    )
-    .unwrap();
+    let (idx_cr_s, idx_cr_c) = scan_both(fm_cr.as_bytes());
     assert!(idx_cr_s.frontmatter.is_none() && idx_cr_c.frontmatter.is_none());
     assert_eq!(
         (
@@ -4503,13 +4363,7 @@ fn markdown_block_frontmatter_writer_and_casefold() {
         "---\nk: {}\n---\r\n# Heading\n",
         "a".repeat(MAX_FRONTMATTER_BYTES - 5 - "k: ".len() - 1)
     );
-    let idx_fit_s = scan_markdown_bytes(fm_fit.as_bytes(), &opts, &NeverCancel).unwrap();
-    let idx_fit_c = scan_markdown_read_at(
-        &NonSliceReadAt(fm_fit.as_bytes().to_vec()),
-        &opts,
-        &NeverCancel,
-    )
-    .unwrap();
+    let (idx_fit_s, idx_fit_c) = scan_both(fm_fit.as_bytes());
     assert!(idx_fit_s.frontmatter.is_some() && idx_fit_s.frontmatter == idx_fit_c.frontmatter);
     assert_eq!(
         (
@@ -4574,32 +4428,8 @@ fn markdown_block_frontmatter_writer_and_casefold() {
     let mut ref_map = super::inline::RefLinkMap::new();
     ref_map.insert(String::from("big"), ("x".repeat(200), None));
     ref_map.insert(String::from("s"), (String::from("/s"), None));
-    struct CountLinks(usize);
-    impl<'a> InlineEmitSink<'a> for CountLinks {
-        fn on_text(&mut self, _: &'a str) {}
-        fn on_text_bytes(&mut self, _: &[u8]) {}
-        fn on_raw_html(&mut self, _: &'a str) {}
-        fn on_comment(&mut self, _: &'a str) {}
-        fn on_hard_break(&mut self) {}
-        fn on_code_span(&mut self, _: &'a str, _: bool) {}
-        fn on_open_em(&mut self, _: bool) {}
-        fn on_close_em(&mut self) {}
-        fn on_open_strong(&mut self, _: bool) {}
-        fn on_close_strong(&mut self) {}
-        fn on_open_del(&mut self, _: bool) {}
-        fn on_close_del(&mut self) {}
-        fn on_open_link(&mut self, _: &str, _: Option<&str>, _: bool) {
-            self.0 += 1;
-        }
-        fn on_close_link(&mut self) {}
-        fn on_image(&mut self, _: &str, _: &str, _: Option<&str>) {}
-        fn on_footnote_ref(&mut self, _: &'a str, _: &str) {}
-    }
-    let mut sc = InlineScratch::new();
-    sc.set_ref_expand_budget(100);
-    let mut cnt = CountLinks(0);
-    sc.parse_and_emit("[big] [s]", Some(&ref_map), None, &mut cnt);
-    assert!(sc.ref_expand_exceeded() && cnt.0 == 0);
+    let (nodes, exceeded) = parse_inline_tree_budget("[big] [s]", Some(&ref_map), None, Some(100));
+    assert!(exceeded && !nodes.iter().any(|n| matches!(n, TestInline::Link { .. })));
 
     for (src, exp) in [
         ("[ẞ]: /u\n\n[SS]\n", "<p><a href=\"/u\">SS</a></p>"),
@@ -4686,7 +4516,6 @@ fn links_view_streaming_long_html_comment_and_exact_multiline_lines() {
 #[test]
 fn frontmatter_utf8_multibyte_straddling_64k_boundary() {
     let max_fm = super::block::MAX_FRONTMATTER_BYTES;
-    let opts = MarkdownOptions::default();
 
     let doc1 = format!(
         "---\nk: {}\u{00E9}\n---\n# Heading\n",
@@ -4727,13 +4556,7 @@ fn frontmatter_utf8_multibyte_straddling_64k_boundary() {
                 .iter()
                 .any(|t| t == "frontmatter")
         );
-        let idx_s = scan_markdown_bytes(doc.as_bytes(), &opts, &NeverCancel).unwrap();
-        let idx_c = scan_markdown_read_at(
-            &NonSliceReadAt(doc.as_bytes().to_vec()),
-            &opts,
-            &NeverCancel,
-        )
-        .unwrap();
+        let (idx_s, idx_c) = scan_both(doc.as_bytes());
         assert!(idx_s.frontmatter.is_none() && idx_c.frontmatter.is_none());
         if full_eq {
             assert_eq!(idx_s, idx_c);
@@ -4852,17 +4675,8 @@ fn table_roundtrip_backslashes_before_pipe_idempotent() {
 
 #[test]
 fn streaming_html_probe_respects_empty_second_line_blocked() {
-    let opts = MarkdownOptions::default();
-
     let doc_code = format!("-\n\n    <!-- {} -->\n\n# After\n", "x".repeat(70_000));
-    let idx_s = scan_markdown_bytes(doc_code.as_bytes(), &opts, &NeverCancel).unwrap();
-    let idx_c = scan_markdown_read_at(
-        &NonSliceReadAt(doc_code.as_bytes().to_vec()),
-        &opts,
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(idx_s, idx_c);
+    let idx_s = assert_scan_parity(doc_code.as_bytes());
     assert_eq!(
         (
             idx_s.code_blocks.len(),
@@ -4886,10 +4700,7 @@ fn streaming_html_probe_respects_empty_second_line_blocked() {
     );
 
     let doc_html = format!("-\n\n  <!-- {} -->\n\n# After\n", "x".repeat(70_000));
-    let idx_hs = scan_markdown_bytes(doc_html.as_bytes(), &opts, &NeverCancel).unwrap();
-    let idx_hc =
-        scan_markdown_read_at(&NonSliceReadAt(doc_html.into_bytes()), &opts, &NeverCancel).unwrap();
-    assert_eq!(idx_hs, idx_hc);
+    let idx_hs = assert_scan_parity(doc_html.as_bytes());
     assert!(idx_hs.code_blocks.is_empty());
     assert_eq!(
         (
@@ -4906,10 +4717,7 @@ fn table_header_escaped_backtick_before_pipe() {
     let opts = MarkdownOptions::default();
 
     let src1 = b"| \\`foo \\| bar |\n| --- |\n";
-    let idx1_s = scan_markdown_bytes(src1, &opts, &NeverCancel).unwrap();
-    let idx1_c =
-        scan_markdown_read_at(&NonSliceReadAt(src1.to_vec()), &opts, &NeverCancel).unwrap();
-    assert_eq!(idx1_s, idx1_c);
+    let idx1_s = assert_scan_parity(src1);
     assert_eq!(
         (idx1_s.tables.len(), idx1_s.tables[0].headers.as_slice()),
         (1, &[String::from("\\`foo | bar")][..])

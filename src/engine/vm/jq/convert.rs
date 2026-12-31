@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::host::CancelToken;
-use crate::model::columnar::{ScalarValue as SV, ScalarValue, TimeUnit};
+use crate::model::columnar::{ScalarValue as SV, ScalarValue};
 
 use super::super::store::{MAX_JSON_DEPTH, VmStore};
 use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueHandle, ValueTag as VT};
@@ -13,50 +13,18 @@ use super::json_ser::{NodeRef, UnpackedNode as U, unpack_node};
 use super::{arena_kind, check_work};
 
 fn scalar_from_leaf_handle(h: VH, store: &VmStore<'_>) -> SV {
-    match h.tag() {
-        VT::Null => SV::Null,
-        VT::Absent => SV::Absent,
-        VT::Bool => SV::Bool(h.as_bool().unwrap_or(false)),
-        VT::Int => SV::Int64(h.as_i64().unwrap_or(0)),
-        VT::UInt => SV::UInt64(h.as_u64().unwrap_or(0)),
-        VT::Float => SV::Float64(h.as_f64().unwrap_or(0.0)),
-        VT::Date32 => SV::Date32(h.as_date32().unwrap_or(0)),
-        VT::Timestamp64 => {
-            let (ticks, tz_id, unit) = h.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
-            SV::Timestamp64 { ticks, tz_id, unit }
-        }
-        VT::Decimal64 => {
-            let (v, precision, scale) = h.as_decimal64().unwrap_or((0, 18, 0));
-            SV::Decimal128 {
-                value: i128::from(v),
-                precision,
-                scale,
-            }
-        }
-        VT::StrInline | VT::StrSpan => {
-            SV::Utf8(String::from_utf8_lossy(store.str_bytes(&h)).into_owned())
-        }
-        VT::BytesInline | VT::BytesSpan => SV::Binary(store.str_bytes(&h).to_vec()),
-        VT::ArenaBigInt => match arena_kind(h, store) {
+    if h.tag() == VT::ArenaBigInt {
+        return match arena_kind(h, store) {
             Some(ASK::BigInt(bi)) => bi
                 .to_i128()
                 .map_or_else(|| SV::Float64(bi.to_f64()), SV::Int128),
             _ => SV::Int64(0),
-        },
-        VT::ArenaDecimal128 => match arena_kind(h, store) {
-            Some(&ASK::Decimal128 {
-                value,
-                precision,
-                scale,
-            }) => SV::Decimal128 {
-                value,
-                precision,
-                scale,
-            },
-            _ => SV::Int64(0),
-        },
-        _ => SV::Null,
+        };
     }
+    super::super::handle_as_view(&h, store).map_or(
+        SV::Null,
+        crate::model::value_view::ValueView::to_owned_scalar,
+    )
 }
 
 /// Converts a [`ValueHandle`] into an owned [`ScalarValue`] iteratively (stack-safe to `MAX_JSON_DEPTH`).

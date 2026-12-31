@@ -3,7 +3,6 @@
 //! validated typed models) comparing `stury` against `saphyr`, `serde_yaml_ng`, `toml`,
 //! `roxmltree`, `quick-xml`, `lol_html`, `comrak`, `pulldown-cmark`, and `prost-reflect`.
 
-use std::fs;
 use std::path::Path;
 
 use saphyr::LoadableYamlNode as _;
@@ -13,7 +12,10 @@ use stury::model::typed_model::{IssueList, ValidationIssue};
 use stury::ops::html_rewrite::{HtmlRewriter, RewriterConfig};
 use stury::{FormatId, SturyDecode, SturyModel};
 
-use super::{compile_proto_message, fnv1a, push_case, push_case_note, tape_object_field_array_len};
+use super::{
+    compile_proto_message, fnv1a, push_case, push_case_note, read_fixture,
+    tape_object_field_array_len,
+};
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
@@ -52,18 +54,23 @@ struct ServiceEntry {
     tls: bool,
 }
 
-fn validate_and_digest_service_config(cfg: &ServiceConfig) -> u64 {
-    assert!(cfg.cluster.len() >= 2);
-    assert!((1..=1000).contains(&cfg.replicas));
+#[inline(always)]
+fn digest_service_config<const VALIDATE: bool>(cfg: &ServiceConfig) -> u64 {
+    if VALIDATE {
+        assert!(cfg.cluster.len() >= 2);
+        assert!((1..=1000).contains(&cfg.replicas));
+    }
     let mut sum = (cfg.cluster.len() as u64)
         .wrapping_add(cfg.replicas as u64)
         .wrapping_add(cfg.services.len() as u64);
     for s in &cfg.services {
-        assert!(s.id >= 0);
-        assert!((3..=64).contains(&s.name.len()));
-        assert!(s.region.len() >= 2);
-        assert!((1..=65535).contains(&s.port));
-        assert!((1..=100).contains(&s.replicas));
+        if VALIDATE {
+            assert!(s.id >= 0);
+            assert!((3..=64).contains(&s.name.len()));
+            assert!(s.region.len() >= 2);
+            assert!((1..=65535).contains(&s.port));
+            assert!((1..=100).contains(&s.replicas));
+        }
         sum = sum
             .wrapping_add(s.id as u64)
             .wrapping_add(s.name.len() as u64)
@@ -75,20 +82,23 @@ fn validate_and_digest_service_config(cfg: &ServiceConfig) -> u64 {
     sum
 }
 
-fn digest_service_config(cfg: &ServiceConfig) -> u64 {
-    let mut sum = (cfg.cluster.len() as u64)
-        .wrapping_add(cfg.replicas as u64)
-        .wrapping_add(cfg.services.len() as u64);
-    for s in &cfg.services {
-        sum = sum
-            .wrapping_add(s.id as u64)
-            .wrapping_add(s.name.len() as u64)
-            .wrapping_add(s.region.len() as u64)
-            .wrapping_add(s.port as u64)
-            .wrapping_add(s.replicas as u64)
-            .wrapping_add(u64::from(s.tls));
+#[inline(always)]
+fn count_pulldown_md(text: &str, opts: pulldown_cmark::Options) -> (u64, u64, u64) {
+    let (mut h2, mut code, mut links) = (0u64, 0u64, 0u64);
+    for ev in pulldown_cmark::Parser::new_ext(text, opts) {
+        if let pulldown_cmark::Event::Start(tag) = ev {
+            match tag {
+                pulldown_cmark::Tag::Heading {
+                    level: pulldown_cmark::HeadingLevel::H2,
+                    ..
+                } => h2 += 1,
+                pulldown_cmark::Tag::CodeBlock(_) => code += 1,
+                pulldown_cmark::Tag::Link { .. } => links += 1,
+                _ => {}
+            }
+        }
     }
-    sum
+    (h2, code, links)
 }
 
 pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, String> {
@@ -96,32 +106,32 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     let stury_ver = stury::VERSION;
 
     // 1. YAML parse: stury vs saphyr vs serde_yaml_ng
+    let yaml_data = read_fixture(fixtures_dir, "config.yaml")?;
     {
-        let data = fs::read(fixtures_dir.join("config.yaml"))
-            .map_err(|e| format!("read config.yaml: {e}"))?;
-        let text = std::str::from_utf8(&data).map_err(|e| format!("utf8 config.yaml: {e}"))?;
-        let len = data.len() as u64;
+        let text = std::str::from_utf8(&yaml_data).map_err(|e| format!("utf8 config.yaml: {e}"))?;
+        let len = yaml_data.len() as u64;
 
-        let mut entries = Vec::new();
-        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let tape = stury_yaml::parse_yaml_to_tape(&data).expect("stury yaml tape");
-            let top = tape.container_len(0).unwrap_or(0) as u64;
-            ProbeOutcome::count(top)
-        }));
-        entries.push(measure_lib("saphyr", Some("0.3"), len, cfg, || {
-            let docs = saphyr::Yaml::load_from_str(text).expect("saphyr yaml");
-            let top = docs
-                .first()
-                .and_then(|d| d.as_mapping())
-                .map(|m| m.len() as u64)
-                .unwrap_or(0);
-            ProbeOutcome::count(top)
-        }));
-        entries.push(measure_lib("serde_yaml_ng", Some("0.10"), len, cfg, || {
-            let v: serde_yaml_ng::Value = serde_yaml_ng::from_slice(&data).expect("serde_yaml_ng");
-            let top = v.as_mapping().map(|m| m.len() as u64).unwrap_or(0);
-            ProbeOutcome::count(top)
-        }));
+        let entries = vec![
+            measure_lib("stury", Some(stury_ver), len, cfg, || {
+                let tape = stury_yaml::parse_yaml_to_tape(&yaml_data).expect("stury yaml tape");
+                ProbeOutcome::count(tape.container_len(0).unwrap_or(0) as u64)
+            }),
+            measure_lib("saphyr", Some("0.3"), len, cfg, || {
+                let docs = saphyr::Yaml::load_from_str(text).expect("saphyr yaml");
+                let top = docs
+                    .first()
+                    .and_then(|d| d.as_mapping())
+                    .map(|m| m.len() as u64)
+                    .unwrap_or(0);
+                ProbeOutcome::count(top)
+            }),
+            measure_lib("serde_yaml_ng", Some("0.10"), len, cfg, || {
+                let v: serde_yaml_ng::Value =
+                    serde_yaml_ng::from_slice(&yaml_data).expect("serde_yaml_ng");
+                let top = v.as_mapping().map(|m| m.len() as u64).unwrap_or(0);
+                ProbeOutcome::count(top)
+            }),
+        ];
         push_case(
             &mut cases,
             "markup_config",
@@ -134,22 +144,21 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 2. TOML parse: stury vs `toml` crate
     {
-        let data = fs::read(fixtures_dir.join("config.toml"))
-            .map_err(|e| format!("read config.toml: {e}"))?;
+        let data = read_fixture(fixtures_dir, "config.toml")?;
         let text = std::str::from_utf8(&data).map_err(|e| format!("utf8 config.toml: {e}"))?;
         let len = data.len() as u64;
 
-        let mut entries = Vec::new();
-        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let tape = stury_toml::parse_toml_tape(&data).expect("stury toml tape");
-            let top = tape.container_len(0).unwrap_or(0) as u64;
-            ProbeOutcome::count(top)
-        }));
-        entries.push(measure_lib("toml", Some("0.8"), len, cfg, || {
-            let v: toml::Value = toml::from_str(text).expect("toml parse");
-            let top = v.as_table().map(|t| t.len() as u64).unwrap_or(0);
-            ProbeOutcome::count(top)
-        }));
+        let entries = vec![
+            measure_lib("stury", Some(stury_ver), len, cfg, || {
+                let tape = stury_toml::parse_toml_tape(&data).expect("stury toml tape");
+                ProbeOutcome::count(tape.container_len(0).unwrap_or(0) as u64)
+            }),
+            measure_lib("toml", Some("0.8"), len, cfg, || {
+                let v: toml::Value = toml::from_str(text).expect("toml parse");
+                let top = v.as_table().map(|t| t.len() as u64).unwrap_or(0);
+                ProbeOutcome::count(top)
+            }),
+        ];
         push_case(
             &mut cases,
             "markup_config",
@@ -162,43 +171,43 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 3. XML parse: stury vs roxmltree vs quick-xml
     {
-        let data = fs::read(fixtures_dir.join("catalog.xml"))
-            .map_err(|e| format!("read catalog.xml: {e}"))?;
+        let data = read_fixture(fixtures_dir, "catalog.xml")?;
         let text = std::str::from_utf8(&data).map_err(|e| format!("utf8 catalog.xml: {e}"))?;
         let len = data.len() as u64;
 
-        let mut entries = Vec::new();
-        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let (tape, _) = stury_xml::parse_xml_to_tape(&data).expect("stury xml tape");
-            let mut elems = 0u64;
-            for n in tape.nodes() {
-                if n.kind() == Some(stury::model::NodeKind::Element) {
-                    elems += 1;
-                }
-            }
-            ProbeOutcome::count(elems)
-        }));
-        entries.push(measure_lib("roxmltree", Some("0.21"), len, cfg, || {
-            let doc = roxmltree::Document::parse(text).expect("roxmltree");
-            let elems = doc.descendants().filter(|n| n.is_element()).count() as u64;
-            ProbeOutcome::count(elems)
-        }));
-        entries.push(measure_lib("quick-xml", Some("0.42"), len, cfg, || {
-            let mut reader = quick_xml::Reader::from_reader(data.as_slice());
-            let mut buf = Vec::with_capacity(256);
-            let mut elems = 0u64;
-            loop {
-                match reader.read_event_into(&mut buf).expect("quick-xml event") {
-                    quick_xml::events::Event::Start(_) | quick_xml::events::Event::Empty(_) => {
+        let entries = vec![
+            measure_lib("stury", Some(stury_ver), len, cfg, || {
+                let (tape, _) = stury_xml::parse_xml_to_tape(&data).expect("stury xml tape");
+                let mut elems = 0u64;
+                for n in tape.nodes() {
+                    if n.kind() == Some(stury::model::NodeKind::Element) {
                         elems += 1;
                     }
-                    quick_xml::events::Event::Eof => break,
-                    _ => {}
                 }
-                buf.clear();
-            }
-            ProbeOutcome::count(elems)
-        }));
+                ProbeOutcome::count(elems)
+            }),
+            measure_lib("roxmltree", Some("0.21"), len, cfg, || {
+                let doc = roxmltree::Document::parse(text).expect("roxmltree");
+                let elems = doc.descendants().filter(|n| n.is_element()).count() as u64;
+                ProbeOutcome::count(elems)
+            }),
+            measure_lib("quick-xml", Some("0.42"), len, cfg, || {
+                let mut reader = quick_xml::Reader::from_reader(data.as_slice());
+                let mut buf = Vec::with_capacity(256);
+                let mut elems = 0u64;
+                loop {
+                    match reader.read_event_into(&mut buf).expect("quick-xml event") {
+                        quick_xml::events::Event::Start(_) | quick_xml::events::Event::Empty(_) => {
+                            elems += 1;
+                        }
+                        quick_xml::events::Event::Eof => break,
+                        _ => {}
+                    }
+                    buf.clear();
+                }
+                ProbeOutcome::count(elems)
+            }),
+        ];
         push_case(
             &mut cases,
             "markup_config",
@@ -211,8 +220,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 4. HTML5 parse
     {
-        let data =
-            fs::read(fixtures_dir.join("page.html")).map_err(|e| format!("read page.html: {e}"))?;
+        let data = read_fixture(fixtures_dir, "page.html")?;
         let len = data.len() as u64;
         let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
             let (tape, _) = html::parse_html(&data).expect("stury html");
@@ -275,7 +283,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     ];
 
     for (case_id, file, fmt, desc) in config_specs {
-        let data = fs::read(fixtures_dir.join(file)).map_err(|e| format!("read {file}: {e}"))?;
+        let data = read_fixture(fixtures_dir, file)?;
         let len = data.len() as u64;
         let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
             stury::validate(&data, fmt).expect("stury validate");
@@ -286,8 +294,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 6. Streaming HTML5 rewriter (4 KiB chunks): stury HtmlRewriter vs lol_html (pure Rust)
     {
-        let data = fs::read(fixtures_dir.join("page_edit_500.html"))
-            .map_err(|e| format!("read page_edit_500.html: {e}"))?;
+        let data = read_fixture(fixtures_dir, "page_edit_500.html")?;
         let len = data.len() as u64;
 
         let mut entries = Vec::new();
@@ -344,21 +351,20 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 7. Validated Typed Model (`#[derive(SturyModel)]` + cross-format YAML `TapeDecode`)
     {
-        let data = fs::read(fixtures_dir.join("config.yaml"))
-            .map_err(|e| format!("read config.yaml: {e}"))?;
-        let len = data.len() as u64;
-
-        let mut entries = Vec::new();
-        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let tape = stury_yaml::parse_yaml_to_tape(&data).expect("yaml tape");
-            let model = ServiceConfig::load_validated_tape(&tape).expect("yaml validated model");
-            ProbeOutcome::checksum(digest_service_config(&model))
-        }));
-        entries.push(measure_lib("serde_yaml_ng", Some("0.10"), len, cfg, || {
-            let model: ServiceConfig =
-                serde_yaml_ng::from_slice(&data).expect("serde_yaml_ng decode");
-            ProbeOutcome::checksum(validate_and_digest_service_config(&model))
-        }));
+        let len = yaml_data.len() as u64;
+        let entries = vec![
+            measure_lib("stury", Some(stury_ver), len, cfg, || {
+                let tape = stury_yaml::parse_yaml_to_tape(&yaml_data).expect("yaml tape");
+                let model =
+                    ServiceConfig::load_validated_tape(&tape).expect("yaml validated model");
+                ProbeOutcome::checksum(digest_service_config::<false>(&model))
+            }),
+            measure_lib("serde_yaml_ng", Some("0.10"), len, cfg, || {
+                let model: ServiceConfig =
+                    serde_yaml_ng::from_slice(&yaml_data).expect("serde_yaml_ng decode");
+                ProbeOutcome::checksum(digest_service_config::<true>(&model))
+            }),
+        ];
         push_case(
             &mut cases,
             "markup_config",
@@ -372,8 +378,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     // 8. Markdown parse (500 sections, YAML frontmatter + fenced code + links):
     //    stury vs comrak (full DOM AST) vs pulldown-cmark (streaming pull parser)
     {
-        let data =
-            fs::read(fixtures_dir.join("config.md")).map_err(|e| format!("read config.md: {e}"))?;
+        let data = read_fixture(fixtures_dir, "config.md")?;
         let len = data.len() as u64;
         let pack_md = |h2: u64, code: u64, links: u64| {
             ProbeOutcome::checksum(h2 ^ code.rotate_left(16) ^ links.rotate_left(32))
@@ -391,65 +396,47 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             | pulldown_cmark::Options::ENABLE_TASKLISTS
             | pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
 
-        let mut entries = Vec::new();
-        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let (tape, _facts) =
-                stury::formats::markdown::parse_markdown(&data).expect("stury markdown");
-            let nodes = tape.nodes();
-            let (mut h2, mut code, mut links) = (0u64, 0u64, 0u64);
-            for (i, n) in nodes.iter().enumerate() {
-                if n.kind() == Some(stury::model::NodeKind::Element)
-                    && let Some(tag_node) = nodes.get(i + 1)
-                {
-                    match tape.raw_bytes(*tag_node).unwrap_or(&[]) {
-                        b"h2" => h2 += 1,
-                        b"pre" => code += 1,
-                        b"a" => links += 1,
-                        _ => {}
-                    }
-                }
-            }
-            pack_md(h2, code, links)
-        }));
-        entries.push(measure_lib("comrak", Some("1.5"), len, cfg, || {
-            let text = std::str::from_utf8(&data).expect("utf8 config.md");
-            let arena = comrak::Arena::new();
-            let root = comrak::parse_document(&arena, text, &comrak_opts);
-            let (mut h2, mut code, mut links) = (0u64, 0u64, 0u64);
-            for node in root.descendants() {
-                match node.data.borrow().value {
-                    comrak::nodes::NodeValue::Heading(ref h) if h.level == 2 => h2 += 1,
-                    comrak::nodes::NodeValue::CodeBlock(_) => code += 1,
-                    comrak::nodes::NodeValue::Link(_) => links += 1,
-                    _ => {}
-                }
-            }
-            pack_md(h2, code, links)
-        }));
-        entries.push(measure_lib(
-            "pulldown-cmark",
-            Some("0.13"),
-            len,
-            cfg,
-            || {
-                let text = std::str::from_utf8(&data).expect("utf8 config.md");
+        let entries = vec![
+            measure_lib("stury", Some(stury_ver), len, cfg, || {
+                let (tape, _facts) =
+                    stury::formats::markdown::parse_markdown(&data).expect("stury markdown");
+                let nodes = tape.nodes();
                 let (mut h2, mut code, mut links) = (0u64, 0u64, 0u64);
-                for ev in pulldown_cmark::Parser::new_ext(text, pd_opts) {
-                    if let pulldown_cmark::Event::Start(tag) = ev {
-                        match tag {
-                            pulldown_cmark::Tag::Heading {
-                                level: pulldown_cmark::HeadingLevel::H2,
-                                ..
-                            } => h2 += 1,
-                            pulldown_cmark::Tag::CodeBlock(_) => code += 1,
-                            pulldown_cmark::Tag::Link { .. } => links += 1,
+                for (i, n) in nodes.iter().enumerate() {
+                    if n.kind() == Some(stury::model::NodeKind::Element)
+                        && let Some(tag_node) = nodes.get(i + 1)
+                    {
+                        match tape.raw_bytes(*tag_node).unwrap_or(&[]) {
+                            b"h2" => h2 += 1,
+                            b"pre" => code += 1,
+                            b"a" => links += 1,
                             _ => {}
                         }
                     }
                 }
                 pack_md(h2, code, links)
-            },
-        ));
+            }),
+            measure_lib("comrak", Some("1.5"), len, cfg, || {
+                let text = std::str::from_utf8(&data).expect("utf8 config.md");
+                let arena = comrak::Arena::new();
+                let root = comrak::parse_document(&arena, text, &comrak_opts);
+                let (mut h2, mut code, mut links) = (0u64, 0u64, 0u64);
+                for node in root.descendants() {
+                    match node.data.borrow().value {
+                        comrak::nodes::NodeValue::Heading(ref h) if h.level == 2 => h2 += 1,
+                        comrak::nodes::NodeValue::CodeBlock(_) => code += 1,
+                        comrak::nodes::NodeValue::Link(_) => links += 1,
+                        _ => {}
+                    }
+                }
+                pack_md(h2, code, links)
+            }),
+            measure_lib("pulldown-cmark", Some("0.13"), len, cfg, || {
+                let text = std::str::from_utf8(&data).expect("utf8 config.md");
+                let (h2, code, links) = count_pulldown_md(text, pd_opts);
+                pack_md(h2, code, links)
+            }),
+        ];
         push_case_note(
             &mut cases,
             "markup_config",
@@ -503,22 +490,12 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 (): (),
                 lo: u64,
                 len: u32,
-                _kind: stury::model::NodeKind,
+                kind: stury::model::NodeKind,
                 role: stury::model::NodeRole,
-                _flags: u16,
+                flags: u16,
             ) -> ((), stury::model::SinkAction) {
-                if self.expect_tag && role == stury::model::NodeRole::Key {
-                    self.expect_tag = false;
-                    let s = lo as usize;
-                    let e = s + len as usize;
-                    if let Some(tag) = self.src.get(s..e) {
-                        match tag {
-                            b"h2" => self.h2 += 1,
-                            b"pre" => self.code += 1,
-                            b"a" => self.links += 1,
-                            _ => {}
-                        }
-                    }
+                if let Some(tag) = self.src.get(lo as usize..lo as usize + len as usize) {
+                    return self.on_scalar_bytes((), tag, kind, role, flags);
                 }
                 ((), stury::model::SinkAction::Continue)
             }
@@ -543,48 +520,30 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 ((), stury::model::SinkAction::Continue)
             }
         }
-        let mut stream_entries = Vec::new();
-        stream_entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let mut sink = MdCountSink {
-                src: &data,
-                expect_tag: false,
-                h2: 0,
-                code: 0,
-                links: 0,
-            };
-            stury::formats::markdown::parse_markdown_with_sink(
-                &data,
-                &stury::formats::markdown::MarkdownOptions::flat(),
-                &stury::host::NeverCancel,
-                &mut sink,
-            )
-            .expect("stury markdown stream");
-            pack_md(sink.h2, sink.code, sink.links)
-        }));
-        stream_entries.push(measure_lib(
-            "pulldown-cmark",
-            Some("0.13"),
-            len,
-            cfg,
-            || {
+        let stream_entries = vec![
+            measure_lib("stury", Some(stury_ver), len, cfg, || {
+                let mut sink = MdCountSink {
+                    src: &data,
+                    expect_tag: false,
+                    h2: 0,
+                    code: 0,
+                    links: 0,
+                };
+                stury::formats::markdown::parse_markdown_with_sink(
+                    &data,
+                    &stury::formats::markdown::MarkdownOptions::flat(),
+                    &stury::host::NeverCancel,
+                    &mut sink,
+                )
+                .expect("stury markdown stream");
+                pack_md(sink.h2, sink.code, sink.links)
+            }),
+            measure_lib("pulldown-cmark", Some("0.13"), len, cfg, || {
                 let text = std::str::from_utf8(&data).expect("utf8 config.md");
-                let (mut h2, mut code, mut links) = (0u64, 0u64, 0u64);
-                for ev in pulldown_cmark::Parser::new_ext(text, pd_opts) {
-                    if let pulldown_cmark::Event::Start(tag) = ev {
-                        match tag {
-                            pulldown_cmark::Tag::Heading {
-                                level: pulldown_cmark::HeadingLevel::H2,
-                                ..
-                            } => h2 += 1,
-                            pulldown_cmark::Tag::CodeBlock(_) => code += 1,
-                            pulldown_cmark::Tag::Link { .. } => links += 1,
-                            _ => {}
-                        }
-                    }
-                }
+                let (h2, code, links) = count_pulldown_md(text, pd_opts);
                 pack_md(h2, code, links)
-            },
-        ));
+            }),
+        ];
         push_case_note(
             &mut cases,
             "markup_config",
@@ -624,8 +583,7 @@ message ServiceFleet {
         let services_field = fleet_desc
             .get_field_by_name("services")
             .ok_or_else(|| "missing bench.ServiceFleet.services field".to_owned())?;
-        let data = fs::read(fixtures_dir.join("config.textproto"))
-            .map_err(|e| format!("read config.textproto: {e}"))?;
+        let data = read_fixture(fixtures_dir, "config.textproto")?;
         let len = data.len() as u64;
 
         let mut entries = Vec::new();

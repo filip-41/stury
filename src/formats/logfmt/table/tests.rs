@@ -16,8 +16,8 @@ use super::*;
 use crate::host::{CancelToken, Executor, InlineExecutor, NeverCancel, ReadAt};
 use crate::model::SourceErrorKind;
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, CmpOp, ColumnData, LogicalType, OwnedBatch, PredicateOp,
-    ScalarValue, ScanPredicate,
+    BATCH_SIZE, CmpOp, ColumnData, LogicalType, OwnedBatch, PredicateOp, ScalarValue,
+    ScanPredicate, TestBudget,
 };
 use crate::model::format::Duplicates;
 
@@ -58,42 +58,6 @@ impl CancelAfter {
 impl CancelToken for CancelAfter {
     fn is_cancelled(&self) -> bool {
         self.polls.fetch_add(1, Ordering::Relaxed) >= self.cancel_at
-    }
-}
-
-struct CappedBudget {
-    limit: usize,
-    used: AtomicUsize,
-}
-impl CappedBudget {
-    fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            used: AtomicUsize::new(0),
-        }
-    }
-}
-impl BudgetAccount for CappedBudget {
-    fn try_reserve(&self, bytes: usize) -> bool {
-        let mut cur = self.used.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = cur.checked_add(bytes) else {
-                return false;
-            };
-            if next > self.limit {
-                return false;
-            }
-            match self
-                .used
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => return true,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-    fn release(&self, bytes: usize) {
-        self.used.fetch_sub(bytes, Ordering::AcqRel);
     }
 }
 
@@ -165,6 +129,9 @@ fn pred_ge(col: usize, v: i64) -> ScanPredicate {
         op: PredicateOp::Cmp(CmpOp::Ge, sv_i(v)),
     }
 }
+fn pred_op(col: usize, op: PredicateOp) -> ScanPredicate {
+    ScanPredicate { col, op }
+}
 fn vec_ra(data: &[u8], as_slice: bool) -> Arc<dyn ReadAt> {
     Arc::new(VecRa(Arc::from(data), as_slice))
 }
@@ -213,13 +180,10 @@ fn drain_col0_i64(r: &LogfmtProjectedReader) -> Result<Vec<i64>, SourceError> {
     Ok(out)
 }
 fn flatten_col(r: &LogfmtTableResult, ci: usize) -> Vec<ScalarValue> {
-    let mut out = Vec::new();
-    for b in &r.batches {
-        for row in 0..b.raw_len {
-            out.push(b.columns[ci].slice_row_typed_scalar(row));
-        }
-    }
-    out
+    r.batches
+        .iter()
+        .flat_map(|b| (0..b.raw_len).map(|row| b.columns[ci].slice_row_typed_scalar(row)))
+        .collect()
 }
 fn tbl(src: &[u8]) -> Result<LogfmtTableResult, SourceError> {
     read_logfmt_table_batches(src, LogfmtOptions::default(), &NeverCancel)
@@ -243,6 +207,12 @@ fn proj_pred(
 }
 fn cell(b: &OwnedBatch, col: usize, row: usize) -> ScalarValue {
     b.columns[col].slice_row_typed_scalar(row)
+}
+fn assert_tables_equal(a: &LogfmtTableResult, b: &LogfmtTableResult) {
+    assert_eq!((&a.names, &a.schema), (&b.names, &b.schema));
+    for ci in 0..a.names.len() {
+        assert_eq!(flatten_col(a, ci), flatten_col(b, ci), "col {ci}");
+    }
 }
 fn pad_comments_to(target: usize) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -426,62 +396,67 @@ fn parallel_morsel_matches_single_thread_and_handles_drift() {
         );
     }
     assert!(build_morsel_ranges(&buf, 4).len() >= 3);
-    let single = read_logfmt_table_batches(&buf, LogfmtOptions::default(), &NeverCancel).unwrap();
+    let single = tbl(&buf).unwrap();
     let pool = crate::host::ThreadPoolExecutor::new(4);
     let par =
         read_logfmt_table_batches_parallel(&buf, LogfmtOptions::default(), &pool, &NeverCancel)
             .unwrap();
-    assert_eq!(single.names, par.names);
-    assert_eq!(single.schema, par.schema);
     let sum_rows = |r: &LogfmtTableResult| r.batches.iter().map(|b| b.raw_len).sum::<usize>();
-    assert_eq!(sum_rows(&single), total_rows);
-    assert_eq!(sum_rows(&par), total_rows);
-    for ci in 0..single.names.len() {
-        assert_eq!(flatten_col(&single, ci), flatten_col(&par, ci), "col {ci}");
-    }
+    assert_eq!(
+        (sum_rows(&single), sum_rows(&par)),
+        (total_rows, total_rows)
+    );
+    assert_tables_equal(&single, &par);
 
-    for col_name in ["f64_var", "big_i64_f64", "f64_big_i64", "iu_utf8", "iu_f64"] {
+    for (col_name, checks) in [
+        (
+            "f64_var",
+            vec![(0, sv_i(1)), (1, sv_f(1.5)), (3800, sv_u("bad"))],
+        ),
+        (
+            "big_i64_f64",
+            vec![(0, sv_i(9_007_199_254_740_993)), (3800, sv_f(2.5))],
+        ),
+        (
+            "f64_big_i64",
+            vec![
+                (0, sv_i(3)),
+                (1, sv_f(3.25)),
+                (3800, sv_i(9_007_199_254_740_993)),
+            ],
+        ),
+        (
+            "iu_utf8",
+            vec![
+                (0, sv_i(-7)),
+                (1, sv_d(i128::from(u64::MAX), 38)),
+                (2, ScalarValue::Null),
+                (3800, sv_u("oops")),
+            ],
+        ),
+        (
+            "iu_f64",
+            vec![
+                (0, sv_i(-9)),
+                (1, sv_d(i128::from(u64::MAX - 1), 38)),
+                (3800, sv_f(4.5)),
+            ],
+        ),
+    ] {
         let ci = par.names.iter().position(|n| n == col_name).unwrap();
         assert_eq!(par.schema[ci], LogicalType::Variant, "{col_name}");
+        let v = flatten_col(&par, ci);
         assert!(
-            !flatten_col(&par, ci).iter().any(|v| matches!(
-                v,
+            !v.iter().any(|x| matches!(
+                x,
                 ScalarValue::Decimal128 { value, .. } if i64::try_from(*value).is_ok()
             )),
             "column {col_name} must never emit Decimal128 for i64-range integers in Variant"
         );
+        for (idx, want) in checks {
+            assert_eq!(v[idx], want, "{col_name}[{idx}]");
+        }
     }
-    let col_by = |name: &str| flatten_col(&par, par.names.iter().position(|n| n == name).unwrap());
-    let v = col_by("f64_var");
-    assert_eq!(
-        (&v[0], &v[1], &v[3800]),
-        (&sv_i(1), &sv_f(1.5), &sv_u("bad"))
-    );
-    let v = col_by("big_i64_f64");
-    assert_eq!(
-        (&v[0], &v[3800]),
-        (&sv_i(9_007_199_254_740_993), &sv_f(2.5))
-    );
-    let v = col_by("f64_big_i64");
-    assert_eq!(
-        (&v[0], &v[1], &v[3800]),
-        (&sv_i(3), &sv_f(3.25), &sv_i(9_007_199_254_740_993))
-    );
-    let v = col_by("iu_utf8");
-    assert_eq!(
-        (&v[0], &v[1], &v[2], &v[3800]),
-        (
-            &sv_i(-7),
-            &sv_d(i128::from(u64::MAX), 38),
-            &ScalarValue::Null,
-            &sv_u("oops")
-        )
-    );
-    let v = col_by("iu_f64");
-    assert_eq!(
-        (&v[0], &v[1], &v[3800]),
-        (&sv_i(-9), &sv_d(i128::from(u64::MAX - 1), 38), &sv_f(4.5))
-    );
 }
 
 #[test]
@@ -606,10 +581,7 @@ fn duplicates_first_validates_malformed_tail_unvisited_drift_and_quoted_tab() {
         );
     }
 
-    let utf8_pred = vec![ScanPredicate {
-        col: 0,
-        op: PredicateOp::Cmp(CmpOp::Eq, sv_u("error")),
-    }];
+    let utf8_pred = vec![pred_op(0, PredicateOp::Cmp(CmpOp::Eq, sv_u("error")))];
     let utf8_cols = [("level", LogicalType::Utf8), ("msg", LogicalType::Utf8)];
     let b = drain_one(&proj_pred(
         b"level=info msg=drop\nlevel=error msg=keep\n",
@@ -619,27 +591,29 @@ fn duplicates_first_validates_malformed_tail_unvisited_drift_and_quoted_tab() {
     ));
     assert_eq!((b.raw_len, cell(&b, 1, 0)), (1, sv_u("keep")));
 
-    assert!(
-        proj_pred(br#"level=info msg="bad\q""#, first, &utf8_cols, utf8_pred)
-            .new_cursor()
-            .next_batch(&mut tmp, &NeverCancel)
-            .is_err()
-    );
-    assert!(
-        proj_pred(
+    for (input, cols, preds) in [
+        (
+            br#"level=info msg="bad\q""#.as_slice(),
+            utf8_cols.as_slice(),
+            utf8_pred,
+        ),
+        (
             br#"status=200 count=1 msg="bad\q""#,
-            first,
             &[
                 ("status", LogicalType::Int64),
                 ("count", LogicalType::Int64),
-                ("msg", LogicalType::Utf8)
-            ],
+                ("msg", LogicalType::Utf8),
+            ][..],
             pred,
-        )
-        .new_cursor()
-        .next_batch(&mut tmp, &NeverCancel)
-        .is_err()
-    );
+        ),
+    ] {
+        assert!(
+            proj_pred(input, first, cols, preds)
+                .new_cursor()
+                .next_batch(&mut tmp, &NeverCancel)
+                .is_err()
+        );
+    }
     assert!(tbl(b"k=\"a\tb\"\n").is_err());
 }
 
@@ -653,9 +627,9 @@ fn bare_utf8_pred_int64_drift_non_slice_clf_and_max_rows() {
     ] {
         let r = mk_proj(
             Arc::clone(&bare),
-            LogfmtOptions::default(),
+            Default::default(),
             &cols,
-            vec![ScanPredicate { col: 0, op }],
+            vec![pred_op(0, op)],
             None,
         );
         assert_eq!(drain_one(&r).raw_len, 2);
@@ -782,7 +756,7 @@ fn duplicates_null_overwrites_earlier_non_null_in_projected_reader() {
 #[test]
 fn budget_denial_returns_out_of_memory() {
     let input = b"msg=this_is_longer_than_twelve_bytes_for_pack\n";
-    let budget: Arc<dyn BudgetAccount> = Arc::new(CappedBudget::new(0));
+    let budget = TestBudget::with_limit(0).as_account();
     let err = read_logfmt_table_batches_parallel_with_budget(
         input,
         LogfmtOptions::default(),
@@ -1013,22 +987,15 @@ fn eval_raw_predicate_untyped_null_and_negative_three_byte_int() {
     let buf = b"msg=null status=-50\n";
     let (sp_null, sp_neg) = (RawValSpan::new(4, 4, 0), RawValSpan::new(16, 3, 0));
     for pred in [
-        ScanPredicate {
-            col: 0,
-            op: PredicateOp::IsNotNull,
-        },
-        ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Eq, sv_u("null")),
-        },
+        pred_op(0, PredicateOp::IsNotNull),
+        pred_op(0, PredicateOp::Cmp(CmpOp::Eq, sv_u("null"))),
     ] {
         assert_eq!(
-            eval_raw_predicate(buf, Some(sp_null), &pred, true),
-            Some(false)
-        );
-        assert_eq!(
-            eval_raw_predicate(buf, Some(sp_null), &pred, false),
-            Some(true)
+            (
+                eval_raw_predicate(buf, Some(sp_null), &pred, true),
+                eval_raw_predicate(buf, Some(sp_null), &pred, false),
+            ),
+            (Some(false), Some(true))
         );
     }
     assert_eq!(
@@ -1045,6 +1012,11 @@ fn projected_reader_untyped_scalars_with_pushed_predicates() {
     );
     let ra = vec_ra(data.as_bytes(), true);
     let cols = [("msg", LogicalType::Utf8), ("id", LogicalType::Utf8)];
+    let eq_null_want = vec![
+        (sv_u("null"), sv_u("1")),
+        (sv_u("null"), sv_u("4")),
+        (sv_u("null"), sv_u("7")),
+    ];
 
     for dup in [Duplicates::Last, Duplicates::First] {
         let opts = LogfmtOptions {
@@ -1052,52 +1024,36 @@ fn projected_reader_untyped_scalars_with_pushed_predicates() {
             typed_scalars: false,
             ..Default::default()
         };
-        let run = |op: PredicateOp| -> Vec<(ScalarValue, ScalarValue)> {
-            let r = mk_proj(
-                Arc::clone(&ra),
-                opts,
-                &cols,
-                vec![ScanPredicate { col: 0, op }],
-                None,
-            );
+        for (op, want) in [
+            (
+                PredicateOp::Cmp(CmpOp::Eq, sv_u("null")),
+                eq_null_want.clone(),
+            ),
+            (
+                PredicateOp::Prefix(String::from("nu")),
+                eq_null_want.clone(),
+            ),
+            (PredicateOp::IsNull, vec![(ScalarValue::Null, sv_u("3"))]),
+            (
+                PredicateOp::IsNotNull,
+                vec![
+                    (sv_u("null"), sv_u("1")),
+                    (sv_u("hello"), sv_u("2")),
+                    (sv_u("null"), sv_u("4")),
+                    (sv_u("true"), sv_u("5")),
+                    (sv_u("123"), sv_u("6")),
+                    (sv_u("null"), sv_u("7")),
+                ],
+            ),
+        ] {
+            let r = mk_proj(Arc::clone(&ra), opts, &cols, vec![pred_op(0, op)], None);
             assert!(r.pushes_raw_predicates());
             let b = drain_one(&r);
-            (0..b.raw_len)
+            let got: Vec<_> = (0..b.raw_len)
                 .map(|i| (cell(&b, 0, i), cell(&b, 1, i)))
-                .collect()
-        };
-        let eq_null = run(PredicateOp::Cmp(CmpOp::Eq, sv_u("null")));
-        assert_eq!(
-            eq_null,
-            vec![
-                (sv_u("null"), sv_u("1")),
-                (sv_u("null"), sv_u("4")),
-                (sv_u("null"), sv_u("7"))
-            ],
-            "dup={dup:?}"
-        );
-        assert_eq!(
-            run(PredicateOp::Prefix(String::from("nu"))),
-            eq_null,
-            "dup={dup:?}"
-        );
-        assert_eq!(
-            run(PredicateOp::IsNull),
-            vec![(ScalarValue::Null, sv_u("3"))],
-            "dup={dup:?}"
-        );
-        assert_eq!(
-            run(PredicateOp::IsNotNull),
-            vec![
-                (sv_u("null"), sv_u("1")),
-                (sv_u("hello"), sv_u("2")),
-                (sv_u("null"), sv_u("4")),
-                (sv_u("true"), sv_u("5")),
-                (sv_u("123"), sv_u("6")),
-                (sv_u("null"), sv_u("7")),
-            ],
-            "dup={dup:?}"
-        );
+                .collect();
+            assert_eq!(got, want, "dup={dup:?}");
+        }
     }
 }
 
@@ -1395,16 +1351,13 @@ fn parallel_morsel_degraded_executor_active_workers_one() {
         );
     }
     assert!(buf.len() >= MIN_MORSEL_BYTES * 2 && build_morsel_ranges(&buf, 4).len() >= 2);
-    let single = read_logfmt_table_batches(&buf, LogfmtOptions::default(), &NeverCancel).unwrap();
+    let single = tbl(&buf).unwrap();
     let exec = DegradedExecutor(AtomicUsize::new(0));
     let par =
         read_logfmt_table_batches_parallel(&buf, LogfmtOptions::default(), &exec, &NeverCancel)
             .unwrap();
     assert_eq!(exec.0.load(Ordering::Relaxed), 1);
-    assert_eq!((&single.names, &single.schema), (&par.names, &par.schema));
-    for ci in 0..single.names.len() {
-        assert_eq!(flatten_col(&single, ci), flatten_col(&par, ci), "col {ci}");
-    }
+    assert_tables_equal(&single, &par);
 }
 
 #[test]
@@ -1424,10 +1377,7 @@ fn projected_reader_slots_long_name_and_all_refuse_predicate_bypass() {
         (long_name.as_str(), LogicalType::Utf8),
         ("tag", LogicalType::Utf8),
     ];
-    let pred_long = vec![ScanPredicate {
-        col: 1,
-        op: PredicateOp::Prefix(String::from("hit_")),
-    }];
+    let pred_long = vec![pred_op(1, PredicateOp::Prefix(String::from("hit_")))];
     for (dup, expected) in [
         (Duplicates::Last, vec![(1i64, "hit_a")]),
         (Duplicates::First, vec![(1i64, "hit_a"), (4, "hit_first")]),
@@ -1464,7 +1414,7 @@ fn projected_reader_slots_long_name_and_all_refuse_predicate_bypass() {
             vec![200i64, 503],
         ),
     ] {
-        let r = mk_proj(vec_ra(raw, true), opts_dup(dup), &c2, p500.clone(), None);
+        let r = proj_pred(raw, opts_dup(dup), &c2, p500.clone());
         assert!(!r.pushes_raw_predicates());
         let b = drain_one(&r);
         assert_eq!(b.raw_len, want.len());
@@ -1472,12 +1422,11 @@ fn projected_reader_slots_long_name_and_all_refuse_predicate_bypass() {
             assert_eq!(cell(&b, 1, row), sv_i(st));
         }
     }
-    let r_dup = mk_proj(
-        vec_ra(b"id=1 status=200 status=500\n", true),
+    let r_dup = proj_pred(
+        b"id=1 status=200 status=500\n",
         opts_dup(Duplicates::Refuse),
         &c2,
         p500,
-        None,
     );
     assert!(!r_dup.pushes_raw_predicates());
     let mut b_ref = OwnedBatch::dense(Vec::new(), 0, 0);
@@ -1670,39 +1619,31 @@ fn proj_other_decimal_drift_on_predicate_dropped_row() {
     assert_eq!(cell(&b, 1, 1), sv_d(i128::from(u64::MAX), 20));
 
     let head = "status=503 big_num=-7\n";
-    for dup in [Duplicates::Last, Duplicates::First] {
-        for bad_val in ["oops", "1.5", "true"] {
-            let data = alloc::format!("{head}status=200 big_num={bad_val}\n");
-            let r = mk_proj(
-                vec_ra(data.as_bytes(), true),
-                opts_dup(dup),
-                &[("status", LogicalType::Int64), ("big_num", dec20.clone())],
-                pred.clone(),
-                None,
-            );
-            assert!(r.pushes_raw_predicates());
-            let err = drain_err(&r);
-            assert_eq!(
-                (err.kind, err.offset),
-                (SourceErrorKind::TypeMismatch, Some(head.len() as u64))
-            );
-        }
+    let bad_cases: Vec<(Duplicates, &str, LogicalType)> = [Duplicates::Last, Duplicates::First]
+        .into_iter()
+        .flat_map(|dup| {
+            let d = dec20.clone();
+            ["oops", "1.5", "true"]
+                .into_iter()
+                .map(move |v| (dup, v, d.clone()))
+        })
+        .chain([(Duplicates::Last, "18446744073709551615", dec19)])
+        .collect();
+    for (dup, bad_val, ty) in bad_cases {
+        let data = alloc::format!("{head}status=200 big_num={bad_val}\n");
+        let r = proj_pred(
+            data.as_bytes(),
+            opts_dup(dup),
+            &[("status", LogicalType::Int64), ("big_num", ty)],
+            pred.clone(),
+        );
+        assert!(r.pushes_raw_predicates());
+        let err = drain_err(&r);
+        assert_eq!(
+            (err.kind, err.offset),
+            (SourceErrorKind::TypeMismatch, Some(head.len() as u64))
+        );
     }
-
-    let data19 = alloc::format!("{head}status=200 big_num=18446744073709551615\n");
-    let r19 = mk_proj(
-        vec_ra(data19.as_bytes(), true),
-        LogfmtOptions::default(),
-        &[("status", LogicalType::Int64), ("big_num", dec19)],
-        pred,
-        None,
-    );
-    assert!(r19.pushes_raw_predicates());
-    let err19 = drain_err(&r19);
-    assert_eq!(
-        (err19.kind, err19.offset),
-        (SourceErrorKind::TypeMismatch, Some(head.len() as u64))
-    );
 }
 
 #[cfg(not(miri))]
@@ -1718,7 +1659,7 @@ fn proj_pop_last_reclaims_large_rejected_buffers_under_budget() {
     for _ in 0..10 {
         buf.extend_from_slice(alloc::format!("msg=\"{large_esc}\" status=200\n").as_bytes());
     }
-    let budget = Arc::new(CappedBudget::new(8 * 1024 * 1024));
+    let budget = TestBudget::with_limit(8 * 1024 * 1024);
     let reader = mk_proj(
         vec_ra(&buf, true),
         LogfmtOptions::default(),
@@ -1726,7 +1667,7 @@ fn proj_pop_last_reclaims_large_rejected_buffers_under_budget() {
         vec![pred_ge(1, 500)],
         None,
     )
-    .with_budget(Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>));
+    .with_budget(Some(budget.as_account()));
     assert!(reader.pushes_raw_predicates());
     let batch = drain_one(&reader);
     assert_eq!(batch.raw_len, 1);
@@ -1739,7 +1680,7 @@ fn proj_pop_last_reclaims_large_rejected_buffers_under_budget() {
     };
     assert!(buffers.len() <= 2);
     drop(batch);
-    assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -1993,11 +1934,11 @@ fn parallel_multi_morsel_budget_denial_returns_deterministic_oom() {
     for dup in [Duplicates::Last, Duplicates::First] {
         for cap in [0usize, 32 * 1024, 96 * 1024] {
             for _ in 0..4 {
-                let budget = Arc::new(CappedBudget::new(cap));
+                let budget = TestBudget::with_limit(cap);
                 let err = read_logfmt_table_batches_parallel_with_budget(
                     &buf,
                     opts_dup(dup),
-                    Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
+                    Some(budget.as_account()),
                     &pool,
                     &NeverCancel,
                 )
@@ -2007,7 +1948,7 @@ fn parallel_multi_morsel_budget_denial_returns_deterministic_oom() {
                     SourceErrorKind::OutOfMemory,
                     "dup={dup:?} cap={cap}"
                 );
-                assert_eq!(budget.used.load(Ordering::Acquire), 0);
+                assert_eq!(budget.used(), 0);
             }
         }
     }
@@ -2122,7 +2063,7 @@ fn morsel_builder_releases_cols_on_eof_flush() {
     assert!(b.cols.is_empty() && b.cols.capacity() == 0);
 
     struct BudgetProbeCancel {
-        budget: Arc<CappedBudget>,
+        budget: Arc<TestBudget>,
         checks: AtomicUsize,
         max_used: AtomicUsize,
     }
@@ -2130,7 +2071,7 @@ fn morsel_builder_releases_cols_on_eof_flush() {
         fn is_cancelled(&self) -> bool {
             self.checks.fetch_add(1, Ordering::Relaxed);
             self.max_used
-                .fetch_max(self.budget.used.load(Ordering::Acquire), Ordering::AcqRel);
+                .fetch_max(self.budget.used(), Ordering::AcqRel);
             false
         }
     }
@@ -2143,7 +2084,7 @@ fn morsel_builder_releases_cols_on_eof_flush() {
     for (base, esc_last) in [(&exact_batch, false), (&exact_fb, true)] {
         let mut inp = base.clone();
         inp.extend_from_slice(&junk);
-        let budget = Arc::new(CappedBudget::new(256 * 1024));
+        let budget = TestBudget::with_limit(256 * 1024);
         let probe = BudgetProbeCancel {
             budget: Arc::clone(&budget),
             checks: AtomicUsize::new(0),
@@ -2154,7 +2095,7 @@ fn morsel_builder_releases_cols_on_eof_flush() {
             0,
             DetectedLogFormat::Logfmt,
             LogfmtOptions::default(),
-            Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
+            Some(budget.as_account()),
             &probe,
         )
         .unwrap();
@@ -2168,9 +2109,9 @@ fn morsel_builder_releases_cols_on_eof_flush() {
             );
         }
         assert!(m.cols.is_empty() && m.cols.capacity() == 0);
-        assert!(budget.used.load(Ordering::Acquire) > 0);
+        assert!(budget.used() > 0);
         drop(m);
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used(), 0);
     }
 }
 
@@ -2188,15 +2129,15 @@ fn morsel_sink_on_open_boundary_errors_and_budget() {
     let mut plus_one = exact_two_cols.clone();
     plus_one.extend_from_slice(b"a=alpha_tail_value_2048 b=bravo_tail_value_2048\n");
     for cap in [1024usize, col_pack_bytes + 1024] {
-        let budget = Arc::new(CappedBudget::new(cap));
-        let mut b = MorselBuilder::new(Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>));
+        let budget = TestBudget::with_limit(cap);
+        let mut b = MorselBuilder::new(Some(budget.as_account()));
         let err = decode_morsel_via_sink(&plus_one, 0, false, opts_first, &NeverCancel, &mut b)
             .unwrap_err();
         assert_eq!(err.kind, SourceErrorKind::OutOfMemory);
         assert!(b.oom && b.batches.is_empty());
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used(), 0);
         drop(b);
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used(), 0);
     }
 
     let mut bad_syntax = exact_two_cols.clone();
@@ -2206,8 +2147,8 @@ fn morsel_sink_on_open_boundary_errors_and_budget() {
     bad_syntax.extend_from_slice(b"\"unterminated_quote\n");
     let base_off = 37usize;
     {
-        let budget = Arc::new(CappedBudget::new(256 * 1024));
-        let mut b = MorselBuilder::new(Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>));
+        let budget = TestBudget::with_limit(256 * 1024);
+        let mut b = MorselBuilder::new(Some(budget.as_account()));
         let err = decode_morsel_via_sink(
             &bad_syntax,
             base_off,
@@ -2225,9 +2166,9 @@ fn morsel_sink_on_open_boundary_errors_and_budget() {
             )
         );
         assert_eq!((b.batches.len(), b.batches[0].raw_len), (1, BATCH_SIZE));
-        assert_eq!(budget.used.load(Ordering::Acquire), col_pack_bytes * 2);
+        assert_eq!(budget.used(), col_pack_bytes * 2);
         drop(b);
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used(), 0);
     }
 
     #[cfg(not(miri))]
@@ -2236,15 +2177,15 @@ fn morsel_sink_on_open_boundary_errors_and_budget() {
         oom_push.extend_from_slice(b"a=");
         oom_push.resize(oom_push.len() + PACK_LIMIT + 64, b'x');
         oom_push.push(b'\n');
-        let budget = Arc::new(CappedBudget::new(256 * 1024));
-        let mut b = MorselBuilder::new(Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>));
+        let budget = TestBudget::with_limit(256 * 1024);
+        let mut b = MorselBuilder::new(Some(budget.as_account()));
         let err = decode_morsel_via_sink(&oom_push, 0, false, opts_first, &NeverCancel, &mut b)
             .unwrap_err();
         assert_eq!(err.kind, SourceErrorKind::OutOfMemory);
         assert!(b.oom && b.batches.len() == 1 && b.batches[0].raw_len == BATCH_SIZE);
-        assert_eq!(budget.used.load(Ordering::Acquire), col_pack_bytes * 2);
+        assert_eq!(budget.used(), col_pack_bytes * 2);
         drop(b);
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used(), 0);
     }
 }
 
@@ -2281,24 +2222,15 @@ fn projected_reader_disables_raw_predicates_on_mixed_unsupported_or_oob() {
         ("msg", LogicalType::Utf8),
     ];
     let sup = pred_ge(0, 500);
-    let oob_eq = ScanPredicate {
-        col: 3,
-        op: PredicateOp::IsNotNull,
-    };
+    let oob_eq = pred_op(3, PredicateOp::IsNotNull);
     let pred_cases: &[Vec<ScanPredicate>] = &[
         vec![
             sup.clone(),
-            ScanPredicate {
-                col: 1,
-                op: PredicateOp::Cmp(CmpOp::Gt, sv_f(1.0)),
-            },
+            pred_op(1, PredicateOp::Cmp(CmpOp::Gt, sv_f(1.0))),
         ],
         vec![
             sup.clone(),
-            ScanPredicate {
-                col: 0,
-                op: PredicateOp::InList(vec![sv_i(500)]),
-            },
+            pred_op(0, PredicateOp::InList(vec![sv_i(500)])),
         ],
         vec![oob_eq.clone()],
         vec![sup.clone(), oob_eq],
@@ -2342,7 +2274,7 @@ fn proj_pop_last_preserves_kept_large_buffer_across_rejected_followups() {
     buf.extend_from_slice(alloc::format!("msg=\"{rej_esc}\" status=204\n").as_bytes());
     buf.extend_from_slice(alloc::format!("msg={kept_tail} status=503\n").as_bytes());
 
-    let budget = Arc::new(CappedBudget::new(6 * 1024 * 1024));
+    let budget = TestBudget::with_limit(6 * 1024 * 1024);
     let reader = mk_proj(
         vec_ra(&buf, true),
         LogfmtOptions::default(),
@@ -2350,7 +2282,7 @@ fn proj_pop_last_preserves_kept_large_buffer_across_rejected_followups() {
         vec![pred_ge(1, 500)],
         None,
     )
-    .with_budget(Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>));
+    .with_budget(Some(budget.as_account()));
     assert!(reader.pushes_raw_predicates());
     let batch = drain_one(&reader);
     assert_eq!(batch.raw_len, 3);
@@ -2371,7 +2303,7 @@ fn proj_pop_last_preserves_kept_large_buffer_across_rejected_followups() {
     };
     assert_eq!(buffers.len(), 3);
     drop(batch);
-    assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[cfg(not(miri))]

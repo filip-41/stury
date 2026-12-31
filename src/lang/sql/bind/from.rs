@@ -73,6 +73,19 @@ fn expr_refs_scope(expr: &SqlExpr, scope: &Scope) -> bool {
 }
 
 impl<'a> Binder<'a> {
+    fn and_fold(&mut self, parts: &[ExprId]) -> ExprId {
+        parts[1..].iter().fold(parts[0], |acc, &p| {
+            self.plan.exprs_mut().binary(BinaryOp::And, acc, p)
+        })
+    }
+
+    fn attach_residual(&mut self, spec: JoinSpec, parts: &[ExprId]) -> JoinSpec {
+        let res_id = self.and_fold(parts);
+        let mut ra = ExprArena::new();
+        let rid = ra.import_subtree(self.plan.exprs(), res_id, &mut |c| c);
+        spec.with_residual_arena(ra, rid)
+    }
+
     pub(super) fn bind_table_ref(&mut self, tbl: &TableRef) -> Result<(PlanId, Scope), SqlError> {
         self.with_depth(0, |this| this.bind_table_ref_inner(tbl))
     }
@@ -428,11 +441,12 @@ impl<'a> Binder<'a> {
                                 | JoinKind::Semi
                                 | JoinKind::Anti
                         )
-                        && let Some((range, consumed)) = detect_between_range_spec(
+                        && let Some((range, consumed)) = detect_range_spec(
                             self.plan.exprs(),
                             &residual_parts,
                             &l_scope,
                             &r_scope,
+                            lkeys.is_empty(),
                         )
                     {
                         spec = spec.with_range(range);
@@ -443,14 +457,7 @@ impl<'a> Binder<'a> {
                             .collect();
                     }
                     if !residual_parts.is_empty() {
-                        let res_id = residual_parts[1..]
-                            .iter()
-                            .fold(residual_parts[0], |acc, &p| {
-                                self.plan.exprs_mut().binary(BinaryOp::And, acc, p)
-                            });
-                        let mut ra = ExprArena::new();
-                        let rid = ra.import_subtree(self.plan.exprs(), res_id, &mut |c| c);
-                        spec = spec.with_residual_arena(ra, rid);
+                        spec = self.attach_residual(spec, &residual_parts);
                     }
                 }
                 let join_scope = if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
@@ -804,10 +811,6 @@ impl<'a> Binder<'a> {
                             continue;
                         }
                     }
-                    return Err(sem(
-                        offset,
-                        "ASOF JOIN ON clause does not support arbitrary cross-side residual predicates",
-                    ));
                 }
                 Some(ExprNode::Binary(
                     op @ (BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt),
@@ -848,18 +851,13 @@ impl<'a> Binder<'a> {
                             continue;
                         }
                     }
-                    return Err(sem(
-                        offset,
-                        "ASOF JOIN ON clause does not support arbitrary cross-side residual predicates",
-                    ));
                 }
-                _ => {
-                    return Err(sem(
-                        offset,
-                        "ASOF JOIN ON clause does not support arbitrary cross-side residual predicates",
-                    ));
-                }
+                _ => {}
             }
+            return Err(sem(
+                offset,
+                "ASOF JOIN ON clause does not support arbitrary cross-side residual predicates",
+            ));
         }
 
         let Some((asof_l, asof_r, asof_cmp)) = asof_cond else {
@@ -896,9 +894,7 @@ impl<'a> Binder<'a> {
 
         // Single-side right ON predicates filter right candidates BEFORE choosing closest match.
         if !right_on.is_empty() {
-            let r_pred = right_on[1..].iter().fold(right_on[0], |acc, &p| {
-                self.plan.exprs_mut().binary(BinaryOp::And, acc, p)
-            });
+            let r_pred = self.and_fold(&right_on);
             let r_pred = self.plan.exprs_mut().remap_cols(r_pred, |c| c - l_len);
             r_id = self.add_filter(r_id, r_pred, &r_scope);
         }
@@ -913,12 +909,7 @@ impl<'a> Binder<'a> {
             });
         // Single-side left ON predicates gate matching (AsofLeft still emits unmatched left rows).
         if !left_on.is_empty() {
-            let l_pred = left_on[1..].iter().fold(left_on[0], |acc, &p| {
-                self.plan.exprs_mut().binary(BinaryOp::And, acc, p)
-            });
-            let mut ra = ExprArena::new();
-            let rid = ra.import_subtree(self.plan.exprs(), l_pred, &mut |c| c);
-            spec = spec.with_residual_arena(ra, rid);
+            spec = self.attach_residual(spec, &left_on);
         }
 
         let join_id = self.add(
@@ -1027,11 +1018,12 @@ fn range_types_compatible(tys: &[&LogicalType]) -> bool {
             .all(|ty| matches!(OrderKeyCategory::from_logical_type(ty), Ok(Some(_))))
 }
 
-fn detect_between_range_spec(
+fn detect_range_spec(
     arena: &ExprArena,
     parts: &[ExprId],
     l_scope: &Scope,
     r_scope: &Scope,
+    allow_inequality: bool,
 ) -> Option<(RangeJoinSpec, Vec<usize>)> {
     let l_len = l_scope.cols.len();
     // 1. Direct `l.x BETWEEN r.lo AND r.hi`.
@@ -1068,6 +1060,7 @@ fn detect_between_range_spec(
     // 2. Paired `l.x >= / > r.lo AND l.x <= / < r.hi` (either operand order).
     let mut lo_bounds: Vec<(usize, usize, usize, bool)> = Vec::new();
     let mut hi_bounds: Vec<(usize, usize, usize, bool)> = Vec::new();
+    let mut first_ineq: Option<(usize, usize, usize, AsofCmp)> = None;
     for (idx, &p) in parts.iter().enumerate() {
         if let Some(ExprNode::Binary(
             op @ (BinaryOp::Ge | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Lt),
@@ -1080,6 +1073,9 @@ fn detect_between_range_spec(
         {
             if !range_types_compatible(&[&l_scope.cols[lx].ty, &r_scope.cols[rc].ty]) {
                 continue;
+            }
+            if first_ineq.is_none() {
+                first_ineq = Some((idx, lx, rc, cmp));
             }
             match cmp {
                 AsofCmp::Ge => lo_bounds.push((idx, lx, rc, true)),
@@ -1109,6 +1105,17 @@ fn detect_between_range_spec(
                 vec![li, hi],
             ));
         }
+    }
+    // 3. Keyless single-sided inequality `l.x <op> r.y` -> `RangeJoinSpec::Inequality`.
+    if allow_inequality && let Some((idx, left_col, right_col, cmp)) = first_ineq {
+        return Some((
+            RangeJoinSpec::Inequality {
+                left_col,
+                right_col,
+                cmp,
+            },
+            vec![idx],
+        ));
     }
     None
 }

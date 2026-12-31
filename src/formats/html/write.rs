@@ -160,6 +160,24 @@ fn push_html_attr_val(
     sink.push_byte(b'"')
 }
 
+#[inline]
+fn emit_html_attr<'a>(
+    sink: &mut BufferedWriteSink<'_>,
+    k: &'a [u8],
+    val: &[u8],
+    in_noscript: bool,
+    seen_xmlns: &mut Vec<&'a [u8]>,
+) -> Result<(), WriteError> {
+    if !is_valid_html_attr_name(k) {
+        return Err(WriteError::UnsupportedValue("invalid HTML attribute name"));
+    }
+    if k == b"xmlns" || k.starts_with(b"xmlns:") {
+        seen_xmlns.push(k);
+    }
+    sink.push_wrapped(b" ", k, b"=\"")?;
+    push_html_attr_val(sink, val, in_noscript)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScriptTagMatch {
     Close,
@@ -536,14 +554,6 @@ fn serialize_tape(
                     attrs_buf.clear();
                     while acur + 1 < fc {
                         if let Some(k) = tape.raw_bytes(nodes[acur]) {
-                            if !is_valid_html_attr_name(k) {
-                                return Err(WriteError::UnsupportedValue(
-                                    "invalid HTML attribute name",
-                                ));
-                            }
-                            if k == b"xmlns" || k.starts_with(b"xmlns:") {
-                                seen_xmlns.push(k);
-                            }
                             attrs_buf.push((k, acur + 1));
                         }
                         acur += 2;
@@ -552,29 +562,23 @@ fn serialize_tape(
                         crate::model::sort_by_cold(&mut attrs_buf, &mut |a, b| a.0.cmp(b.0));
                     }
                     for &(k, vi) in &attrs_buf {
-                        sink.push_wrapped(b" ", k, b"=\"")?;
-                        push_html_attr_val(
+                        emit_html_attr(
                             sink,
+                            k,
                             tape.raw_bytes(nodes[vi]).unwrap_or(&[]),
                             child_in_noscript,
+                            &mut seen_xmlns,
                         )?;
                     }
                 } else {
                     while acur + 1 < fc {
                         if let Some(k) = tape.raw_bytes(nodes[acur]) {
-                            if !is_valid_html_attr_name(k) {
-                                return Err(WriteError::UnsupportedValue(
-                                    "invalid HTML attribute name",
-                                ));
-                            }
-                            if k == b"xmlns" || k.starts_with(b"xmlns:") {
-                                seen_xmlns.push(k);
-                            }
-                            sink.push_wrapped(b" ", k, b"=\"")?;
-                            push_html_attr_val(
+                            emit_html_attr(
                                 sink,
+                                k,
                                 tape.raw_bytes(nodes[acur + 1]).unwrap_or(&[]),
                                 child_in_noscript,
+                                &mut seen_xmlns,
                             )?;
                         }
                         acur += 2;

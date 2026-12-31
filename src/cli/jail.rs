@@ -424,25 +424,30 @@ impl JailedWorkspace {
         self.resolve_existing_from(&self.canon_root, raw, policy)
     }
 
-    /// Verifies that an already-resolved path stays within `canon_root` and avoids sensitive dirs.
-    pub(crate) fn check_sensitive_rel(&self, path: &Path, label: &str) -> Result<(), JailError> {
+    fn check_normal_rel<'a>(&self, path: &'a Path, label: &str) -> Result<&'a Path, JailError> {
+        let escaped = || {
+            Err(JailError::EscapesRoot(format!(
+                "path '{label}' escapes workspace root '{}'",
+                self.canon_root.display()
+            )))
+        };
         if self.canon_root.as_os_str().is_empty() {
             return Err(JailError::EscapesRoot(format!(
                 "path '{label}' escapes empty workspace root"
             )));
         }
-        let rel = path.strip_prefix(&self.canon_root).map_err(|_| {
-            JailError::EscapesRoot(format!(
-                "path '{label}' escapes workspace root '{}'",
-                self.canon_root.display()
-            ))
-        })?;
+        let Ok(rel) = path.strip_prefix(&self.canon_root) else {
+            return escaped();
+        };
         if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
-            return Err(JailError::EscapesRoot(format!(
-                "path '{label}' escapes workspace root '{}'",
-                self.canon_root.display()
-            )));
+            return escaped();
         }
+        Ok(rel)
+    }
+
+    /// Verifies that an already-resolved path stays within `canon_root` and avoids sensitive dirs.
+    pub(crate) fn check_sensitive_rel(&self, path: &Path, label: &str) -> Result<(), JailError> {
+        let rel = self.check_normal_rel(path, label)?;
         if has_sensitive_component(rel) {
             return Err(JailError::SensitivePath(format!(
                 "path '{label}' resolves into a blocked sensitive directory"
@@ -451,32 +456,14 @@ impl JailedWorkspace {
         Ok(())
     }
 
-    /// Reads an already-resolved canonical regular file bounded by `max_bytes` without re-resolving.
-    ///
-    /// Precondition: callers enforcing [`JailPolicy::block_sensitive`] must validate `canon` via
-    /// `resolve_existing*` or [`Self::check_sensitive_rel`] first; this method does not re-check
-    /// sensitive path components.
-    pub(crate) fn read_resolved_capped(
+    /// Opens an already-resolved canonical regular file inside `canon_root` with TOCTOU
+    /// symlink/inode verification, returning the open handle and verified metadata.
+    pub(crate) fn open_resolved_regular(
         &self,
         canon: &Path,
         label: &str,
-        max_bytes: u64,
-    ) -> Result<Vec<u8>, JailError> {
-        let escaped = || {
-            Err(JailError::EscapesRoot(format!(
-                "path '{label}' escapes workspace root '{}'",
-                self.canon_root.display()
-            )))
-        };
-        if self.canon_root.as_os_str().is_empty() {
-            return escaped();
-        }
-        let Ok(rel) = canon.strip_prefix(&self.canon_root) else {
-            return escaped();
-        };
-        if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
-            return escaped();
-        }
+    ) -> Result<(fs::File, fs::Metadata), JailError> {
+        self.check_normal_rel(canon, label)?;
         let pre_meta = match fs::symlink_metadata(canon) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -516,6 +503,21 @@ impl JailedWorkspace {
                 )));
             }
         }
+        Ok((f, post_meta))
+    }
+
+    /// Reads an already-resolved canonical regular file bounded by `max_bytes` without re-resolving.
+    ///
+    /// Precondition: callers enforcing [`JailPolicy::block_sensitive`] must validate `canon` via
+    /// `resolve_existing*` or [`Self::check_sensitive_rel`] first; this method does not re-check
+    /// sensitive path components.
+    pub(crate) fn read_resolved_capped(
+        &self,
+        canon: &Path,
+        label: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>, JailError> {
+        let (f, post_meta) = self.open_resolved_regular(canon, label)?;
         read_open_file_capped_with_meta(f, &post_meta, max_bytes).map_err(|e| match e {
             RegularReadErr::Io(op, e) if e.kind() == std::io::ErrorKind::NotFound => {
                 JailError::NotFound(format!("path '{label}' not found ({op})"))
@@ -580,27 +582,15 @@ fn walk_rel_components<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn make_temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("stury_jail_{tag}_{nanos}"));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::cli::test_util::TempDir;
 
     #[test]
     fn blocks_traversal_and_sensitive_dotfiles() {
-        let root = make_temp_dir("sens");
+        let root = TempDir::new("jail_sens");
         let jail = JailedWorkspace::from_root(&root);
-        fs::write(root.join("ok.json"), b"{}").unwrap();
-        fs::create_dir_all(root.join(".ssh")).unwrap();
-        fs::write(root.join(".ssh/id_rsa"), b"secret").unwrap();
-        fs::create_dir_all(root.join("sub/.git")).unwrap();
-        fs::write(root.join("sub/.git/config"), b"secret").unwrap();
+        root.write("ok.json", b"{}");
+        root.write(".ssh/id_rsa", b"secret");
+        root.write("sub/.git/config", b"secret");
 
         assert!(
             jail.read_file_capped("ok.json", 1024, JailPolicy::STRICT)
@@ -648,7 +638,6 @@ mod tests {
             jail.resolve_lexical("sub/../ok.json", JailPolicy::STRICT)
                 .is_ok()
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -665,7 +654,7 @@ mod tests {
         assert!(has_win_verbatim_or_device_prefix(r"/??\C:\foo"));
         assert!(!has_win_verbatim_or_device_prefix("sub/file.json"));
 
-        let root = make_temp_dir("win");
+        let root = TempDir::new("jail_win");
         let jail = JailedWorkspace::from_root(&root);
         for bad in [
             r"\\?\C:\Windows\System32\drivers\etc\hosts",
@@ -687,7 +676,6 @@ mod tests {
                 "expected verbatim rejection for {bad}"
             );
         }
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
@@ -695,20 +683,18 @@ mod tests {
     fn blocks_escaping_dangling_and_strict_intra_symlinks() {
         use std::os::unix::fs::symlink;
 
-        let base = make_temp_dir("sym");
+        let base = TempDir::new("jail_sym");
         let root = base.join("ws");
-        let outside = base.join("out.json");
+        let outside = base.write("out.json", b"{}");
         fs::create_dir_all(root.join("sub")).unwrap();
-        fs::write(&outside, b"{}").unwrap();
-        fs::write(root.join("real.json"), b"{}").unwrap();
-        fs::create_dir_all(root.join(".ssh")).unwrap();
-        fs::write(root.join(".ssh/key"), b"secret").unwrap();
+        base.write("ws/real.json", b"{}");
+        base.write("ws/.ssh/key", b"secret");
 
         symlink(&outside, root.join("esc.json")).unwrap();
         symlink(root.join("missing.json"), root.join("dangling.json")).unwrap();
         symlink(root.join("real.json"), root.join("intra.json")).unwrap();
         symlink(root.join(".ssh/key"), root.join("sneaky.json")).unwrap();
-        symlink(&base, root.join("esc_dir")).unwrap();
+        symlink(&*base, root.join("esc_dir")).unwrap();
 
         let jail = JailedWorkspace::from_root(&root);
         assert!(matches!(
@@ -742,7 +728,6 @@ mod tests {
             jail.resolve_existing("intra_dir/escape_child.json", JailPolicy::XINCLUDE),
             Err(JailError::SymlinkViolation(_))
         ));
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -802,10 +787,9 @@ mod tests {
             Err(JailError::EscapesRoot(_))
         ));
 
-        let dotgit_base = make_temp_dir("dotgit");
+        let dotgit_base = TempDir::new("jail_dotgit");
         let dotgit_ws = dotgit_base.join(".git/ws");
-        fs::create_dir_all(&dotgit_ws).unwrap();
-        fs::write(dotgit_ws.join("ok.json"), b"{}").unwrap();
+        dotgit_base.write(".git/ws/ok.json", b"{}");
         let git_jail = JailedWorkspace::from_root(&dotgit_ws);
         let abs_ok = git_jail.canon_root().join("ok.json");
         assert_eq!(
@@ -828,12 +812,10 @@ mod tests {
             git_jail.resolve_lexical(abs_sens.to_str().unwrap(), JailPolicy::STRICT),
             Err(JailError::SensitivePath(_))
         ));
-        let _ = fs::remove_dir_all(&dotgit_base);
 
         // read_resolved_capped rejects paths outside canon_root and returns NotFound cleanly.
-        let outside = make_temp_dir("outside_read");
-        let outside_file = outside.join("secret.txt");
-        fs::write(&outside_file, b"nope").unwrap();
+        let outside = TempDir::new("jail_outside_read");
+        let outside_file = outside.write("secret.txt", b"nope");
         assert!(matches!(
             dot.read_resolved_capped(&outside_file, "secret.txt", 1024),
             Err(JailError::EscapesRoot(_))
@@ -848,7 +830,6 @@ mod tests {
             dot.read_resolved_capped(&dotdot_under_root, "dotdot", 1024),
             Err(JailError::EscapesRoot(_))
         ));
-        let _ = fs::remove_dir_all(&outside);
     }
 
     #[test]
@@ -903,16 +884,13 @@ mod tests {
     fn symlinked_workspace_root_supports_lexical_existing_and_from() {
         use std::os::unix::fs::symlink;
 
-        let base = make_temp_dir("sym_root");
+        let base = TempDir::new("jail_sym_root");
         let real_ws = base.join("real_ws");
         let link_ws = base.join("link_ws");
-        let outside = base.join("outside.json");
-        fs::create_dir_all(real_ws.join("sub")).unwrap();
-        fs::create_dir_all(real_ws.join(".ssh")).unwrap();
-        fs::write(real_ws.join("sub/a.json"), b"{}").unwrap();
-        fs::write(real_ws.join("sub/b.json"), b"{}").unwrap();
-        fs::write(real_ws.join(".ssh/key"), b"secret").unwrap();
-        fs::write(&outside, b"{}").unwrap();
+        base.write("real_ws/sub/a.json", b"{}");
+        base.write("real_ws/sub/b.json", b"{}");
+        base.write("real_ws/.ssh/key", b"secret");
+        base.write("outside.json", b"{}");
         symlink(&real_ws, &link_ws).unwrap();
 
         let jail = JailedWorkspace::from_root(&link_ws);
@@ -988,7 +966,5 @@ mod tests {
             jail.resolve_lexical_from(&link_sub, "../../outside.json", JailPolicy::STRICT),
             Err(JailError::EscapesRoot(_))
         ));
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

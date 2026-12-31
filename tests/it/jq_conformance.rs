@@ -8,14 +8,15 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::common::VecByteWrite;
 use stury::engine::vm::{
     JqEvalErrorKind, JqRunConfig, JqRuntimeHooks, JqSession, ValueHandle, VectorVmOperator,
     VmStore, eval_jq_program, handle_to_json, handle_to_scalar, jq_equal, type_name_of,
 };
-use stury::host::{AtomicCancelToken, InlineExecutor, NeverCancel, NoopClock};
+use stury::host::{AtomicCancelToken, Executor, InlineExecutor, NeverCancel, NoopClock};
 use stury::ir::{EvalDialect, Instr, JqBinOp, JqExitCode, JqProgram, Op};
 use stury::lang::jq::{
-    JqCompileOptions, JqErrorKind, ModuleLoader, compile_jq, compile_jq_with_options,
+    CompiledJq, JqCompileOptions, JqErrorKind, ModuleLoader, compile_jq, compile_jq_with_options,
     inspect_module_meta, is_format_embed_tag,
 };
 use stury::lang::sql::{ColumnDef, TableSchema};
@@ -24,9 +25,58 @@ use stury::model::columnar::{
 };
 use stury::model::facts::{FactKind, FactStyle, TreeFacts};
 use stury::ops::query::{
-    BatchTableSource, JsonStreamConfig, QueryEngine, StreamEvent, StreamPathStep,
-    fromstream_json_truncated, stream_json_zero_dom, validate_embed_tag,
+    BatchTableSource, JqQueryResult, JqStreamOutcome, JsonStreamConfig, NdjsonTableSource,
+    QueryEngine, StreamEvent, StreamPathStep, fromstream_json_truncated, stream_json_zero_dom,
+    validate_embed_tag,
 };
+
+fn jq_tbl(
+    eng: &QueryEngine,
+    c: &CompiledJq,
+    cfg: JqRunConfig,
+    exec: &dyn Executor,
+) -> JqQueryResult {
+    eng.query_jq_table(c, cfg, exec, &NeverCancel, &NoopClock)
+        .unwrap()
+}
+
+fn jq_json_exec(
+    eng: &QueryEngine,
+    c: &CompiledJq,
+    cfg: JqRunConfig,
+    exec: &dyn Executor,
+) -> (JqStreamOutcome, String) {
+    let mut out = VecByteWrite::new();
+    let res = eng
+        .query_jq_table_into_json(c, cfg, exec, &NeverCancel, &NoopClock, &mut out)
+        .unwrap();
+    (res, out.into_string())
+}
+
+fn jq_try_hybrid(
+    eng: &QueryEngine,
+    c: &CompiledJq,
+    exec: &dyn Executor,
+) -> (Option<JqStreamOutcome>, String) {
+    let mut out = VecByteWrite::new();
+    let res = eng
+        .try_query_jq_table_hybrid_into_json(
+            c,
+            JqRunConfig::default(),
+            exec,
+            &NeverCancel,
+            &NoopClock,
+            &mut out,
+        )
+        .unwrap();
+    (res, out.into_string())
+}
+
+fn ndjson_eng(bytes: impl Into<Vec<u8>>) -> QueryEngine {
+    QueryEngine::new().with_primary(Arc::new(
+        NdjsonTableSource::from_bytes(bytes.into()).unwrap(),
+    ))
+}
 
 fn parse_json_strict_to_handle(src: &[u8], store: &mut VmStore<'_>) -> Result<ValueHandle, String> {
     QueryEngine::parse_json_strict_to_handle(src, store)
@@ -1033,59 +1083,77 @@ fn jq_frontend_split_stream_embed_invariants() {
         assert_eq!(err.kind, JqErrorKind::Depth);
     }
 
-    // 2. `, def ...; ... | ...` precedence scopes def at comma level, not consuming `|`.
-    let r = eng
-        .query_jq_json("1, def f: 2; f | . + 1", b"null")
-        .unwrap();
-    assert_eq!(r.values, vec![ScalarValue::Int64(2), ScalarValue::Int64(3)]);
-
-    // 3. Overflow float literals lex as +Infinity.
-    let r = eng
-        .query_jq_json(
+    // 2-6, 8-9. Precedence, overflow float, SQL/embed scanning, prelude isolation, shadowing, |=, ?//.
+    for (expr, input, want) in [
+        (
+            "1, def f: 2; f | . + 1",
+            &b"null"[..],
+            vec![ScalarValue::Int64(2), ScalarValue::Int64(3)],
+        ),
+        (
             "[1e400 == infinite, infinite > 1e400, -infinite < -1e400]",
             b"null",
-        )
-        .unwrap();
-    assert_eq!(
-        r.values,
-        vec![ScalarValue::List(vec![
-            ScalarValue::Bool(true),
-            ScalarValue::Bool(false),
-            ScalarValue::Bool(false),
-        ])]
-    );
-
-    // 4. SQL `'\'` string scanning inside ~sql{...}, SQL `:mode` validation, `.&"attr"` escapes.
-    let r = eng
-        .query_jq_json(r#"~sql:scalar{ SELECT '\' }"#, b"null")
-        .unwrap();
-    assert_eq!(r.values, vec![ScalarValue::Utf8("\\".into())]);
+            vec![ScalarValue::List(vec![
+                ScalarValue::Bool(true),
+                ScalarValue::Bool(false),
+                ScalarValue::Bool(false),
+            ])],
+        ),
+        (
+            r#"~sql:scalar{ SELECT '\' }"#,
+            b"null",
+            vec![ScalarValue::Utf8("\\".into())],
+        ),
+        (
+            r#"def map(f): "HIJACKED"; [3,1,2] | sort_by(.)"#,
+            b"null",
+            vec![ScalarValue::List(vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(2),
+                ScalarValue::Int64(3),
+            ])],
+        ),
+        (
+            r#"def first(g): "HIJACKED"; nth(1; 10, 20)"#,
+            b"null",
+            vec![ScalarValue::Int64(20)],
+        ),
+        (
+            "def foo(x): def x: 42; x; foo(1)",
+            b"null",
+            vec![ScalarValue::Int64(42)],
+        ),
+        (
+            r#".a |= (10, error("boom"))"#,
+            br#"{"a":1}"#,
+            vec![ScalarValue::Struct(vec![(
+                "a".into(),
+                ScalarValue::Int64(10),
+            )])],
+        ),
+        (
+            ".a |= repeat(10)",
+            br#"{"a":1}"#,
+            vec![ScalarValue::Struct(vec![(
+                "a".into(),
+                ScalarValue::Int64(10),
+            )])],
+        ),
+        (
+            r#"reduce ([1] as [$a] ?// $a | $a) as $x (5; if $x == 1 then error("e") else . + 10 end)"#,
+            b"null",
+            vec![ScalarValue::Int64(10)],
+        ),
+    ] {
+        assert_eq!(
+            eng.query_jq_json(expr, input).unwrap().values,
+            want,
+            "expr={expr}"
+        );
+    }
     assert!(eng.compile_sql("SELECT * FROM ~jq:bogus{1}").is_err());
     assert!(compile_jq(".&\"a\x01b\"").is_err());
     assert!(compile_jq(r#".&"a\"b""#).is_ok());
-
-    // 5. PRELUDE_DEFS isolated from user / included top-level defs.
-    let r = eng
-        .query_jq_json(r#"def map(f): "HIJACKED"; [3,1,2] | sort_by(.)"#, b"null")
-        .unwrap();
-    assert_eq!(
-        r.values,
-        vec![ScalarValue::List(vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Int64(2),
-            ScalarValue::Int64(3),
-        ])]
-    );
-    let r = eng
-        .query_jq_json(r#"def first(g): "HIJACKED"; nth(1; 10, 20)"#, b"null")
-        .unwrap();
-    assert_eq!(r.values, vec![ScalarValue::Int64(20)]);
-
-    // 6. Inner `def` shadows outer filter parameter.
-    let r = eng
-        .query_jq_json("def foo(x): def x: 42; x; foo(1)", b"null")
-        .unwrap();
-    assert_eq!(r.values, vec![ScalarValue::Int64(42)]);
 
     // 7. Module-private `$d` is not shadowed by top-level global `$d`.
     {
@@ -1116,37 +1184,6 @@ fn jq_frontend_split_stream_embed_invariants() {
         assert!(out.error.is_none());
         assert_eq!(handle_to_json(out.outputs[0], &st), "[[99],1]");
     }
-
-    // 8. `lhs |= rhs` stops after first output of `rhs`.
-    let r = eng
-        .query_jq_json(r#".a |= (10, error("boom"))"#, br#"{"a":1}"#)
-        .unwrap();
-    assert_eq!(
-        r.values,
-        vec![ScalarValue::Struct(vec![(
-            "a".into(),
-            ScalarValue::Int64(10)
-        )])]
-    );
-    let r = eng
-        .query_jq_json(".a |= repeat(10)", br#"{"a":1}"#)
-        .unwrap();
-    assert_eq!(
-        r.values,
-        vec![ScalarValue::Struct(vec![(
-            "a".into(),
-            ScalarValue::Int64(10)
-        )])]
-    );
-
-    // 9. `?//` catches downstream body errors and retries the next alternative pattern (jq 1.8.2).
-    let r = eng
-        .query_jq_json(
-            r#"reduce ([1] as [$a] ?// $a | $a) as $x (5; if $x == 1 then error("e") else . + 10 end)"#,
-            b"null",
-        )
-        .unwrap();
-    assert_eq!(r.values, vec![ScalarValue::Int64(10)]);
 
     // 10. Module linker hardening (sandbox traversal, canonical cycle, depth cap, const metadata).
     {
@@ -2173,33 +2210,29 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
         vec![r#"{"x":1,"p":[]}"#]
     );
 
-    // 4. jq 1.8.2 path provenance on local/up-local/global variable loads (all 11 verified cases).
-    assert_eq!(eval_ok("null", "1 | . as $x | path($x)"), vec!["[]"]);
-    assert_eq!(eval_ok("null", "1 | path(. as $x | $x)"), vec!["[]"]);
-    assert_eq!(eval_ok("null", "1 | (. as $x | $x) |= . + 1"), vec!["2"]);
-    assert_eq!(
-        eval_ok("null", r#"{"a":1} | del(.a | . as $x | $x)"#),
-        vec!["{}"]
-    );
-    assert_eq!(
-        eval_ok("null", r#"{"a":1} | path(.a | . as $x | $x)"#),
-        vec![r#"["a"]"#]
-    );
-    assert_eq!(eval_ok("null", "1 | path(. as $x | 2 | $x)"), vec!["[]"]);
-    assert_eq!(
-        eval_ok("null", r#"{"a":1} | .a as $x | path(.a | . + 0 | $x)"#),
-        vec![r#"["a"]"#]
-    );
-    assert_eq!(
-        eval_ok("null", r#"{"a":1} | . as $x | path($x.a)"#),
-        vec![r#"["a"]"#]
-    );
-    eval_err("null", "1 | 1 as $x | path($x)");
-    eval_err("null", "[1] | .[0] | 1 as $x | path($x)");
-    eval_err("null", r#"{"a":1} | 1 as $x | path(.a | . + 0 | $x)"#);
-    eval_err("null", r#"{"a":1} | 1 as $x | path(.a | $x)"#);
-    eval_err("null", r#"{"a":1,"b":1} | .a as $x | path(.b | $x)"#);
-    eval_err("null", r#"{"a":1} | . as $r | path(.a | $r.a)"#);
+    // 4. jq 1.8.2 path provenance on local/up-local/global variable loads (all 14 verified cases).
+    for (expr, want) in [
+        ("1 | . as $x | path($x)", "[]"),
+        ("1 | path(. as $x | $x)", "[]"),
+        ("1 | (. as $x | $x) |= . + 1", "2"),
+        (r#"{"a":1} | del(.a | . as $x | $x)"#, "{}"),
+        (r#"{"a":1} | path(.a | . as $x | $x)"#, r#"["a"]"#),
+        ("1 | path(. as $x | 2 | $x)", "[]"),
+        (r#"{"a":1} | .a as $x | path(.a | . + 0 | $x)"#, r#"["a"]"#),
+        (r#"{"a":1} | . as $x | path($x.a)"#, r#"["a"]"#),
+    ] {
+        assert_eq!(eval_ok("null", expr), vec![want], "expr={expr}");
+    }
+    for expr in [
+        "1 | 1 as $x | path($x)",
+        "[1] | .[0] | 1 as $x | path($x)",
+        r#"{"a":1} | 1 as $x | path(.a | . + 0 | $x)"#,
+        r#"{"a":1} | 1 as $x | path(.a | $x)"#,
+        r#"{"a":1,"b":1} | .a as $x | path(.b | $x)"#,
+        r#"{"a":1} | . as $r | path(.a | $r.a)"#,
+    ] {
+        eval_err("null", expr);
+    }
 
     // 5. Resource-limit errors (Memory / Budget) are uncatchable by `try ... catch`, and builtin
     // work is charged against VM `steps`.
@@ -2400,18 +2433,7 @@ fn hybrid_projected_parallel_json_emit_parity_and_fallbacks() {
     use stury::engine::{BudgetPool, EngineConfig, EngineError};
     use stury::host::{ByteWrite, IoError, ThreadPoolExecutor};
     use stury::ir::PlanOp;
-    use stury::ops::query::{NdjsonTableSource, QueryError, QueryOptions};
-
-    struct VecByteWrite(Vec<u8>);
-    impl ByteWrite for VecByteWrite {
-        fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-            self.0.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> Result<(), IoError> {
-            Ok(())
-        }
-    }
+    use stury::ops::query::{QueryError, QueryOptions};
 
     struct BrokenPipeWriter;
     impl ByteWrite for BrokenPipeWriter {
@@ -2461,64 +2483,23 @@ fn hybrid_projected_parallel_json_emit_parity_and_fallbacks() {
     assert!(is_obj);
     assert!(matches!(
         &plan.nodes()[0].op,
-        PlanOp::Scan {
-            projection: Some(cols),
-            ..
-        } if cols == &[0, 1, 2, 3]
+        PlanOp::Scan { projection: Some(cols), .. } if cols == &[0, 1, 2, 3]
     ));
 
-    let src = Arc::new(NdjsonTableSource::from_bytes(ndjson).unwrap());
-    let eng = QueryEngine::new().with_primary(src);
+    let eng = ndjson_eng(ndjson);
     let pool = ThreadPoolExecutor::new(4);
+    let dcfg = JqRunConfig::default();
 
-    let mut json_par = VecByteWrite(Vec::new());
-    let out_par = eng
-        .query_jq_table_into_json(
-            &compiled_hybrid,
-            JqRunConfig::default(),
-            &pool,
-            &NeverCancel,
-            &NoopClock,
-            &mut json_par,
-        )
-        .unwrap();
-    assert!(out_par.used_hybrid_prefix);
-    assert!(out_par.error.is_none());
-
-    let mut json_pure = VecByteWrite(Vec::new());
-    let out_pure = eng
-        .query_jq_table_into_json(
-            &compiled_pure,
-            JqRunConfig::default(),
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut json_pure,
-        )
-        .unwrap();
+    let (out_par, json_par) = jq_json_exec(&eng, &compiled_hybrid, dcfg, &pool);
+    assert!(out_par.used_hybrid_prefix && out_par.error.is_none());
+    let (out_pure, json_pure) = jq_json_exec(&eng, &compiled_pure, dcfg, &InlineExecutor);
     assert!(!out_pure.used_hybrid_prefix);
     assert_eq!(out_par.emitted, out_pure.emitted);
-    assert_eq!(json_par.0, json_pure.0);
+    assert_eq!(json_par, json_pure);
 
     // `query_jq_table` also matches pure VM with parallel projected execution.
-    let tbl_par = eng
-        .query_jq_table(
-            &compiled_hybrid,
-            JqRunConfig::default(),
-            &pool,
-            &NeverCancel,
-            &NoopClock,
-        )
-        .unwrap();
-    let tbl_pure = eng
-        .query_jq_table(
-            &compiled_pure,
-            JqRunConfig::default(),
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-        )
-        .unwrap();
+    let tbl_par = jq_tbl(&eng, &compiled_hybrid, dcfg, &pool);
+    let tbl_pure = jq_tbl(&eng, &compiled_pure, dcfg, &InlineExecutor);
     assert!(tbl_par.used_hybrid_prefix);
     assert_eq!(tbl_par.values, tbl_pure.values);
 
@@ -2546,23 +2527,9 @@ fn hybrid_projected_parallel_json_emit_parity_and_fallbacks() {
         vec![b1.clone(), b0.clone()],
     )));
     let c_add = compile_jq("{a: (.x + 1)}").unwrap();
-    let mut ovf_out = VecByteWrite(Vec::new());
-    let ovf_res = ovf_eng
-        .query_jq_table_into_json(
-            &c_add,
-            JqRunConfig::default(),
-            &pool,
-            &NeverCancel,
-            &NoopClock,
-            &mut ovf_out,
-        )
-        .unwrap();
-    assert!(!ovf_res.used_hybrid_prefix);
-    assert!(ovf_res.error.is_none());
-    assert_eq!(
-        String::from_utf8(ovf_out.0).unwrap(),
-        "{\"a\":11}\n{\"a\":9223372036854775808}\n"
-    );
+    let (ovf_res, ovf_out) = jq_json_exec(&ovf_eng, &c_add, dcfg, &pool);
+    assert!(!ovf_res.used_hybrid_prefix && ovf_res.error.is_none());
+    assert_eq!(ovf_out, "{\"a\":11}\n{\"a\":9223372036854775808}\n");
 
     // 3. Outlier drift on later batch falls back cleanly with zero partial bytes leaked.
     let mut b1_drift = b1;
@@ -2572,22 +2539,9 @@ fn hybrid_projected_parallel_json_emit_parity_and_fallbacks() {
         TableSchema::from_pairs([("x", LogicalType::Int64)]),
         vec![b0, b1_drift],
     )));
-    let mut drift_out = VecByteWrite(Vec::new());
-    let drift_res = drift_eng
-        .query_jq_table_into_json(
-            &c_add,
-            JqRunConfig::default(),
-            &pool,
-            &NeverCancel,
-            &NoopClock,
-            &mut drift_out,
-        )
-        .unwrap();
+    let (drift_res, drift_out) = jq_json_exec(&drift_eng, &c_add, dcfg, &pool);
     assert!(!drift_res.used_hybrid_prefix);
-    assert_eq!(
-        String::from_utf8(drift_out.0).unwrap(),
-        "{\"a\":11}\n{\"a\":43}\n"
-    );
+    assert_eq!(drift_out, "{\"a\":11}\n{\"a\":43}\n");
 
     // 4. Special values (-0.0, NaN, Infinity, escaping, null + 1, scalar exit_status, residual_tail).
     let special_schema = TableSchema::from_pairs([
@@ -2620,20 +2574,10 @@ fn hybrid_projected_parallel_json_emit_parity_and_fallbacks() {
         BatchTableSource::from_rows(special_schema, &special_rows).unwrap(),
     ));
     let c_sp = compile_jq(r#"{f, s, b, plus: (.n + 1)}"#).unwrap();
-    let mut sp_out = VecByteWrite(Vec::new());
-    let sp_res = sp_eng
-        .query_jq_table_into_json(
-            &c_sp,
-            JqRunConfig::default(),
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut sp_out,
-        )
-        .unwrap();
+    let (sp_res, sp_out) = jq_json_exec(&sp_eng, &c_sp, dcfg, &InlineExecutor);
     assert!(sp_res.used_hybrid_prefix);
     assert_eq!(
-        String::from_utf8(sp_out.0).unwrap(),
+        sp_out,
         concat!(
             "{\"f\":0,\"s\":\"a\\\"b\\\\c\\n\\t\\r\\b\\f\\u0001é\",\"b\":true,\"plus\":1}\n",
             "{\"f\":null,\"s\":\"inf\",\"b\":false,\"plus\":6}\n",
@@ -2641,88 +2585,61 @@ fn hybrid_projected_parallel_json_emit_parity_and_fallbacks() {
         )
     );
 
-    // Bare scalar projection exit_status: last value is `false` -> exit code 1; empty -> exit code 4.
-    let c_bool = compile_jq(".b").unwrap();
-    let mut b_out = VecByteWrite(Vec::new());
-    let b_res = sp_eng
-        .query_jq_table_into_json(
-            &c_bool,
-            JqRunConfig {
-                exit_status: true,
-                ..JqRunConfig::default()
-            },
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut b_out,
-        )
-        .unwrap();
-    assert!(b_res.used_hybrid_prefix);
-    assert_eq!(b_res.exit_code, 1);
-    assert_eq!(String::from_utf8(b_out.0).unwrap(), "true\nfalse\nfalse\n");
+    let exit_cfg = JqRunConfig {
+        exit_status: true,
+        ..dcfg
+    };
+    let (b_res, b_out) = jq_json_exec(
+        &sp_eng,
+        &compile_jq(".b").unwrap(),
+        exit_cfg,
+        &InlineExecutor,
+    );
+    assert!(b_res.used_hybrid_prefix && b_res.exit_code == 1);
+    assert_eq!(b_out, "true\nfalse\nfalse\n");
 
-    let c_empty = compile_jq("select(.n > 999) | .b").unwrap();
-    let mut e_out = VecByteWrite(Vec::new());
-    let e_res = sp_eng
-        .query_jq_table_into_json(
-            &c_empty,
-            JqRunConfig {
-                exit_status: true,
-                ..JqRunConfig::default()
-            },
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut e_out,
-        )
-        .unwrap();
-    assert!(e_res.used_hybrid_prefix);
-    assert_eq!(e_res.exit_code, 4);
-    assert!(e_out.0.is_empty());
+    let (e_res, e_out) = jq_json_exec(
+        &sp_eng,
+        &compile_jq("select(.n > 999) | .b").unwrap(),
+        exit_cfg,
+        &InlineExecutor,
+    );
+    assert!(e_res.used_hybrid_prefix && e_res.exit_code == 4 && e_out.is_empty());
 
-    // Residual tail streaming via `query_jq_table_into_json`.
-    let c_tail = compile_jq("select(.n > 0) | {n} | (.n * 10)").unwrap();
-    let mut tail_out = VecByteWrite(Vec::new());
-    let tail_res = sp_eng
-        .query_jq_table_into_json(
-            &c_tail,
-            JqRunConfig::default(),
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut tail_out,
-        )
-        .unwrap();
+    let (tail_res, tail_out) = jq_json_exec(
+        &sp_eng,
+        &compile_jq("select(.n > 0) | {n} | (.n * 10)").unwrap(),
+        dcfg,
+        &InlineExecutor,
+    );
     assert!(tail_res.used_hybrid_prefix);
-    assert_eq!(String::from_utf8(tail_out.0).unwrap(), "50\n30\n");
+    assert_eq!(tail_out, "50\n30\n");
 
     // 5. BrokenPipe, CancelToken, and BudgetPool enforcement.
     let bp_res = sp_eng
         .query_jq_table_into_json(
             &c_sp,
-            JqRunConfig::default(),
+            dcfg,
             &InlineExecutor,
             &NeverCancel,
             &NoopClock,
             &mut BrokenPipeWriter,
         )
         .unwrap();
-    assert!(bp_res.broken_pipe);
-    assert!(bp_res.halted);
+    assert!(bp_res.broken_pipe && bp_res.halted);
 
     let cancel = AtomicCancelToken::new();
     cancel.cancel();
-    let mut c_out = VecByteWrite(Vec::new());
-    let c_err = sp_eng.query_jq_table_into_json(
-        &c_sp,
-        JqRunConfig::default(),
-        &InlineExecutor,
-        &cancel,
-        &NoopClock,
-        &mut c_out,
-    );
+    let mut c_out = VecByteWrite::new();
     assert!(matches!(
-        c_err,
+        sp_eng.query_jq_table_into_json(
+            &c_sp,
+            dcfg,
+            &InlineExecutor,
+            &cancel,
+            &NoopClock,
+            &mut c_out
+        ),
         Err(QueryError::Engine(EngineError::Cancelled))
     ));
 
@@ -2744,166 +2661,55 @@ fn hybrid_projected_parallel_json_emit_parity_and_fallbacks() {
             )
             .unwrap(),
         ));
-    let mut bud_out = VecByteWrite(Vec::new());
-    let bud_err = budget_eng.query_jq_table_into_json(
-        &compile_jq("{s}").unwrap(),
-        JqRunConfig::default(),
-        &InlineExecutor,
-        &NeverCancel,
-        &NoopClock,
-        &mut bud_out,
-    );
+    let mut bud_out = VecByteWrite::new();
     assert!(matches!(
-        bud_err,
+        budget_eng.query_jq_table_into_json(
+            &compile_jq("{s}").unwrap(),
+            dcfg,
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+            &mut bud_out
+        ),
         Err(QueryError::Engine(EngineError::OutOfMemory))
     ));
 }
 
 #[test]
 fn hybrid_absent_order_u64_variant_and_xml_parity() {
-    use stury::host::{ByteWrite, InlineExecutor, IoError, NeverCancel, NoopClock};
-    use stury::ops::query::NdjsonTableSource;
-
-    struct VecByteWrite(Vec<u8>);
-    impl ByteWrite for VecByteWrite {
-        fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-            self.0.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> Result<(), IoError> {
-            Ok(())
-        }
-    }
-
-    // 1. Filter-only `select(...)` without projection must NOT engage `JsonEmitPipelineSink`
-    //    (prevents fabricating absent keys as `null` or scrambling key order).
-    let absent_ndjson = b"{\"a\":1,\"b\":2}\n{\"a\":3}\n".to_vec();
-    let absent_eng = QueryEngine::new().with_primary(Arc::new(
-        NdjsonTableSource::from_bytes(absent_ndjson).unwrap(),
-    ));
+    // 1. Filter-only `select(...)` without projection must NOT engage `JsonEmitPipelineSink`.
+    let absent_eng = ndjson_eng(b"{\"a\":1,\"b\":2}\n{\"a\":3}\n");
     let c_sel = compile_jq("select(.a == 3)").unwrap();
-    let mut out = VecByteWrite(Vec::new());
-    assert!(
-        absent_eng
-            .try_query_jq_table_hybrid_into_json(
-                &c_sel,
-                JqRunConfig::default(),
-                &InlineExecutor,
-                &NeverCancel,
-                &NoopClock,
-                &mut out,
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert!(out.0.is_empty());
-    let sel_res = absent_eng
-        .query_jq_table_into_json(
-            &c_sel,
-            JqRunConfig::default(),
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut out,
-        )
-        .unwrap();
+    let (try_res, try_out) = jq_try_hybrid(&absent_eng, &c_sel, &InlineExecutor);
+    assert!(try_res.is_none() && try_out.is_empty());
+    let (sel_res, sel_out) =
+        jq_json_exec(&absent_eng, &c_sel, JqRunConfig::default(), &InlineExecutor);
     assert!(!sel_res.used_hybrid_prefix);
-    assert_eq!(String::from_utf8(out.0).unwrap(), "{\"a\":3}\n");
+    assert_eq!(sel_out, "{\"a\":3}\n");
 
     // 2. Late field, late type change, non-object row, and >i64::MAX / >2^53 integers all return
     //    `Ok(None)` with zero partial bytes written from `try_query_jq_table_hybrid_into_json`.
-    let mut drift_type = Vec::new();
-    for _ in 0..100 {
-        drift_type.extend_from_slice(b"{\"a\":1}\n");
-    }
-    drift_type.extend_from_slice(b"{\"a\":\"str\"}\n");
-    let drift_eng = QueryEngine::new()
-        .with_primary(Arc::new(NdjsonTableSource::from_bytes(drift_type).unwrap()));
-    let mut d_out = VecByteWrite(Vec::new());
-    assert!(
-        drift_eng
-            .try_query_jq_table_hybrid_into_json(
-                &compile_jq(".a").unwrap(),
-                JqRunConfig::default(),
-                &InlineExecutor,
-                &NeverCancel,
-                &NoopClock,
-                &mut d_out,
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert!(d_out.0.is_empty());
-
-    let mut non_obj = Vec::new();
-    for _ in 0..100 {
-        non_obj.extend_from_slice(b"{\"a\":1}\n");
-    }
-    non_obj.extend_from_slice(b"[1,2,3]\n");
-    let non_obj_eng =
-        QueryEngine::new().with_primary(Arc::new(NdjsonTableSource::from_bytes(non_obj).unwrap()));
-    let mut no_out = VecByteWrite(Vec::new());
-    assert!(
-        non_obj_eng
-            .try_query_jq_table_hybrid_into_json(
-                &compile_jq(".a").unwrap(),
-                JqRunConfig::default(),
-                &InlineExecutor,
-                &NeverCancel,
-                &NoopClock,
-                &mut no_out,
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert!(no_out.0.is_empty());
-
-    // u64 on line 1 and late u64 after Float64 both decline hybrid cleanly.
+    let c_a = compile_jq(".a").unwrap();
     for sample in [
-        &b"{\"a\":18446744073709551615}\n"[..],
-        &b"{\"a\":1.5}\n{\"a\":18446744073709551615}\n"[..],
+        format!("{}{}", "{\"a\":1}\n".repeat(100), "{\"a\":\"str\"}\n").into_bytes(),
+        format!("{}{}", "{\"a\":1}\n".repeat(100), "[1,2,3]\n").into_bytes(),
+        b"{\"a\":18446744073709551615}\n".to_vec(),
+        b"{\"a\":1.5}\n{\"a\":18446744073709551615}\n".to_vec(),
     ] {
-        let u_eng = QueryEngine::new().with_primary(Arc::new(
-            NdjsonTableSource::from_bytes(sample.to_vec()).unwrap(),
-        ));
-        let mut u_out = VecByteWrite(Vec::new());
-        assert!(
-            u_eng
-                .try_query_jq_table_hybrid_into_json(
-                    &compile_jq(".a").unwrap(),
-                    JqRunConfig::default(),
-                    &InlineExecutor,
-                    &NeverCancel,
-                    &NoopClock,
-                    &mut u_out,
-                )
-                .unwrap()
-                .is_none()
-        );
-        assert!(u_out.0.is_empty());
+        let (r, o) = jq_try_hybrid(&ndjson_eng(sample), &c_a, &InlineExecutor);
+        assert!(r.is_none() && o.is_empty());
     }
 
     // 3. Nested JSON object/array in NDJSON does NOT stack-overflow `query_jq_table_into_json`.
-    let nested_eng = QueryEngine::new().with_primary(Arc::new(
-        NdjsonTableSource::from_bytes(b"{\"a\":1,\"n\":{\"k\":1},\"arr\":[1,2]}\n".to_vec())
-            .unwrap(),
-    ));
-    let mut n_out = VecByteWrite(Vec::new());
-    let n_res = nested_eng
-        .query_jq_table_into_json(
-            &compile_jq("select(.a == 1)").unwrap(),
-            JqRunConfig::default(),
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut n_out,
-        )
-        .unwrap();
-    assert!(n_res.error.is_none());
-    assert_eq!(
-        String::from_utf8(n_out.0).unwrap(),
-        "{\"a\":1,\"n\":{\"k\":1},\"arr\":[1,2]}\n"
+    let nested_eng = ndjson_eng(b"{\"a\":1,\"n\":{\"k\":1},\"arr\":[1,2]}\n");
+    let (n_res, n_out) = jq_json_exec(
+        &nested_eng,
+        &compile_jq("select(.a == 1)").unwrap(),
+        JqRunConfig::default(),
+        &InlineExecutor,
     );
+    assert!(n_res.error.is_none());
+    assert_eq!(n_out, "{\"a\":1,\"n\":{\"k\":1},\"arr\":[1,2]}\n");
 
     // 4. `TreeTape::to_scalar(0)` on XML Document/Element preserves attributes and children.
     #[cfg(feature = "fmt-xml")]
@@ -2919,8 +2725,8 @@ fn hybrid_absent_order_u64_variant_and_xml_parity() {
                     "b".into(),
                     ScalarValue::List(vec![
                         ScalarValue::Utf8("hi".into()),
-                        ScalarValue::Utf8("yo".into()),
-                    ]),
+                        ScalarValue::Utf8("yo".into())
+                    ])
                 ),
             ])
         );
@@ -2930,21 +2736,7 @@ fn hybrid_absent_order_u64_variant_and_xml_parity() {
 #[cfg(feature = "query-peg")]
 #[test]
 fn hybrid_ndjson_regex_test_parity_escapes_flags_and_vm_fallbacks() {
-    use stury::host::{
-        ByteWrite, InlineExecutor, IoError, NeverCancel, NoopClock, ThreadPoolExecutor,
-    };
-    use stury::ops::query::NdjsonTableSource;
-
-    struct VecByteWrite(Vec<u8>);
-    impl ByteWrite for VecByteWrite {
-        fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-            self.0.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> Result<(), IoError> {
-            Ok(())
-        }
-    }
+    use stury::host::ThreadPoolExecutor;
 
     // 1. 1c-style `select(.msg | test("ERROR-[0-9]+")) | .id` across 1T and multi-threaded,
     //    including JSON `\u0045RROR-` escape soundness.
@@ -2970,8 +2762,7 @@ fn hybrid_ndjson_regex_test_parity_escapes_flags_and_vm_fallbacks() {
     }
 
     let pool = ThreadPoolExecutor::new(4);
-    let eng =
-        QueryEngine::new().with_primary(Arc::new(NdjsonTableSource::from_bytes(ndjson).unwrap()));
+    let eng = ndjson_eng(ndjson);
 
     for (flt, want) in [
         ("select(.msg | test(\"ERROR-[0-9]+\")) | .id", &expected_cs),
@@ -2983,34 +2774,14 @@ fn hybrid_ndjson_regex_test_parity_escapes_flags_and_vm_fallbacks() {
         let compiled = compile_jq(flt).unwrap();
         assert!(compiled.hybrid.is_some(), "expected hybrid split for {flt}");
 
-        for exec in [&InlineExecutor as &dyn stury::host::Executor, &pool] {
-            let mut out = VecByteWrite(Vec::new());
-            let outcome = eng
-                .try_query_jq_table_hybrid_into_json(
-                    &compiled,
-                    JqRunConfig::default(),
-                    exec,
-                    &NeverCancel,
-                    &NoopClock,
-                    &mut out,
-                )
-                .unwrap()
-                .expect("hybrid json path must engage");
-            assert!(outcome.used_hybrid_prefix);
-            assert!(outcome.error.is_none());
-            assert_eq!(String::from_utf8(out.0).unwrap(), *want);
+        for exec in [&InlineExecutor as &dyn Executor, &pool] {
+            let (outcome, out) = jq_try_hybrid(&eng, &compiled, exec);
+            let outcome = outcome.expect("hybrid json path must engage");
+            assert!(outcome.used_hybrid_prefix && outcome.error.is_none());
+            assert_eq!(out, *want);
 
-            let tbl = eng
-                .query_jq_table(
-                    &compiled,
-                    JqRunConfig::default(),
-                    exec,
-                    &NeverCancel,
-                    &NoopClock,
-                )
-                .unwrap();
-            assert!(tbl.used_hybrid_prefix);
-            assert!(tbl.error.is_none());
+            let tbl = jq_tbl(&eng, &compiled, JqRunConfig::default(), exec);
+            assert!(tbl.used_hybrid_prefix && tbl.error.is_none());
             let tbl_text: String = tbl
                 .values
                 .iter()
@@ -3024,38 +2795,20 @@ fn hybrid_ndjson_regex_test_parity_escapes_flags_and_vm_fallbacks() {
     }
 
     // Compound filter (`and` + object projection) and disjunction (`or`).
-    let c_and = compile_jq("select(.cat < 20 and (.msg | test(\"ERROR-[0-9]+\"))) | {id}").unwrap();
-    let mut out_and = VecByteWrite(Vec::new());
-    let res_and = eng
-        .try_query_jq_table_hybrid_into_json(
-            &c_and,
-            JqRunConfig::default(),
-            &pool,
-            &NeverCancel,
-            &NoopClock,
-            &mut out_and,
-        )
-        .unwrap()
-        .expect("compound and regex hybrid must engage");
-    assert!(res_and.used_hybrid_prefix);
-    assert_eq!(res_and.emitted, 100);
-
-    let c_or = compile_jq("select((.msg | test(\"^ERROR-\")) or (.msg | test(\"^WARN-\"))) | .id")
-        .unwrap();
-    let mut out_or = VecByteWrite(Vec::new());
-    let res_or = eng
-        .try_query_jq_table_hybrid_into_json(
-            &c_or,
-            JqRunConfig::default(),
-            &pool,
-            &NeverCancel,
-            &NoopClock,
-            &mut out_or,
-        )
-        .unwrap()
-        .expect("disjunction regex hybrid must engage");
-    assert!(res_or.used_hybrid_prefix);
-    assert_eq!(res_or.emitted, 150);
+    for (flt, want_emitted) in [
+        (
+            "select(.cat < 20 and (.msg | test(\"ERROR-[0-9]+\"))) | {id}",
+            100,
+        ),
+        (
+            "select((.msg | test(\"^ERROR-\")) or (.msg | test(\"^WARN-\"))) | .id",
+            150,
+        ),
+    ] {
+        let (res, _) = jq_try_hybrid(&eng, &compile_jq(flt).unwrap(), &pool);
+        let res = res.expect("regex hybrid must engage");
+        assert!(res.used_hybrid_prefix && res.emitted == want_emitted);
+    }
 
     // 2. Non-string `.msg` (`null`, `123`, absent) after 100 valid rows MUST abort hybrid with
     //    zero bytes written and raise exact jq type error via VM fallback.
@@ -3081,42 +2834,16 @@ fn hybrid_ndjson_regex_test_parity_escapes_flags_and_vm_fallbacks() {
             );
         }
         payload.extend_from_slice(bad_row.as_bytes());
-        let bad_eng = QueryEngine::new()
-            .with_primary(Arc::new(NdjsonTableSource::from_bytes(payload).unwrap()));
+        let bad_eng = ndjson_eng(payload);
 
-        let mut try_out = VecByteWrite(Vec::new());
+        let (try_r, try_out) = jq_try_hybrid(&bad_eng, &c_re, &pool);
         assert!(
-            bad_eng
-                .try_query_jq_table_hybrid_into_json(
-                    &c_re,
-                    JqRunConfig::default(),
-                    &pool,
-                    &NeverCancel,
-                    &NoopClock,
-                    &mut try_out,
-                )
-                .unwrap()
-                .is_none(),
-            "hybrid must decline on non-string row {bad_row:?}"
-        );
-        assert!(
-            try_out.0.is_empty(),
-            "hybrid fallback must write zero partial bytes"
+            try_r.is_none() && try_out.is_empty(),
+            "hybrid must decline cleanly on {bad_row:?}"
         );
 
-        let mut full_out = VecByteWrite(Vec::new());
-        let outcome = bad_eng
-            .query_jq_table_into_json(
-                &c_re,
-                JqRunConfig::default(),
-                &pool,
-                &NeverCancel,
-                &NoopClock,
-                &mut full_out,
-            )
-            .unwrap();
-        assert!(!outcome.used_hybrid_prefix);
-        assert_eq!(outcome.exit_code, JqExitCode::Runtime.code());
+        let (outcome, _) = jq_json_exec(&bad_eng, &c_re, JqRunConfig::default(), &pool);
+        assert!(!outcome.used_hybrid_prefix && outcome.exit_code == JqExitCode::Runtime.code());
         let err_msg = outcome.error.expect("must report jq type error").message;
         assert!(
             err_msg.contains(want_substr),
@@ -3132,44 +2859,23 @@ fn hybrid_ndjson_regex_test_parity_escapes_flags_and_vm_fallbacks() {
         r#"select(.msg | test("ERROR-[0-9]+"; "z")) | .id"#,
         r#"select(.msg | test("a*"; "n")) | .id"#,
     ] {
-        let c = compile_jq(flt).unwrap();
-        let mut out = VecByteWrite(Vec::new());
+        let (r, o) = jq_try_hybrid(&eng, &compile_jq(flt).unwrap(), &InlineExecutor);
         assert!(
-            eng.try_query_jq_table_hybrid_into_json(
-                &c,
-                JqRunConfig::default(),
-                &InlineExecutor,
-                &NeverCancel,
-                &NoopClock,
-                &mut out,
-            )
-            .unwrap()
-            .is_none(),
+            r.is_none() && o.is_empty(),
             "unsupported pattern/flag must decline hybrid: {flt}"
         );
-        assert!(out.0.is_empty());
     }
 
     // Verify `"n"` (ignore empty matches) works accurately via VM fallback.
-    let n_eng = QueryEngine::new().with_primary(Arc::new(
-        NdjsonTableSource::from_bytes(
-            b"{\"id\":1,\"msg\":\"bbb\"}\n{\"id\":2,\"msg\":\"aaa\"}\n".to_vec(),
-        )
-        .unwrap(),
-    ));
-    let mut n_out = VecByteWrite(Vec::new());
-    let n_res = n_eng
-        .query_jq_table_into_json(
-            &compile_jq(r#"select(.msg | test("a*"; "n")) | .id"#).unwrap(),
-            JqRunConfig::default(),
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut n_out,
-        )
-        .unwrap();
+    let n_eng = ndjson_eng(b"{\"id\":1,\"msg\":\"bbb\"}\n{\"id\":2,\"msg\":\"aaa\"}\n");
+    let (n_res, n_out) = jq_json_exec(
+        &n_eng,
+        &compile_jq(r#"select(.msg | test("a*"; "n")) | .id"#).unwrap(),
+        JqRunConfig::default(),
+        &InlineExecutor,
+    );
     assert!(n_res.error.is_none());
-    assert_eq!(String::from_utf8(n_out.0).unwrap(), "2\n");
+    assert_eq!(n_out, "2\n");
 }
 
 fn eval_jq_json_outputs(input_json: &str, expr: &str) -> Vec<String> {
@@ -3374,65 +3080,26 @@ fn jq_warm_reset_ndjson_loop_zero_alloc_parity() {
 
 #[test]
 fn hybrid_regex_leading_literal_char_class_alternation() {
-    use stury::host::{ByteWrite, IoError};
-    use stury::ops::query::NdjsonTableSource;
-    struct VecByteWrite(Vec<u8>);
-    impl ByteWrite for VecByteWrite {
-        fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-            self.0.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> Result<(), IoError> {
-            Ok(())
-        }
-    }
-    // Oniguruma leading `]`, negated `[^]...]`, nested `[[a]...]`, and POSIX
-    // `[:...:]` inside character classes containing `(` before top-level `|`: prefilter must
-    // NOT extract `"foo"` as a required leading literal and drop `"bar"`!
-    let ndjson = b"{\"s\":\"bar\"}\n{\"s\":\"foo]\"}\n{\"s\":\"foo(\"}\n{\"s\":\"fooa\"}\n{\"s\":\"other\"}\n";
-    let eng = QueryEngine::new().with_primary(Arc::new(
-        NdjsonTableSource::from_bytes(ndjson.to_vec()).unwrap(),
-    ));
+    let eng = ndjson_eng(b"{\"s\":\"bar\"}\n{\"s\":\"foo]\"}\n{\"s\":\"foo(\"}\n{\"s\":\"fooa\"}\n{\"s\":\"other\"}\n");
     for (pat, want_lines) in [
         (r#"foo[](]|bar"#, "\"bar\"\n\"foo]\"\n\"foo(\"\n"),
         (r#"foo[[a](]|bar"#, "\"bar\"\n\"foo(\"\n\"fooa\"\n"),
         (r#"foo[^](]|bar"#, "\"bar\"\n\"fooa\"\n"),
         (r#"foo[[:alpha:](]|bar"#, "\"bar\"\n\"foo(\"\n\"fooa\"\n"),
     ] {
-        let flt = format!(r#"select(.s | test("{pat}")) | .s"#);
-        let c = compile_jq(&flt).unwrap();
-
-        let mut out_json = VecByteWrite(Vec::new());
-        let res_json = eng
-            .query_jq_table_into_json(
-                &c,
-                JqRunConfig::default(),
-                &InlineExecutor,
-                &NeverCancel,
-                &NoopClock,
-                &mut out_json,
-            )
-            .unwrap();
+        let c = compile_jq(&format!(r#"select(.s | test("{pat}")) | .s"#)).unwrap();
+        let (res_json, out_json) = jq_json_exec(&eng, &c, JqRunConfig::default(), &InlineExecutor);
         assert!(
             res_json.error.is_none(),
             "error for {pat}: {:?}",
             res_json.error
         );
         assert_eq!(
-            String::from_utf8(out_json.0).unwrap(),
-            want_lines,
+            out_json, want_lines,
             "query_jq_table_into_json dropped alternation branch for {pat}"
         );
 
-        let res_tbl = eng
-            .query_jq_table(
-                &c,
-                JqRunConfig::default(),
-                &InlineExecutor,
-                &NeverCancel,
-                &NoopClock,
-            )
-            .unwrap();
+        let res_tbl = jq_tbl(&eng, &c, JqRunConfig::default(), &InlineExecutor);
         assert!(res_tbl.error.is_none());
         let tbl_lines: String = res_tbl
             .values
@@ -3773,19 +3440,6 @@ fn jq_json_ser_max_out_bytes_single_entry_and_scalar() {
 
 #[test]
 fn mid_row_compaction_preserves_hooks_vars_extra_inputs_and_col_keys() {
-    use stury::host::{ByteWrite, IoError};
-
-    struct VecByteWrite(Vec<u8>);
-    impl ByteWrite for VecByteWrite {
-        fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-            self.0.extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> Result<(), IoError> {
-            Ok(())
-        }
-    }
-
     let filter = r#"(reduce range(0; 150) as $k ([]; [($k|tostring) + ("Z"*200)])) as $junk | {id: .row_identifier_col, txt: .payload_text_column, v: $myvar, o: $myobj, keys: keys}"#;
     let compiled = compile_jq_with_options(
         filter,
@@ -3851,31 +3505,18 @@ fn mid_row_compaction_preserves_hooks_vars_extra_inputs_and_col_keys() {
         expected_row(2, "row_two_payload"),
     ];
 
-    // 1. `QueryEngine::query_jq_table` (exercises `drive_batch_session` + `col_keys` + `hooks.vars`).
-    let res = eng
-        .query_jq_table(&compiled, cfg, &InlineExecutor, &NeverCancel, &NoopClock)
-        .unwrap();
+    // 1. `QueryEngine::query_jq_table` & `query_jq_table_into_json`.
+    let res = jq_tbl(&eng, &compiled, cfg, &InlineExecutor);
     assert!(res.error.is_none(), "unexpected error: {:?}", res.error);
     assert_eq!(res.values, expected);
 
-    // 2. `QueryEngine::query_jq_table_into_json` (exercises `drive_batch_session` + `eval_jq_stream`).
-    let mut json_out = VecByteWrite(Vec::new());
-    let stream_res = eng
-        .query_jq_table_into_json(
-            &compiled,
-            cfg,
-            &InlineExecutor,
-            &NeverCancel,
-            &NoopClock,
-            &mut json_out,
-        )
-        .unwrap();
+    let (stream_res, json_out) = jq_json_exec(&eng, &compiled, cfg, &InlineExecutor);
     assert!(
         stream_res.error.is_none(),
         "unexpected stream error: {:?}",
         stream_res.error
     );
-    let lines: Vec<&str> = std::str::from_utf8(&json_out.0).unwrap().lines().collect();
+    let lines: Vec<&str> = json_out.lines().collect();
     assert_eq!(lines.len(), 3);
     for (idx, payload) in [
         (0, "row_zero_payload"),
@@ -4088,30 +3729,32 @@ fn jq_embed_targets_structured_peg_and_all_languages() {
         "html": "<div><a href=\"https://stury.dev\">link</a></div>"
     }"#;
 
-    // 1. ~sq(target){...}
-    let r_sq = eng.query_jq_json("~sq(.sub){ input.x * 3 }", doc).unwrap();
-    assert_eq!(r_sq.values, vec![ScalarValue::Int64(21)]);
-
-    // 2. ~sql(target){...}
+    for (expr, want) in [
+        ("~sq(.sub){ input.x * 3 }", ScalarValue::Int64(21)),
+        (r#"~jq(.sub){ .a + $k }({"k": 10})"#, ScalarValue::Int64(15)),
+        ("~jsonpath(.nested){ $.n }", ScalarValue::Int64(99)),
+        (
+            "~xpath(.xml){ /root/item }",
+            ScalarValue::Utf8("xp-ok".into()),
+        ),
+        (
+            "~css(.html){ a attr{href} }",
+            ScalarValue::Utf8("https://stury.dev".into()),
+        ),
+    ] {
+        assert_eq!(
+            eng.query_jq_json(expr, doc).unwrap().values,
+            vec![want],
+            "expr={expr}"
+        );
+    }
     let r_sql = eng
         .query_jq_json(
             "~sql(.items){ SELECT k, SUM(v) AS total FROM input GROUP BY k ORDER BY k }",
             doc,
         )
         .unwrap();
-    assert_eq!(r_sql.values.len(), 1);
-    let ScalarValue::List(rows) = &r_sql.values[0] else {
-        panic!("expected table list, got {:?}", r_sql.values);
-    };
-    assert_eq!(rows.len(), 2);
-
-    // 3. ~jq(target){...}(bindings)
-    let r_jq = eng
-        .query_jq_json(r#"~jq(.sub){ .a + $k }({"k": 10})"#, doc)
-        .unwrap();
-    assert_eq!(r_jq.values, vec![ScalarValue::Int64(15)]);
-
-    // 4. ~peg(target){...} defaults to Scalar, returning structured object (not JSON string)
+    assert!(matches!(&r_sql.values[..], [ScalarValue::List(rows)] if rows.len() == 2));
     let r_peg = eng
         .query_jq_json(
             "~peg(.line){ main <- { k: [a-z]+, '=', v: [0-9]+ :int } }",
@@ -4122,22 +3765,5 @@ fn jq_embed_targets_structured_peg_and_all_languages() {
         matches!(&r_peg.values[0], ScalarValue::Struct(fs) if fs.len() == 2),
         "expected structured PEG object, got {:?}",
         r_peg.values
-    );
-
-    // 5. ~jsonpath(target), ~xpath(target), ~css(target)
-    let r_jp = eng.query_jq_json("~jsonpath(.nested){ $.n }", doc).unwrap();
-    assert_eq!(r_jp.values, vec![ScalarValue::Int64(99)]);
-
-    let r_xp = eng
-        .query_jq_json("~xpath(.xml){ /root/item }", doc)
-        .unwrap();
-    assert_eq!(r_xp.values, vec![ScalarValue::Utf8("xp-ok".into())]);
-
-    let r_css = eng
-        .query_jq_json("~css(.html){ a attr{href} }", doc)
-        .unwrap();
-    assert_eq!(
-        r_css.values,
-        vec![ScalarValue::Utf8("https://stury.dev".into())]
     );
 }

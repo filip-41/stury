@@ -476,19 +476,14 @@ impl<'a> Parser<'a> {
             }
             Some(Tok::Embed(eb)) => {
                 self.pos += 1;
-                let target = eb
-                    .target
-                    .map(|(tsrc, toff)| {
-                        if tsrc.is_empty() {
-                            return Err(syn(toff, "empty embed target expression"));
-                        }
+                let target = crate::lang::parse_embed_target_with(
+                    eb.target,
+                    true,
+                    |tsrc| {
                         let rem = self.opts.max_depth.saturating_sub(self.depth);
-                        let (sub_toks, _) = tokenize_with_depth(&tsrc, rem).map_err(|mut e| {
-                            e.offset = e.offset.saturating_add(toff);
-                            e
-                        })?;
+                        let (sub_toks, _) = tokenize_with_depth(tsrc, rem)?;
                         if sub_toks.is_empty() {
-                            return Err(syn(toff, "empty embed target expression"));
+                            return Err(syn(0, "empty embed target expression"));
                         }
                         let sub_opts = XPathOptions {
                             namespaces: self.opts.namespaces.clone(),
@@ -500,19 +495,16 @@ impl<'a> Parser<'a> {
                             opts: &sub_opts,
                             depth: 0,
                         };
-                        let e = sub.parse_expr().map_err(|mut err| {
-                            err.offset = err.offset.saturating_add(toff);
-                            err
-                        })?;
-                        if sub.pos != sub.tokens.len() {
-                            return Err(syn(
-                                toff.saturating_add(sub.tokens[sub.pos].1),
-                                "unexpected trailing token in embed target expression",
-                            ));
-                        }
-                        Ok(Box::new(e))
-                    })
-                    .transpose()?;
+                        let e = sub.parse_expr()?;
+                        let trail = (sub.pos != sub.tokens.len()).then(|| sub.tokens[sub.pos].1);
+                        Ok((Box::new(e), trail))
+                    },
+                    syn,
+                    |mut e, toff| {
+                        e.offset = e.offset.saturating_add(toff);
+                        e
+                    },
+                )?;
                 Ok(NavPred::Embed {
                     target,
                     spec: eb.spec,

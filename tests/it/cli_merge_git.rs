@@ -5,20 +5,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
-use crate::common::cli::stury_bin as bin;
+use crate::common::cli::run_cli_in;
 use crate::common::mocks::TempDir;
 
 fn run_stury(cwd: Option<&PathBuf>, args: &[&str]) -> Output {
-    let mut cmd = Command::new(bin());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
-    cmd.args(args)
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    cmd.output().expect("run stury")
+    run_cli_in(cwd.map(PathBuf::as_path), args, None)
 }
 
 fn run_git(cwd: &PathBuf, args: &[&str]) -> Output {

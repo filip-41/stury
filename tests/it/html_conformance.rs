@@ -19,11 +19,7 @@ use stury::model::write::{FormatWriter, WriteError, WriteOptions};
 use stury::model::{NodeKind, TreeTape};
 
 fn serialize_compact(tape: &TreeTape<'_>) -> String {
-    let opts = {
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    };
+    let opts = crate::common::compact_write_opts();
     let bytes = write_html(tape, None, &opts).expect("write_html");
     String::from_utf8(bytes).expect("utf8")
 }
@@ -583,12 +579,7 @@ fn html5_writer_compact_pretty_escaping_rawtext_and_roundtrip() {
     let (tape, facts) = parse_html(src).expect("parse");
 
     // Compact mode via `HtmlWriter` (`FormatWriter`).
-    let mut writer = HtmlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .expect("writer");
+    let mut writer = HtmlWriter::new(crate::common::compact_write_opts()).expect("writer");
     assert_eq!(writer.format(), FormatId::Html);
     let mut out = Vec::new();
     let rep = writer
@@ -1053,12 +1044,23 @@ fn html5_writer_noscript_mxss_pi_rawtext_comment_doctype_and_name_guards() {
         );
     }
 
-    // 4. Invalid tag & attribute names on synthetic tapes rejected.
+    // 4-5. Invalid tag/attribute names, comments, and XML DOCTYPE internal subsets on synthetic tapes rejected.
     use stury::model::cst::SpanRef;
     use stury::model::cst::tree::{TriviaKind, TriviaPiece};
+    let assert_xml_cst_rejected = |tree: stury::model::cst::CstTree| {
+        let (t, f, _) = project_xml_tape(&tree).expect("project");
+        assert!(matches!(
+            write_html(&t, f.as_ref(), &WriteOptions::default()),
+            Err(WriteError::UnsupportedValue(_))
+        ));
+    };
+    let push_tok =
+        |b: &mut CstBuilder, kind: TokenKind, lo: usize, len: usize, lead: &[TriviaPiece]| {
+            b.push_token(kind, 0, SpanRef::source(lo, len).unwrap(), lead, &[])
+                .unwrap();
+        };
     let make_xml_elem = |tag: &[u8], attr: Option<&[u8]>| {
-        let mut raw = Vec::new();
-        raw.push(b'<');
+        let mut raw = vec![b'<'];
         let t_lo = raw.len();
         raw.extend_from_slice(tag);
         let t_hi = raw.len();
@@ -1073,217 +1075,72 @@ fn html5_writer_noscript_mxss_pi_rawtext_comment_doctype_and_name_guards() {
         let close_lo = raw.len();
         raw.extend_from_slice(b"/>");
         let close_hi = raw.len();
-        let src = SourceBuf::from_utf8(raw).expect("utf8");
-        let mut b = CstBuilder::new(FormatId::Xml, src);
+        let mut b = CstBuilder::new(FormatId::Xml, SourceBuf::from_utf8(raw).expect("utf8"));
         b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
         b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
         b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(t_lo, t_hi - t_lo).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
+        push_tok(&mut b, TokenKind::PUNCT, 0, 1, &[]);
+        push_tok(&mut b, TokenKind::IDENT, t_lo, t_hi - t_lo, &[]);
         if let Some((alo, ahi)) = a_span {
             b.start_node(SyntaxKind::XML_ATTR, 0, 0).unwrap();
-            b.push_token(
-                TokenKind::IDENT,
-                0,
-                SpanRef::source(alo, ahi - alo).unwrap(),
-                &[],
-                &[],
-            )
-            .unwrap();
-            b.push_token(
-                TokenKind::PUNCT,
-                0,
-                SpanRef::source(ahi, 1).unwrap(),
-                &[],
-                &[],
-            )
-            .unwrap();
-            b.push_token(
-                TokenKind::STRING,
-                0,
-                SpanRef::source(ahi + 1, 3).unwrap(),
-                &[],
-                &[],
-            )
-            .unwrap();
+            push_tok(&mut b, TokenKind::IDENT, alo, ahi - alo, &[]);
+            push_tok(&mut b, TokenKind::PUNCT, ahi, 1, &[]);
+            push_tok(&mut b, TokenKind::STRING, ahi + 1, 3, &[]);
             b.finish_node().unwrap();
         }
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(close_lo, close_hi - close_lo).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
+        push_tok(&mut b, TokenKind::PUNCT, close_lo, close_hi - close_lo, &[]);
         b.finish_node().unwrap();
         b.finish_node().unwrap();
-        b.push_token(
-            TokenKind::EOF,
-            0,
-            SpanRef::source(close_hi, 0).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
+        push_tok(&mut b, TokenKind::EOF, close_hi, 0, &[]);
         b.finish_node().unwrap();
         b.finish().unwrap()
     };
     for bad_tag in [b"div onclick=x".as_slice(), b"div><script", b"1div"] {
-        let tree = make_xml_elem(bad_tag, None);
-        let (t, f, _) = project_xml_tape(&tree).expect("project");
-        assert!(matches!(
-            write_html(&t, f.as_ref(), &WriteOptions::default()),
-            Err(WriteError::UnsupportedValue(_))
-        ));
+        assert_xml_cst_rejected(make_xml_elem(bad_tag, None));
     }
     for bad_attr in [b"a=b".as_slice(), b"a b", b"a\"onclick=1"] {
-        let tree = make_xml_elem(b"div", Some(bad_attr));
-        let (t, f, _) = project_xml_tape(&tree).expect("project");
-        assert!(matches!(
-            write_html(&t, f.as_ref(), &WriteOptions::default()),
-            Err(WriteError::UnsupportedValue(_))
-        ));
+        assert_xml_cst_rejected(make_xml_elem(b"div", Some(bad_attr)));
     }
 
-    // 5. Invalid comments (`--`, `--!>`, leading `>`, trailing `-`) and XML DOCTYPE internal subsets rejected.
+    let make_prefixed_p = |prefix: &[u8], is_doctype: bool| {
+        let mut raw = prefix.to_vec();
+        let hi = raw.len();
+        raw.extend_from_slice(b"<p/>");
+        let end = raw.len();
+        let mut b = CstBuilder::new(FormatId::Xml, SourceBuf::from_utf8(raw).expect("utf8"));
+        b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
+        let mut lead = Vec::new();
+        if is_doctype {
+            b.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
+            push_tok(&mut b, TokenKind::DIRECTIVE, 0, hi, &[]);
+            b.finish_node().unwrap();
+        } else {
+            TriviaPiece::push_split(&mut lead, TriviaKind::BlockComment, false, 0, hi).unwrap();
+        }
+        b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
+        b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
+        push_tok(&mut b, TokenKind::PUNCT, hi, 1, &lead);
+        push_tok(&mut b, TokenKind::IDENT, hi + 1, 1, &[]);
+        push_tok(&mut b, TokenKind::PUNCT, hi + 2, 2, &[]);
+        b.finish_node().unwrap();
+        b.finish_node().unwrap();
+        push_tok(&mut b, TokenKind::EOF, end, 0, &[]);
+        b.finish_node().unwrap();
+        b.finish().unwrap()
+    };
     for bad_c in [
         b"<!--a--b-->".as_slice(),
         b"<!-->x-->",
         b"<!--->x-->",
         b"<!--x--->",
     ] {
-        let mut raw = bad_c.to_vec();
-        let c_hi = raw.len();
-        raw.extend_from_slice(b"<p/>");
-        let end = raw.len();
-        let src = SourceBuf::from_utf8(raw).expect("utf8");
-        let mut b = CstBuilder::new(FormatId::Xml, src);
-        b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-        let mut lead = Vec::new();
-        TriviaPiece::push_split(&mut lead, TriviaKind::BlockComment, false, 0, c_hi).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(c_hi, 1).unwrap(),
-            &lead,
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(c_hi + 1, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(c_hi + 2, 2).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        b.push_token(
-            TokenKind::EOF,
-            0,
-            SpanRef::source(end, 0).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        let tree = b.finish().unwrap();
-        let (t, f, _) = project_xml_tape(&tree).expect("project");
-        assert!(matches!(
-            write_html(&t, f.as_ref(), &WriteOptions::default()),
-            Err(WriteError::UnsupportedValue(_))
-        ));
+        assert_xml_cst_rejected(make_prefixed_p(bad_c, false));
     }
     for bad_dt in [
         b"<!DOCTYPE html [ <!ENTITY x \"y\"> ]>".as_slice(),
         b"<!DOCTYPE html><script>alert(1)</script>>",
     ] {
-        let mut raw = bad_dt.to_vec();
-        let n_hi = raw.len();
-        raw.extend_from_slice(b"<p/>");
-        let end = raw.len();
-        let src = SourceBuf::from_utf8(raw).expect("utf8");
-        let mut b = CstBuilder::new(FormatId::Xml, src);
-        b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::DIRECTIVE,
-            0,
-            SpanRef::source(0, n_hi).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(n_hi, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(n_hi + 1, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(n_hi + 2, 2).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        b.push_token(
-            TokenKind::EOF,
-            0,
-            SpanRef::source(end, 0).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        let tree = b.finish().unwrap();
-        let (t, f, _) = project_xml_tape(&tree).expect("project");
-        assert!(matches!(
-            write_html(&t, f.as_ref(), &WriteOptions::default()),
-            Err(WriteError::UnsupportedValue(_))
-        ));
+        assert_xml_cst_rejected(make_prefixed_p(bad_dt, true));
     }
 }
 
@@ -1466,14 +1323,10 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
         b"<root xmlns=\"urn:example\" xmlns:x=\"urn:x\"><!-- note --><x:item>ok</x:item></root>";
     let (xtape, xfacts) = parse_xml_to_tape(xml_ns).expect("parse xml");
     let mut out = Vec::new();
-    let rep = HtmlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap()
-    .write_tree(&xtape, xfacts.as_ref(), &mut out)
-    .unwrap();
+    let rep = HtmlWriter::new(crate::common::compact_write_opts())
+        .unwrap()
+        .write_tree(&xtape, xfacts.as_ref(), &mut out)
+        .unwrap();
     let html = String::from_utf8(out).unwrap();
     assert_eq!(rep.dropped_facts, FactMask::NONE);
     assert!(html.contains("xmlns=\"urn:example\""), "got: {html}");
@@ -1484,14 +1337,10 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
     let xml_cdata = b"<root><![CDATA[raw <tag>]]></root>";
     let (ctape, cfacts) = parse_xml_to_tape(xml_cdata).expect("parse cdata xml");
     let mut cout = Vec::new();
-    let crep = HtmlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap()
-    .write_tree(&ctape, cfacts.as_ref(), &mut cout)
-    .unwrap();
+    let crep = HtmlWriter::new(crate::common::compact_write_opts())
+        .unwrap()
+        .write_tree(&ctape, cfacts.as_ref(), &mut cout)
+        .unwrap();
     assert!(crep.dropped_facts.contains(FactMask::XML_CDATA));
     assert!(
         stury::convert(xml_cdata, FormatId::Xml, FormatId::Html, &{
@@ -1512,14 +1361,10 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
     .unwrap();
     let (ttape, tfacts, _) = project_toml_tape(&ttree).unwrap();
     let mut tout = Vec::new();
-    let trep = HtmlWriter::new({
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap()
-    .write_tree(&ttape, tfacts.as_ref(), &mut tout)
-    .unwrap();
+    let trep = HtmlWriter::new(crate::common::compact_write_opts())
+        .unwrap()
+        .write_tree(&ttape, tfacts.as_ref(), &mut tout)
+        .unwrap();
     let thtml = String::from_utf8(tout).unwrap();
     assert!(!trep.dropped_facts.contains(FactMask::COMMENT));
     assert!(thtml.contains("<!--# top note-->"), "got: {thtml}");

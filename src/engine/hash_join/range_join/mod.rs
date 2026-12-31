@@ -10,10 +10,9 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
-use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
-use crate::ir::{AsofCmp, JoinKind, JoinSpec, RangeJoinSpec};
+use crate::ir::{AsofCmp, CmpMode, JoinKind, JoinSpec, RangeJoinSpec};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector,
     LogicalType, OwnedBatch, ScalarValue, StringView, ValidityBitmap, VariantColumn, VariantMeta,
@@ -29,10 +28,11 @@ use super::asof_keys::{
     ArenaGatherCache, AsOfEntry24, EqKeyTier, HasHashKey, OrderKeyCategory, PackedRowRef,
     PhysicalKeyDomain, PinnedBatchArena, build_qualified_mask, classify_eq_key_tier,
     cmp_eq_rows_across, cmp_eq_rows_exact, cmp_order_scalars_strict, col_row_null_absent,
-    encode_eq32, encode_eq64, encode_order_key_u64, eq_rows_exact, for_each_matched_hash_group,
-    gallop_advance_ge, gather_packed_column, gather_packed_pairs, gather_packed_single,
-    hash_eq_keys, mask_is_all_zero, resolve_hash_collisions, resolve_range_key_domain,
-    validate_generic_order_cols, validate_generic_order_scalar, validate_order_key_types,
+    encode_eq32, encode_eq64, encode_order_key_u64, eq_rows_exact, for_each_mask_row,
+    for_each_matched_hash_group, gallop_advance_ge, gather_packed_column, gather_packed_pairs,
+    gather_packed_single, hash_eq_keys, mask_is_all_zero, resolve_hash_collisions,
+    resolve_range_key_domain, try_for_each_mask_row, validate_generic_order_cols,
+    validate_generic_order_scalar,
 };
 use super::asof_sort::{
     ScatterBufs, choose_partition_count, lsd_radix_sort_24, part_hash_u64, worst_case_scratch_bytes,
@@ -472,6 +472,42 @@ impl<'a> RangeOutputEmitter<'a> {
         Ok(())
     }
 
+    fn emit_unmatched(
+        &mut self,
+        is_left: bool,
+        cancel: &dyn CancelToken,
+        sink: &mut dyn BatchSink,
+    ) -> Result<(), EngineError> {
+        let Some(bm) = (if is_left { &self.l_hit } else { &self.r_hit }) else {
+            return Ok(());
+        };
+        let arena = if is_left { self.l_arena } else { self.r_arena };
+        let (l_cache, l_schema, r_cache, r_schema, acct) = (
+            self.l_cache,
+            self.l_schema,
+            self.r_cache,
+            self.r_schema,
+            self.acct.as_ref(),
+        );
+        let seq = &mut self.seq;
+        let mut nulls = Vec::new();
+        bm.for_each_ref_chunk(arena, false, BATCH_SIZE, cancel, |chunk| {
+            if nulls.len() < chunk.len() {
+                nulls.resize(chunk.len(), PackedRowRef::UNMATCHED);
+            }
+            let (l_refs, r_refs) = if is_left {
+                (chunk, &nulls[..chunk.len()])
+            } else {
+                (&nulls[..chunk.len()], chunk)
+            };
+            let b = gather_packed_pairs(
+                l_cache, l_schema, l_refs, r_cache, r_schema, r_refs, *seq, acct,
+            )?;
+            *seq += 1;
+            sink.push_batch(b)
+        })
+    }
+
     fn finish_outer(
         &mut self,
         cancel: &dyn CancelToken,
@@ -482,9 +518,8 @@ impl<'a> RangeOutputEmitter<'a> {
             JoinKind::Semi | JoinKind::Anti => {
                 let want = self.kind == JoinKind::Semi;
                 if let Some(bm) = &self.l_hit {
-                    let l_cache = self.l_cache;
-                    let l_schema = self.l_schema;
-                    let acct = self.acct.as_ref();
+                    let (l_cache, l_schema, acct) =
+                        (self.l_cache, self.l_schema, self.acct.as_ref());
                     let seq = &mut self.seq;
                     bm.for_each_ref_chunk(self.l_arena, want, BATCH_SIZE, cancel, |chunk| {
                         let b = gather_packed_single(l_cache, l_schema, chunk, *seq, acct)?;
@@ -493,63 +528,11 @@ impl<'a> RangeOutputEmitter<'a> {
                     })?;
                 }
             }
-            JoinKind::Left | JoinKind::Full => {
-                if let Some(bm) = &self.l_hit {
-                    let l_cache = self.l_cache;
-                    let l_schema = self.l_schema;
-                    let r_cache = self.r_cache;
-                    let r_schema = self.r_schema;
-                    let acct = self.acct.as_ref();
-                    let seq = &mut self.seq;
-                    let mut nulls = Vec::new();
-                    bm.for_each_ref_chunk(self.l_arena, false, BATCH_SIZE, cancel, |chunk| {
-                        if nulls.len() < chunk.len() {
-                            nulls.resize(chunk.len(), PackedRowRef::UNMATCHED);
-                        }
-                        let b = gather_packed_pairs(
-                            l_cache,
-                            l_schema,
-                            chunk,
-                            r_cache,
-                            r_schema,
-                            &nulls[..chunk.len()],
-                            *seq,
-                            acct,
-                        )?;
-                        *seq += 1;
-                        sink.push_batch(b)
-                    })?;
-                }
-            }
+            JoinKind::Left | JoinKind::Full => self.emit_unmatched(true, cancel, sink)?,
             _ => {}
         }
-        if matches!(self.kind, JoinKind::Right | JoinKind::Full)
-            && let Some(bm) = &self.r_hit
-        {
-            let l_cache = self.l_cache;
-            let l_schema = self.l_schema;
-            let r_cache = self.r_cache;
-            let r_schema = self.r_schema;
-            let acct = self.acct.as_ref();
-            let seq = &mut self.seq;
-            let mut nulls = Vec::new();
-            bm.for_each_ref_chunk(self.r_arena, false, BATCH_SIZE, cancel, |chunk| {
-                if nulls.len() < chunk.len() {
-                    nulls.resize(chunk.len(), PackedRowRef::UNMATCHED);
-                }
-                let b = gather_packed_pairs(
-                    l_cache,
-                    l_schema,
-                    &nulls[..chunk.len()],
-                    r_cache,
-                    r_schema,
-                    chunk,
-                    *seq,
-                    acct,
-                )?;
-                *seq += 1;
-                sink.push_batch(b)
-            })?;
+        if matches!(self.kind, JoinKind::Right | JoinKind::Full) {
+            self.emit_unmatched(false, cancel, sink)?;
         }
         Ok(())
     }
@@ -754,37 +737,6 @@ const fn interval_is_empty(ord: Ordering, lo_inc: bool, hi_inc: bool) -> bool {
     matches!(ord, Ordering::Greater) || (matches!(ord, Ordering::Equal) && (!lo_inc || !hi_inc))
 }
 
-#[inline(always)]
-fn for_each_mask_row(mask: &[u64; 32], raw_len: usize, mut f: impl FnMut(usize)) {
-    let n_words = raw_len.div_ceil(64);
-    for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-        let mut w = mw;
-        while w != 0 {
-            let p = (w_idx << 6) | (w.trailing_zeros() as usize);
-            f(p);
-            w &= w - 1;
-        }
-    }
-}
-
-#[inline(always)]
-fn try_for_each_mask_row<E>(
-    mask: &[u64; 32],
-    raw_len: usize,
-    mut f: impl FnMut(usize) -> Result<(), E>,
-) -> Result<(), E> {
-    let n_words = raw_len.div_ceil(64);
-    for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-        let mut w = mw;
-        while w != 0 {
-            let p = (w_idx << 6) | (w.trailing_zeros() as usize);
-            f(p)?;
-            w &= w - 1;
-        }
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn scatter_eq_key<T: Copy>(
@@ -961,8 +913,8 @@ fn sweep_range_u64_group(
 
 #[allow(clippy::too_many_arguments)]
 fn sweep_range_partition_u64(
-    lp: &mut [AsOfEntry24],
-    rp: &mut [RightInterval32],
+    mut lp: Vec<AsOfEntry24>,
+    mut rp: Vec<RightInterval32>,
     l_arena: &PinnedBatchArena<'_>,
     r_arena: &PinnedBatchArena<'_>,
     spec: &JoinSpec,
@@ -972,60 +924,84 @@ fn sweep_range_partition_u64(
     is_hashed: bool,
     l_scratch: &mut Vec<AsOfEntry24>,
     scratch_cap_limit: usize,
-    release_l_scratch: Option<(&MemoryReservation, usize)>,
+    sweep_res: &MemoryReservation,
+    release_l_scratch: usize,
     l_refs_buf: &mut Vec<PackedRowRef>,
     r_refs_buf: &mut Vec<PackedRowRef>,
     cancel: &dyn CancelToken,
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
-    if lp.is_empty() || rp.is_empty() {
-        if let Some((res, bytes)) = release_l_scratch {
+    let part_bytes = lp
+        .len()
+        .saturating_mul(core::mem::size_of::<AsOfEntry24>())
+        .saturating_add(
+            rp.len()
+                .saturating_mul(core::mem::size_of::<RightInterval32>()),
+        );
+    let res = if lp.is_empty() || rp.is_empty() {
+        if release_l_scratch > 0 {
             *l_scratch = Vec::new();
-            res.release(bytes);
+            sweep_res.release(release_l_scratch);
         }
-        return Ok(());
-    }
-    let cmp_mode = spec.dialect.cmp_mode();
-    lsd_radix_sort_24(lp, l_scratch);
-    if let Some((res, bytes)) = release_l_scratch {
-        *l_scratch = Vec::new();
-        res.release(bytes);
-    } else if l_scratch.capacity() > scratch_cap_limit {
-        *l_scratch = Vec::new();
-    }
-    rp.sort_unstable_by_key(|e| (e.eq_key, e.lo_key, e.row_ref.0));
-    let (lc, rc) = if is_hashed {
-        (
-            resolve_hash_collisions(lp, l_arena, &spec.left_keys, &spec.null_eq, cmp_mode),
-            resolve_hash_collisions(rp, r_arena, &spec.right_keys, &spec.null_eq, cmp_mode),
-        )
+        Ok(())
     } else {
-        (false, false)
+        let cmp_mode = spec.dialect.cmp_mode();
+        lsd_radix_sort_24(&mut lp, l_scratch);
+        if release_l_scratch > 0 {
+            *l_scratch = Vec::new();
+            sweep_res.release(release_l_scratch);
+        } else if l_scratch.capacity() > scratch_cap_limit {
+            *l_scratch = Vec::new();
+        }
+        rp.sort_unstable_by_key(|e| (e.eq_key, e.lo_key, e.row_ref.0));
+        let (lc, rc) = if is_hashed {
+            (
+                resolve_hash_collisions(&mut lp, l_arena, &spec.left_keys, &spec.null_eq, cmp_mode),
+                resolve_hash_collisions(
+                    &mut rp,
+                    r_arena,
+                    &spec.right_keys,
+                    &spec.null_eq,
+                    cmp_mode,
+                ),
+            )
+        } else {
+            (false, false)
+        };
+        for_each_matched_hash_group(
+            &lp,
+            &rp,
+            l_arena,
+            r_arena,
+            spec,
+            is_hashed,
+            lc,
+            rc,
+            |l_grp, r_grp| {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                if let Some(r_grp) = r_grp {
+                    sweep_range_u64_group(
+                        l_grp, r_grp, lo_inc, hi_inc, ineq_cmp, l_refs_buf, r_refs_buf, cancel,
+                        emit, sink,
+                    )?;
+                }
+                Ok(())
+            },
+        )
     };
-
-    for_each_matched_hash_group(
-        lp,
-        rp,
-        l_arena,
-        r_arena,
-        spec,
-        is_hashed,
-        lc,
-        rc,
-        |l_grp, r_grp| {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            if let Some(r_grp) = r_grp {
-                sweep_range_u64_group(
-                    l_grp, r_grp, lo_inc, hi_inc, ineq_cmp, l_refs_buf, r_refs_buf, cancel, emit,
-                    sink,
-                )?;
-            }
-            Ok(())
-        },
-    )
+    drop(lp);
+    drop(rp);
+    sweep_res.release(part_bytes);
+    if l_refs_buf.capacity() > BATCH_SIZE {
+        *l_refs_buf = Vec::new();
+    }
+    if r_refs_buf.capacity() > BATCH_SIZE {
+        *r_refs_buf = Vec::new();
+    }
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1206,23 +1182,14 @@ fn execute_range_primitive_u64(
 
     if workers <= 1 || num_parts == 1 {
         debug_assert!(num_parts >= 1);
-        let mut l_scratch = Vec::new();
-        let mut l_refs_buf = Vec::new();
-        let mut r_refs_buf = Vec::new();
+        let (mut l_scratch, mut l_refs_buf, mut r_refs_buf) = (Vec::new(), Vec::new(), Vec::new());
         for p in 0..num_parts {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            let is_last = p + 1 == num_parts;
-            let mut lp = core::mem::take(&mut l_parts[p]);
-            let mut rp = core::mem::take(&mut r_parts[p]);
-            let part_bytes = lp
-                .len()
-                .saturating_mul(l_entry_sz)
-                .saturating_add(rp.len().saturating_mul(r_entry_sz));
             sweep_range_partition_u64(
-                &mut lp,
-                &mut rp,
+                core::mem::take(&mut l_parts[p]),
+                core::mem::take(&mut r_parts[p]),
                 l_arena,
                 r_arena,
                 spec,
@@ -1232,79 +1199,88 @@ fn execute_range_primitive_u64(
                 is_hashed,
                 &mut l_scratch,
                 scratch_cap_limit,
-                is_last.then_some((&*sweep_res, l_scratch_bytes)),
+                sweep_res,
+                if p + 1 == num_parts {
+                    l_scratch_bytes
+                } else {
+                    0
+                },
                 &mut l_refs_buf,
                 &mut r_refs_buf,
                 cancel,
                 emit,
                 sink,
             )?;
-            drop(lp);
-            drop(rp);
-            sweep_res.release(part_bytes);
-            if l_refs_buf.capacity() > BATCH_SIZE {
-                l_refs_buf = Vec::new();
-            }
-            if r_refs_buf.capacity() > BATCH_SIZE {
-                r_refs_buf = Vec::new();
-            }
         }
-        drop(l_parts);
-        drop(r_parts);
-        drop(l_scratch);
         debug_assert_eq!(sweep_res.used(), 0);
         return Ok(());
     }
 
-    let l_parts_ref = &SyncLock::new(l_parts);
-    let r_parts_ref = &SyncLock::new(r_parts);
-    let next_p = AtomicUsize::new(0);
+    type WorkerTail = (
+        Vec<PackedRowRef>,
+        Vec<PackedRowRef>,
+        Option<OuterBitmap>,
+        Option<OuterBitmap>,
+    );
+    struct WorkerState<'a, 'b, 'c> {
+        l_scratch: Vec<AsOfEntry24>,
+        l_refs_buf: Vec<PackedRowRef>,
+        r_refs_buf: Vec<PackedRowRef>,
+        emit: RangeOutputEmitter<'a>,
+        sink: SharedSeqSink<'b, 'c>,
+        tails: &'b SyncLock<Vec<WorkerTail>>,
+    }
+    impl Drop for WorkerState<'_, '_, '_> {
+        fn drop(&mut self) {
+            let (lr, rr) = (
+                core::mem::take(&mut self.emit.l_refs),
+                core::mem::take(&mut self.emit.r_refs),
+            );
+            let (lh, rh) = (self.emit.l_hit.take(), self.emit.r_hit.take());
+            if !lr.is_empty() || lh.is_some() || rh.is_some() {
+                self.tails.with(|ts| ts.push((lr, rr, lh, rh)));
+            }
+        }
+    }
+
+    let parts_lock = SyncLock::new((l_parts, r_parts));
     let mut locked = LockedSeqSink::new(sink);
     locked.seq = emit.seq;
     let locked_sink = SyncLock::new(locked);
-    let hits_lock: SyncLock<(Option<OuterBitmap>, Option<OuterBitmap>)> =
-        SyncLock::new((emit.l_hit.take(), emit.r_hit.take()));
-    let err_lock: SyncLock<Option<EngineError>> = SyncLock::new(None);
-    let acct = emit.acct.clone();
-    let (l_cache, r_cache) = (emit.l_cache, emit.r_cache);
-    let sweep_res_ref: &MemoryReservation = &*sweep_res;
+    let tails: SyncLock<Vec<WorkerTail>> = SyncLock::new(Vec::with_capacity(workers));
+    let (acct, l_cache, r_cache, sweep_res_ref) =
+        (emit.acct.clone(), emit.l_cache, emit.r_cache, &*sweep_res);
 
-    exec.run_parallel(workers, &|_wid, _active| {
-        let mut l_scratch = Vec::new();
-        let mut l_refs_buf = Vec::new();
-        let mut r_refs_buf = Vec::new();
-        let mut local_emit = RangeOutputEmitter::new(
-            l_arena,
-            r_arena,
-            l_cache,
-            r_cache,
-            flat_left,
-            flat_right,
-            spec,
-            acct.clone(),
-        );
-        let mut local_sink = SharedSeqSink {
-            locked: &locked_sink,
-        };
-        let mut failed = false;
-        loop {
-            if cancel.is_cancelled() || err_lock.with(|s| s.is_some()) {
-                failed = true;
-                break;
-            }
-            let p = next_p.fetch_add(1, AtomicOrdering::Relaxed);
-            if p >= num_parts {
-                break;
-            }
-            let mut lp = l_parts_ref.with(|ps| core::mem::take(&mut ps[p]));
-            let mut rp = r_parts_ref.with(|ps| core::mem::take(&mut ps[p]));
-            let part_bytes = lp
-                .len()
-                .saturating_mul(l_entry_sz)
-                .saturating_add(rp.len().saturating_mul(r_entry_sz));
-            let sweep_res_p = sweep_range_partition_u64(
-                &mut lp,
-                &mut rp,
+    let par_res = super::super::run_work_stealing(
+        num_parts,
+        workers,
+        exec,
+        cancel,
+        || WorkerState {
+            l_scratch: Vec::new(),
+            l_refs_buf: Vec::new(),
+            r_refs_buf: Vec::new(),
+            emit: RangeOutputEmitter::new(
+                l_arena,
+                r_arena,
+                l_cache,
+                r_cache,
+                flat_left,
+                flat_right,
+                spec,
+                acct.clone(),
+            ),
+            sink: SharedSeqSink {
+                locked: &locked_sink,
+            },
+            tails: &tails,
+        },
+        |st, p| {
+            let (lp, rp) = parts_lock
+                .with(|(lps, rps)| (core::mem::take(&mut lps[p]), core::mem::take(&mut rps[p])));
+            sweep_range_partition_u64(
+                lp,
+                rp,
                 l_arena,
                 r_arena,
                 spec,
@@ -1312,75 +1288,110 @@ fn execute_range_primitive_u64(
                 hi_inc,
                 ineq_cmp,
                 is_hashed,
-                &mut l_scratch,
+                &mut st.l_scratch,
                 scratch_cap_limit,
-                None,
-                &mut l_refs_buf,
-                &mut r_refs_buf,
+                sweep_res_ref,
+                0,
+                &mut st.l_refs_buf,
+                &mut st.r_refs_buf,
                 cancel,
-                &mut local_emit,
-                &mut local_sink,
-            );
-            drop(lp);
-            drop(rp);
-            sweep_res_ref.release(part_bytes);
-            if l_refs_buf.capacity() > BATCH_SIZE {
-                l_refs_buf = Vec::new();
-            }
-            if r_refs_buf.capacity() > BATCH_SIZE {
-                r_refs_buf = Vec::new();
-            }
-            if let Err(e) = sweep_res_p {
-                err_lock.with(|slot| {
-                    if slot.is_none() {
-                        *slot = Some(e);
-                    }
-                });
-                failed = true;
-                break;
-            }
-        }
-        if failed || cancel.is_cancelled() || err_lock.with(|s| s.is_some()) {
-            return;
-        }
-        if let Err(e) = local_emit.flush(cancel, &mut local_sink) {
-            err_lock.with(|slot| {
-                if slot.is_none() {
-                    *slot = Some(e);
-                }
-            });
-            return;
-        }
-        if local_emit.l_hit.is_some() || local_emit.r_hit.is_some() {
-            hits_lock.with(|(lh, rh)| {
-                if let (Some(dst), Some(src)) = (lh.as_mut(), local_emit.l_hit.as_ref()) {
-                    dst.merge_from(src);
-                }
-                if let (Some(dst), Some(src)) = (rh.as_mut(), local_emit.r_hit.as_ref()) {
-                    dst.merge_from(src);
-                }
-            });
-        }
-    });
+                &mut st.emit,
+                &mut st.sink,
+            )
+        },
+    );
     sweep_res.release(l_scratch_bytes.saturating_add(worker_bitmap_bytes));
-
-    let (lh, rh) = hits_lock.into_inner();
-    emit.l_hit = lh;
-    emit.r_hit = rh;
     emit.seq = locked_sink.into_inner().seq;
-    if let Some(e) = err_lock.into_inner() {
-        return Err(e);
-    }
-    if cancel.is_cancelled() {
-        return Err(EngineError::Cancelled);
+    par_res?;
+    for (l_refs, r_refs, l_hit, r_hit) in tails.into_inner() {
+        if let (Some(dst), Some(src)) = (emit.l_hit.as_mut(), l_hit.as_ref()) {
+            dst.merge_from(src);
+        }
+        if let (Some(dst), Some(src)) = (emit.r_hit.as_mut(), r_hit.as_ref()) {
+            dst.merge_from(src);
+        }
+        for (&lr, &rr) in l_refs.iter().zip(&r_refs) {
+            emit.push_pair(lr, rr, cancel, sink)?;
+        }
     }
     debug_assert_eq!(sweep_res.used(), 0);
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Zone-map-pruned blockwise BNL fallback (tight BudgetPool pressure)
+// Zone-map-pruned & generic blockwise BNL fallbacks (tight BudgetPool pressure)
 // ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn run_range_bnl<LState, LKey>(
+    l_arena: &PinnedBatchArena<'_>,
+    r_arena: &PinnedBatchArena<'_>,
+    spec: &JoinSpec,
+    l_col: usize,
+    r_ord_cols: &[usize],
+    cancel: &dyn CancelToken,
+    emit: &mut RangeOutputEmitter<'_>,
+    sink: &mut dyn BatchSink,
+    mut l_batch_state: impl FnMut(&OwnedBatch, &[u64; 32]) -> Option<LState>,
+    mut r_batch_ok: impl FnMut(&LState, usize) -> bool,
+    mut extract_l: impl FnMut(&OwnedBatch, usize) -> Option<LKey>,
+    mut match_r: impl FnMut(&LKey, &OwnedBatch, usize) -> bool,
+) -> Result<(), EngineError> {
+    let has_eq = !spec.left_keys.is_empty();
+    let cmp_mode = spec.dialect.cmp_mode();
+    for (lbi, lb) in l_arena.batches().iter().enumerate() {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let l_mask = build_qualified_mask(lb, &spec.left_keys, &spec.null_eq, &[l_col]);
+        if mask_is_all_zero(&l_mask) {
+            continue;
+        }
+        let Some(l_state) = l_batch_state(lb, &l_mask) else {
+            continue;
+        };
+        for (rbi, rb) in r_arena.batches().iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            if !r_batch_ok(&l_state, rbi) {
+                continue;
+            }
+            let r_mask = build_qualified_mask(rb, &spec.right_keys, &spec.null_eq, r_ord_cols);
+            if mask_is_all_zero(&r_mask) {
+                continue;
+            }
+            try_for_each_mask_row(&l_mask, lb.raw_len, |lp| {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                let l_ref = PackedRowRef::pack(lbi as u32, lp as u32);
+                let Some(lk) = extract_l(lb, lp) else {
+                    return Ok(());
+                };
+                try_for_each_mask_row(&r_mask, rb.raw_len, |rp| {
+                    let r_ref = PackedRowRef::pack(rbi as u32, rp as u32);
+                    let eq_ok = !has_eq
+                        || eq_rows_exact(
+                            l_arena,
+                            l_ref,
+                            &spec.left_keys,
+                            r_arena,
+                            r_ref,
+                            &spec.right_keys,
+                            &spec.null_eq,
+                            cmp_mode,
+                        );
+                    if eq_ok && match_r(&lk, rb, rp) {
+                        emit.push_pair(l_ref, r_ref, cancel, sink)?;
+                    }
+                    Ok(())
+                })
+            })?;
+        }
+    }
+    Ok(())
+}
 
 #[allow(clippy::too_many_arguments)]
 fn execute_range_bnl_zoned_u64(
@@ -1398,17 +1409,15 @@ fn execute_range_bnl_zoned_u64(
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
-    let has_eq = !spec.left_keys.is_empty();
-    let cmp_mode = spec.dialect.cmp_mode();
+    let ord_cols: &[usize] = match r_hi_col {
+        Some(hc) => &[r_lo_col, hc],
+        None => &[r_lo_col],
+    };
     let mut r_zones: Vec<ZoneMap32> = Vec::with_capacity(r_arena.batches().len());
     for rb in r_arena.batches() {
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        let ord_cols: &[usize] = match r_hi_col {
-            Some(hc) => &[r_lo_col, hc],
-            None => &[r_lo_col],
-        };
         let mask = build_qualified_mask(rb, &spec.right_keys, &spec.null_eq, ord_cols);
         let mut zm = ZoneMap32 {
             min_k1: u64::MAX,
@@ -1438,98 +1447,56 @@ fn execute_range_bnl_zoned_u64(
         r_zones.push(zm);
     }
 
-    for (lbi, lb) in l_arena.batches().iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let l_mask = build_qualified_mask(lb, &spec.left_keys, &spec.null_eq, &[l_col]);
-        if mask_is_all_zero(&l_mask) {
-            continue;
-        }
-        let (mut l_min, mut l_max, mut l_any) = (u64::MAX, 0u64, false);
-        for_each_mask_row(&l_mask, lb.raw_len, |p| {
-            if let Some(lk) = encode_order_key_u64(&lb.columns[l_col], p, domain) {
-                l_min = l_min.min(lk);
-                l_max = l_max.max(lk);
-                l_any = true;
-            }
-        });
-        if !l_any {
-            continue;
-        }
-
-        for (rbi, rb) in r_arena.batches().iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
+    run_range_bnl(
+        l_arena,
+        r_arena,
+        spec,
+        l_col,
+        ord_cols,
+        cancel,
+        emit,
+        sink,
+        |lb, l_mask| {
+            let (mut l_min, mut l_max, mut l_any) = (u64::MAX, 0u64, false);
+            for_each_mask_row(l_mask, lb.raw_len, |p| {
+                if let Some(lk) = encode_order_key_u64(&lb.columns[l_col], p, domain) {
+                    l_min = l_min.min(lk);
+                    l_max = l_max.max(lk);
+                    l_any = true;
+                }
+            });
+            l_any.then_some((l_min, l_max))
+        },
+        |&(l_min, l_max), rbi| {
             let zm = r_zones[rbi];
-            if !zm.has_any {
-                continue;
-            }
-            let can_overlap = match ineq_cmp {
-                Some(cmp @ (AsofCmp::Ge | AsofCmp::Gt)) => {
-                    ord_matches_ineq(cmp, l_max.cmp(&zm.min_k1))
-                }
-                Some(cmp @ (AsofCmp::Le | AsofCmp::Lt)) => {
-                    ord_matches_ineq(cmp, l_min.cmp(&zm.max_k1))
-                }
-                None => {
-                    !ord_before_lo(l_max.cmp(&zm.min_k1), lo_inc)
-                        && ord_within_hi(l_min.cmp(&zm.max_k2), hi_inc)
-                }
-            };
-            if !can_overlap {
-                continue;
-            }
-            let ord_cols: &[usize] = match r_hi_col {
-                Some(hc) => &[r_lo_col, hc],
-                None => &[r_lo_col],
-            };
-            let r_mask = build_qualified_mask(rb, &spec.right_keys, &spec.null_eq, ord_cols);
-            try_for_each_mask_row(&l_mask, lb.raw_len, |lp| {
-                if cancel.is_cancelled() {
-                    return Err(EngineError::Cancelled);
-                }
-                let l_ref = PackedRowRef::pack(lbi as u32, lp as u32);
-                let Some(lk) = encode_order_key_u64(&lb.columns[l_col], lp, domain) else {
-                    return Ok(());
-                };
-                try_for_each_mask_row(&r_mask, rb.raw_len, |rp| {
-                    let r_ref = PackedRowRef::pack(rbi as u32, rp as u32);
-                    let eq_ok = !has_eq
-                        || eq_rows_exact(
-                            l_arena,
-                            l_ref,
-                            &spec.left_keys,
-                            r_arena,
-                            r_ref,
-                            &spec.right_keys,
-                            &spec.null_eq,
-                            cmp_mode,
-                        );
-                    if eq_ok
-                        && let Some(lo_k) = encode_order_key_u64(&rb.columns[r_lo_col], rp, domain)
-                    {
-                        let ok = match ineq_cmp {
-                            Some(cmp) => ord_matches_ineq(cmp, lk.cmp(&lo_k)),
-                            None => {
-                                encode_order_key_u64(&rb.columns[r_hi_col.unwrap()], rp, domain)
-                                    .is_some_and(|hi_k| {
-                                        !ord_before_lo(lk.cmp(&lo_k), lo_inc)
-                                            && ord_within_hi(lk.cmp(&hi_k), hi_inc)
-                                    })
-                            }
-                        };
-                        if ok {
-                            emit.push_pair(l_ref, r_ref, cancel, sink)?;
-                        }
+            zm.has_any
+                && match ineq_cmp {
+                    Some(cmp @ (AsofCmp::Ge | AsofCmp::Gt)) => {
+                        ord_matches_ineq(cmp, l_max.cmp(&zm.min_k1))
                     }
-                    Ok(())
-                })
-            })?;
-        }
-    }
-    Ok(())
+                    Some(cmp @ (AsofCmp::Le | AsofCmp::Lt)) => {
+                        ord_matches_ineq(cmp, l_min.cmp(&zm.max_k1))
+                    }
+                    None => {
+                        !ord_before_lo(l_max.cmp(&zm.min_k1), lo_inc)
+                            && ord_within_hi(l_min.cmp(&zm.max_k2), hi_inc)
+                    }
+                }
+        },
+        |lb, lp| encode_order_key_u64(&lb.columns[l_col], lp, domain),
+        |&lk, rb, rp| {
+            encode_order_key_u64(&rb.columns[r_lo_col], rp, domain).is_some_and(|lo_k| {
+                match ineq_cmp {
+                    Some(cmp) => ord_matches_ineq(cmp, lk.cmp(&lo_k)),
+                    None => encode_order_key_u64(&rb.columns[r_hi_col.unwrap()], rp, domain)
+                        .is_some_and(|hi_k| {
+                            !ord_before_lo(lk.cmp(&lo_k), lo_inc)
+                                && ord_within_hi(lk.cmp(&hi_k), hi_inc)
+                        }),
+                }
+            })
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1574,6 +1541,12 @@ fn validate_generic_range_keys(
     )
 }
 
+#[inline]
+fn is_valid_order_scalar(s: &ScalarValue) -> bool {
+    !matches!(s, ScalarValue::Null | ScalarValue::Absent)
+        && !matches!(s, ScalarValue::Float64(f) if f.is_nan())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_range_generic_bnl(
     l_arena: &PinnedBatchArena<'_>,
@@ -1592,14 +1565,10 @@ fn execute_range_generic_bnl(
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
-    let has_eq = !spec.left_keys.is_empty();
-    let cmp_mode = spec.dialect.cmp_mode();
     let ord_cols_r: &[usize] = match r_hi_col {
         Some(hc) => &[r_lo_col, hc],
         None => &[r_lo_col],
     };
-
-    // Validate all runtime types first without retaining row vectors in memory.
     validate_generic_range_keys(
         l_arena,
         r_arena,
@@ -1612,82 +1581,66 @@ fn execute_range_generic_bnl(
         cancel,
     )?;
 
-    for (lbi, lb) in l_arena.batches().iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let l_mask = build_qualified_mask(lb, &spec.left_keys, &spec.null_eq, &[l_col]);
-        if mask_is_all_zero(&l_mask) {
-            continue;
-        }
-        for (rbi, rb) in r_arena.batches().iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
+    run_range_bnl(
+        l_arena,
+        r_arena,
+        spec,
+        l_col,
+        ord_cols_r,
+        cancel,
+        emit,
+        sink,
+        |_, _| Some(()),
+        |_, _| true,
+        |lb, lp| {
+            let lv = lb.columns[l_col].slice_row_typed_scalar(lp);
+            is_valid_order_scalar(&lv).then_some(lv)
+        },
+        |lv, rb, rp| {
+            let rlo = rb.columns[r_lo_col].slice_row_typed_scalar(rp);
+            if !is_valid_order_scalar(&rlo) {
+                return false;
             }
-            let r_mask = build_qualified_mask(rb, &spec.right_keys, &spec.null_eq, ord_cols_r);
-            if mask_is_all_zero(&r_mask) {
-                continue;
+            match ineq_cmp {
+                Some(cmp) => {
+                    ord_matches_ineq(cmp, cmp_order_scalars_strict(lv, &rlo, date_as_nanos))
+                }
+                None => {
+                    let rhi = rb.columns[r_hi_col.unwrap()].slice_row_typed_scalar(rp);
+                    is_valid_order_scalar(&rhi)
+                        && !ord_before_lo(cmp_order_scalars_strict(lv, &rlo, date_as_nanos), lo_inc)
+                        && ord_within_hi(cmp_order_scalars_strict(lv, &rhi, date_as_nanos), hi_inc)
+                }
             }
-            try_for_each_mask_row(&l_mask, lb.raw_len, |lp| {
-                if cancel.is_cancelled() {
-                    return Err(EngineError::Cancelled);
-                }
-                let lr = PackedRowRef::pack(lbi as u32, lp as u32);
-                let lv = lb.columns[l_col].slice_row_typed_scalar(lp);
-                if matches!(lv, ScalarValue::Null | ScalarValue::Absent)
-                    || matches!(lv, ScalarValue::Float64(f) if f.is_nan())
-                {
-                    return Ok(());
-                }
-                try_for_each_mask_row(&r_mask, rb.raw_len, |rp| {
-                    let rr = PackedRowRef::pack(rbi as u32, rp as u32);
-                    if !has_eq
-                        || eq_rows_exact(
-                            l_arena,
-                            lr,
-                            &spec.left_keys,
-                            r_arena,
-                            rr,
-                            &spec.right_keys,
-                            &spec.null_eq,
-                            cmp_mode,
-                        )
-                    {
-                        let rlo = rb.columns[r_lo_col].slice_row_typed_scalar(rp);
-                        if !matches!(rlo, ScalarValue::Null | ScalarValue::Absent)
-                            && !matches!(rlo, ScalarValue::Float64(f) if f.is_nan())
-                        {
-                            let ok = match ineq_cmp {
-                                Some(cmp) => ord_matches_ineq(
-                                    cmp,
-                                    cmp_order_scalars_strict(&lv, &rlo, date_as_nanos),
-                                ),
-                                None => {
-                                    let rhi =
-                                        rb.columns[r_hi_col.unwrap()].slice_row_typed_scalar(rp);
-                                    !(matches!(rhi, ScalarValue::Null | ScalarValue::Absent)
-                                        || matches!(rhi, ScalarValue::Float64(f) if f.is_nan())
-                                        || ord_before_lo(
-                                            cmp_order_scalars_strict(&lv, &rlo, date_as_nanos),
-                                            lo_inc,
-                                        ))
-                                        && ord_within_hi(
-                                            cmp_order_scalars_strict(&lv, &rhi, date_as_nanos),
-                                            hi_inc,
-                                        )
-                                }
-                            };
-                            if ok {
-                                emit.push_pair(lr, rr, cancel, sink)?;
-                            }
-                        }
-                    }
-                    Ok(())
-                })
-            })?;
-        }
+        },
+    )
+}
+
+fn next_eq_group<T>(
+    items: &[T],
+    start: usize,
+    arena: &PinnedBatchArena<'_>,
+    keys: &[usize],
+    null_eq: &[bool],
+    cmp_mode: CmpMode,
+    row_ref: impl Fn(&T) -> PackedRowRef,
+) -> usize {
+    let mut end = start + 1;
+    while end < items.len()
+        && eq_rows_exact(
+            arena,
+            row_ref(&items[start]),
+            keys,
+            arena,
+            row_ref(&items[end]),
+            keys,
+            null_eq,
+            cmp_mode,
+        )
+    {
+        end += 1;
     }
-    Ok(())
+    end
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1710,11 +1663,9 @@ fn execute_range_generic(
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
-    let init_cat = runtime_cat;
-    let init_tz = runtime_tz;
-    // Check `force_bnl` BEFORE materializing `l_items`/`r_items`.
-    if force_bnl {
-        return execute_range_generic_bnl(
+    let (init_cat, init_tz) = (runtime_cat, runtime_tz);
+    let mut fallback_bnl = |emit: &mut RangeOutputEmitter<'_>| {
+        execute_range_generic_bnl(
             l_arena,
             r_arena,
             spec,
@@ -1730,78 +1681,56 @@ fn execute_range_generic(
             cancel,
             emit,
             sink,
-        );
+        )
+    };
+    if force_bnl {
+        return fallback_bnl(emit);
     }
 
     let has_eq = !spec.left_keys.is_empty();
     let cmp_mode = spec.dialect.cmp_mode();
     let (l_item_bytes, r_item_bytes) =
         generic_range_item_bytes(emit.l_schema, emit.r_schema, l_col, r_lo_col, r_hi_col);
-    let mut extra_bytes = 0usize;
 
-    let mut l_items: Vec<(PackedRowRef, ScalarValue)> = Vec::new();
-    for (bi, b) in l_arena.batches().iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let mask = build_qualified_mask(b, &spec.left_keys, &spec.null_eq, &[l_col]);
-        let n_words = b.raw_len.div_ceil(64);
-        for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-            let mut w = mw;
-            while w != 0 {
-                let p = (w_idx << 6) | (w.trailing_zeros() as usize);
+    let collected: Result<_, Option<EngineError>> = (|| {
+        let mut extra_bytes = 0usize;
+        let mut l_items: Vec<(PackedRowRef, ScalarValue)> = Vec::new();
+        for (bi, b) in l_arena.batches().iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(Some(EngineError::Cancelled));
+            }
+            let mask = build_qualified_mask(b, &spec.left_keys, &spec.null_eq, &[l_col]);
+            try_for_each_mask_row(&mask, b.raw_len, |p| {
                 let sv = b.columns[l_col].slice_row_typed_scalar(p);
-                if validate_generic_order_scalar(&sv, &mut runtime_cat, &mut runtime_tz, None)? {
+                if validate_generic_order_scalar(&sv, &mut runtime_cat, &mut runtime_tz, None)
+                    .map_err(Some)?
+                {
                     let extra = sv.heap_bytes();
                     if extra > 0 {
-                        if sweep_res.track_add(extra).is_err() {
-                            drop(l_items);
-                            sweep_res.release_all();
-                            return execute_range_generic_bnl(
-                                l_arena,
-                                r_arena,
-                                spec,
-                                l_col,
-                                r_lo_col,
-                                r_hi_col,
-                                lo_inc,
-                                hi_inc,
-                                ineq_cmp,
-                                init_cat,
-                                init_tz,
-                                date_as_nanos,
-                                cancel,
-                                emit,
-                                sink,
-                            );
-                        }
+                        sweep_res.track_add(extra).map_err(|_| None)?;
                         extra_bytes = extra_bytes.saturating_add(extra);
                     }
                     l_items.push((PackedRowRef::pack(bi as u32, p as u32), sv));
                 }
-                w &= w - 1;
-            }
+                Ok::<(), Option<EngineError>>(())
+            })?;
         }
-    }
 
-    let mut r_items: Vec<(PackedRowRef, ScalarValue, Option<ScalarValue>)> = Vec::new();
-    let ord_cols_r: &[usize] = match r_hi_col {
-        Some(hc) => &[r_lo_col, hc],
-        None => &[r_lo_col],
-    };
-    for (bi, b) in r_arena.batches().iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let mask = build_qualified_mask(b, &spec.right_keys, &spec.null_eq, ord_cols_r);
-        let n_words = b.raw_len.div_ceil(64);
-        for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-            let mut w = mw;
-            while w != 0 {
-                let p = (w_idx << 6) | (w.trailing_zeros() as usize);
+        let mut r_items: Vec<(PackedRowRef, ScalarValue, Option<ScalarValue>)> = Vec::new();
+        let ord_cols_r: &[usize] = match r_hi_col {
+            Some(hc) => &[r_lo_col, hc],
+            None => &[r_lo_col],
+        };
+        for (bi, b) in r_arena.batches().iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(Some(EngineError::Cancelled));
+            }
+            let mask = build_qualified_mask(b, &spec.right_keys, &spec.null_eq, ord_cols_r);
+            try_for_each_mask_row(&mask, b.raw_len, |p| {
                 let lo = b.columns[r_lo_col].slice_row_typed_scalar(p);
                 let lo_ok =
-                    validate_generic_order_scalar(&lo, &mut runtime_cat, &mut runtime_tz, None)?;
+                    validate_generic_order_scalar(&lo, &mut runtime_cat, &mut runtime_tz, None)
+                        .map_err(Some)?;
                 let hi_opt = match r_hi_col {
                     Some(hc) => {
                         let hi = b.columns[hc].slice_row_typed_scalar(p);
@@ -1810,9 +1739,10 @@ fn execute_range_generic(
                             &mut runtime_cat,
                             &mut runtime_tz,
                             None,
-                        )? {
-                            w &= w - 1;
-                            continue;
+                        )
+                        .map_err(Some)?
+                        {
+                            return Ok(());
                         }
                         Some(hi)
                     }
@@ -1826,43 +1756,30 @@ fn execute_range_generic(
                             hi_inc,
                         )
                     {
-                        w &= w - 1;
-                        continue;
+                        return Ok(());
                     }
                     let extra = lo
                         .heap_bytes()
                         .saturating_add(hi_opt.as_ref().map_or(0, ScalarValue::heap_bytes));
                     if extra > 0 {
-                        if sweep_res.track_add(extra).is_err() {
-                            drop(l_items);
-                            drop(r_items);
-                            sweep_res.release_all();
-                            return execute_range_generic_bnl(
-                                l_arena,
-                                r_arena,
-                                spec,
-                                l_col,
-                                r_lo_col,
-                                r_hi_col,
-                                lo_inc,
-                                hi_inc,
-                                ineq_cmp,
-                                init_cat,
-                                init_tz,
-                                date_as_nanos,
-                                cancel,
-                                emit,
-                                sink,
-                            );
-                        }
+                        sweep_res.track_add(extra).map_err(|_| None)?;
                         extra_bytes = extra_bytes.saturating_add(extra);
                     }
                     r_items.push((PackedRowRef::pack(bi as u32, p as u32), lo, hi_opt));
                 }
-                w &= w - 1;
-            }
+                Ok::<(), Option<EngineError>>(())
+            })?;
         }
-    }
+        Ok((l_items, r_items, extra_bytes))
+    })();
+    let (mut l_items, mut r_items, extra_bytes) = match collected {
+        Ok(v) => v,
+        Err(Some(e)) => return Err(e),
+        Err(None) => {
+            sweep_res.release_all();
+            return fallback_bnl(emit);
+        }
+    };
     let actual = l_items
         .len()
         .saturating_mul(l_item_bytes)
@@ -1897,25 +1814,19 @@ fn execute_range_generic(
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        let mut l_end = li + 1;
-        if has_eq {
-            while l_end < l_items.len()
-                && eq_rows_exact(
-                    l_arena,
-                    l_items[li].0,
-                    &spec.left_keys,
-                    l_arena,
-                    l_items[l_end].0,
-                    &spec.left_keys,
-                    &spec.null_eq,
-                    cmp_mode,
-                )
-            {
-                l_end += 1;
-            }
+        let l_end = if has_eq {
+            next_eq_group(
+                &l_items,
+                li,
+                l_arena,
+                &spec.left_keys,
+                &spec.null_eq,
+                cmp_mode,
+                |x| x.0,
+            )
         } else {
-            l_end = l_items.len();
-        }
+            l_items.len()
+        };
         let r_end = if has_eq {
             ri = gallop_advance_ge(&r_items, ri, |r_item| {
                 cmp_eq_rows_across(
@@ -1928,7 +1839,6 @@ fn execute_range_generic(
                     cmp_mode,
                 ) == Ordering::Greater
             });
-            let mut re = ri;
             if ri < r_items.len()
                 && eq_rows_exact(
                     l_arena,
@@ -1941,23 +1851,18 @@ fn execute_range_generic(
                     cmp_mode,
                 )
             {
-                re = ri + 1;
-                while re < r_items.len()
-                    && eq_rows_exact(
-                        r_arena,
-                        r_items[ri].0,
-                        &spec.right_keys,
-                        r_arena,
-                        r_items[re].0,
-                        &spec.right_keys,
-                        &spec.null_eq,
-                        cmp_mode,
-                    )
-                {
-                    re += 1;
-                }
+                next_eq_group(
+                    &r_items,
+                    ri,
+                    r_arena,
+                    &spec.right_keys,
+                    &spec.null_eq,
+                    cmp_mode,
+                    |x| x.0,
+                )
+            } else {
+                ri
             }
-            re
         } else {
             r_items.len()
         };
@@ -2071,13 +1976,16 @@ pub(crate) fn execute_range_merge_join(
         ));
     }
     let (runtime_cat, runtime_tz) = match r_hi_col {
-        Some(hc) => validate_order_key_types(&[
+        Some(hc) => crate::ir::validate_order_key_types(&[
             &left_schema[l_col],
             &right_schema[r_lo_col],
             &right_schema[hc],
-        ])?,
-        None => validate_order_key_types(&[&left_schema[l_col], &right_schema[r_lo_col]])?,
-    };
+        ]),
+        None => {
+            crate::ir::validate_order_key_types(&[&left_schema[l_col], &right_schema[r_lo_col]])
+        }
+    }
+    .map_err(EngineError::InvalidPlan)?;
 
     let flat_left: Vec<LogicalType> = left_schema.iter().map(unwrap_dict_type).collect();
     let flat_right: Vec<LogicalType> = right_schema.iter().map(unwrap_dict_type).collect();

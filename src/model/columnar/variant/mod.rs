@@ -24,7 +24,8 @@ pub use promote::merge_and_promote;
 pub(crate) use promote::{VariantScalar, promote_flat_to_variant, write_variant_scalar_inline};
 #[allow(unused_imports)]
 pub(crate) use promote::{
-    append_or_promote, encode_col_row_into, encode_scalar_into, variant_column_from_scalars,
+    append_or_promote, encode_col_row_into, encode_scalar_into, materialize_const_into_flat,
+    variant_column_from_scalars,
 };
 
 /// Minimal Parquet VARIANT v1 metadata for values containing no object keys.

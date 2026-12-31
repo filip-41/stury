@@ -441,6 +441,11 @@ impl<'a> PbReader<'a> {
     }
 
     #[inline]
+    fn read_u32_checked(&mut self, msg: &'static str) -> Result<u32, OrcError> {
+        u32::try_from(self.read_varint()?).map_err(|_| OrcError::Corrupt(msg))
+    }
+
+    #[inline]
     fn read_tag(&mut self) -> Result<(u32, u8), OrcError> {
         self.0
             .read_tag()
@@ -539,15 +544,20 @@ impl<'a> PbReader<'a> {
 }
 
 macro_rules! pb_decode {
-    ($bytes:expr, |$r:ident| { $($field:pat => $wire:expr => $body:expr),+ $(,)? }) => {{
+    (@arm $wire:ident, _, $body:expr) => {
+        $body
+    };
+    (@arm $wire:ident, $want:expr, $body:expr) => {{
+        PbReader::expect_wire($wire, $want)?;
+        $body
+    }};
+    ($bytes:expr, |$r:ident $(, $wire:ident)?| { $($field:pat => $want:tt => $body:expr),+ $(,)? }) => {{
         let mut $r = PbReader::new($bytes);
         while !$r.is_eof() {
             let (field, wire) = $r.read_tag()?;
+            $(let $wire = wire;)?
             match field {
-                $($field => {
-                    PbReader::expect_wire(wire, $wire)?;
-                    $body
-                })+
+                $($field => pb_decode!(@arm wire, $want, $body),)+
                 _ => $r.skip_field(wire, field)?,
             }
         }
@@ -609,6 +619,42 @@ impl PbWriter {
         self.write_bytes(field, s.as_bytes());
     }
 
+    pub(crate) fn write_opt_u64(&mut self, field: u32, v: Option<u64>) {
+        if let Some(v) = v {
+            self.write_u64(field, v);
+        }
+    }
+
+    pub(crate) fn write_opt_u32(&mut self, field: u32, v: Option<u32>) {
+        if let Some(v) = v {
+            self.write_u32(field, v);
+        }
+    }
+
+    pub(crate) fn write_opt_sint64(&mut self, field: u32, v: Option<i64>) {
+        if let Some(v) = v {
+            self.write_sint64(field, v);
+        }
+    }
+
+    pub(crate) fn write_opt_sint32(&mut self, field: u32, v: Option<i32>) {
+        if let Some(v) = v {
+            self.write_sint32(field, v);
+        }
+    }
+
+    pub(crate) fn write_opt_f64(&mut self, field: u32, v: Option<f64>) {
+        if let Some(v) = v {
+            self.write_f64(field, v);
+        }
+    }
+
+    pub(crate) fn write_opt_str(&mut self, field: u32, v: Option<&str>) {
+        if let Some(v) = v {
+            self.write_string(field, v);
+        }
+    }
+
     pub(crate) fn write_msg(&mut self, field: u32, f: impl FnOnce(&mut PbWriter)) {
         let mut sub = PbWriter::new();
         f(&mut sub);
@@ -639,7 +685,6 @@ impl PbWriter {
 }
 
 pub(crate) fn decode_postscript(bytes: &[u8]) -> Result<OrcPostScript, OrcError> {
-    let mut r = PbReader::new(bytes);
     let mut ps = OrcPostScript {
         footer_length: 0,
         compression: OrcCodec::None,
@@ -650,44 +695,19 @@ pub(crate) fn decode_postscript(bytes: &[u8]) -> Result<OrcPostScript, OrcError>
         stripe_statistics_length: 0,
         magic: String::new(),
     };
-    while !r.is_eof() {
-        let (field, wire) = r.read_tag()?;
-        match field {
-            1 => {
-                PbReader::expect_wire(wire, 0)?;
-                ps.footer_length = r.read_varint()?;
-            }
-            2 => {
-                PbReader::expect_wire(wire, 0)?;
-                let c = r.read_varint()?;
-                ps.compression = OrcCodec::from_u64(c)
-                    .ok_or(OrcError::Unsupported("unknown ORC compression codec"))?;
-            }
-            3 => {
-                PbReader::expect_wire(wire, 0)?;
-                ps.compression_block_size = r.read_varint()?;
-            }
-            4 => r.read_packed_u32(wire, &mut ps.version, 16)?,
-            5 => {
-                PbReader::expect_wire(wire, 0)?;
-                ps.metadata_length = r.read_varint()?;
-            }
-            6 => {
-                PbReader::expect_wire(wire, 0)?;
-                ps.writer_version = u32::try_from(r.read_varint()?)
-                    .map_err(|_| OrcError::Corrupt("writer_version overflow"))?;
-            }
-            7 => {
-                PbReader::expect_wire(wire, 0)?;
-                ps.stripe_statistics_length = r.read_varint()?;
-            }
-            8000 => {
-                PbReader::expect_wire(wire, 2)?;
-                ps.magic = r.read_string()?;
-            }
-            _ => r.skip_field(wire, field)?,
-        }
-    }
+    pb_decode!(bytes, |r, wire| {
+        1 => 0 => ps.footer_length = r.read_varint()?,
+        2 => 0 => {
+            ps.compression = OrcCodec::from_u64(r.read_varint()?)
+                .ok_or(OrcError::Unsupported("unknown ORC compression codec"))?;
+        },
+        3 => 0 => ps.compression_block_size = r.read_varint()?,
+        4 => _ => r.read_packed_u32(wire, &mut ps.version, 16)?,
+        5 => 0 => ps.metadata_length = r.read_varint()?,
+        6 => 0 => ps.writer_version = r.read_u32_checked("writer_version overflow")?,
+        7 => 0 => ps.stripe_statistics_length = r.read_varint()?,
+        8000 => 2 => ps.magic = r.read_string()?,
+    });
     if ps.magic != "ORC" {
         return Err(OrcError::Corrupt("invalid ORC PostScript magic"));
     }
@@ -738,55 +758,30 @@ fn encode_stripe_info(w: &mut PbWriter, s: &OrcStripeInfo) {
 }
 
 fn decode_type(bytes: &[u8]) -> Result<OrcType, OrcError> {
-    let mut r = PbReader::new(bytes);
     let mut kind = None;
     let mut subtypes = Vec::new();
     let mut field_names = Vec::new();
     let mut maximum_length = None;
     let mut precision = None;
     let mut scale = None;
-    while !r.is_eof() {
-        let (field, wire) = r.read_tag()?;
-        match field {
-            1 => {
-                PbReader::expect_wire(wire, 0)?;
-                kind = Some(
-                    OrcTypeKind::from_u64(r.read_varint()?)
-                        .ok_or(OrcError::Unsupported("unknown ORC type kind"))?,
-                );
+    pb_decode!(bytes, |r, wire| {
+        1 => 0 => {
+            kind = Some(
+                OrcTypeKind::from_u64(r.read_varint()?)
+                    .ok_or(OrcError::Unsupported("unknown ORC type kind"))?,
+            );
+        },
+        2 => _ => r.read_packed_u32(wire, &mut subtypes, MAX_ORC_TYPES)?,
+        3 => 2 => {
+            if field_names.len() >= MAX_ORC_TYPES {
+                return Err(OrcError::Corrupt("ORC struct field count exceeds limit"));
             }
-            2 => r.read_packed_u32(wire, &mut subtypes, MAX_ORC_TYPES)?,
-            3 => {
-                PbReader::expect_wire(wire, 2)?;
-                if field_names.len() >= MAX_ORC_TYPES {
-                    return Err(OrcError::Corrupt("ORC struct field count exceeds limit"));
-                }
-                field_names.push(r.read_string()?);
-            }
-            4 => {
-                PbReader::expect_wire(wire, 0)?;
-                maximum_length = Some(
-                    u32::try_from(r.read_varint()?)
-                        .map_err(|_| OrcError::Corrupt("maximum_length overflow"))?,
-                );
-            }
-            5 => {
-                PbReader::expect_wire(wire, 0)?;
-                precision = Some(
-                    u32::try_from(r.read_varint()?)
-                        .map_err(|_| OrcError::Corrupt("decimal precision overflow"))?,
-                );
-            }
-            6 => {
-                PbReader::expect_wire(wire, 0)?;
-                scale = Some(
-                    u32::try_from(r.read_varint()?)
-                        .map_err(|_| OrcError::Corrupt("decimal scale overflow"))?,
-                );
-            }
-            _ => r.skip_field(wire, field)?,
-        }
-    }
+            field_names.push(r.read_string()?);
+        },
+        4 => 0 => maximum_length = Some(r.read_u32_checked("maximum_length overflow")?),
+        5 => 0 => precision = Some(r.read_u32_checked("decimal precision overflow")?),
+        6 => 0 => scale = Some(r.read_u32_checked("decimal scale overflow")?),
+    });
     let kind = kind.ok_or(OrcError::Corrupt("ORC Type missing kind"))?;
     Ok(OrcType {
         kind,
@@ -804,15 +799,9 @@ fn encode_type(w: &mut PbWriter, t: &OrcType) {
     for name in &t.field_names {
         w.write_string(3, name);
     }
-    if let Some(m) = t.maximum_length {
-        w.write_u32(4, m);
-    }
-    if let Some(p) = t.precision {
-        w.write_u32(5, p);
-    }
-    if let Some(s) = t.scale {
-        w.write_u32(6, s);
-    }
+    w.write_opt_u32(4, t.maximum_length);
+    w.write_opt_u32(5, t.precision);
+    w.write_opt_u32(6, t.scale);
 }
 
 fn decode_int_stats(bytes: &[u8]) -> Result<OrcIntStats, OrcError> {
@@ -848,16 +837,10 @@ fn decode_string_stats(bytes: &[u8]) -> Result<OrcStringStats, OrcError> {
 }
 
 fn decode_bucket_stats(bytes: &[u8]) -> Result<OrcBucketStats, OrcError> {
-    let mut r = PbReader::new(bytes);
     let mut counts = Vec::new();
-    while !r.is_eof() {
-        let (field, wire) = r.read_tag()?;
-        if field == 1 {
-            r.read_packed_u64(wire, &mut counts, 16)?;
-        } else {
-            r.skip_field(wire, field)?;
-        }
-    }
+    pb_decode!(bytes, |r, wire| {
+        1 => _ => r.read_packed_u64(wire, &mut counts, 16)?,
+    });
     Ok(OrcBucketStats {
         true_count: counts.first().copied(),
     })
@@ -922,103 +905,57 @@ fn decode_column_stats(bytes: &[u8], depth: usize) -> Result<OrcColumnStats, Orc
 }
 
 fn encode_column_stats(w: &mut PbWriter, s: &OrcColumnStats) {
-    if let Some(nv) = s.number_of_values {
-        w.write_u64(1, nv);
-    }
+    w.write_opt_u64(1, s.number_of_values);
     if let Some(i) = s.int_stats {
         w.write_msg(2, |sw| {
-            if let Some(v) = i.minimum {
-                sw.write_sint64(1, v);
-            }
-            if let Some(v) = i.maximum {
-                sw.write_sint64(2, v);
-            }
-            if let Some(v) = i.sum {
-                sw.write_sint64(3, v);
-            }
+            sw.write_opt_sint64(1, i.minimum);
+            sw.write_opt_sint64(2, i.maximum);
+            sw.write_opt_sint64(3, i.sum);
         });
     }
     if let Some(d) = s.double_stats {
         w.write_msg(3, |sw| {
-            if let Some(v) = d.minimum {
-                sw.write_f64(1, v);
-            }
-            if let Some(v) = d.maximum {
-                sw.write_f64(2, v);
-            }
-            if let Some(v) = d.sum {
-                sw.write_f64(3, v);
-            }
+            sw.write_opt_f64(1, d.minimum);
+            sw.write_opt_f64(2, d.maximum);
+            sw.write_opt_f64(3, d.sum);
         });
     }
     if let Some(ref st) = s.string_stats {
         w.write_msg(4, |sw| {
-            if let Some(ref v) = st.minimum {
-                sw.write_string(1, v);
-            }
-            if let Some(ref v) = st.maximum {
-                sw.write_string(2, v);
-            }
-            if let Some(v) = st.sum {
-                sw.write_sint64(3, v);
-            }
-            if let Some(ref v) = st.lower_bound {
-                sw.write_string(4, v);
-            }
-            if let Some(ref v) = st.upper_bound {
-                sw.write_string(5, v);
-            }
+            sw.write_opt_str(1, st.minimum.as_deref());
+            sw.write_opt_str(2, st.maximum.as_deref());
+            sw.write_opt_sint64(3, st.sum);
+            sw.write_opt_str(4, st.lower_bound.as_deref());
+            sw.write_opt_str(5, st.upper_bound.as_deref());
         });
     }
     if let Some(b) = s.bucket_stats
         && let Some(tc) = b.true_count
     {
-        w.write_msg(5, |sw| {
-            sw.write_packed_u64(1, &[tc]);
-        });
+        w.write_msg(5, |sw| sw.write_packed_u64(1, &[tc]));
     }
     if let Some(ref dec) = s.decimal_stats {
         w.write_msg(6, |sw| {
-            if let Some(ref v) = dec.minimum {
-                sw.write_string(1, v);
-            }
-            if let Some(ref v) = dec.maximum {
-                sw.write_string(2, v);
-            }
-            if let Some(ref v) = dec.sum {
-                sw.write_string(3, v);
-            }
+            sw.write_opt_str(1, dec.minimum.as_deref());
+            sw.write_opt_str(2, dec.maximum.as_deref());
+            sw.write_opt_str(3, dec.sum.as_deref());
         });
     }
     if let Some(dt) = s.date_stats {
         w.write_msg(7, |sw| {
-            if let Some(v) = dt.minimum {
-                sw.write_sint32(1, v);
-            }
-            if let Some(v) = dt.maximum {
-                sw.write_sint32(2, v);
-            }
+            sw.write_opt_sint32(1, dt.minimum);
+            sw.write_opt_sint32(2, dt.maximum);
         });
     }
     if let Some(bs) = s.binary_sum {
-        w.write_msg(8, |sw| {
-            sw.write_sint64(1, bs);
-        });
+        w.write_msg(8, |sw| sw.write_sint64(1, bs));
     }
     if let Some(ts) = s.timestamp_stats {
         w.write_msg(9, |sw| {
-            if let Some(v) = ts.minimum {
-                sw.write_sint64(1, v);
-            }
-            if let Some(v) = ts.maximum {
-                sw.write_sint64(2, v);
-            }
-            if let Some(v) = ts.minimum_utc {
-                sw.write_sint64(3, v);
-            }
-            if let Some(v) = ts.maximum_utc {
-                sw.write_sint64(4, v);
-            }
+            sw.write_opt_sint64(1, ts.minimum);
+            sw.write_opt_sint64(2, ts.maximum);
+            sw.write_opt_sint64(3, ts.minimum_utc);
+            sw.write_opt_sint64(4, ts.maximum_utc);
         });
     }
     if let Some(hn) = s.has_null {
@@ -1027,7 +964,6 @@ fn encode_column_stats(w: &mut PbWriter, s: &OrcColumnStats) {
 }
 
 pub(crate) fn decode_footer(bytes: &[u8]) -> Result<OrcFooter, OrcError> {
-    let mut r = PbReader::new(bytes);
     let mut f = OrcFooter {
         header_length: 0,
         content_length: 0,
@@ -1038,59 +974,34 @@ pub(crate) fn decode_footer(bytes: &[u8]) -> Result<OrcFooter, OrcError> {
         row_index_stride: 0,
         writer: 0,
     };
-    while !r.is_eof() {
-        let (field, wire) = r.read_tag()?;
-        match field {
-            1 => {
-                PbReader::expect_wire(wire, 0)?;
-                f.header_length = r.read_varint()?;
+    pb_decode!(bytes, |r| {
+        1 => 0 => f.header_length = r.read_varint()?,
+        2 => 0 => f.content_length = r.read_varint()?,
+        3 => 2 => {
+            if f.stripes.len() >= MAX_ORC_STRIPES {
+                return Err(OrcError::Corrupt("ORC stripe count exceeds limit"));
             }
-            2 => {
-                PbReader::expect_wire(wire, 0)?;
-                f.content_length = r.read_varint()?;
+            f.stripes.push(decode_stripe_info(r.read_bytes()?)?);
+        },
+        4 => 2 => {
+            if f.types.len() >= MAX_ORC_TYPES {
+                return Err(OrcError::Corrupt("ORC type count exceeds limit"));
             }
-            3 => {
-                PbReader::expect_wire(wire, 2)?;
-                if f.stripes.len() >= MAX_ORC_STRIPES {
-                    return Err(OrcError::Corrupt("ORC stripe count exceeds limit"));
-                }
-                f.stripes.push(decode_stripe_info(r.read_bytes()?)?);
+            f.types.push(decode_type(r.read_bytes()?)?);
+        },
+        5 => 2 => {
+            let _ = r.read_bytes()?;
+        },
+        6 => 0 => f.number_of_rows = r.read_varint()?,
+        7 => 2 => {
+            if f.statistics.len() >= MAX_ORC_TYPES {
+                return Err(OrcError::Corrupt("ORC footer stats count exceeds limit"));
             }
-            4 => {
-                PbReader::expect_wire(wire, 2)?;
-                if f.types.len() >= MAX_ORC_TYPES {
-                    return Err(OrcError::Corrupt("ORC type count exceeds limit"));
-                }
-                f.types.push(decode_type(r.read_bytes()?)?);
-            }
-            5 => {
-                PbReader::expect_wire(wire, 2)?;
-                let _ = r.read_bytes()?;
-            }
-            6 => {
-                PbReader::expect_wire(wire, 0)?;
-                f.number_of_rows = r.read_varint()?;
-            }
-            7 => {
-                PbReader::expect_wire(wire, 2)?;
-                if f.statistics.len() >= MAX_ORC_TYPES {
-                    return Err(OrcError::Corrupt("ORC footer stats count exceeds limit"));
-                }
-                f.statistics.push(decode_column_stats(r.read_bytes()?, 1)?);
-            }
-            8 => {
-                PbReader::expect_wire(wire, 0)?;
-                f.row_index_stride = u32::try_from(r.read_varint()?)
-                    .map_err(|_| OrcError::Corrupt("row_index_stride overflow"))?;
-            }
-            9 => {
-                PbReader::expect_wire(wire, 0)?;
-                f.writer = u32::try_from(r.read_varint()?)
-                    .map_err(|_| OrcError::Corrupt("writer overflow"))?;
-            }
-            _ => r.skip_field(wire, field)?,
-        }
-    }
+            f.statistics.push(decode_column_stats(r.read_bytes()?, 1)?);
+        },
+        8 => 0 => f.row_index_stride = r.read_u32_checked("row_index_stride overflow")?,
+        9 => 0 => f.writer = r.read_u32_checked("writer overflow")?,
+    });
     Ok(f)
 }
 
@@ -1127,23 +1038,16 @@ pub(crate) fn decode_metadata_bounded(
     max_stripes: usize,
     max_cols: usize,
 ) -> Result<OrcMetadata, OrcError> {
-    let mut r = PbReader::new(bytes);
     let mut meta = OrcMetadata::default();
     let mut total_stats = 0usize;
-    while !r.is_eof() {
-        let (field, wire) = r.read_tag()?;
-        if field == 1 {
-            PbReader::expect_wire(wire, 2)?;
+    pb_decode!(bytes, |r| {
+        1 => 2 => {
             if meta.stripe_stats.len() >= max_stripes {
                 return Err(OrcError::Corrupt("ORC stripe metadata exceeds limit"));
             }
-            let sb = r.read_bytes()?;
-            let mut sr = PbReader::new(sb);
             let mut cols = Vec::new();
-            while !sr.is_eof() {
-                let (sf, sw) = sr.read_tag()?;
-                if sf == 1 {
-                    PbReader::expect_wire(sw, 2)?;
+            pb_decode!(r.read_bytes()?, |sr| {
+                1 => 2 => {
                     // Stripe stats are strictly optional for pruning: stop accumulating beyond
                     // `MAX_TOTAL_STRIPE_STATS` instead of rejecting wide warehouse tables.
                     if total_stats >= MAX_TOTAL_STRIPE_STATS {
@@ -1154,15 +1058,11 @@ pub(crate) fn decode_metadata_bounded(
                     }
                     total_stats += 1;
                     cols.push(decode_column_stats(sr.read_bytes()?, 1)?);
-                } else {
-                    sr.skip_field(sw, sf)?;
-                }
-            }
+                },
+            });
             meta.stripe_stats.push(cols);
-        } else {
-            r.skip_field(wire, field)?;
-        }
-    }
+        },
+    });
     Ok(meta)
 }
 
@@ -1179,88 +1079,51 @@ pub(crate) fn encode_metadata(meta: &OrcMetadata) -> Vec<u8> {
 }
 
 pub(crate) fn decode_stripe_footer(bytes: &[u8]) -> Result<OrcStripeFooter, OrcError> {
-    let mut r = PbReader::new(bytes);
     let mut sf = OrcStripeFooter {
         streams: Vec::new(),
         columns: Vec::new(),
         writer_timezone: None,
     };
-    while !r.is_eof() {
-        let (field, wire) = r.read_tag()?;
-        match field {
-            1 => {
-                PbReader::expect_wire(wire, 2)?;
-                if sf.streams.len() >= MAX_ORC_STRIPE_ENTRIES {
-                    return Err(OrcError::Corrupt("ORC stripe streams exceed limit"));
-                }
-                let sb = r.read_bytes()?;
-                let mut sr = PbReader::new(sb);
-                let (mut kind, mut column, mut length) = (None, 0u32, 0u64);
-                while !sr.is_eof() {
-                    let (f, w) = sr.read_tag()?;
-                    match f {
-                        1 => {
-                            PbReader::expect_wire(w, 0)?;
-                            kind = StreamKind::from_u64(sr.read_varint()?);
-                        }
-                        2 => {
-                            PbReader::expect_wire(w, 0)?;
-                            column = u32::try_from(sr.read_varint()?)
-                                .map_err(|_| OrcError::Corrupt("stream column overflow"))?;
-                        }
-                        3 => {
-                            PbReader::expect_wire(w, 0)?;
-                            length = sr.read_varint()?;
-                        }
-                        _ => sr.skip_field(w, f)?,
-                    }
-                }
-                let kind = kind.ok_or(OrcError::Corrupt("ORC Stream missing or unknown kind"))?;
-                sf.streams.push(OrcStream {
-                    kind,
-                    column,
-                    length,
-                });
+    pb_decode!(bytes, |r| {
+        1 => 2 => {
+            if sf.streams.len() >= MAX_ORC_STRIPE_ENTRIES {
+                return Err(OrcError::Corrupt("ORC stripe streams exceed limit"));
             }
-            2 => {
-                PbReader::expect_wire(wire, 2)?;
-                if sf.columns.len() >= MAX_ORC_STRIPE_ENTRIES {
-                    return Err(OrcError::Corrupt("ORC stripe columns exceed limit"));
-                }
-                let cb = r.read_bytes()?;
-                let mut cr = PbReader::new(cb);
-                let (mut kind, mut dict_size) = (None, 0u32);
-                while !cr.is_eof() {
-                    let (f, w) = cr.read_tag()?;
-                    match f {
-                        1 => {
-                            PbReader::expect_wire(w, 0)?;
-                            kind = Some(
-                                ColumnEncodingKind::from_u64(cr.read_varint()?)
-                                    .ok_or(OrcError::Unsupported("unknown ORC column encoding"))?,
-                            );
-                        }
-                        2 => {
-                            PbReader::expect_wire(w, 0)?;
-                            dict_size = u32::try_from(cr.read_varint()?)
-                                .map_err(|_| OrcError::Corrupt("dictionary_size overflow"))?;
-                        }
-                        _ => cr.skip_field(w, f)?,
-                    }
-                }
-                let kind = kind.ok_or(OrcError::Corrupt("ORC ColumnEncoding missing kind"))?;
-                sf.columns.push(OrcColumnEncoding {
-                    kind,
-                    dictionary_size: dict_size,
-                });
+            let (mut kind, mut column, mut length) = (None, 0u32, 0u64);
+            pb_decode!(r.read_bytes()?, |sr| {
+                1 => 0 => kind = StreamKind::from_u64(sr.read_varint()?),
+                2 => 0 => column = sr.read_u32_checked("stream column overflow")?,
+                3 => 0 => length = sr.read_varint()?,
+            });
+            let kind = kind.ok_or(OrcError::Corrupt("ORC Stream missing or unknown kind"))?;
+            sf.streams.push(OrcStream {
+                kind,
+                column,
+                length,
+            });
+        },
+        2 => 2 => {
+            if sf.columns.len() >= MAX_ORC_STRIPE_ENTRIES {
+                return Err(OrcError::Corrupt("ORC stripe columns exceed limit"));
             }
-            3 => {
-                PbReader::expect_wire(wire, 2)?;
-                sf.writer_timezone = Some(r.read_string()?);
-            }
-            _ => r.skip_field(wire, field)?,
-        }
-    }
+            let (mut kind, mut dict_size) = (None, 0u32);
+            pb_decode!(r.read_bytes()?, |cr| {
+                1 => 0 => {
+                    kind = Some(
+                        ColumnEncodingKind::from_u64(cr.read_varint()?)
+                            .ok_or(OrcError::Unsupported("unknown ORC column encoding"))?,
+                    );
+                },
+                2 => 0 => dict_size = cr.read_u32_checked("dictionary_size overflow")?,
+            });
+            let kind = kind.ok_or(OrcError::Corrupt("ORC ColumnEncoding missing kind"))?;
+            sf.columns.push(OrcColumnEncoding {
+                kind,
+                dictionary_size: dict_size,
+            });
+        },
+        3 => 2 => sf.writer_timezone = Some(r.read_string()?),
+    });
     Ok(sf)
 }
 
@@ -1281,8 +1144,6 @@ pub(crate) fn encode_stripe_footer(sf: &OrcStripeFooter) -> Vec<u8> {
             }
         });
     }
-    if let Some(ref tz) = sf.writer_timezone {
-        w.write_string(3, tz);
-    }
+    w.write_opt_str(3, sf.writer_timezone.as_deref());
     w.buf
 }

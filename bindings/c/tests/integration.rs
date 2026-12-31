@@ -7,19 +7,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 
+use stury::engine::BatchSink;
+use stury::host::{AtomicCancelToken, CancelToken};
 use stury::model::columnar::{
     BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys, LogicalType, OwnedBatch,
     ScalarValue, StringView, TimeUnit, TimezoneTable, ValidityBitmap, VariantColumn, VariantMeta,
 };
 
 use stury_c::arrow::export::{
-    export_batch, export_batch_array, export_batch_with_tz, export_field_schema_with_tz,
+    export_batch_array, export_batch_with_tz, export_field_schema_with_tz,
 };
 use stury_c::arrow::import::{
-    MAX_ARROW_DEPTH, import_batch, import_batch_consuming, import_batch_consuming_with_tz,
+    MAX_ARROW_DEPTH, import_batch_consuming_array_with_tz, import_batch_consuming_with_tz,
     import_batch_with_tz, import_column,
 };
-use stury_c::arrow::stream::{stream_from_batches, stream_from_sink_producer};
+use stury_c::arrow::stream::{
+    stream_from_batches, stream_from_batches_with_tz, stream_from_sink_producer_with_cancel_with_tz,
+};
 use stury_c::arrow::{
     ArrowArray, ArrowArrayStream, ArrowSchema, stury_arrow_array_release,
     stury_arrow_schema_release, stury_arrow_stream_release,
@@ -66,6 +70,75 @@ use stury_c::{
     STURY_FORMAT_UNKNOWN, STURY_FORMAT_XML, STURY_FORMAT_YAML, stury_abi_version,
     stury_format_from_name, stury_sniff, stury_version,
 };
+
+fn export_batch(
+    names: &[String],
+    batch: OwnedBatch,
+) -> Result<(ArrowSchema, ArrowArray), stury_c::arrow::ArrowFfiError> {
+    export_batch_with_tz(names, batch, &TimezoneTable::new())
+}
+
+fn export_one_col(name: &str, col: ColumnVector<'static>) -> (ArrowSchema, ArrowArray) {
+    let n = col.len();
+    export_batch(&[String::from(name)], OwnedBatch::dense(vec![col], n, 0)).unwrap()
+}
+
+unsafe fn import_batch(
+    schema: &ArrowSchema,
+    array: &ArrowArray,
+) -> Result<(Vec<String>, OwnedBatch), stury_c::arrow::ArrowFfiError> {
+    // SAFETY: Forwarding caller's Arrow C Data validity invariants.
+    unsafe { import_batch_with_tz(schema, array, &mut TimezoneTable::new()) }
+}
+
+unsafe fn import_batch_consuming(
+    schema: *mut ArrowSchema,
+    array: *mut ArrowArray,
+) -> Result<(Vec<String>, OwnedBatch), stury_c::arrow::ArrowFfiError> {
+    // SAFETY: Forwarding caller's Arrow C Data validity invariants.
+    unsafe { import_batch_consuming_with_tz(schema, array, &mut TimezoneTable::new()) }
+}
+
+fn stream_from_sink_producer<F>(
+    names: Vec<String>,
+    schema: Vec<LogicalType>,
+    producer_fn: F,
+) -> Result<ArrowArrayStream, stury_c::arrow::ArrowFfiError>
+where
+    F: FnOnce(&mut dyn BatchSink, &dyn CancelToken) -> Result<(), String> + Send + 'static,
+{
+    stream_from_sink_producer_with_cancel_with_tz(
+        names,
+        schema,
+        Arc::new(AtomicCancelToken::new()),
+        TimezoneTable::new(),
+        producer_fn,
+    )
+}
+
+fn first_child_fmt(sch: &ArrowSchema) -> String {
+    // SAFETY: Caller passes a valid exported `ArrowSchema` with at least 1 child.
+    unsafe {
+        CStr::from_ptr((*(*sch.children)).format)
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+fn assert_stream_err(stream: &mut ArrowArrayStream, want_substr: &str) {
+    // SAFETY: `stream` is a live `ArrowArrayStream`.
+    unsafe {
+        let mut arr = ArrowArray::empty();
+        assert_ne!(stream.get_next.unwrap()(stream, &mut arr), 0);
+        assert!(arr.release.is_none());
+        let msg_ptr = stream.get_last_error.unwrap()(stream);
+        assert!(!msg_ptr.is_null());
+        let msg = CStr::from_ptr(msg_ptr).to_str().unwrap();
+        assert!(msg.contains(want_substr), "got: {msg}");
+        stream.release_in_place();
+    }
+}
 
 fn last_err_str() -> String {
     // SAFETY: `stury_last_error()` always returns a valid NUL-terminated string.
@@ -1206,18 +1279,10 @@ fn arrow_c_data_roundtrip_all_types_nulls_sel_and_cross_thread_release() {
     .unwrap();
 
     // Test consuming import always releases even on error.
-    let (mut s2, mut a2) = export_batch(
-        &[String::from("v")],
-        OwnedBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![1, 2]),
-            )],
-            2,
-            0,
-        ),
-    )
-    .unwrap();
+    let (mut s2, mut a2) = export_one_col(
+        "v",
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
+    );
     // Corrupt length to trigger import error and verify release STILL runs!
     a2.length = -5;
     // SAFETY: Valid mutable pointers to `s2` and `a2`.
@@ -1282,19 +1347,7 @@ fn arrow_c_stream_backpressure_early_cancel_and_last_error() {
         move |_sink, _cancel| Err(String::from("simulated stream failure")),
     )
     .unwrap();
-
-    // SAFETY: `err_stream` is a valid `ArrowArrayStream`.
-    unsafe {
-        let mut arr = ArrowArray::empty();
-        let rc = err_stream.get_next.unwrap()(&mut err_stream, &mut arr);
-        assert_ne!(rc, 0);
-        assert!(arr.release.is_none());
-        let msg_ptr = err_stream.get_last_error.unwrap()(&mut err_stream);
-        assert!(!msg_ptr.is_null());
-        let msg = CStr::from_ptr(msg_ptr).to_str().unwrap();
-        assert!(msg.contains("simulated stream failure"), "got: {msg}");
-        err_stream.release_in_place();
-    }
+    assert_stream_err(&mut err_stream, "simulated stream failure");
 
     // 3. Variant PerRow metadata roundtrip (two distinct non-empty metadata dicts)
     let meta_a: [u8; 5] = [0x01, 0x01, 0x00, 0x01, b'a'];
@@ -1317,8 +1370,7 @@ fn arrow_c_stream_backpressure_early_cancel_and_last_error() {
             BufferBackingList::Empty,
         ))),
     );
-    let (mut vs, mut va) =
-        export_batch(&[String::from("v")], OwnedBatch::dense(vec![vcol], 2, 0)).unwrap();
+    let (mut vs, mut va) = export_one_col("v", vcol);
     // SAFETY: `vs` and `va` are valid exported Arrow C Data structs.
     let (_, v_imp) = unsafe { import_batch(&vs, &va).unwrap() };
     assert_eq!(v_imp.columns[0].logical_type, LogicalType::Variant);
@@ -1424,13 +1476,7 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
     );
     let (mut ts_schema, mut ts_array) =
         export_batch_with_tz(&[String::from("ts_ny")], ts_batch, &exp_tz).unwrap();
-    // SAFETY: `ts_schema` is a valid exported `ArrowSchema`.
-    unsafe {
-        let child_fmt = CStr::from_ptr((*(*ts_schema.children)).format)
-            .to_str()
-            .unwrap();
-        assert_eq!(child_fmt, "tsu:America/New_York");
-    }
+    assert_eq!(first_child_fmt(&ts_schema), "tsu:America/New_York");
     let mut imp_tz_nc = TimezoneTable::new();
     // SAFETY: Valid shared refs to `ts_schema` and `ts_array`.
     let (_, imp_ts_nc) =
@@ -1475,18 +1521,8 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
             ),
         },
     );
-    let (mut ds_small, mut da_small) = export_batch(
-        &[String::from("d")],
-        OwnedBatch::dense(vec![small_dict], 2, 0),
-    )
-    .unwrap();
-    // SAFETY: Valid exported `ArrowSchema`.
-    unsafe {
-        let fmt = CStr::from_ptr((*(*ds_small.children)).format)
-            .to_str()
-            .unwrap();
-        assert_eq!(fmt, "s");
-    }
+    let (mut ds_small, mut da_small) = export_one_col("d", small_dict);
+    assert_eq!(first_child_fmt(&ds_small), "s");
     ds_small.release_in_place();
     da_small.release_in_place();
 
@@ -1505,17 +1541,10 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
             )),
         },
     );
-    let (mut ds_big, mut da_big) = export_batch(
-        &[String::from("d")],
-        OwnedBatch::dense(vec![big_dict], 4, 0),
-    )
-    .unwrap();
-    // SAFETY: Valid exported `ArrowSchema`.
+    let (mut ds_big, mut da_big) = export_one_col("d", big_dict);
+    assert_eq!(first_child_fmt(&ds_big), "i");
+    // SAFETY: Valid exported `ArrowSchema` and `ArrowArray`.
     unsafe {
-        let fmt = CStr::from_ptr((*(*ds_big.children)).format)
-            .to_str()
-            .unwrap();
-        assert_eq!(fmt, "i");
         let (_, back) = import_batch(&ds_big, &da_big).unwrap();
         assert_eq!(
             back.columns[0].slice_row_typed_scalar(2),
@@ -1557,8 +1586,7 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
     let sv_col =
         ColumnVector::try_from_scalars(LogicalType::Utf8, &[ScalarValue::Utf8(long_s.into())])
             .unwrap();
-    let (mut zs, mut za) =
-        export_batch(&[String::from("s")], OwnedBatch::dense(vec![sv_col], 1, 0)).unwrap();
+    let (mut zs, mut za) = export_one_col("s", sv_col);
     // SAFETY: Inspect exported variadic buffer pointer before consuming import.
     let orig_buf_ptr = unsafe {
         let child = *za.children;
@@ -1603,18 +1631,7 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
         },
     )
     .unwrap();
-    // SAFETY: Valid `ArrowArrayStream`.
-    unsafe {
-        let mut arr = ArrowArray::empty();
-        let rc = panic_stream.get_next.unwrap()(&mut panic_stream, &mut arr);
-        assert_ne!(rc, 0);
-        assert!(arr.release.is_none());
-        let msg = CStr::from_ptr(panic_stream.get_last_error.unwrap()(&mut panic_stream))
-            .to_str()
-            .unwrap();
-        assert!(msg.contains("boom inside stream producer"), "got: {msg}");
-        panic_stream.release_in_place();
-    }
+    assert_stream_err(&mut panic_stream, "boom inside stream producer");
 
     // 6. Empty stream with known column names pads types to `Null` instead of failing `EINVAL`.
     let mut empty_named = stream_from_batches(
@@ -1637,27 +1654,17 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
 
     // 7. Adversarial Arrow import guards:
     // 7a. Invalid `null_count` (`< -1`, `> length`, `> 0` with NULL validity buffer).
-    let (mut ns, mut na) = export_batch(
-        &[String::from("x")],
-        OwnedBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![1, 2]),
-            )],
-            2,
-            0,
-        ),
-    )
-    .unwrap();
+    let (mut ns, mut na) = export_one_col(
+        "x",
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
+    );
     // SAFETY: Temporarily mutate child `null_count` for validation checks, then restore before release.
     unsafe {
         let ch = *na.children;
-        (*ch).null_count = -2;
-        assert!(import_batch(&ns, &na).is_err());
-        (*ch).null_count = 3;
-        assert!(import_batch(&ns, &na).is_err());
-        (*ch).null_count = 1; // buffers[0] is NULL -> MUST fail!
-        assert!(import_batch(&ns, &na).is_err());
+        for bad_nc in [-2, 3, 1] {
+            (*ch).null_count = bad_nc;
+            assert!(import_batch(&ns, &na).is_err());
+        }
         (*ch).null_count = 0;
     }
     ns.release_in_place();
@@ -1731,8 +1738,7 @@ fn arrow_signed_dict_timezones_zero_copy_outliers_and_adversarial_guards() {
             BufferBackingList::Empty,
         ))),
     );
-    let (mut vs, mut va) =
-        export_batch(&[String::from("v")], OwnedBatch::dense(vec![vcol], 1, 0)).unwrap();
+    let (mut vs, mut va) = export_one_col("v", vcol);
     // SAFETY: Swap child pointers [0] and [1] on both schema and array, import, then swap back.
     unsafe {
         let v_sc = *vs.children;
@@ -2029,39 +2035,27 @@ fn dbsty_params_index_lookup_and_savepoint_edge_cases() {
         // query_stream_params edge cases
         let sql = "SELECT id FROM emp WHERE dept = $d ORDER BY id";
         let mut st = ArrowArrayStream::empty();
-        assert_eq!(
-            stury_db_query_stream_params(
-                ptr::null(),
-                sql.as_ptr().cast(),
-                sql.len(),
-                ptr::null(),
-                0,
-                &mut st
-            ),
-            STURY_ERR_INVALID_ARG
-        );
-        assert_eq!(
-            stury_db_query_stream_params(
-                db.ptr,
-                sql.as_ptr().cast(),
-                sql.len(),
-                ptr::null(),
-                0,
-                ptr::null_mut()
-            ),
-            STURY_ERR_INVALID_ARG
-        );
-        assert_eq!(
-            stury_db_query_stream_params(
-                db.ptr,
-                sql.as_ptr().cast(),
-                sql.len(),
-                ptr::null(),
+        for (db_p, param_len, out_p) in [
+            (ptr::null(), 0usize, &mut st as *mut ArrowArrayStream),
+            (db.ptr as *const SturyDb, 0, ptr::null_mut()),
+            (
+                db.ptr as *const SturyDb,
                 5,
-                &mut st
+                &mut st as *mut ArrowArrayStream,
             ),
-            STURY_ERR_INVALID_ARG
-        );
+        ] {
+            assert_eq!(
+                stury_db_query_stream_params(
+                    db_p,
+                    sql.as_ptr().cast(),
+                    sql.len(),
+                    ptr::null(),
+                    param_len,
+                    out_p
+                ),
+                STURY_ERR_INVALID_ARG
+            );
+        }
         let sql_plain = "SELECT id FROM emp ORDER BY id";
         let mut st_plain = db.query_params(sql_plain, Some(b"")).unwrap();
         st_plain.release_in_place();
@@ -2213,24 +2207,19 @@ fn format_parity_tsv_ndjson_schema_native_doc_and_sheet_patch() {
     );
 
     // 7. Native OwnedTape::parse decodes escaped strings in NDJSON and RFC 7464.
-    let esc_nt = OwnedTape::parse(br#"{"s":"hello\nworld"}"#, FormatId::Ndjson).unwrap();
-    assert!(
-        esc_nt
-            .tape()
-            .nodes()
-            .iter()
-            .filter(|n| n.kind() == Some(stury::model::NodeKind::String))
-            .all(|n| (n.flags() & stury::model::node_flags::NEEDS_DECODE) == 0)
-    );
-    let esc_rt = OwnedTape::parse(b"\x1e{\"s\":\"a\\nb\"}\n", FormatId::Rfc7464).unwrap();
-    assert!(
-        esc_rt
-            .tape()
-            .nodes()
-            .iter()
-            .filter(|n| n.kind() == Some(stury::model::NodeKind::String))
-            .all(|n| (n.flags() & stury::model::node_flags::NEEDS_DECODE) == 0)
-    );
+    for (src, fmt) in [
+        (br#"{"s":"hello\nworld"}"#.as_slice(), FormatId::Ndjson),
+        (b"\x1e{\"s\":\"a\\nb\"}\n".as_slice(), FormatId::Rfc7464),
+    ] {
+        let tape = OwnedTape::parse(src, fmt).unwrap();
+        assert!(
+            tape.tape()
+                .nodes()
+                .iter()
+                .filter(|n| n.kind() == Some(stury::model::NodeKind::String))
+                .all(|n| (n.flags() & stury::model::node_flags::NEEDS_DECODE) == 0)
+        );
+    }
 
     // 8. stury_sheet_patch_json rejects invalid edit payloads.
     for bad in [
@@ -2382,14 +2371,6 @@ fn markdown_html_mode_css_and_inspect_and_logfmt_inspect() {
 
 #[test]
 fn arrow_consuming_array_preserves_schema_and_named_timezone() {
-    use stury::model::columnar::{
-        ColumnData, ColumnVector, LogicalType, OwnedBatch, TimeUnit, TimezoneTable,
-    };
-    use stury_c::arrow::ArrowSchema;
-    use stury_c::arrow::export::export_batch_with_tz;
-    use stury_c::arrow::import::import_batch_consuming_array_with_tz;
-    use stury_c::arrow::stream::stream_from_batches_with_tz;
-
     let mut tz = TimezoneTable::new();
     let tz_id = tz.try_intern(Some("America/New_York")).unwrap();
     let ts_ty = LogicalType::Timestamp64 {
@@ -2400,9 +2381,9 @@ fn arrow_consuming_array_preserves_schema_and_named_timezone() {
         ts_ty.clone(),
         ColumnData::FlatI64(vec![1_700_000_000_000_000]),
     );
-    let batch = OwnedBatch::dense(vec![col], 1, 0);
     let names = vec![String::from("ts")];
-    let (mut sch, mut arr) = export_batch_with_tz(&names, batch, &tz).unwrap();
+    let (mut sch, mut arr) =
+        export_batch_with_tz(&names, OwnedBatch::dense(vec![col], 1, 0), &tz).unwrap();
 
     let mut dst_tz = TimezoneTable::new();
     // SAFETY: `sch` and `arr` are live exported Arrow C Data structures.
@@ -2422,26 +2403,15 @@ fn arrow_consuming_array_preserves_schema_and_named_timezone() {
     // Verify stream_from_batches_with_tz preserves the named timezone on get_schema.
     let mut stream =
         stream_from_batches_with_tz(got_names, vec![ts_ty], vec![got_batch], tz).unwrap();
-    let mut out_schema: ArrowSchema = stream.get_schema_safe().unwrap();
-    // SAFETY: Exported child schema format string is NUL-terminated UTF-8.
-    let fmt = unsafe {
-        let child = *out_schema.children;
-        std::ffi::CStr::from_ptr((*child).format).to_str().unwrap()
-    };
-    assert_eq!(fmt, "tsu:America/New_York");
+    let mut out_schema = stream.get_schema_safe().unwrap();
+    assert_eq!(first_child_fmt(&out_schema), "tsu:America/New_York");
     out_schema.release_in_place();
     stream.release_in_place();
 }
 
 #[test]
 fn arrow_release_in_place_is_idempotent() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use stury::model::columnar::{
-        ColumnData, ColumnVector, LogicalType, OwnedBatch, TimezoneTable,
-    };
-    use stury_c::arrow::ArrowArray;
-    use stury_c::arrow::export::export_batch_with_tz;
-    use stury_c::arrow::stream::stream_from_batches_with_tz;
+    use std::sync::atomic::AtomicBool;
 
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     static SAW_RELEASE_NON_NULL: AtomicBool = AtomicBool::new(false);

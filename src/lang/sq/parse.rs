@@ -604,66 +604,44 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn check_depth(&self, exceeded: bool) -> Result<(), SqError> {
+        if exceeded {
+            Err(SqError::at(
+                self.src,
+                self.file,
+                self.peek().span.start,
+                SqErrorKind::Depth,
+                "expression nesting depth limit exceeded",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     fn parse_prec(&mut self, min_prec: u8) -> Result<Expr, SqError> {
-        let mut lhs = if min_prec <= 3 && self.at_kw("not") {
-            let mut nots = Vec::new();
-            while self.at_kw("not") {
-                nots.push(self.advance().span.start);
-                if self.depth + nots.len() > self.max_depth {
-                    return Err(SqError::at(
-                        self.src,
-                        self.file,
-                        self.peek().span.start,
-                        SqErrorKind::Depth,
-                        "expression nesting depth limit exceeded",
-                    ));
-                }
+        let mut lhs = if (min_prec <= 3 && self.at_kw("not")) || self.peek().kind == TokKind::Minus
+        {
+            let is_not = min_prec <= 3 && self.at_kw("not");
+            let mut starts = Vec::new();
+            while if is_not {
+                self.at_kw("not")
+            } else {
+                self.peek().kind == TokKind::Minus
+            } {
+                starts.push(self.advance().span.start);
+                self.check_depth(self.depth + starts.len() > self.max_depth)?;
             }
-            self.depth += nots.len();
-            let inner = self.parse_prec(4);
-            self.depth -= nots.len();
-            let mut acc = inner?;
-            for start in nots.into_iter().rev() {
+            self.depth += starts.len();
+            let inner = if is_not {
+                self.parse_prec(4)
+            } else {
+                self.parse_postfix_expr()
+            };
+            self.depth -= starts.len();
+            let (op, mut acc) = (if is_not { UnaryOp::Not } else { UnaryOp::Neg }, inner?);
+            for start in starts.into_iter().rev() {
                 let sp = Span::new(start, acc.span.end);
-                acc = Expr::new(
-                    mk!(ExprKind::Unary, op: UnaryOp::Not, expr: Box::new(acc)),
-                    sp,
-                );
-            }
-            acc
-        } else if self.eat(&TokKind::Minus) {
-            let mut negs = vec![self.tokens[self.pos - 1].span.start];
-            if self.depth + negs.len() > self.max_depth {
-                return Err(SqError::at(
-                    self.src,
-                    self.file,
-                    self.peek().span.start,
-                    SqErrorKind::Depth,
-                    "expression nesting depth limit exceeded",
-                ));
-            }
-            while self.eat(&TokKind::Minus) {
-                negs.push(self.tokens[self.pos - 1].span.start);
-                if self.depth + negs.len() > self.max_depth {
-                    return Err(SqError::at(
-                        self.src,
-                        self.file,
-                        self.peek().span.start,
-                        SqErrorKind::Depth,
-                        "expression nesting depth limit exceeded",
-                    ));
-                }
-            }
-            self.depth += negs.len();
-            let inner = self.parse_postfix_expr();
-            self.depth -= negs.len();
-            let mut acc = inner?;
-            for start in negs.into_iter().rev() {
-                let sp = Span::new(start, acc.span.end);
-                acc = Expr::new(
-                    mk!(ExprKind::Unary, op: UnaryOp::Neg, expr: Box::new(acc)),
-                    sp,
-                );
+                acc = Expr::new(mk!(ExprKind::Unary, op, expr: Box::new(acc)), sp);
             }
             acc
         } else {
@@ -674,15 +652,7 @@ impl<'a> Parser<'a> {
         loop {
             if min_prec <= 5 && self.eat_kw("with") {
                 chain += 1;
-                if chain > max_chain {
-                    return Err(SqError::at(
-                        self.src,
-                        self.file,
-                        self.peek().span.start,
-                        SqErrorKind::Depth,
-                        "expression nesting depth limit exceeded",
-                    ));
-                }
+                self.check_depth(chain > max_chain)?;
                 lhs = self.parse_with_tail(lhs)?;
                 continue;
             }
@@ -691,15 +661,7 @@ impl<'a> Parser<'a> {
                 break;
             };
             chain += 1;
-            if chain > max_chain {
-                return Err(SqError::at(
-                    self.src,
-                    self.file,
-                    self.peek().span.start,
-                    SqErrorKind::Depth,
-                    "expression nesting depth limit exceeded",
-                ));
-            }
+            self.check_depth(chain > max_chain)?;
             for _ in 0..ntok {
                 self.advance();
             }
@@ -834,15 +796,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             chain += 1;
-            if chain > max_chain {
-                return Err(SqError::at(
-                    self.src,
-                    self.file,
-                    self.peek().span.start,
-                    SqErrorKind::Depth,
-                    "expression nesting depth limit exceeded",
-                ));
-            }
+            self.check_depth(chain > max_chain)?;
         }
         Ok(expr)
     }
@@ -919,16 +873,13 @@ impl<'a> Parser<'a> {
                 body,
             } => {
                 self.advance();
-                let target = match target {
-                    Some(s) if s.trim().is_empty() => {
-                        return Err(self.serr(
-                            target_offset,
-                            "empty embed target expression in '~lang(){...}'",
-                        ));
-                    }
-                    Some(s) => Some(Box::new(self.sub_expr(&s, target_offset)?)),
-                    None => None,
-                };
+                let target = crate::lang::parse_embed_target_with(
+                    target.map(|s| (s, target_offset)),
+                    true,
+                    |s| self.sub_expr(s, target_offset).map(|e| (Box::new(e), None)),
+                    |off, msg| self.serr(off, msg),
+                    |e, _| e,
+                )?;
                 let emb = mk!(EmbedExpr, lang, target, mode, raw, body, span: tok.span);
                 Ok(Expr::new(EK::Embed(emb), tok.span))
             }
@@ -1208,7 +1159,6 @@ impl<'a> Parser<'a> {
         ignore_nulls: bool,
         start: usize,
     ) -> Result<WindowExpr, SqError> {
-        use FrameExclude as E;
         self.need(TokKind::LParen)?;
         let partition_by = if self.eat_pair("partition", "by") {
             self.comma_items(None, Self::parse_expr)?
@@ -1220,64 +1170,35 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        let unit = match self.kw() {
-            Some("rows") => Some(FrameKind::Rows),
-            Some("range") => Some(FrameKind::Range),
-            Some("groups") => Some(FrameKind::Groups),
-            _ => None,
-        };
-        let frame = if let Some(unit) = unit {
-            self.advance();
-            let (fs, fe) = if self.eat_kw("between") {
-                let s = self.parse_frame_bound()?;
-                self.exp_kw("and")?;
-                (s, self.parse_frame_bound()?)
-            } else {
-                (self.parse_frame_bound()?, FrameBound::CurrentRow)
-            };
-            let exclude = if !self.eat_kw("exclude") || self.eat_pair("no", "others") {
-                E::NoOthers
-            } else if self.eat_pair("current", "row") {
-                E::CurrentRow
-            } else if self.eat_kw("group") {
-                E::Group
-            } else if self.eat_kw("ties") {
-                E::Ties
-            } else {
-                return Err(self.err("expected frame exclude mode"));
-            };
-            Some(WindowFrame::new(unit, fs, fe).with_exclude(exclude))
-        } else {
-            None
-        };
+        let frame = crate::lang::parse_window_frame(
+            self,
+            Self::eat_kw,
+            |p, kw| p.exp_kw(kw).map(|_| ()),
+            Self::parse_frame_bound,
+            |p, m| p.err(m),
+        )?;
         self.need(TokKind::RParen)?;
         let span = self.sp(start);
         Ok(mk!(WindowExpr, func; args; ignore_nulls; partition_by; order_by; frame; span))
     }
 
     fn parse_frame_bound(&mut self) -> Result<FrameBound, SqError> {
-        use FrameBound as B;
-        if self.eat_pair("current", "row") {
-            return Ok(B::CurrentRow);
-        }
-        let unb = self.eat_kw("unbounded");
-        let n = if unb {
-            0
-        } else if let TokKind::Int(v) = self.peek().kind
-            && v >= 0
-        {
-            self.advance();
-            v
-        } else {
-            return Err(self.err("expected non-negative integer frame offset"));
-        };
-        match (self.eat_kw("preceding"), unb) {
-            (true, true) => Ok(B::UnboundedPreceding),
-            (true, false) => Ok(B::Preceding(n)),
-            (false, true) if self.eat_kw("following") => Ok(B::UnboundedFollowing),
-            (false, false) if self.eat_kw("following") => Ok(B::Following(n)),
-            _ => Err(self.err("expected 'preceding' or 'following'")),
-        }
+        crate::lang::parse_frame_bound(
+            self,
+            Self::eat_kw,
+            |p, kw| p.exp_kw(kw).map(|_| ()),
+            |p| {
+                if let TokKind::Int(v) = p.peek().kind
+                    && v >= 0
+                {
+                    p.advance();
+                    Ok((FrameBound::Preceding(v), FrameBound::Following(v)))
+                } else {
+                    Err(p.err("expected non-negative integer frame offset"))
+                }
+            },
+            |p, m| p.err(m),
+        )
     }
 
     fn parse_match_expr(&mut self) -> Result<MatchExpr, SqError> {

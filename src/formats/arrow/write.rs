@@ -744,56 +744,14 @@ impl BatchBufs {
             }
             ArrowType::Utf8 | ArrowType::Binary | ArrowType::LargeUtf8 | ArrowType::LargeBinary => {
                 let lg = matches!(f.data_type, ArrowType::LargeUtf8 | ArrowType::LargeBinary);
-                let (mut offs, mut data) = (Vec::new(), Vec::new());
-                for i in 0..=rows {
-                    if i > 0 {
-                        data.extend_from_slice(&row_bytes(col, i - 1));
-                    }
-                    if lg {
-                        offs.extend_from_slice(&(data.len() as i64).to_le_bytes());
-                    } else {
-                        push_i32(data.len(), &mut offs)?;
-                    }
-                }
-                self.bufs.extend([offs, data]);
+                self.push_offset_bytes(lg, rows, |i, d| d.extend_from_slice(&row_bytes(col, i)))?;
             }
             ArrowType::Utf8View | ArrowType::BinaryView => {
-                let mut vb = Vec::with_capacity(rows * 16);
-                let mut push_sv = |sv: StringView| {
-                    let (lo, hi) = sv.words_u64();
-                    vb.extend_from_slice(&lo.to_le_bytes());
-                    vb.extend_from_slice(&hi.to_le_bytes());
-                };
-                let extra: Vec<Vec<u8>> =
-                    if let ColumnData::StringView { views, buffers } = &col.data {
-                        views.iter().for_each(|&sv| push_sv(sv));
-                        buffers
-                            .as_slice()
-                            .iter()
-                            .map(|b| b.as_slice().to_vec())
-                            .collect()
-                    } else {
-                        let mut db = Vec::new();
-                        for i in 0..rows {
-                            let b = row_bytes(col, i);
-                            let sv = if b.len() <= 12 {
-                                StringView::new_inline(&b)
-                            } else {
-                                let o = db.len() as u32;
-                                db.extend_from_slice(&b);
-                                StringView::new_outline(&b, 0, o)
-                            };
-                            push_sv(sv);
-                        }
-                        if db.is_empty() {
-                            Vec::new()
-                        } else {
-                            alloc::vec![db]
-                        }
-                    };
-                self.bufs.push(vb);
-                self.var.push(extra.len() as i64);
-                self.bufs.extend(extra);
+                if let ColumnData::StringView { views, buffers } = &col.data {
+                    self.push_views_from_slice(views, buffers.as_slice());
+                } else {
+                    self.push_views_from_iter(rows, |i| row_bytes(col, i));
+                }
             }
             ArrowType::List(cf) | ArrowType::Map { entries: cf, .. } => {
                 let ColumnData::List { offsets, values } = &col.data else {
@@ -846,36 +804,77 @@ impl BatchBufs {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn push_sv_words(vb: &mut Vec<u8>, sv: StringView) {
         let (lo, hi) = sv.words_u64();
         vb.extend_from_slice(&lo.to_le_bytes());
         vb.extend_from_slice(&hi.to_le_bytes());
     }
 
-    fn push_view_child(
-        &mut self,
-        rows: usize,
-        vb: Vec<u8>,
-        data_bufs: impl ExactSizeIterator<Item = Vec<u8>>,
-    ) {
-        self.push_node(rows, 0);
-        self.bufs.push(Vec::new());
+    #[inline(always)]
+    fn push_view_bufs(&mut self, vb: Vec<u8>, data_bufs: impl ExactSizeIterator<Item = Vec<u8>>) {
         self.bufs.push(vb);
         self.var.push(data_bufs.len() as i64);
         self.bufs.extend(data_bufs);
     }
 
-    fn push_views_child(&mut self, views: &[StringView], buffers: &[BufferBacking<'_>]) {
+    #[inline(always)]
+    fn push_views_from_slice(&mut self, views: &[StringView], buffers: &[BufferBacking<'_>]) {
         let mut vb = Vec::with_capacity(views.len() * 16);
         for &sv in views {
             Self::push_sv_words(&mut vb, sv);
         }
-        self.push_view_child(
-            views.len(),
-            vb,
-            buffers.iter().map(|b| b.as_slice().to_vec()),
-        );
+        self.push_view_bufs(vb, buffers.iter().map(|b| b.as_slice().to_vec()));
+    }
+
+    #[inline]
+    fn push_views_from_iter<B: AsRef<[u8]>>(
+        &mut self,
+        rows: usize,
+        mut get_bytes: impl FnMut(usize) -> B,
+    ) {
+        let (mut vb, mut db) = (Vec::with_capacity(rows * 16), Vec::new());
+        for i in 0..rows {
+            let bytes = get_bytes(i);
+            let b = bytes.as_ref();
+            let sv = if b.len() <= 12 {
+                StringView::new_inline(b)
+            } else {
+                let o = db.len() as u32;
+                db.extend_from_slice(b);
+                StringView::new_outline(b, 0, o)
+            };
+            Self::push_sv_words(&mut vb, sv);
+        }
+        self.push_view_bufs(vb, (!db.is_empty()).then_some(db).into_iter());
+    }
+
+    #[inline]
+    fn push_offset_bytes(
+        &mut self,
+        large: bool,
+        rows: usize,
+        mut append_row: impl FnMut(usize, &mut Vec<u8>),
+    ) -> Result<(), ArrowError> {
+        let (mut offs, mut data) = (Vec::new(), Vec::new());
+        for i in 0..=rows {
+            if i > 0 {
+                append_row(i - 1, &mut data);
+            }
+            if large {
+                offs.extend_from_slice(&(data.len() as i64).to_le_bytes());
+            } else {
+                push_i32(data.len(), &mut offs)?;
+            }
+        }
+        self.bufs.extend([offs, data]);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn push_nonnull_child_hdr(&mut self, rows: usize) {
+        self.push_node(rows, 0);
+        self.bufs.push(Vec::new());
     }
 
     fn push_shared_view_child(&mut self, bytes: &[u8], rows: usize) {
@@ -891,29 +890,8 @@ impl BatchBufs {
             vb.extend_from_slice(&lo_b);
             vb.extend_from_slice(&hi_b);
         }
-        self.push_view_child(rows, vb, extra.into_iter());
-    }
-
-    fn push_offset_bytes_child<'a>(
-        &mut self,
-        large: bool,
-        rows: usize,
-        get_row: &dyn Fn(usize) -> &'a [u8],
-    ) -> Result<(), ArrowError> {
-        let (mut offs, mut data) = (Vec::new(), Vec::new());
-        for i in 0..=rows {
-            if i > 0 {
-                data.extend_from_slice(get_row(i - 1));
-            }
-            if large {
-                offs.extend_from_slice(&(data.len() as i64).to_le_bytes());
-            } else {
-                push_i32(data.len(), &mut offs)?;
-            }
-        }
-        self.push_node(rows, 0);
-        self.bufs.extend([Vec::new(), offs, data]);
-        Ok(())
+        self.push_nonnull_child_hdr(rows);
+        self.push_view_bufs(vb, extra.into_iter());
     }
 
     fn collect_variant_children(
@@ -950,47 +928,36 @@ impl BatchBufs {
                     Some(vc) if is_meta => match &vc.metadata {
                         VariantMeta::Shared(arc) => self.push_shared_view_child(arc.as_ref(), rows),
                         VariantMeta::PerRow { views, buffers } => {
-                            self.push_views_child(views, buffers.as_slice());
+                            self.push_nonnull_child_hdr(views.len());
+                            self.push_views_from_slice(views, buffers.as_slice());
                         }
                     },
-                    Some(vc) => self.push_views_child(&vc.values, vc.buffers.as_slice()),
+                    Some(vc) => {
+                        self.push_nonnull_child_hdr(vc.values.len());
+                        self.push_views_from_slice(&vc.values, vc.buffers.as_slice());
+                    }
                     None => {
-                        let (mut vb, mut db) = (Vec::with_capacity(rows * 16), Vec::new());
-                        for (m, v) in &owned_pairs {
-                            let b = if is_meta { m.as_slice() } else { v.as_slice() };
-                            let sv = if b.len() <= 12 {
-                                StringView::new_inline(b)
+                        self.push_nonnull_child_hdr(rows);
+                        self.push_views_from_iter(rows, |i| {
+                            if is_meta {
+                                owned_pairs[i].0.as_slice()
                             } else {
-                                let o = db.len() as u32;
-                                db.extend_from_slice(b);
-                                StringView::new_outline(b, 0, o)
-                            };
-                            Self::push_sv_words(&mut vb, sv);
-                        }
-                        self.push_view_child(rows, vb, (!db.is_empty()).then_some(db).into_iter());
+                                owned_pairs[i].1.as_slice()
+                            }
+                        });
                     }
                 },
                 ArrowType::Binary | ArrowType::LargeBinary => {
                     let lg = matches!(cf.data_type, ArrowType::LargeBinary);
-                    let get_row = |i: usize| -> &[u8] {
-                        match vc_opt {
-                            Some(vc) => {
-                                if is_meta {
-                                    vc.meta_for_row(i)
-                                } else {
-                                    vc.raw_value(i)
-                                }
-                            }
-                            None => {
-                                if is_meta {
-                                    owned_pairs[i].0.as_slice()
-                                } else {
-                                    owned_pairs[i].1.as_slice()
-                                }
-                            }
-                        }
-                    };
-                    self.push_offset_bytes_child(lg, rows, &get_row)?;
+                    self.push_nonnull_child_hdr(rows);
+                    self.push_offset_bytes(lg, rows, |i, d| {
+                        d.extend_from_slice(match vc_opt {
+                            Some(vc) if is_meta => vc.meta_for_row(i),
+                            Some(vc) => vc.raw_value(i),
+                            None if is_meta => owned_pairs[i].0.as_slice(),
+                            None => owned_pairs[i].1.as_slice(),
+                        });
+                    })?;
                 }
                 _ => return Err(ArrowError::InvalidArgument("variant child must be binary")),
             }

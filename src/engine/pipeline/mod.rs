@@ -29,7 +29,7 @@ mod tests {
     use super::spool::MultiSpoolSource;
     use super::*;
     use crate::engine::budget::estimate_batch_untracked_bytes;
-    use crate::engine::test_util::make_outline_utf8_col;
+    use crate::engine::test_util::{col_f64, col_i64, make_outline_utf8_col, total_rows};
     use crate::engine::{BudgetPool, EngineConfig, EngineError, StageCancel};
     use crate::host::{CancelToken, Executor, InlineExecutor, NeverCancel, NoopClock};
     use crate::ir::{
@@ -37,7 +37,7 @@ mod tests {
         Op, SortKey, WindowSpec,
     };
     use crate::model::columnar::{
-        BATCH_SIZE, BatchSliceSource, BudgetAccount, ColumnData, ColumnPredicate, ColumnVector,
+        BATCH_SIZE, BatchSliceSource, BudgetAccount, ColumnData, ColumnPredicate,
         DynamicFilterSlot, LogicalType, MorselSource, OwnedBatch, PredicateOp, ScalarValue,
         ScanPredicate, StringView, VectorBatch,
     };
@@ -50,26 +50,40 @@ mod tests {
 
     fn i64_batch(vals: Vec<i64>, seq: u64) -> OwnedBatch {
         let len = vals.len();
-        VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vals),
-            )],
-            len,
-            seq,
-        )
+        VectorBatch::dense(vec![col_i64(vals)], len, seq)
     }
 
     fn i64_f64_batch(ks: Vec<i64>, vs: Vec<f64>) -> OwnedBatch {
         let len = ks.len();
-        VectorBatch::dense(
+        VectorBatch::dense(vec![col_i64(ks), col_f64(vs)], len, 0)
+    }
+
+    fn wide_i64_batch(ncols: usize, keys: &[i64], mult: i64) -> OwnedBatch {
+        let cols = (0..ncols)
+            .map(|c| {
+                col_i64(
+                    keys.iter()
+                        .map(|&k| if c == 0 { k } else { k * mult + c as i64 })
+                        .collect(),
+                )
+            })
+            .collect();
+        VectorBatch::dense(cols, keys.len(), 0)
+    }
+
+    fn dup_jq_prog() -> Arc<JqProgram> {
+        Arc::new(JqProgram::new(
             vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ks)),
-                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vs)),
+                Instr::new(Op::Comma, 3),
+                Instr::new(Op::LoadInput, 0),
+                Instr::new(Op::Ret, 0),
+                Instr::new(Op::LoadInput, 0),
+                Instr::new(Op::Ret, 0),
             ],
-            len,
-            0,
-        )
+            Vec::new(),
+            Vec::new(),
+            EvalDialect::Jq2vl,
+        ))
     }
 
     fn i64_col_vals(batches: &[OwnedBatch], col: usize) -> Vec<i64> {
@@ -234,44 +248,25 @@ mod tests {
 
     #[test]
     fn pipeline_graph_composes_filter_coalesce_vm_expansion_and_limit_sink() {
-        let mut batches = Vec::new();
-        for b_idx in 0..4i64 {
-            let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Utf8], 2);
-            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
-                v.extend_from_slice(&[b_idx * 2, b_idx * 2 + 1]);
-            }
-            if let ColumnData::StringView { views: v, .. } = &mut b.columns[1].data {
-                v.push(StringView::new_inline(b"a"));
-                v.push(StringView::new_inline(b"b"));
-            }
-            b.raw_len = 2;
-            b.batch_seq = b_idx as u64;
-            batches.push(b);
-        }
-
-        let program = Arc::new(JqProgram::new(
-            vec![
-                Instr::new(Op::Comma, 3),
-                Instr::new(Op::LoadInput, 0),
-                Instr::new(Op::Ret, 0),
-                Instr::new(Op::LoadInput, 0),
-                Instr::new(Op::Ret, 0),
-            ],
-            Vec::new(),
-            Vec::new(),
-            EvalDialect::Jq2vl,
-        ));
-
+        let batches: Vec<_> = (0..4i64)
+            .map(|b| {
+                VectorBatch::dense(
+                    vec![
+                        col_i64(vec![b * 2, b * 2 + 1]),
+                        make_outline_utf8_col(["a", "b"]),
+                    ],
+                    2,
+                    b as u64,
+                )
+            })
+            .collect();
+        let prog_c = dup_jq_prog();
         let cutoff = Arc::new(AtomicU64::new(u64::MAX));
-        let mut arena = ExprArena::new();
-        let c0 = arena.col(ColId(0));
-        let l2 = arena.lit_expr(ScalarValue::Int64(2));
-        let filter = arena.binary(BinaryOp::Ge, c0, l2);
-        let prog_c = Arc::clone(&program);
+        let (arena, filter) = ge_i64_filter(0, 2);
         let graph = PipelineGraph::new()
             .with_operator_factory(Arc::new(move || {
                 Box::new(FilterOp::from_arena(
-                    arena.clone(),
+                    (*arena).clone(),
                     filter,
                     EvalDialect::Sql3vl,
                 ))
@@ -279,27 +274,17 @@ mod tests {
             .with_operator_factory(Arc::new(move || Box::new(VmPushOp::new(&prog_c, 0))))
             .with_pipeline_sink(Arc::new(LimitSink::with_cutoff_seq(5, Arc::clone(&cutoff))));
 
-        let src = BatchSliceSource::from_batches(&batches);
         let (out, prof) = graph
-            .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
+            .execute(
+                &BatchSliceSource::from_batches(&batches),
+                &InlineExecutor,
+                &NeverCancel,
+                &NoopClock,
+            )
             .unwrap();
         assert_ne!(cutoff.load(Ordering::Acquire), u64::MAX);
         assert_eq!(prof.ops.len(), 4);
-
-        let emitted_vals: Vec<_> = out
-            .iter()
-            .flat_map(|b| (0..b.len()).map(|r| b.columns[2].slice_row_scalar(r)))
-            .collect();
-        assert_eq!(
-            emitted_vals,
-            vec![
-                ScalarValue::Int64(2),
-                ScalarValue::Int64(2),
-                ScalarValue::Int64(3),
-                ScalarValue::Int64(3),
-                ScalarValue::Int64(4),
-            ]
-        );
+        assert_eq!(i64_col_vals(&out, 2), vec![2, 2, 3, 3, 4]);
     }
 
     #[test]
@@ -495,19 +480,7 @@ mod tests {
         let vm_batches: Vec<_> = (0..16u64)
             .map(|seq| i64_batch((0..4i64).map(|i| (seq as i64) * 4 + i).collect(), seq))
             .collect();
-        let prog = Arc::new(JqProgram::new(
-            vec![
-                Instr::new(Op::Comma, 3),
-                Instr::new(Op::LoadInput, 0),
-                Instr::new(Op::Ret, 0),
-                Instr::new(Op::LoadInput, 0),
-                Instr::new(Op::Ret, 0),
-            ],
-            Vec::new(),
-            Vec::new(),
-            EvalDialect::Jq2vl,
-        ));
-        let p_clone = Arc::clone(&prog);
+        let p_clone = dup_jq_prog();
         let graph = PipelineGraph::new()
             .with_operator_factory(Arc::new(move || Box::new(VmPushOp::new(&p_clone, 0))))
             .with_sink(Sink::Collect);
@@ -527,12 +500,7 @@ mod tests {
                 &NoopClock,
             )
             .unwrap();
-        let collect_vals = |bs: &[OwnedBatch]| -> Vec<ScalarValue> {
-            bs.iter()
-                .flat_map(|b| (0..b.len()).map(|r| b.columns[0].slice_row_scalar(r)))
-                .collect()
-        };
-        assert_eq!(collect_vals(&par_out), collect_vals(&seq_out));
+        assert_eq!(i64_col_vals(&par_out, 0), i64_col_vals(&seq_out, 0));
         for w in par_out.windows(2) {
             assert!(w[0].seq() < w[1].seq());
         }
@@ -946,42 +914,27 @@ mod tests {
 
     #[test]
     fn sink_topk_single_worker_finalize_reuses_worker_collector_over_half_budget() {
-        // 8 Int64 columns (64 B/row + 4 B heap = 68 B/row) with limit = 64 -> 4,352 B in worker 0,
-        // exceeding 50% of the 6 KiB budget so cloning into a fresh merged collector would OOM.
-        let ncols = 8usize;
-        let nrows = 96usize;
-        let k = 64usize;
-        let schema = vec![LogicalType::Int64; ncols];
-        let mut batch = VectorBatch::new_with_schema(&schema, nrows);
-        for (c, col) in batch.columns.iter_mut().enumerate() {
-            if let ColumnData::FlatI64(v) = &mut col.data {
-                for r in 0..nrows {
-                    let key = (nrows - 1 - r) as i64;
-                    v.push(if c == 0 { key } else { key * 10 + c as i64 });
-                }
-            }
-        }
-        batch.raw_len = nrows;
-        let batches = [batch];
+        let (ncols, nrows, k) = (8usize, 96usize, 64usize);
+        let keys: Vec<i64> = (0..nrows as i64).rev().collect();
+        let batches = [wide_i64_batch(ncols, &keys, 10)];
         let src = BatchSliceSource::from_batches(&batches);
 
         let budget_limit = 6 * 1024usize;
         let expected_worker_bytes = k * (ncols * 8 + 4);
-        assert!(expected_worker_bytes > budget_limit / 2);
-        assert!(expected_worker_bytes * 2 > budget_limit);
+        assert!(
+            expected_worker_bytes > budget_limit / 2 && expected_worker_bytes * 2 > budget_limit
+        );
 
         let pool = Arc::new(BudgetPool::new(budget_limit, None));
-        let graph = PipelineGraph::new()
+        let (out, _) = PipelineGraph::new()
             .with_budget(Arc::clone(&pool))
             .with_sink(Sink::TopK {
                 keys: vec![SortKey::asc(0)],
                 limit: k,
-            });
-        let (out, _) = graph
+            })
             .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
-        assert!(pool.peak() > budget_limit / 2);
-        assert!(pool.peak() <= budget_limit);
+        assert!(pool.peak() > budget_limit / 2 && pool.peak() <= budget_limit);
         assert_eq!(pool.used(), 0);
         assert_eq!(
             i64_pair_vals(&out),
@@ -991,39 +944,19 @@ mod tests {
 
     #[test]
     fn sink_topk_multi_worker_finalize_empty_worker0_and_largest_base_over_half_budget() {
-        let (ncols, nrows, k) = (8usize, 96usize, 64usize);
+        let (ncols, nrows, k, budget_limit) = (8usize, 96usize, 64usize, 6 * 1024usize);
         let schema = vec![LogicalType::Int64; ncols];
-        let make_batch = |keys_in: &[i64]| -> OwnedBatch {
-            let cols = (0..ncols)
-                .map(|c| {
-                    ColumnVector::new(
-                        LogicalType::Int64,
-                        ColumnData::FlatI64(
-                            keys_in
-                                .iter()
-                                .map(|&key| if c == 0 { key } else { key * 10 + c as i64 })
-                                .collect(),
-                        ),
-                    )
-                })
-                .collect();
-            VectorBatch::dense(cols, keys_in.len(), 0)
-        };
-
-        let budget_limit = 6 * 1024usize;
         let expected_worker_bytes = k * (ncols * 8 + 4);
-        assert!(expected_worker_bytes > budget_limit / 2);
-        assert!(expected_worker_bytes * 2 > budget_limit);
+        assert!(
+            expected_worker_bytes > budget_limit / 2 && expected_worker_bytes * 2 > budget_limit
+        );
 
         let sink = Sink::TopK {
             keys: vec![SortKey::asc(0)],
             limit: k,
         };
         let big_keys: Vec<i64> = (0..nrows as i64).rev().collect();
-        let big_batch = make_batch(&big_keys);
-
-        // 1. Worker 0 is empty while worker 1 holds >50% of the tight budget:
-        //    `finalize` picks the largest worker as base and succeeds with zero OOM.
+        let big_batch = wide_i64_batch(ncols, &big_keys, 10);
         let (out1, peak1) = run_topk_workers(
             &sink,
             &schema,
@@ -1037,9 +970,7 @@ mod tests {
             (0..k as i64).map(|i| (i, i * 10 + 1)).collect::<Vec<_>>()
         );
 
-        // 2. Worker 0 has a small non-empty heap (2 rows) while worker 1 holds >50% of budget
-        //    and worker 2 is empty: selecting worker 1 as base avoids copying >50% into worker 0.
-        let small_batch = make_batch(&[-2, -1]);
+        let small_batch = wide_i64_batch(ncols, &[-2, -1], 10);
         let (out2, peak2) = run_topk_workers(
             &sink,
             &schema,
@@ -1058,36 +989,18 @@ mod tests {
 
     #[test]
     fn sink_topk_finalize_shrinks_source_slack_under_tight_budget() {
-        // 32 Int64 columns -> 260 B/row (256 B cols + 4 B heap slot).
-        let ncols = 32usize;
+        let (ncols, limit) = (32usize, 160 * 1024usize);
         let schema = vec![LogicalType::Int64; ncols];
-        let make_batch = |start: i64, count: usize| -> OwnedBatch {
-            let cols = (0..ncols)
-                .map(|c| {
-                    ColumnVector::new(
-                        LogicalType::Int64,
-                        ColumnData::FlatI64(
-                            (0..count)
-                                .map(|r| {
-                                    let key = start + (count - 1 - r) as i64;
-                                    if c == 0 { key } else { key + c as i64 }
-                                })
-                                .collect(),
-                        ),
-                    )
-                })
-                .collect();
-            VectorBatch::dense(cols, count, 0)
+        let mk = |start: i64, count: usize| {
+            let ks: Vec<i64> = (0..count).map(|r| start + (count - 1 - r) as i64).collect();
+            wide_i64_batch(ncols, &ks, 1)
         };
-        let limit = 160 * 1024usize;
         let sink = Sink::TopK {
             keys: vec![SortKey::asc(0)],
             limit: 500,
         };
 
-        // 1. Two workers under a 160 KiB tight budget: shrinking worker 1's slack before merging
-        //    makes `finalize` succeed cleanly.
-        let (b0, b1) = (make_batch(1000, 236), make_batch(0, 170));
+        let (b0, b1) = (mk(1000, 236), mk(0, 170));
         let (out1, _) = run_topk_workers(
             &sink,
             &schema,
@@ -1100,13 +1013,7 @@ mod tests {
             (0..170).chain(1000..1236).collect::<Vec<_>>()
         );
 
-        // 2. Three workers under a 160 KiB tight budget: shrinking all non-base `parts` before the
-        //    merge loop frees worker 2's 20,160 B slack upfront so `finalize` succeeds cleanly.
-        let (c0, c1, c2) = (
-            make_batch(2000, 236),
-            make_batch(1000, 156),
-            make_batch(0, 80),
-        );
+        let (c0, c1, c2) = (mk(2000, 236), mk(1000, 156), mk(0, 80));
         let (out2, _) = run_topk_workers(
             &sink,
             &schema,
@@ -1121,6 +1028,7 @@ mod tests {
                 .chain(2000..2236)
                 .collect::<Vec<_>>()
         );
+        let _ = total_rows(&out2);
     }
 
     #[cfg(feature = "std")]

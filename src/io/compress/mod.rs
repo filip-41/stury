@@ -1658,37 +1658,7 @@ pub fn compress_deflate_raw(
     level: i32,
     dst: &mut Vec<u8>,
 ) -> Result<(), CompressError> {
-    let lvl = level.clamp(0, 9);
-    #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
-    {
-        let bound = zlib_rs::compress_bound(src.len()).saturating_add(32);
-        dst.clear();
-        reserve_buf(dst, bound)?;
-        dst.resize(bound, 0);
-        let cfg = zlib_rs::DeflateConfig {
-            window_bits: -15,
-            ..zlib_rs::DeflateConfig::new(lvl)
-        };
-        let (written, rc) = zlib_rs::compress_slice(dst, src, cfg);
-        if rc != zlib_rs::ReturnCode::Ok {
-            return Err(Corrupt("deflate compression failed"));
-        }
-        let n = written.len();
-        dst.truncate(n);
-        Ok(())
-    }
-    #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri)))]
-    {
-        *dst = miniz_oxide::deflate::compress_to_vec(src, lvl as u8);
-        Ok(())
-    }
-    #[cfg(not(feature = "io-gzip"))]
-    {
-        let _ = (src, lvl, dst);
-        Err(Unsupported(
-            "deflate compression requires the `io-gzip` feature",
-        ))
-    }
+    compress_deflate_inner(src, level, false, dst)
 }
 
 /// Decompresses a Gzip block into `out`, using `zlib-rs` on native targets and `miniz_oxide` on
@@ -2638,12 +2608,26 @@ pub fn compress_lz4_raw(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressErr
 }
 
 #[inline]
-fn lz4_block_frame<'a>(raw: &'a [u8], comp: &'a [u8]) -> (u32, &'a [u8]) {
-    if comp.len() < raw.len() {
-        (comp.len() as u32, comp)
+fn lz4_frame_header(content_checksum: bool) -> [u8; 7] {
+    let flg = if content_checksum { 0x64u8 } else { 0x60u8 };
+    let mut hdr = [0u8; 7];
+    hdr[..4].copy_from_slice(&LZ4_FRAME_MAGIC.to_le_bytes());
+    hdr[4..].copy_from_slice(&[flg, 0x40, (xxh32_seed0(&[flg, 0x40]) >> 8) as u8]);
+    hdr
+}
+
+#[inline]
+fn compress_lz4_block_frame<'a>(
+    raw: &'a [u8],
+    comp_buf: &'a mut Vec<u8>,
+) -> Result<([u8; 4], &'a [u8]), CompressError> {
+    compress_lz4_raw(raw, comp_buf)?;
+    let (hdr, payload) = if comp_buf.len() < raw.len() {
+        (comp_buf.len() as u32, comp_buf.as_slice())
     } else {
         ((raw.len() as u32) | 0x8000_0000, raw)
-    }
+    };
+    Ok((hdr.to_le_bytes(), payload))
 }
 
 fn append_lz4_frame_inner(
@@ -2651,16 +2635,13 @@ fn append_lz4_frame_inner(
     dst: &mut Vec<u8>,
     content_checksum: bool,
 ) -> Result<(), CompressError> {
-    let flg = if content_checksum { 0x64u8 } else { 0x60u8 };
     reserve_buf(dst, 15)?;
-    dst.extend_from_slice(&LZ4_FRAME_MAGIC.to_le_bytes());
-    dst.extend_from_slice(&[flg, 0x40, (xxh32_seed0(&[flg, 0x40]) >> 8) as u8]);
+    dst.extend_from_slice(&lz4_frame_header(content_checksum));
     let mut blk = Vec::new();
     for ch in src.chunks(64 << 10) {
-        compress_lz4_raw(ch, &mut blk)?;
-        let (hdr, payload) = lz4_block_frame(ch, &blk);
+        let (hdr, payload) = compress_lz4_block_frame(ch, &mut blk)?;
         reserve_buf(dst, 4 + payload.len())?;
-        dst.extend_from_slice(&hdr.to_le_bytes());
+        dst.extend_from_slice(&hdr);
         dst.extend_from_slice(payload);
     }
     reserve_buf(dst, if content_checksum { 8 } else { 4 })?;
@@ -2682,8 +2663,18 @@ pub fn compress_lz4_frame(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressE
     append_lz4_frame(src, dst)
 }
 
-/// Compresses `src` with RFC 1952 Gzip at `level` (`0..=9`), replacing `dst`.
-fn compress_gzip_level(src: &[u8], level: i32, dst: &mut Vec<u8>) -> Result<(), CompressError> {
+#[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
+#[cfg_attr(not(any(target_family = "wasm", miri)), allow(dead_code))]
+const GZIP_HEADER: [u8; 10] = [0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255];
+
+/// Compresses `src` as raw RFC 1951 deflate (`gzip = false`) or RFC 1952 Gzip (`gzip = true`) at
+/// `level` (`0..=9`), replacing `dst`.
+fn compress_deflate_inner(
+    src: &[u8],
+    level: i32,
+    gzip: bool,
+    dst: &mut Vec<u8>,
+) -> Result<(), CompressError> {
     let lvl = level.clamp(0, 9);
     #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
     {
@@ -2692,12 +2683,16 @@ fn compress_gzip_level(src: &[u8], level: i32, dst: &mut Vec<u8>) -> Result<(), 
         reserve_buf(dst, bound)?;
         dst.resize(bound, 0);
         let cfg = zlib_rs::DeflateConfig {
-            window_bits: 16 + 15,
+            window_bits: if gzip { 16 + 15 } else { -15 },
             ..zlib_rs::DeflateConfig::new(lvl)
         };
         let (written, rc) = zlib_rs::compress_slice(dst, src, cfg);
         if rc != zlib_rs::ReturnCode::Ok {
-            return Err(Corrupt("Gzip compression failed"));
+            return Err(Corrupt(if gzip {
+                "Gzip compression failed"
+            } else {
+                "deflate compression failed"
+            }));
         }
         let n = written.len();
         dst.truncate(n);
@@ -2705,11 +2700,15 @@ fn compress_gzip_level(src: &[u8], level: i32, dst: &mut Vec<u8>) -> Result<(), 
     }
     #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri)))]
     {
-        let crc = crate::io::checksum::crc32_ieee(src);
         let def = miniz_oxide::deflate::compress_to_vec(src, lvl as u8);
+        if !gzip {
+            *dst = def;
+            return Ok(());
+        }
+        let crc = crate::io::checksum::crc32_ieee(src);
         dst.clear();
         reserve_buf(dst, 18usize.saturating_add(def.len()))?;
-        dst.extend_from_slice(&[0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255]);
+        dst.extend_from_slice(&GZIP_HEADER);
         dst.extend_from_slice(&def);
         dst.extend_from_slice(&crc.to_le_bytes());
         dst.extend_from_slice(&(src.len() as u32).to_le_bytes());
@@ -2718,9 +2717,11 @@ fn compress_gzip_level(src: &[u8], level: i32, dst: &mut Vec<u8>) -> Result<(), 
     #[cfg(not(feature = "io-gzip"))]
     {
         let _ = (src, lvl, dst);
-        Err(Unsupported(
-            "Gzip compression requires the `io-gzip` feature",
-        ))
+        Err(Unsupported(if gzip {
+            "Gzip compression requires the `io-gzip` feature"
+        } else {
+            "deflate compression requires the `io-gzip` feature"
+        }))
     }
 }
 
@@ -2768,7 +2769,7 @@ pub fn compress_block(codec: Codec, src: &[u8], dst: &mut Vec<u8>) -> Result<(),
         Codec::Uncompressed => copy_bytes(src, dst, None),
         Codec::Snappy => compress_snappy_raw(src, dst),
         Codec::Lz4Raw => compress_lz4_raw(src, dst),
-        Codec::Gzip => compress_gzip_level(src, 6, dst),
+        Codec::Gzip => compress_deflate_inner(src, 6, true, dst),
         Codec::Zstd => {
             dst.clear();
             append_zstd_level(src, 3, dst)
@@ -2859,7 +2860,7 @@ pub fn compress_bytes(
 ) -> Result<(), CompressError> {
     match codec {
         OutputCodec::None => copy_bytes(src, dst, None),
-        OutputCodec::Gzip => compress_gzip_level(src, level.unwrap_or(6), dst),
+        OutputCodec::Gzip => compress_deflate_inner(src, level.unwrap_or(6), true, dst),
         OutputCodec::Zstd => {
             dst.clear();
             append_zstd_level(src, level.unwrap_or(3), dst)
@@ -3109,14 +3110,25 @@ pub(crate) enum DeflateFlushMode {
 }
 
 #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
-struct PortableDeflatePump {
-    comp: alloc::boxed::Box<miniz_oxide::deflate::core::CompressorOxide>,
-    out_buf: Vec<u8>,
+#[cfg_attr(not(any(target_family = "wasm", miri)), allow(dead_code))]
+struct PortableGzipState {
+    crc: crate::io::checksum::Crc32,
+    total_in: u32,
+    header_written: bool,
 }
 
 #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
+#[cfg_attr(not(any(target_family = "wasm", miri)), allow(dead_code))]
+struct PortableDeflatePump {
+    comp: alloc::boxed::Box<miniz_oxide::deflate::core::CompressorOxide>,
+    out_buf: Vec<u8>,
+    gzip: Option<PortableGzipState>,
+}
+
+#[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
+#[cfg_attr(not(any(target_family = "wasm", miri)), allow(dead_code))]
 impl PortableDeflatePump {
-    fn new(level: i32, buf_size: usize) -> Self {
+    fn new(level: i32, buf_size: usize, gzip: bool) -> Self {
         let flags = miniz_oxide::deflate::core::create_comp_flags_from_zip_params(
             level.clamp(0, 9),
             -15,
@@ -3125,18 +3137,28 @@ impl PortableDeflatePump {
         Self {
             comp: alloc::boxed::Box::new(miniz_oxide::deflate::core::CompressorOxide::new(flags)),
             out_buf: alloc::vec![0u8; buf_size],
+            gzip: gzip.then(|| PortableGzipState {
+                crc: crate::io::checksum::Crc32::new(),
+                total_in: 0,
+                header_written: false,
+            }),
         }
     }
 
-    fn pump_with_in<E>(
+    fn pump<E>(
         &mut self,
         mut input: &[u8],
         flush: DeflateFlushMode,
         map_err: impl Fn(&'static str) -> E,
-        mut on_in: impl FnMut(&[u8]),
         mut on_out: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
         use miniz_oxide::{MZFlush, MZStatus};
+        if let Some(gz) = self.gzip.as_mut()
+            && !gz.header_written
+        {
+            on_out(&GZIP_HEADER)?;
+            gz.header_written = true;
+        }
         let mz_flush = match flush {
             DeflateFlushMode::None => MZFlush::None,
             #[cfg(feature = "std")]
@@ -3151,14 +3173,25 @@ impl PortableDeflatePump {
                 mz_flush,
             );
             if res.bytes_consumed > 0 {
-                on_in(&input[..res.bytes_consumed]);
+                if let Some(gz) = self.gzip.as_mut() {
+                    gz.crc.update(&input[..res.bytes_consumed]);
+                    gz.total_in = gz.total_in.wrapping_add(res.bytes_consumed as u32);
+                }
                 input = &input[res.bytes_consumed..];
             }
             if res.bytes_written > 0 {
                 on_out(&self.out_buf[..res.bytes_written])?;
             }
             match res.status {
-                Ok(MZStatus::StreamEnd) => return Ok(()),
+                Ok(MZStatus::StreamEnd) => {
+                    if let Some(gz) = self.gzip.take() {
+                        let mut trailer = [0u8; 8];
+                        trailer[..4].copy_from_slice(&gz.crc.finalize().to_le_bytes());
+                        trailer[4..8].copy_from_slice(&gz.total_in.to_le_bytes());
+                        on_out(&trailer)?;
+                    }
+                    return Ok(());
+                }
                 Ok(MZStatus::Ok) => {
                     if flush != DeflateFlushMode::Finish
                         && input.is_empty()
@@ -3187,43 +3220,60 @@ impl PortableDeflatePump {
     }
 }
 
+#[cfg(feature = "io-gzip")]
+enum DeflatePumpBackend {
+    #[cfg(all(not(target_family = "wasm"), not(miri)))]
+    Native {
+        deflate: zlib_rs::Deflate,
+        out_buf: Vec<u8>,
+    },
+    #[cfg(any(target_family = "wasm", miri, test))]
+    #[cfg_attr(not(any(target_family = "wasm", miri)), allow(dead_code))]
+    Portable(PortableDeflatePump),
+}
+
 /// Shared streaming DEFLATE/Gzip compressor pump backed by `zlib-rs` natively and `miniz_oxide`
 /// on WebAssembly / Miri.
 #[cfg(feature = "io-gzip")]
-pub(crate) struct DeflateStreamPump {
-    #[cfg(all(not(target_family = "wasm"), not(miri)))]
-    deflate: zlib_rs::Deflate,
-    #[cfg(all(not(target_family = "wasm"), not(miri)))]
-    out_buf: Vec<u8>,
-    #[cfg(any(target_family = "wasm", miri))]
-    portable: PortableDeflatePump,
-}
+pub(crate) struct DeflateStreamPump(DeflatePumpBackend);
 
 #[cfg(feature = "io-gzip")]
 impl DeflateStreamPump {
-    #[allow(dead_code)]
-    pub(crate) fn new_raw(level: i32, buf_size: usize) -> Self {
+    fn new_mode(level: i32, buf_size: usize, gzip: bool) -> Self {
         #[cfg(all(not(target_family = "wasm"), not(miri)))]
         {
-            Self {
-                deflate: zlib_rs::Deflate::new(level.clamp(0, 9), false, 15),
+            Self(DeflatePumpBackend::Native {
+                deflate: zlib_rs::Deflate::new(
+                    level.clamp(0, 9),
+                    gzip,
+                    if gzip { 16 + 15 } else { 15 },
+                ),
                 out_buf: alloc::vec![0u8; buf_size],
-            }
+            })
         }
         #[cfg(any(target_family = "wasm", miri))]
         {
-            Self {
-                portable: PortableDeflatePump::new(level, buf_size),
-            }
+            Self(DeflatePumpBackend::Portable(PortableDeflatePump::new(
+                level, buf_size, gzip,
+            )))
         }
     }
 
-    #[cfg(all(feature = "std", not(target_family = "wasm"), not(miri)))]
+    #[allow(dead_code)]
+    pub(crate) fn new_raw(level: i32, buf_size: usize) -> Self {
+        Self::new_mode(level, buf_size, false)
+    }
+
+    #[cfg(feature = "std")]
     fn new_gzip(level: i32, buf_size: usize) -> Self {
-        Self {
-            deflate: zlib_rs::Deflate::new(level.clamp(0, 9), true, 16 + 15),
-            out_buf: alloc::vec![0u8; buf_size],
-        }
+        Self::new_mode(level, buf_size, true)
+    }
+
+    #[cfg(all(feature = "std", test))]
+    fn new_gzip_portable(level: i32, buf_size: usize) -> Self {
+        Self(DeflatePumpBackend::Portable(PortableDeflatePump::new(
+            level, buf_size, true,
+        )))
     }
 
     pub(crate) fn pump<E>(
@@ -3234,49 +3284,47 @@ impl DeflateStreamPump {
         #[cfg_attr(any(target_family = "wasm", miri), allow(unused_mut))]
         mut on_out: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        #[cfg(all(not(target_family = "wasm"), not(miri)))]
-        {
-            use zlib_rs::{DeflateFlush, Status};
-            let z_flush = match flush {
-                DeflateFlushMode::None => DeflateFlush::NoFlush,
-                #[cfg(feature = "std")]
-                DeflateFlushMode::Sync => DeflateFlush::SyncFlush,
-                DeflateFlushMode::Finish => DeflateFlush::Finish,
-            };
-            loop {
-                let (bi, bo) = (self.deflate.total_in(), self.deflate.total_out());
-                let status = self
-                    .deflate
-                    .compress(input, &mut self.out_buf, z_flush)
-                    .map_err(|_| map_err("deflate compression failed"))?;
-                let consumed = (self.deflate.total_in() - bi) as usize;
-                let produced = (self.deflate.total_out() - bo) as usize;
-                input = &input[consumed..];
-                if produced > 0 {
-                    on_out(&self.out_buf[..produced])?;
-                }
-                if status == Status::StreamEnd
-                    || (flush != DeflateFlushMode::Finish
-                        && input.is_empty()
-                        && produced < self.out_buf.len())
-                {
-                    return Ok(());
-                }
-                if consumed == 0 && produced == 0 {
-                    return match flush {
-                        DeflateFlushMode::Finish => Err(map_err("deflate finish stalled")),
-                        DeflateFlushMode::None if !input.is_empty() => {
-                            Err(map_err("deflate compression stalled"))
-                        }
-                        _ => Ok(()),
-                    };
+        match &mut self.0 {
+            #[cfg(all(not(target_family = "wasm"), not(miri)))]
+            DeflatePumpBackend::Native { deflate, out_buf } => {
+                use zlib_rs::{DeflateFlush, Status};
+                let z_flush = match flush {
+                    DeflateFlushMode::None => DeflateFlush::NoFlush,
+                    #[cfg(feature = "std")]
+                    DeflateFlushMode::Sync => DeflateFlush::SyncFlush,
+                    DeflateFlushMode::Finish => DeflateFlush::Finish,
+                };
+                loop {
+                    let (bi, bo) = (deflate.total_in(), deflate.total_out());
+                    let status = deflate
+                        .compress(input, out_buf, z_flush)
+                        .map_err(|_| map_err("deflate compression failed"))?;
+                    let consumed = (deflate.total_in() - bi) as usize;
+                    let produced = (deflate.total_out() - bo) as usize;
+                    input = &input[consumed..];
+                    if produced > 0 {
+                        on_out(&out_buf[..produced])?;
+                    }
+                    if status == Status::StreamEnd
+                        || (flush != DeflateFlushMode::Finish
+                            && input.is_empty()
+                            && produced < out_buf.len())
+                    {
+                        return Ok(());
+                    }
+                    if consumed == 0 && produced == 0 {
+                        return match flush {
+                            DeflateFlushMode::Finish => Err(map_err("deflate finish stalled")),
+                            DeflateFlushMode::None if !input.is_empty() => {
+                                Err(map_err("deflate compression stalled"))
+                            }
+                            _ => Ok(()),
+                        };
+                    }
                 }
             }
-        }
-        #[cfg(any(target_family = "wasm", miri))]
-        {
-            self.portable
-                .pump_with_in(input, flush, map_err, |_| {}, on_out)
+            #[cfg(any(target_family = "wasm", miri, test))]
+            DeflatePumpBackend::Portable(p) => p.pump(input, flush, map_err, on_out),
         }
     }
 }
@@ -3287,8 +3335,8 @@ mod writer {
     use core::fmt;
     use std::io::{Error as StdIoError, Result as StdIoResult, Write};
 
-    use super::{LZ4_FRAME_MAGIC, OutputCodec, compress_lz4_raw, lz4_block_frame};
-    use crate::io::checksum::{Xxh32, xxh32_seed0};
+    use super::{OutputCodec, compress_lz4_block_frame, lz4_frame_header};
+    use crate::io::checksum::Xxh32;
 
     const LZ4_BLOCK_MAX: usize = 64 << 10;
     #[cfg(feature = "io-gzip")]
@@ -3315,10 +3363,7 @@ mod writer {
 
         fn ensure_header(&mut self) -> StdIoResult<()> {
             if !self.header_written {
-                let mut hdr = [0u8; 7];
-                hdr[..4].copy_from_slice(&LZ4_FRAME_MAGIC.to_le_bytes());
-                hdr[4..].copy_from_slice(&[0x64, 0x40, (xxh32_seed0(&[0x64, 0x40]) >> 8) as u8]);
-                self.inner.write_all(&hdr)?;
+                self.inner.write_all(&lz4_frame_header(true))?;
                 self.header_written = true;
             }
             Ok(())
@@ -3329,10 +3374,9 @@ mod writer {
                 return Ok(());
             }
             self.ensure_header()?;
-            compress_lz4_raw(raw, &mut self.comp_buf)
+            let (hdr, payload) = compress_lz4_block_frame(raw, &mut self.comp_buf)
                 .map_err(|e| StdIoError::other(e.to_string()))?;
-            let (hdr, payload) = lz4_block_frame(raw, &self.comp_buf);
-            self.inner.write_all(&hdr.to_le_bytes())?;
+            self.inner.write_all(&hdr)?;
             self.inner.write_all(payload)
         }
 
@@ -3388,14 +3432,14 @@ mod writer {
         }
     }
 
-    #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
-    struct GzipNativeWriter<W: Write> {
+    #[cfg(feature = "io-gzip")]
+    pub(super) struct GzipStreamWriter<W: Write> {
         inner: W,
         pump: super::DeflateStreamPump,
     }
 
-    #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
-    impl<W: Write> GzipNativeWriter<W> {
+    #[cfg(feature = "io-gzip")]
+    impl<W: Write> GzipStreamWriter<W> {
         fn new(inner: W, level: i32) -> Self {
             Self {
                 inner,
@@ -3403,70 +3447,18 @@ mod writer {
             }
         }
 
+        #[cfg(test)]
+        pub(super) fn new_portable(inner: W, level: i32) -> Self {
+            Self {
+                inner,
+                pump: super::DeflateStreamPump::new_gzip_portable(level, GZIP_OUT_BUF),
+            }
+        }
+
         fn drive(&mut self, input: &[u8], flush: super::DeflateFlushMode) -> StdIoResult<()> {
             self.pump.pump(input, flush, StdIoError::other, |bytes| {
                 self.inner.write_all(bytes)
             })
-        }
-
-        fn write_bytes(&mut self, input: &[u8]) -> StdIoResult<usize> {
-            if !input.is_empty() {
-                self.drive(input, super::DeflateFlushMode::None)?;
-            }
-            Ok(input.len())
-        }
-
-        fn flush(&mut self) -> StdIoResult<()> {
-            self.drive(&[], super::DeflateFlushMode::Sync)?;
-            self.inner.flush()
-        }
-
-        fn finish(mut self) -> StdIoResult<W> {
-            self.drive(&[], super::DeflateFlushMode::Finish)?;
-            self.inner.flush()?;
-            Ok(self.inner)
-        }
-    }
-
-    #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
-    pub(super) struct GzipPortableWriter<W: Write> {
-        inner: W,
-        pump: super::PortableDeflatePump,
-        crc: crate::io::checksum::Crc32,
-        total_in: u32,
-        header_written: bool,
-    }
-
-    #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
-    impl<W: Write> GzipPortableWriter<W> {
-        pub(super) fn new(inner: W, level: i32) -> Self {
-            Self {
-                inner,
-                pump: super::PortableDeflatePump::new(level, GZIP_OUT_BUF),
-                crc: crate::io::checksum::Crc32::new(),
-                total_in: 0,
-                header_written: false,
-            }
-        }
-
-        fn drive(&mut self, input: &[u8], flush: super::DeflateFlushMode) -> StdIoResult<()> {
-            if !self.header_written {
-                self.inner
-                    .write_all(&[0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255])?;
-                self.header_written = true;
-            }
-            let crc = &mut self.crc;
-            let total_in = &mut self.total_in;
-            self.pump.pump_with_in(
-                input,
-                flush,
-                StdIoError::other,
-                |consumed| {
-                    crc.update(consumed);
-                    *total_in = total_in.wrapping_add(consumed.len() as u32);
-                },
-                |bytes| self.inner.write_all(bytes),
-            )
         }
 
         pub(super) fn write_bytes(&mut self, input: &[u8]) -> StdIoResult<usize> {
@@ -3483,10 +3475,6 @@ mod writer {
 
         pub(super) fn finish(mut self) -> StdIoResult<W> {
             self.drive(&[], super::DeflateFlushMode::Finish)?;
-            let mut trailer = [0u8; 8];
-            trailer[..4].copy_from_slice(&self.crc.finalize().to_le_bytes());
-            trailer[4..8].copy_from_slice(&self.total_in.to_le_bytes());
-            self.inner.write_all(&trailer)?;
             self.inner.flush()?;
             Ok(self.inner)
         }
@@ -3495,10 +3483,8 @@ mod writer {
     enum CompressWriterInner<W: Write> {
         None(W),
         Lz4(Lz4FrameWriter<W>),
-        #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
-        Gzip(GzipNativeWriter<W>),
-        #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri)))]
-        Gzip(GzipPortableWriter<W>),
+        #[cfg(feature = "io-gzip")]
+        Gzip(GzipStreamWriter<W>),
         #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
         Zstd(zstd::stream::write::Encoder<'static, W>),
     }
@@ -3581,16 +3567,9 @@ mod writer {
                 OutputCodec::None => CompressWriterInner::None(inner),
                 OutputCodec::Lz4 => CompressWriterInner::Lz4(Lz4FrameWriter::new(inner)),
                 OutputCodec::Gzip => {
-                    #[cfg(all(feature = "io-gzip", not(target_family = "wasm"), not(miri)))]
+                    #[cfg(feature = "io-gzip")]
                     {
-                        CompressWriterInner::Gzip(GzipNativeWriter::new(inner, level.unwrap_or(6)))
-                    }
-                    #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri)))]
-                    {
-                        CompressWriterInner::Gzip(GzipPortableWriter::new(
-                            inner,
-                            level.unwrap_or(6),
-                        ))
+                        CompressWriterInner::Gzip(GzipStreamWriter::new(inner, level.unwrap_or(6)))
                     }
                     #[cfg(not(feature = "io-gzip"))]
                     {

@@ -4,14 +4,13 @@
 from __future__ import annotations
 
 import argparse
-import json
 import pathlib
 import re
 import subprocess
 import sys
 import tempfile
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+from _repo_checks import REPO_ROOT, read_def_symbols, read_mcp_tools
 LEAK_TOKENS = (
     "panicked at",
     "RUST_BACKTRACE",
@@ -159,29 +158,7 @@ def main() -> int:
             )
 
     # 1c. Verify every subcommand help page includes USAGE:, EXAMPLES:, and EXIT CODES:.
-    subcmd_help_pages = (
-        "validate",
-        "check",
-        "fmt",
-        "edit",
-        "patch",
-        "diff",
-        "merge",
-        "inspect",
-        "outline",
-        "anonymize",
-        "synth",
-        "db",
-        "rewrite",
-        "schema",
-        "config",
-        "repl",
-        "serve",
-        "mcp",
-        "lsp",
-        "completions",
-        "follow",
-    )
+    subcmd_help_pages = tuple(v for v in all_verbs if v != "help") + ("follow",)
     for page in subcmd_help_pages:
         page_out = run_cmd(bin_path, f"help {page}", ["help", page])
         for section in ("USAGE:", "EXAMPLES:", "EXIT CODES:"):
@@ -272,40 +249,23 @@ def main() -> int:
 
     # 1f. Anti-drift: C ABI symbols, MCP tools, public Cargo features, and banned leakage markers.
     capi_md = (REPO_ROOT / "docs" / "capi.md").read_text(encoding="utf-8")
-    def_syms = [
-        line.strip()
-        for line in (REPO_ROOT / "bindings" / "c" / "stury.def").read_text(encoding="utf-8").splitlines()
-        if line.strip().startswith("stury_")
-    ]
+    def_syms = read_def_symbols()
     if not def_syms:
         raise AssertionError("bindings/c/stury.def: no stury_* symbols found")
     missing_capi = [sym for sym in def_syms if not re.search(rf"\b{re.escape(sym)}\b", capi_md)]
     if missing_capi:
         raise AssertionError(f"docs/capi.md missing C ABI symbol(s): {missing_capi}")
 
-    serve_src = (REPO_ROOT / "src" / "cli" / "serve.rs").read_text(encoding="utf-8")
-    m_mcp = re.search(r'const\s+MCP_TOOLS_JSON:\s*&str\s*=\s*r#"(\{.*?\})"#;', serve_src, re.S)
-    if not m_mcp:
-        raise AssertionError("src/cli/serve.rs: could not locate MCP_TOOLS_JSON")
-    mcp_tools = [t["name"] for t in json.loads(m_mcp.group(1)).get("tools", [])]
+    mcp_tools, server_json_tools = read_mcp_tools(REPO_ROOT)
     if not mcp_tools:
         raise AssertionError("src/cli/serve.rs: MCP_TOOLS_JSON has no tools")
     mcp_md = (REPO_ROOT / "docs" / "guides" / "mcp.md").read_text(encoding="utf-8")
-    stury_1 = (REPO_ROOT / "docs" / "stury.1").read_text(encoding="utf-8")
-    stury_1_plain = re.sub(r"\\f(?:[A-Z]|\(..)", "", stury_1)
-    server_json_tools = set(
-        json.loads((REPO_ROOT / "server.json").read_text(encoding="utf-8"))
-        .get("capabilities", {})
-        .get("tools", [])
-    )
+    stury_1_plain = re.sub(r"\\f(?:[A-Z]|\(..)", "", (REPO_ROOT / "docs" / "stury.1").read_text(encoding="utf-8"))
     for tool in mcp_tools:
         tool_re = rf"\b{re.escape(tool)}\b"
-        if not re.search(tool_re, mcp_md):
-            raise AssertionError(f"docs/guides/mcp.md missing MCP tool {tool!r}")
-        if not re.search(tool_re, cli_md):
-            raise AssertionError(f"docs/cli.md missing MCP tool {tool!r}")
-        if not re.search(tool_re, stury_1_plain):
-            raise AssertionError(f"docs/stury.1 missing MCP tool {tool!r}")
+        for doc_label, doc_text in (("docs/guides/mcp.md", mcp_md), ("docs/cli.md", cli_md), ("docs/stury.1", stury_1_plain)):
+            if not re.search(tool_re, doc_text):
+                raise AssertionError(f"{doc_label} missing MCP tool {tool!r}")
         if tool not in server_json_tools:
             raise AssertionError(f"server.json missing MCP tool {tool!r}")
 
@@ -358,104 +318,53 @@ def main() -> int:
     # 2. Run representative documented CLI workflows in an isolated temp dir.
     with tempfile.TemporaryDirectory(prefix="stury-docs-smoke-") as tmp_str:
         tmp = pathlib.Path(tmp_str)
-        data_json = tmp / "data.json"
-        data2_json = tmp / "data2.json"
-        base_json = tmp / "base.json"
-        ours_json = tmp / "ours.json"
-        theirs_json = tmp / "theirs.json"
-        users_csv = tmp / "users.csv"
-        cfg_toml = tmp / "config.toml"
-        deploy_yaml = tmp / "deploy.yaml"
-        page_html = tmp / "page.html"
-        doc_xml = tmp / "doc.xml"
-        doc_md = tmp / "doc.md"
-        schema_json = tmp / "schema.json"
-
-        data_json.write_text('{"id":1,"name":"ada","items":[1,2,3]}\n', encoding="utf-8")
-        data2_json.write_text('{"id":1,"name":"grace","items":[1,2,3]}\n', encoding="utf-8")
-        base_json.write_text('{"a":1,"b":2}\n', encoding="utf-8")
-        ours_json.write_text('{"a":10,"b":2}\n', encoding="utf-8")
-        theirs_json.write_text('{"a":1,"b":20}\n', encoding="utf-8")
-        users_csv.write_text("id,name,score\n1,ada,95\n2,bob,70\n", encoding="utf-8")
-        cfg_toml.write_text('[server]\nhost = "localhost"\nport = 8080\n', encoding="utf-8")
-        deploy_yaml.write_text("kind: Deployment\nmetadata:\n  name: web\n", encoding="utf-8")
-        page_html.write_text(
-            '<!doctype html><html><body><p class="hi">hello</p></body></html>\n',
-            encoding="utf-8",
-        )
-        doc_xml.write_text(
-            '<catalog><book id="1"><title>Stury</title></book></catalog>\n',
-            encoding="utf-8",
-        )
-        doc_md.write_text(
-            "# Guide\n\n```rust\nfn main() {}\n```\n\nSee [home](https://example.com).\n",
-            encoding="utf-8",
-        )
-        schema_json.write_text(
-            '{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}\n',
-            encoding="utf-8",
-        )
+        fixtures = {
+            "data.json": '{"id":1,"name":"ada","items":[1,2,3]}\n',
+            "data2.json": '{"id":1,"name":"grace","items":[1,2,3]}\n',
+            "base.json": '{"a":1,"b":2}\n',
+            "ours.json": '{"a":10,"b":2}\n',
+            "theirs.json": '{"a":1,"b":20}\n',
+            "users.csv": "id,name,score\n1,ada,95\n2,bob,70\n",
+            "config.toml": '[server]\nhost = "localhost"\nport = 8080\n',
+            "deploy.yaml": "kind: Deployment\nmetadata:\n  name: web\n",
+            "page.html": '<!doctype html><html><body><p class="hi">hello</p></body></html>\n',
+            "doc.xml": '<catalog><book id="1"><title>Stury</title></book></catalog>\n',
+            "doc.md": "# Guide\n\n```rust\nfn main() {}\n```\n\nSee [home](https://example.com).\n",
+            "schema.json": '{"type":"object","required":["id","name"],"properties":{"id":{"type":"integer"},"name":{"type":"string"}}}\n',
+        }
+        for fname, body in fixtures.items():
+            (tmp / fname).write_text(body, encoding="utf-8")
+        f = lambda name: str(tmp / name)  # noqa: E731
 
         checks = [
-            ("jq -c", ["--jq", "-c", ".name", str(data_json)], b"", 0, '"ada"'),
-            (
-                "sql",
-                ["--sql", "SELECT name FROM input WHERE score > 80", str(users_csv)],
-                b"",
-                0,
-                "ada",
-            ),
-            ("sq", ["--sq", "input.metadata.name", str(deploy_yaml)], b"", 0, '"web"'),
-            ("xpath", ["--xpath", "string(//title)", "-r", str(doc_xml)], b"", 0, "Stury"),
-            ("css", ["--css", "p.hi", "-r", str(page_html)], b"", 0, "hello"),
-            ("jsonpath", ["--jsonpath", "$.items[1]", str(data_json)], b"", 0, "2"),
-            ("fmt toml->json", ["fmt", "--to", "json", str(cfg_toml)], b"", 0, '"localhost"'),
-            ("edit", ["edit", "--jq", ".id = 2", str(data_json)], b"", 0, '"id":2'),
-            ("diff", ["diff", str(data_json), str(data2_json)], b"", 1, "grace"),
-            ("merge", ["merge", str(base_json), str(ours_json), str(theirs_json)], b"", 0, '"a":10'),
-            ("check ok", ["check", "--schema", str(schema_json), str(data_json)], b"", 0, ""),
-            ("inspect", ["inspect", str(users_csv)], b"", 0, "csv"),
-            ("schema infer", ["schema", "infer", str(data_json)], b"", 0, '"properties"'),
+            ("jq -c", ["--jq", "-c", ".name", f("data.json")], b"", 0, '"ada"'),
+            ("sql", ["--sql", "SELECT name FROM input WHERE score > 80", f("users.csv")], b"", 0, "ada"),
+            ("sq", ["--sq", "input.metadata.name", f("deploy.yaml")], b"", 0, '"web"'),
+            ("xpath", ["--xpath", "string(//title)", "-r", f("doc.xml")], b"", 0, "Stury"),
+            ("css", ["--css", "p.hi", "-r", f("page.html")], b"", 0, "hello"),
+            ("jsonpath", ["--jsonpath", "$.items[1]", f("data.json")], b"", 0, "2"),
+            ("fmt toml->json", ["fmt", "--to", "json", f("config.toml")], b"", 0, '"localhost"'),
+            ("edit", ["edit", "--jq", ".id = 2", f("data.json")], b"", 0, '"id":2'),
+            ("diff", ["diff", f("data.json"), f("data2.json")], b"", 1, "grace"),
+            ("merge", ["merge", f("base.json"), f("ours.json"), f("theirs.json")], b"", 0, '"a":10'),
+            ("check ok", ["check", "--schema", f("schema.json"), f("data.json")], b"", 0, ""),
+            ("inspect", ["inspect", f("users.csv")], b"", 0, "csv"),
+            ("schema infer", ["schema", "infer", f("data.json")], b"", 0, '"properties"'),
             ("completions bash", ["completions", "bash"], b"", 0, "stury"),
-            (
-                "md-view code sql",
-                ["--md-view", "code", "--sql", "SELECT lang FROM _", str(doc_md)],
-                b"",
-                0,
-                "rust",
-            ),
-            (
-                "md-view links fmt csv",
-                ["fmt", "--md-view", "links", "--to", "csv", str(doc_md)],
-                b"",
-                0,
-                "https://example.com",
-            ),
+            ("md-view code sql", ["--md-view", "code", "--sql", "SELECT lang FROM _", f("doc.md")], b"", 0, "rust"),
+            ("md-view links fmt csv", ["fmt", "--md-view", "links", "--to", "csv", f("doc.md")], b"", 0, "https://example.com"),
             ("help formats", ["help", "formats"], b"", 0, "json"),
-            (
-                "piped json jq",
-                ["--jq", "-c", ".name"],
-                b'{"name":"ada"}\n',
-                0,
-                '"ada"',
-            ),
+            ("piped json jq", ["--jq", "-c", ".name"], b'{"name":"ada"}\n', 0, '"ada"'),
         ]
         for label, cmd_args, stdin_data, rc, want in checks:
-            run_cmd(
-                bin_path,
-                label,
-                cmd_args,
-                stdin_data=stdin_data,
-                expect_rc=rc,
-                expect_substr=want,
-            )
+            run_cmd(bin_path, label, cmd_args, stdin_data=stdin_data, expect_rc=rc, expect_substr=want)
             print(f"  ok  {label}")
 
         # 3. Smoke `stury db` workflow (init, import, export, status, verify, index, compact).
         db_dir = tmp / "smoke.dbsty"
         db_checks = [
             ("db init", ["db", "init", str(db_dir)], 0, ""),
-            ("db import csv", ["db", "import", str(db_dir), "users", str(users_csv), "--key", "id"], 0, ""),
+            ("db import csv", ["db", "import", str(db_dir), "users", f("users.csv"), "--key", "id"], 0, ""),
             ("db export json", ["db", "export", str(db_dir), "users", "--to", "json"], 0, "ada"),
             ("db status", ["db", "status", str(db_dir)], 0, "users"),
             ("db verify", ["db", "verify", str(db_dir)], 0, ""),

@@ -532,34 +532,16 @@ impl<'src> From<Vec<BufferBacking<'src>>> for BufferBackingList<'src> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::columnar::TestBudget;
     use core::sync::atomic::{AtomicUsize, Ordering};
-
-    struct TestBudget {
-        released: AtomicUsize,
-        drops: AtomicUsize,
-    }
-
-    impl BudgetAccount for TestBudget {
-        fn try_reserve(&self, _bytes: usize) -> bool {
-            true
-        }
-
-        fn release(&self, bytes: usize) {
-            self.released.fetch_add(bytes, Ordering::Relaxed);
-            self.drops.fetch_add(1, Ordering::Relaxed);
-        }
-    }
 
     #[test]
     fn tracked_buf_releases_exact_reserved_once_on_final_arc_drop() {
-        let acct = Arc::new(TestBudget {
-            released: AtomicUsize::new(0),
-            drops: AtomicUsize::new(0),
-        });
+        let acct = TestBudget::unlimited();
         let tracked = Arc::new(TrackedBuf::with_budget(
             alloc::vec![1u8, 2, 3, 4, 5, 6],
             4096,
-            Arc::clone(&acct) as Arc<dyn BudgetAccount>,
+            acct.as_account(),
         ));
         assert_eq!(tracked.len(), 6);
         assert_eq!(tracked.reserved_bytes(), 4096);
@@ -574,12 +556,12 @@ mod tests {
         drop(tracked);
         drop(b1);
         drop(b2);
-        assert_eq!(acct.released.load(Ordering::Relaxed), 0);
-        assert_eq!(acct.drops.load(Ordering::Relaxed), 0);
+        assert_eq!(acct.released_bytes(), 0);
+        assert_eq!(acct.releases(), 0);
 
         drop(b3);
-        assert_eq!(acct.released.load(Ordering::Relaxed), 4096);
-        assert_eq!(acct.drops.load(Ordering::Relaxed), 1);
+        assert_eq!(acct.released_bytes(), 4096);
+        assert_eq!(acct.releases(), 1);
     }
 
     #[test]
@@ -609,55 +591,19 @@ mod tests {
             }
         }
 
-        struct CappedBudget {
-            limit: usize,
-            used: AtomicUsize,
-            releases: AtomicUsize,
-        }
-        impl BudgetAccount for CappedBudget {
-            fn try_reserve(&self, bytes: usize) -> bool {
-                let mut cur = self.used.load(Ordering::Relaxed);
-                loop {
-                    let Some(next) = cur.checked_add(bytes) else {
-                        return false;
-                    };
-                    if next > self.limit {
-                        return false;
-                    }
-                    match self.used.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => return true,
-                        Err(actual) => cur = actual,
-                    }
-                }
-            }
-            fn release(&self, bytes: usize) {
-                self.used.fetch_sub(bytes, Ordering::AcqRel);
-                self.releases.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-
         let dropped = Arc::new(AtomicUsize::new(0));
         let owner = Arc::new(ForeignOwner {
             bytes: b"foreign_zero_copy_payload".to_vec(),
             dropped: Arc::clone(&dropped),
         });
         let raw_ptr = owner.bytes.as_ptr();
-        let budget = Arc::new(CappedBudget {
-            limit: 32,
-            used: AtomicUsize::new(0),
-            releases: AtomicUsize::new(0),
-        });
-        let acct: Arc<dyn BudgetAccount> = Arc::clone(&budget) as Arc<dyn BudgetAccount>;
+        let budget = TestBudget::with_limit(32);
+        let acct = budget.as_account();
 
         let backing = BufferBacking::from_foreign(owner, Some(&acct)).unwrap();
         assert_eq!(backing.as_slice().as_ptr(), raw_ptr);
         assert_eq!(backing.as_slice(), b"foreign_zero_copy_payload");
-        assert_eq!(budget.used.load(Ordering::Acquire), 25);
+        assert_eq!(budget.used(), 25);
 
         let sub = backing.slice(8..17);
         assert_eq!(sub.as_slice(), b"zero_copy");
@@ -667,12 +613,12 @@ mod tests {
 
         drop(backing);
         assert_eq!(dropped.load(Ordering::Acquire), 0);
-        assert_eq!(budget.used.load(Ordering::Acquire), 25);
+        assert_eq!(budget.used(), 25);
 
         drop(owned);
         assert_eq!(dropped.load(Ordering::Acquire), 1);
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
-        assert_eq!(budget.releases.load(Ordering::Acquire), 1);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.releases(), 1);
 
         // Budget denial drops owner cleanly without reserving.
         let dropped2 = Arc::new(AtomicUsize::new(0));
@@ -682,16 +628,13 @@ mod tests {
         });
         assert!(BufferBacking::from_foreign(too_big, Some(&acct)).is_none());
         assert_eq!(dropped2.load(Ordering::Acquire), 1);
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
     fn buffer_backing_list_pop_and_budget_release() {
-        let acct = Arc::new(TestBudget {
-            released: AtomicUsize::new(0),
-            drops: AtomicUsize::new(0),
-        });
-        let dyn_acct: Arc<dyn BudgetAccount> = Arc::clone(&acct) as Arc<dyn BudgetAccount>;
+        let acct = TestBudget::unlimited();
+        let dyn_acct = acct.as_account();
 
         let mut list = BufferBackingList::new();
         assert!(list.pop().is_none());
@@ -704,9 +647,9 @@ mod tests {
         let popped0 = list.pop().expect("pop One");
         assert!(list.is_empty());
         assert!(list.pop().is_none());
-        assert_eq!(acct.released.load(Ordering::Relaxed), 0);
+        assert_eq!(acct.released_bytes(), 0);
         drop(popped0);
-        assert_eq!(acct.released.load(Ordering::Relaxed), 16);
+        assert_eq!(acct.released_bytes(), 16);
 
         // Multiple buffers (`Many`) -> pop back to 1 -> pop to 0 -> re-push cleanly.
         let b1 = BufferBacking::from_vec_with_budget(alloc::vec![2u8; 24], Some(&dyn_acct))
@@ -721,7 +664,7 @@ mod tests {
         assert_eq!(popped2.len(), 40);
         assert_eq!(list.len(), 1);
         drop(popped2);
-        assert_eq!(acct.released.load(Ordering::Relaxed), 56);
+        assert_eq!(acct.released_bytes(), 56);
 
         let b3 = BufferBacking::from_vec(alloc::vec![4u8; 8]);
         assert_eq!(list.push(b3), 1);
@@ -730,48 +673,28 @@ mod tests {
         assert_eq!(list.pop().unwrap().len(), 24);
         assert!(list.is_empty());
         assert!(list.pop().is_none());
-        assert_eq!(acct.released.load(Ordering::Relaxed), 80);
+        assert_eq!(acct.released_bytes(), 80);
     }
 
     #[test]
     fn into_owned_with_budget_reserves_before_copying() {
-        struct CapBudget {
-            cap: usize,
-            used: AtomicUsize,
-        }
-        impl BudgetAccount for CapBudget {
-            fn try_reserve(&self, bytes: usize) -> bool {
-                let cur = self.used.load(Ordering::Acquire);
-                if cur.saturating_add(bytes) > self.cap {
-                    return false;
-                }
-                self.used.fetch_add(bytes, Ordering::AcqRel);
-                true
-            }
-            fn release(&self, bytes: usize) {
-                self.used.fetch_sub(bytes, Ordering::AcqRel);
-            }
-        }
-        let budget = Arc::new(CapBudget {
-            cap: 16,
-            used: AtomicUsize::new(0),
-        });
-        let acct: Arc<dyn BudgetAccount> = Arc::clone(&budget) as Arc<dyn BudgetAccount>;
+        let budget = TestBudget::with_limit(16);
+        let acct = budget.as_account();
         let big = [0xABu8; 64];
         assert!(
             BufferBacking::Borrowed(&big)
                 .into_owned_with_budget(Some(&acct))
                 .is_none()
         );
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used(), 0);
 
         let small = [0xCDu8; 16];
         let owned = BufferBacking::Borrowed(&small)
             .into_owned_with_budget(Some(&acct))
             .expect("exact fit succeeds");
         assert_eq!(owned.as_slice(), &small);
-        assert_eq!(budget.used.load(Ordering::Acquire), 16);
+        assert_eq!(budget.used(), 16);
         drop(owned);
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used(), 0);
     }
 }

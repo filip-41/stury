@@ -1840,7 +1840,11 @@ fn predicate_safe_for_dialect(op: &PredicateOp, dialect: EvalDialect) -> bool {
     }
 }
 
-fn predicate_op_compatible(col_ty: &LogicalType, op: &PredicateOp, inside_or: bool) -> bool {
+pub(crate) fn predicate_op_compatible(
+    col_ty: &LogicalType,
+    op: &PredicateOp,
+    inside_or: bool,
+) -> bool {
     use PredicateOp as P;
     match op {
         P::IsNull => !inside_or,

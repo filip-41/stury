@@ -629,7 +629,8 @@ fn decode_tag37<S: DemandSink, const TRACK_FACTS: bool>(
     let bytes: &[u8; 16] = raw
         .try_into()
         .map_err(|_| bad_tag(pos, "tag 37 requires 16-byte UUID"))?;
-    let uuid = format_uuid16(bytes);
+    let mut uuid = [0u8; 36];
+    crate::model::wire::format_uuid_rfc4122(bytes, &mut uuid);
     dec.emit_span(
         None,
         Some(&uuid),
@@ -639,22 +640,6 @@ fn decode_tag37<S: DemandSink, const TRACK_FACTS: bool>(
         pos,
     )?;
     Ok(end)
-}
-
-#[inline]
-fn format_uuid16(bytes: &[u8; 16]) -> [u8; 36] {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = [b'-'; 36];
-    let mut di = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            di += 1;
-        }
-        out[di] = HEX[(b >> 4) as usize];
-        out[di + 1] = HEX[(b & 0x0F) as usize];
-        di += 2;
-    }
-    out
 }
 
 #[cfg(test)]

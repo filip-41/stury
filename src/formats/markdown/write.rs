@@ -326,41 +326,9 @@ fn emit_table_header_for_row(
     tv: ElemView<'_>,
     scratch: &mut String,
 ) -> Option<(usize, usize)> {
-    let mut header: Vec<(String, &'static str)> = Vec::new();
-    let mut header_tr_idx: Option<usize> = None;
-    let mut cur = tv.children_start;
-    while cur < tv.end {
-        if let Some(sv) = ctx.elem_view(cur) {
-            if sv.tag.eq_ignore_ascii_case(b"thead") {
-                let mut rc = sv.children_start;
-                while rc < sv.end {
-                    if let Some(rv) = ctx.elem_view(rc)
-                        && rv.tag.eq_ignore_ascii_case(b"tr")
-                    {
-                        ctx.collect_header_cells(rv, 1, scratch, &mut header);
-                        header_tr_idx = Some(rc);
-                        break;
-                    }
-                    rc = ctx.next_child(rc);
-                }
-                break;
-            } else if sv.tag.eq_ignore_ascii_case(b"tr") {
-                let mut row = Vec::new();
-                let has_th = ctx.collect_header_cells_check_th(sv, 1, scratch, &mut row);
-                if has_th {
-                    header = row;
-                    header_tr_idx = Some(cur);
-                    break;
-                }
-            }
-        }
-        cur = ctx.next_child(cur);
-    }
-    if header.is_empty() {
-        return None;
-    }
+    let (header_tr_idx, header) = ctx.find_table_header(tv, 1, scratch)?;
     ctx.write_pipe_header(&header);
-    Some((header_tr_idx?, header.len()))
+    Some((header_tr_idx, header.len()))
 }
 
 impl FormatWriter for MarkdownWriter {
@@ -948,7 +916,7 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                         && lvl <= 2
                         && !content_trim.is_empty()
                     {
-                        let escaped_setext = escape_trimmed_block_start(content_trim);
+                        let escaped_setext = escape_line_start(content_trim, true);
                         let underline = if lvl == 1 { '=' } else { '-' };
                         let ulen = escaped_setext
                             .lines()
@@ -996,7 +964,7 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                     if trimmed.is_empty() {
                         return false;
                     }
-                    let escaped = escape_trimmed_block_start(trimmed);
+                    let escaped = escape_line_start(trimmed, true);
                     if let Some(mw) = self.max_width
                         && mw > 0
                     {
@@ -1063,7 +1031,7 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                         );
                         let trimmed = inner.trim();
                         if !trimmed.is_empty() {
-                            let escaped = escape_trimmed_block_start(trimmed);
+                            let escaped = escape_line_start(trimmed, true);
                             self.write_prefixed_lines(&escaped);
                         }
                     }
@@ -1111,7 +1079,7 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                     if trimmed.is_empty() {
                         return false;
                     }
-                    let escaped = escape_trimmed_block_start(trimmed);
+                    let escaped = escape_line_start(trimmed, true);
                     self.write_prefixed_lines(&escaped);
                     true
                 }
@@ -1301,7 +1269,7 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                 if let Some(first_line) = lines.next() {
                     let first_clean = first_line.trim_start();
                     if !first_clean.is_empty() || trimmed.contains('\n') {
-                        let escaped_first = escape_trimmed_block_start(first_clean);
+                        let escaped_first = escape_line_start(first_clean, true);
                         self.write_prefix();
                         self.out.push_str(&escaped_first);
                         self.write_line_sep();
@@ -1346,16 +1314,6 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
         }
     }
 
-    fn collect_header_cells(
-        &self,
-        rv: ElemView<'a>,
-        depth: usize,
-        scratch: &mut String,
-        out: &mut Vec<(String, &'static str)>,
-    ) {
-        let _ = self.collect_header_cells_check_th(rv, depth, scratch, out);
-    }
-
     fn collect_header_cells_check_th(
         &self,
         rv: ElemView<'a>,
@@ -1381,6 +1339,45 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
         has_th
     }
 
+    fn find_table_header(
+        &self,
+        tv: ElemView<'a>,
+        depth: usize,
+        scratch: &mut String,
+    ) -> Option<(usize, Vec<(String, &'static str)>)> {
+        let mut header: Vec<(String, &'static str)> = Vec::new();
+        let mut header_tr_idx: Option<usize> = None;
+        let mut cur = tv.children_start;
+        while cur < tv.end {
+            if let Some(sv) = self.elem_view(cur) {
+                if sv.tag.eq_ignore_ascii_case(b"thead") {
+                    let mut rc = sv.children_start;
+                    while rc < sv.end {
+                        if let Some(rv) = self.elem_view(rc)
+                            && rv.tag.eq_ignore_ascii_case(b"tr")
+                        {
+                            let _ =
+                                self.collect_header_cells_check_th(rv, depth, scratch, &mut header);
+                            header_tr_idx = Some(rc);
+                            break;
+                        }
+                        rc = self.next_child(rc);
+                    }
+                    break;
+                } else if sv.tag.eq_ignore_ascii_case(b"tr") {
+                    let mut row = Vec::new();
+                    if self.collect_header_cells_check_th(sv, depth, scratch, &mut row) {
+                        header = row;
+                        header_tr_idx = Some(cur);
+                        break;
+                    }
+                }
+            }
+            cur = self.next_child(cur);
+        }
+        (!header.is_empty()).then(|| (header_tr_idx.unwrap(), header))
+    }
+
     fn write_pipe_header(&mut self, header: &[(String, &'static str)]) {
         self.write_prefix();
         push_pipe_row(self.out, header.iter().map(|(h, _)| h.as_str()), false);
@@ -1401,46 +1398,39 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
     }
 
     fn emit_table(&mut self, ev: ElemView<'a>, depth: usize) -> bool {
-        let mut header: Vec<(String, &'static str)> = Vec::new();
-        let mut body_rows: Vec<Vec<String>> = Vec::new();
         let mut scratch = String::new();
+        let (header_tr_idx, mut header) = self
+            .find_table_header(ev, depth + 1, &mut scratch)
+            .map_or((None, Vec::new()), |(idx, h)| (Some(idx), h));
+        let mut body_rows: Vec<Vec<String>> = Vec::new();
         let mut cur = ev.children_start;
         while cur < ev.end {
-            let Some(sv) = self.elem_view(cur) else {
-                cur = self.next_child(cur);
-                continue;
-            };
-            if sv.tag.eq_ignore_ascii_case(b"thead") {
-                let mut rc = sv.children_start;
-                while rc < sv.end {
-                    if let Some(rv) = self.elem_view(rc)
-                        && rv.tag.eq_ignore_ascii_case(b"tr")
-                    {
-                        self.collect_header_cells(rv, depth + 1, &mut scratch, &mut header);
-                        break;
+            if let Some(sv) = self.elem_view(cur) {
+                if tag_is_any(sv.tag, &[b"tbody", b"tfoot"]) {
+                    let mut rc = sv.children_start;
+                    while rc < sv.end {
+                        if let Some(rv) = self.elem_view(rc)
+                            && rv.tag.eq_ignore_ascii_case(b"tr")
+                        {
+                            let mut row = Vec::new();
+                            self.collect_row_cells(rv, depth + 1, &mut scratch, &mut row);
+                            body_rows.push(row);
+                        }
+                        rc = self.next_child(rc);
                     }
-                    rc = self.next_child(rc);
-                }
-            } else if tag_is_any(sv.tag, &[b"tbody", b"tfoot"]) {
-                let mut rc = sv.children_start;
-                while rc < sv.end {
-                    if let Some(rv) = self.elem_view(rc)
-                        && rv.tag.eq_ignore_ascii_case(b"tr")
-                    {
+                } else if sv.tag.eq_ignore_ascii_case(b"tr") && Some(cur) != header_tr_idx {
+                    if header.is_empty() && body_rows.is_empty() {
+                        let _ = self.collect_header_cells_check_th(
+                            sv,
+                            depth + 1,
+                            &mut scratch,
+                            &mut header,
+                        );
+                    } else {
                         let mut row = Vec::new();
-                        self.collect_row_cells(rv, depth + 1, &mut scratch, &mut row);
+                        self.collect_row_cells(sv, depth + 1, &mut scratch, &mut row);
                         body_rows.push(row);
                     }
-                    rc = self.next_child(rc);
-                }
-            } else if sv.tag.eq_ignore_ascii_case(b"tr") {
-                let mut row = Vec::new();
-                let is_hdr =
-                    self.collect_header_cells_check_th(sv, depth + 1, &mut scratch, &mut row);
-                if header.is_empty() && (is_hdr || body_rows.is_empty()) {
-                    header = row;
-                } else {
-                    body_rows.push(row.into_iter().map(|(t, _)| t).collect());
                 }
             }
             cur = self.next_child(cur);
@@ -1773,7 +1763,7 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                                 push_md_url(buf, href, title.is_some());
                                 if let Some(t) = title {
                                     buf.push_str(" \"");
-                                    push_escaped_title(buf, t);
+                                    push_escaped_title_quoted(buf, t, '"');
                                     buf.push('"');
                                 }
                                 buf.push(')');
@@ -1796,7 +1786,7 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                             push_md_url(buf, src, title.is_some());
                             if let Some(t) = title {
                                 buf.push_str(" \"");
-                                push_escaped_title(buf, t);
+                                push_escaped_title_quoted(buf, t, '"');
                                 buf.push('"');
                             }
                             buf.push(')');
@@ -1854,22 +1844,6 @@ fn sanitize_md_comment(raw: &str) -> String {
         s.push(' ');
     }
     s
-}
-
-#[inline]
-fn is_thematic_break_line(rest: &[u8], marker: u8) -> bool {
-    let mut count = 0usize;
-    for &b in rest {
-        if b == b'\n' || b == b'\r' {
-            break;
-        }
-        if b == marker {
-            count += 1;
-        } else if b != b' ' && b != b'\t' {
-            return false;
-        }
-    }
-    count >= 3
 }
 
 /// Returns `true` when byte index `pos` sits after 0..=3 spaces at the start of a line.
@@ -1996,83 +1970,11 @@ fn push_escaped_md_text(out: &mut String, text: &str, ctx: EscapeCtx) {
             at_ls = false;
             at_content_line_start = true;
             ls_spaces = 0;
-            match ch {
-                '#' => {
-                    let mut j = i;
-                    while j < bytes.len() && bytes[j] == b'#' && j - i < 6 {
-                        j += 1;
-                    }
-                    if j == bytes.len() || matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r') {
-                        line_start_escape = true;
-                    }
-                }
-                '>' => {
-                    line_start_escape = true;
-                }
-                '-' | '+' | '*' => {
-                    let nb = bytes.get(i + 1).copied();
-                    if nb.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-                        || (ch != '+' && is_thematic_break_line(&bytes[i..], ch as u8))
-                    {
-                        line_start_escape = true;
-                    } else if ch == '-' {
-                        let mut j = i;
-                        while j < bytes.len() && bytes[j] == b'-' {
-                            j += 1;
-                        }
-                        while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                            j += 1;
-                        }
-                        if j == bytes.len() || matches!(bytes[j], b'\n' | b'\r') {
-                            line_start_escape = true;
-                        } else {
-                            let line_end = memchr::memchr2(b'\n', b'\r', &bytes[i..])
-                                .map_or(bytes.len(), |rel| i + rel);
-                            if super::block::parse_table_delim(&text[i..line_end]).is_some() {
-                                line_start_escape = true;
-                            }
-                        }
-                    }
-                }
-                '|' | ':' => {
-                    let line_end = memchr::memchr2(b'\n', b'\r', &bytes[i..])
-                        .map_or(bytes.len(), |rel| i + rel);
-                    if super::block::parse_table_delim(&text[i..line_end]).is_some() {
-                        line_start_escape = true;
-                    }
-                }
-                '=' => {
-                    let mut j = i;
-                    while j < bytes.len() && bytes[j] == b'=' {
-                        j += 1;
-                    }
-                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                        j += 1;
-                    }
-                    if j == bytes.len() || matches!(bytes[j], b'\n' | b'\r') {
-                        line_start_escape = true;
-                    }
-                }
-                '_' => {
-                    if is_thematic_break_line(&bytes[i..], b'_') {
-                        line_start_escape = true;
-                    }
-                }
-                '0'..='9' => {
-                    let mut j = i;
-                    while j < bytes.len() && bytes[j].is_ascii_digit() && j - i < 9 {
-                        j += 1;
-                    }
-                    if j < bytes.len()
-                        && matches!(bytes[j], b'.' | b')')
-                        && bytes
-                            .get(j + 1)
-                            .is_none_or(|&b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-                    {
-                        ordered_punct_pos = Some(j);
-                    }
-                }
-                '~' if bytes[i..].starts_with(b"~~~") => {
+            let line_end =
+                memchr::memchr2(b'\n', b'\r', &bytes[i..]).map_or(bytes.len(), |rel| i + rel);
+            match super::block::classify_line_start(&text[i..line_end]) {
+                super::block::LineStartKind::OrderedList(j) => ordered_punct_pos = Some(i + j),
+                super::block::LineStartKind::BlockMarker if !matches!(ch, '[' | '<') => {
                     line_start_escape = true;
                 }
                 _ => {}
@@ -2228,19 +2130,8 @@ fn line_start_escape_pos(text: &str, check_task_callout: bool) -> Option<usize> 
     (is_task || is_callout).then_some(0)
 }
 
-fn escape_line_start_into(out: &mut String, text: &str, check_task_callout: bool) {
+fn escape_line_start<'a>(text: &'a str, check_task_callout: bool) -> Cow<'a, str> {
     match line_start_escape_pos(text, check_task_callout) {
-        None => out.push_str(text),
-        Some(j) => {
-            out.push_str(&text[..j]);
-            out.push('\\');
-            out.push_str(&text[j..]);
-        }
-    }
-}
-
-fn escape_trimmed_block_start<'a>(text: &'a str) -> Cow<'a, str> {
-    match line_start_escape_pos(text, true) {
         None => Cow::Borrowed(text),
         Some(j) => {
             let mut s = String::with_capacity(text.len() + 1);
@@ -2288,7 +2179,7 @@ fn wrap_markdown_paragraph(text: &str, max_width: usize) -> String {
                 if wrapped_line_idx == 0 {
                     out.push_str(&line_buf);
                 } else {
-                    escape_line_start_into(&mut out, &line_buf, false);
+                    out.push_str(&escape_line_start(&line_buf, false));
                 }
                 out.push('\n');
                 line_buf.clear();
@@ -2301,7 +2192,7 @@ fn wrap_markdown_paragraph(text: &str, max_width: usize) -> String {
             if wrapped_line_idx == 0 {
                 out.push_str(&line_buf);
             } else {
-                escape_line_start_into(&mut out, &line_buf, false);
+                out.push_str(&escape_line_start(&line_buf, false));
             }
         }
         if had_hard_break {
@@ -2523,10 +2414,6 @@ pub(super) fn push_escaped_title_quoted(out: &mut String, title: &str, close_q: 
         }
         out.push(ch);
     }
-}
-
-fn push_escaped_title(out: &mut String, title: &str) {
-    push_escaped_title_quoted(out, title, '"');
 }
 
 fn push_escaped_alt(out: &mut String, alt: &str) {

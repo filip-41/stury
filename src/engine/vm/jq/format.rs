@@ -16,7 +16,7 @@ use crate::ir::JqFormatKind as F;
 use super::super::exec::unbox_primitive;
 use super::super::store::VmStore;
 use super::super::value::{ValueHandle as VH, ValueTag as VT};
-use super::json_ser::{format_json_short, handle_to_json, write_handle_json_with_work};
+use super::json_ser::{format_json_short, handle_to_json, handle_to_json_checked};
 use super::{EvalLimits, array_elements, err_val, promote_container};
 
 const B64_JQ_DECODE: GeneralPurpose = GeneralPurpose::new(
@@ -25,27 +25,6 @@ const B64_JQ_DECODE: GeneralPurpose = GeneralPurpose::new(
         .with_decode_padding_mode(DecodePaddingMode::Indifferent)
         .with_decode_allow_trailing_bits(true),
 );
-
-fn val_to_json_checked(
-    val: VH,
-    store: &VmStore<'_>,
-    limits: EvalLimits<'_>,
-) -> Result<String, String> {
-    let mut out = String::new();
-    let mut work = 0usize;
-    let res = write_handle_json_with_work(
-        val,
-        store,
-        &mut out,
-        limits.str_limit(),
-        &mut work,
-        limits.max_work,
-        limits.cancel,
-    );
-    limits.charge_work(work);
-    res?;
-    Ok(out)
-}
 
 fn val_as_text_bytes(
     val: VH,
@@ -59,7 +38,7 @@ fn val_as_text_bytes(
         }
         Ok(b.to_vec())
     } else {
-        Ok(val_to_json_checked(val, store, limits)?.into_bytes())
+        Ok(handle_to_json_checked(val, store, limits)?.into_bytes())
     }
 }
 
@@ -75,7 +54,7 @@ pub(crate) fn eval_jq_format(
     match fmt {
         F::Text if matches!(val.tag(), VT::StrInline | VT::StrSpan) => Ok(val),
         F::Text | F::Json => {
-            let s = val_to_json_checked(val, store, limits)?;
+            let s = handle_to_json_checked(val, store, limits)?;
             Ok(store.alloc_owned_str(s.as_bytes()))
         }
         F::Uri => {

@@ -159,7 +159,7 @@ impl CstParser<'_> {
         Ok(())
     }
 
-    fn push_ws_and_comments(&mut self) -> Result<(), EE> {
+    fn push_trivia(&mut self, stop_at_eol: bool) -> Result<(), EE> {
         while let Some(c) = self.byte_at(self.pos) {
             match c {
                 b' ' | b'\t' => {
@@ -176,13 +176,13 @@ impl CstParser<'_> {
                 }
                 b'\r' | b'\n' => {
                     let s = self.pos;
-                    if c == b'\r' && self.byte_at(self.pos + 1) == Some(b'\n') {
-                        self.pos += 2;
-                    } else {
-                        self.pos += 1;
-                    }
+                    self.pos +=
+                        1 + usize::from(c == b'\r' && self.byte_at(self.pos + 1) == Some(b'\n'));
                     self.b
                         .push_src_trivia(TriviaKind::Newline, s, self.pos - s)?;
+                    if stop_at_eol {
+                        break;
+                    }
                 }
                 b'#' => {
                     let s = self.pos;
@@ -196,45 +196,6 @@ impl CstParser<'_> {
                 }
                 _ => break,
             }
-        }
-        Ok(())
-    }
-
-    fn push_inline_trivia(&mut self) -> Result<(), EE> {
-        while let Some(c) = self.byte_at(self.pos) {
-            match c {
-                b' ' | b'\t' => {
-                    let s = self.pos;
-                    while self.byte_at(self.pos) == Some(c) {
-                        self.pos += 1;
-                    }
-                    let k = if c == b'\t' {
-                        TriviaKind::Tab
-                    } else {
-                        TriviaKind::Space
-                    };
-                    self.b.push_src_trivia(k, s, self.pos - s)?;
-                }
-                b'#' => {
-                    let s = self.pos;
-                    while let Some(x) = self.byte_at(self.pos)
-                        && !matches!(x, b'\n' | b'\r')
-                    {
-                        self.pos += 1;
-                    }
-                    self.b
-                        .push_src_trivia(TriviaKind::LineComment, s, self.pos - s)?;
-                    break;
-                }
-                _ => break,
-            }
-        }
-        if self.byte_at(self.pos) == Some(b'\r') && self.byte_at(self.pos + 1) == Some(b'\n') {
-            self.b.push_src_trivia(TriviaKind::Newline, self.pos, 2)?;
-            self.pos += 2;
-        } else if matches!(self.byte_at(self.pos), Some(b'\n' | b'\r')) {
-            self.b.push_src_trivia(TriviaKind::Newline, self.pos, 1)?;
-            self.pos += 1;
         }
         Ok(())
     }
@@ -245,7 +206,7 @@ impl CstParser<'_> {
             p += 1;
         }
         if matches!(self.byte_at(p), Some(b'#' | b'\n' | b'\r') | None) {
-            self.push_inline_trivia()?;
+            self.push_trivia(true)?;
         }
         Ok(())
     }
@@ -274,7 +235,7 @@ impl CstParser<'_> {
         }
         loop {
             let l0 = self.b.mark_trivia();
-            self.push_ws_and_comments()?;
+            self.push_trivia(false)?;
             let l1 = self.b.mark_trivia();
             let Some(c) = self.byte_at(self.pos) else {
                 if close.is_some() {
@@ -305,13 +266,13 @@ impl CstParser<'_> {
             push_src_tok(self.b, TK::IDENT, 0, ks, ke, (l0, l1, k_t1))?;
 
             let s0 = self.b.mark_trivia();
-            self.push_ws_and_comments()?;
+            self.push_trivia(false)?;
             let s1 = self.b.mark_trivia();
 
             if self.byte_at(self.pos) == Some(b':') {
                 let cs = self.pos;
                 self.pos += 1;
-                self.push_ws_and_comments()?;
+                self.push_trivia(false)?;
                 let st1 = self.b.mark_trivia();
                 push_src_tok(self.b, TK::PUNCT, 0, cs, cs + 1, (s0, s1, st1))?;
                 self.parse_value(depth, (st1, st1), false)?;
@@ -324,7 +285,7 @@ impl CstParser<'_> {
             // Support optional ',' or ';' even after a newline/comment (`a: 1 # c\n , b: 2`).
             if matches!(self.peek_past_ws_and_comments(), Some(b',' | b';')) {
                 let c0 = self.b.mark_trivia();
-                self.push_ws_and_comments()?;
+                self.push_trivia(false)?;
                 let c1 = self.b.mark_trivia();
                 let ss = self.pos;
                 self.pos += 1;
@@ -347,7 +308,7 @@ impl CstParser<'_> {
                 let s = self.pos;
                 self.pos += 1;
                 self.b.start_node(SK::OBJECT, NF::FLOW, 0)?;
-                self.push_inline_trivia()?;
+                self.push_trivia(true)?;
                 let t1 = self.b.mark_trivia();
                 push_src_tok(self.b, TK::PUNCT, 0, s, s + 1, (lead.0, lead.1, t1))?;
                 self.parse_members(Some(close), depth + 1)?;
@@ -364,12 +325,12 @@ impl CstParser<'_> {
                 let s = self.pos;
                 self.pos += 1;
                 self.b.start_node(SK::ARRAY, NF::FLOW, 0)?;
-                self.push_ws_and_comments()?;
+                self.push_trivia(false)?;
                 let ot1 = self.b.mark_trivia();
                 push_src_tok(self.b, TK::PUNCT, 0, s, s + 1, (lead.0, lead.1, ot1))?;
                 loop {
                     let il0 = self.b.mark_trivia();
-                    self.push_ws_and_comments()?;
+                    self.push_trivia(false)?;
                     let il1 = self.b.mark_trivia();
                     if self.byte_at(self.pos) == Some(b']') {
                         let cs = self.pos;
@@ -383,7 +344,7 @@ impl CstParser<'_> {
                     self.b.start_node(SK::ITEM, 0, 0)?;
                     self.parse_value(depth + 1, (il0, il1), true)?;
                     let cl0 = self.b.mark_trivia();
-                    self.push_ws_and_comments()?;
+                    self.push_trivia(false)?;
                     let cl1 = self.b.mark_trivia();
                     if self.byte_at(self.pos) == Some(b',') {
                         let cms = self.pos;
@@ -423,7 +384,7 @@ impl CstParser<'_> {
                     let save_pos = self.pos;
                     let next_nonws = self.peek_past_ws_and_comments();
                     if matches!(next_nonws, Some(b'"' | b'\'')) {
-                        self.push_ws_and_comments()?;
+                        self.push_trivia(false)?;
                         let t1 = self.b.mark_trivia();
                         push_src_tok(self.b, TK::STRING, fl, s, end, (cur_lead.0, cur_lead.1, t1))?;
                         cur_lead = (t1, t1);
@@ -503,26 +464,34 @@ impl<'t> TpProjector<'t> {
         u32::try_from(idx).map_err(|_| EE::Limit(CstLimitError::NodeLimitExceeded))
     }
 
-    fn record_node_comments(&mut self, nid: NodeId, tape_idx: u32) {
-        if let Some(ft) = self.tree.first_token(nid)
-            && self.tree.token(ft).is_some_and(|t| t.has_comment())
-        {
+    fn record_tok_comments(&mut self, tok: TokenId, tape_idx: u32, lead: bool, trail: bool) {
+        if !self.tree.token(tok).is_some_and(|t| t.has_comment()) {
+            return;
+        }
+        if lead {
             record_trivia_comments_to_facts(
                 self.tree,
                 &mut self.facts,
-                self.tree.leading_trivia(ft),
+                self.tree.leading_trivia(tok),
                 tape_idx,
             );
         }
-        if let Some(lt) = self.tree.last_token(nid)
-            && self.tree.token(lt).is_some_and(|t| t.has_comment())
-        {
+        if trail {
             record_trivia_comments_to_facts(
                 self.tree,
                 &mut self.facts,
-                self.tree.trailing_trivia(lt),
+                self.tree.trailing_trivia(tok),
                 tape_idx,
             );
+        }
+    }
+
+    fn record_node_comments(&mut self, nid: NodeId, tape_idx: u32) {
+        if let Some(ft) = self.tree.first_token(nid) {
+            self.record_tok_comments(ft, tape_idx, true, false);
+        }
+        if let Some(lt) = self.tree.last_token(nid) {
+            self.record_tok_comments(lt, tape_idx, false, true);
         }
     }
 
@@ -561,20 +530,8 @@ impl<'t> TpProjector<'t> {
             .first()
             .and_then(|c| c.as_token())
             && self.tree.is_tok_kind(open_tok, TK::PUNCT)
-            && self.tree.token(open_tok).is_some_and(|t| t.has_comment())
         {
-            record_trivia_comments_to_facts(
-                self.tree,
-                &mut self.facts,
-                self.tree.leading_trivia(open_tok),
-                obj_ti,
-            );
-            record_trivia_comments_to_facts(
-                self.tree,
-                &mut self.facts,
-                self.tree.trailing_trivia(open_tok),
-                obj_ti,
-            );
+            self.record_tok_comments(open_tok, obj_ti, true, true);
         }
         self.tb.begin_object();
         for k in order {
@@ -584,31 +541,12 @@ impl<'t> TpProjector<'t> {
             // Record leading comments for both the first and any repeated occurrences of `k`
             // plus any comments attached to `:`, `,`, or `;` punctuation tokens on each member.
             for &(_, kt, member) in vals {
-                if self.tree.token(kt).is_some_and(|t| t.has_comment()) {
-                    record_trivia_comments_to_facts(
-                        self.tree,
-                        &mut self.facts,
-                        self.tree.leading_trivia(kt),
-                        k_ti,
-                    );
-                }
+                self.record_tok_comments(kt, k_ti, true, false);
                 for mch in self.tree.children_of(member) {
                     if let Some(pt) = mch.as_token()
                         && self.tree.is_tok_kind(pt, TK::PUNCT)
-                        && self.tree.token(pt).is_some_and(|t| t.has_comment())
                     {
-                        record_trivia_comments_to_facts(
-                            self.tree,
-                            &mut self.facts,
-                            self.tree.leading_trivia(pt),
-                            k_ti,
-                        );
-                        record_trivia_comments_to_facts(
-                            self.tree,
-                            &mut self.facts,
-                            self.tree.trailing_trivia(pt),
-                            k_ti,
-                        );
+                        self.record_tok_comments(pt, k_ti, true, true);
                     }
                 }
             }
@@ -627,29 +565,11 @@ impl<'t> TpProjector<'t> {
         }
         // Record footer comments before closing `}`/`>` (or EOF for root) and inline comments
         // trailing `}`/`>`.
-        if let Some(last_tok) = self.tree.last_child_token(obj)
-            && self.tree.token(last_tok).is_some_and(|t| t.has_comment())
-        {
+        if let Some(last_tok) = self.tree.last_child_token(obj) {
             if self.tree.is_tok_kind(last_tok, TK::EOF) {
-                record_trivia_comments_to_facts(
-                    self.tree,
-                    &mut self.facts,
-                    self.tree.leading_trivia(last_tok),
-                    obj_ti,
-                );
+                self.record_tok_comments(last_tok, obj_ti, true, false);
             } else if self.tree.is_tok_kind(last_tok, TK::PUNCT) {
-                record_trivia_comments_to_facts(
-                    self.tree,
-                    &mut self.facts,
-                    self.tree.leading_trivia(last_tok),
-                    obj_ti,
-                );
-                record_trivia_comments_to_facts(
-                    self.tree,
-                    &mut self.facts,
-                    self.tree.trailing_trivia(last_tok),
-                    obj_ti,
-                );
+                self.record_tok_comments(last_tok, obj_ti, true, true);
             }
         }
         self.tb.end_object();
@@ -993,11 +913,7 @@ fn build_member(
     if let Some(vn) = vc.as_node()
         && let Some((owner, lt)) = ed.tree().last_token_with_owner(vn)
     {
-        let mut tr = ed.tree().trailing_trivia(lt).to_vec();
-        if !has_nl(&tr) {
-            tr.push(ed.nl(nl)?);
-            ed.set_trail(owner, lt, tr);
-        }
+        ensure_tok_nl(ed, owner, lt, nl)?;
     }
     Ok(ChildId::node(ed.alloc_synth_node(
         SK::MEMBER,
@@ -1017,6 +933,23 @@ fn ensure_tok_nl(
     if !has_nl(&tr) {
         tr.push(ed.nl(nl)?);
         ed.set_trail(owner, lt, tr);
+    }
+    Ok(())
+}
+
+fn ensure_child_nl(
+    ed: &mut BatchEditor<'_>,
+    parent: NodeId,
+    child: ChildId,
+    nl: &[u8],
+) -> Result<(), EE> {
+    let last = child.as_token().map(|t| (parent, t)).or_else(|| {
+        child
+            .as_node()
+            .and_then(|n| ed.tree().last_token_with_owner(n))
+    });
+    if let Some((o, lt)) = last {
+        ensure_tok_nl(ed, o, lt, nl)?;
     }
     Ok(())
 }
@@ -1227,17 +1160,11 @@ impl CstEditDriver for TextprotoCstAdapter {
                 }
                 _ => return Err(EE::InvalidTarget),
             };
-            if kind == SK::OBJECT && slot > 0 {
-                let prev = ed.tree().children_of(c).get(slot - 1).copied();
-                if let Some(p) = prev {
-                    let last = p
-                        .as_token()
-                        .map(|t| (c, t))
-                        .or_else(|| p.as_node().and_then(|n| ed.tree().last_token_with_owner(n)));
-                    if let Some((o, lt)) = last {
-                        ensure_tok_nl(ed, o, lt, nl)?;
-                    }
-                }
+            if kind == SK::OBJECT
+                && slot > 0
+                && let Some(p) = ed.tree().children_of(c).get(slot - 1).copied()
+            {
+                ensure_child_nl(ed, c, p, nl)?;
             }
             created = new_child.as_node().ok_or(EE::InvalidTarget)?;
             if kind == SK::ARRAY {
@@ -1406,13 +1333,7 @@ impl CstEditDriver for TextprotoCstAdapter {
             apply_hoisted_comment(ed, hoisted.as_ref());
             ed.splice_children(sc, ss..ss + 1, Vec::new());
             if let Some(prev) = prev_obj_child {
-                let last = prev.as_token().map(|t| (dc, t)).or_else(|| {
-                    prev.as_node()
-                        .and_then(|n| ed.tree().last_token_with_owner(n))
-                });
-                if let Some((o, lt)) = last {
-                    ensure_tok_nl(ed, o, lt, nl)?;
-                }
+                ensure_child_nl(ed, dc, prev, nl)?;
             }
             ed.splice_children(dc, eff_slot..eff_slot, vec![ec]);
             if dk == Some(SK::OBJECT)

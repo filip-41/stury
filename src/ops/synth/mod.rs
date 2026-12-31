@@ -294,7 +294,7 @@ impl<'a> PreparedProfile<'a> {
 
     /// Returns direct child property names observed at root (`""`) in sorted order.
     #[must_use]
-    pub fn root_props(&self) -> Vec<&'a str> {
+    fn root_props(&self) -> Vec<&'a str> {
         self.by_path
             .get("")
             .map(|p| p.profile.prop_presence.keys().map(String::as_str).collect())
@@ -1054,45 +1054,14 @@ fn emit_random_primitive(rng: &mut SplitMix64, limits: &SynthLimits, out: &mut V
 }
 
 fn emit_literal(lit: &SchemaLiteral, out: &mut Vec<u8>) {
-    match lit {
-        SchemaLiteral::Null => out.extend_from_slice(b"null"),
-        SchemaLiteral::Bool(b) => {
-            if *b {
-                out.extend_from_slice(b"true");
-            } else {
-                out.extend_from_slice(b"false");
-            }
-        }
-        SchemaLiteral::Number(d) => out.extend_from_slice(format!("{d}").as_bytes()),
-        SchemaLiteral::String(s) => push_json_str(out, s),
-        SchemaLiteral::Binary(b) => {
-            let mut hex = String::with_capacity(b.len() * 2);
-            crate::model::write::encode_hex_lower(b, &mut hex);
-            push_json_str(out, &hex);
-        }
-        SchemaLiteral::Array(items) => {
-            out.push(b'[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                emit_literal(item, out);
-            }
-            out.push(b']');
-        }
-        SchemaLiteral::Object(entries) => {
-            out.push(b'{');
-            for (i, (k, v)) in entries.iter().enumerate() {
-                if i > 0 {
-                    out.push(b',');
-                }
-                push_json_str(out, k);
-                out.push(b':');
-                emit_literal(v, out);
-            }
-            out.push(b'}');
-        }
-    }
+    out.extend_from_slice(
+        crate::ops::schema::format_literal_json(
+            lit,
+            crate::ops::schema::BinaryEncoding::Hex,
+            false,
+        )
+        .as_bytes(),
+    );
 }
 
 fn gen_ascii_str(rng: &mut SplitMix64, min_l: usize, max_l: usize) -> String {

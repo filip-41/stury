@@ -7,83 +7,173 @@ use stury::formats::logfmt::{
 use stury::model::format::Duplicates;
 use stury::model::{DemandSink, NodeKind, NodeRole, ParseErrorKind, SinkAction};
 
-#[test]
-fn sink_action_key_before_value_and_skip_subtree_dedup_max_nodes() {
-    struct KeyAbortOnMalformed;
-    impl DemandSink for KeyAbortOnMalformed {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            _: u64,
-            _: u32,
-            _: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            if role == NodeRole::Key {
-                ((), SinkAction::Abort)
-            } else {
-                ((), SinkAction::Continue)
-            }
+struct RecordSink<'a> {
+    src: &'a [u8],
+    records: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    cur_key: Option<Vec<u8>>,
+}
+
+impl<'a> RecordSink<'a> {
+    fn new(src: &'a [u8]) -> Self {
+        Self {
+            src,
+            records: Vec::new(),
+            cur_key: None,
         }
     }
+    fn push_raw(&mut self, role: NodeRole, raw: Vec<u8>) {
+        if role == NodeRole::Key {
+            self.cur_key = Some(raw);
+        } else if let Some(k) = self.cur_key.take() {
+            self.records.last_mut().unwrap().push((k, raw));
+        }
+    }
+}
+
+impl DemandSink for RecordSink<'_> {
+    type Regs = ();
+    fn init_regs(&mut self) {}
+    fn finish_regs(&mut self, (): ()) {}
+    fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
+        self.records.push(Vec::new());
+        ((), SinkAction::Continue)
+    }
+    fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
+        ((), SinkAction::Continue)
+    }
+    fn on_scalar(
+        &mut self,
+        (): (),
+        lo: u64,
+        len: u32,
+        _: NodeKind,
+        role: NodeRole,
+        _: u16,
+    ) -> ((), SinkAction) {
+        let s = lo as usize;
+        self.push_raw(role, self.src[s..s + len as usize].to_vec());
+        ((), SinkAction::Continue)
+    }
+    fn on_scalar_bytes(
+        &mut self,
+        (): (),
+        bytes: &[u8],
+        _: NodeKind,
+        role: NodeRole,
+        _: u16,
+    ) -> ((), SinkAction) {
+        self.push_raw(role, bytes.to_vec());
+        ((), SinkAction::Continue)
+    }
+}
+
+struct ActionSink {
+    on_open_action: SinkAction,
+    on_key_action: SinkAction,
+    on_val_action: SinkAction,
+    depth: i32,
+    opens: usize,
+    abort_on_open: Option<usize>,
+    check_balance: bool,
+}
+
+impl ActionSink {
+    fn new() -> Self {
+        Self {
+            on_open_action: SinkAction::Continue,
+            on_key_action: SinkAction::Continue,
+            on_val_action: SinkAction::Continue,
+            depth: 0,
+            opens: 0,
+            abort_on_open: None,
+            check_balance: false,
+        }
+    }
+}
+
+impl DemandSink for ActionSink {
+    type Regs = ();
+    fn init_regs(&mut self) {}
+    fn finish_regs(&mut self, (): ()) {}
+    fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
+        self.opens += 1;
+        if self.abort_on_open == Some(self.opens) {
+            return ((), SinkAction::Abort);
+        }
+        if self.check_balance {
+            self.depth += 1;
+            assert_eq!(self.depth, 1, "double on_open on mixed line!");
+        }
+        ((), self.on_open_action)
+    }
+    fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
+        if self.check_balance {
+            self.depth -= 1;
+            assert_eq!(self.depth, 0);
+        }
+        ((), SinkAction::Continue)
+    }
+    fn on_scalar(
+        &mut self,
+        (): (),
+        _: u64,
+        _: u32,
+        _: NodeKind,
+        role: NodeRole,
+        _: u16,
+    ) -> ((), SinkAction) {
+        (
+            (),
+            if role == NodeRole::Key {
+                self.on_key_action
+            } else {
+                self.on_val_action
+            },
+        )
+    }
+    fn on_scalar_bytes(
+        &mut self,
+        (): (),
+        _: &[u8],
+        _: NodeKind,
+        role: NodeRole,
+        _: u16,
+    ) -> ((), SinkAction) {
+        (
+            (),
+            if role == NodeRole::Key {
+                self.on_key_action
+            } else {
+                self.on_val_action
+            },
+        )
+    }
+}
+
+#[test]
+fn sink_action_key_before_value_and_skip_subtree_dedup_max_nodes() {
     // `on_scalar(Key)` MUST fire before scanning/validating the malformed value `"unterminated`.
+    let mut key_abort = ActionSink {
+        on_key_action: SinkAction::Abort,
+        ..ActionSink::new()
+    };
     let err = stream_logfmt_zero_dom(
         br#"a="unterminated"#,
         LogfmtOptions {
             duplicates: Duplicates::First,
             ..Default::default()
         },
-        &mut KeyAbortOnMalformed,
+        &mut key_abort,
     )
     .unwrap_err();
     assert_eq!(err.kind, ParseErrorKind::SinkAborted);
 
     // SkipSubtree on on_open MUST deduplicate `max_nodes` under Duplicates::First and ::Last.
-    struct SkipOpen;
-    impl DemandSink for SkipOpen {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            ((), SinkAction::SkipSubtree)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            _: u64,
-            _: u32,
-            _: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar_bytes(
-            &mut self,
-            (): (),
-            _: &[u8],
-            _: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-    }
+    let mut skip_open = ActionSink {
+        on_open_action: SinkAction::SkipSubtree,
+        ..ActionSink::new()
+    };
     for dup in [Duplicates::First, Duplicates::Last] {
-        // Surviving nodes: 1 Object + 2 unique keys (a, b) * 2 = 5.
         let ok = stream_logfmt_zero_dom(
             b"a=1 b=2 a=3 b=4",
             LogfmtOptions {
@@ -91,7 +181,7 @@ fn sink_action_key_before_value_and_skip_subtree_dedup_max_nodes() {
                 max_nodes: 5,
                 ..Default::default()
             },
-            &mut SkipOpen,
+            &mut skip_open,
         );
         assert!(ok.is_ok(), "dup={dup:?}: {ok:?}");
     }
@@ -102,7 +192,7 @@ fn sink_action_key_before_value_and_skip_subtree_dedup_max_nodes() {
             max_nodes: 5,
             ..Default::default()
         },
-        &mut SkipOpen,
+        &mut skip_open,
     );
     assert_eq!(err_all.unwrap_err().kind, ParseErrorKind::NodeLimitExceeded);
 }
@@ -134,43 +224,9 @@ fn strip_bom_only_at_offset_zero() {
     assert!(validate_logfmt_with_bom(bom_line, LogfmtOptions::default(), true).is_ok());
 
     // When `strip_bom = false` (chunk 1+), the BOM bytes are kept as part of the key.
-    let mut keys = Vec::new();
-    struct KeyGrab<'a> {
-        src: &'a [u8],
-        keys: &'a mut Vec<Vec<u8>>,
-    }
-    impl DemandSink for KeyGrab<'_> {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            lo: u64,
-            len: u32,
-            _: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            if role == NodeRole::Key {
-                let s = lo as usize;
-                self.keys.push(self.src[s..s + len as usize].to_vec());
-            }
-            ((), SinkAction::Continue)
-        }
-    }
-    let mut grab = KeyGrab {
-        src: bom_line,
-        keys: &mut keys,
-    };
+    let mut grab = RecordSink::new(bom_line);
     stream_logfmt_zero_dom_with_bom(bom_line, LogfmtOptions::default(), false, &mut grab).unwrap();
-    assert_eq!(keys[0], b"\xEF\xBB\xBFa");
+    assert_eq!(grab.records[0][0].0, b"\xEF\xBB\xBFa");
 }
 
 #[test]
@@ -188,64 +244,10 @@ fn inspect_logfmt_double_bom_strips_only_one_leading_bom() {
 fn stream_zero_dom_with_bom_false_preserves_bom_comment_key_and_sniff() {
     let input =
         b"\xEF\xBB\xBF#k=v\n192.168.1.5 - - [28/Dec/2026:21:18:05 +0100] \"GET / HTTP/1.1\" 200 1\n";
-    struct RecordKeys<'a> {
-        src: &'a [u8],
-        records: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
-        cur_key: Option<Vec<u8>>,
-    }
-    impl DemandSink for RecordKeys<'_> {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            self.records.push(Vec::new());
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            lo: u64,
-            len: u32,
-            _: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            let s = lo as usize;
-            let raw = self.src[s..s + len as usize].to_vec();
-            if role == NodeRole::Key {
-                self.cur_key = Some(raw);
-            } else if let Some(k) = self.cur_key.take() {
-                self.records.last_mut().unwrap().push((k, raw));
-            }
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar_bytes(
-            &mut self,
-            (): (),
-            bytes: &[u8],
-            _: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            if role == NodeRole::Key {
-                self.cur_key = Some(bytes.to_vec());
-            } else if let Some(k) = self.cur_key.take() {
-                self.records.last_mut().unwrap().push((k, bytes.to_vec()));
-            }
-            ((), SinkAction::Continue)
-        }
-    }
 
     // With `strip_bom = false`, sniffing must NOT strip the BOM (so line 1 stays logfmt,
     // not a `#` comment) and the emitted first key preserves `\u{FEFF}#k`.
-    let mut no_strip = RecordKeys {
-        src: input,
-        records: Vec::new(),
-        cur_key: None,
-    };
+    let mut no_strip = RecordSink::new(input);
     stream_logfmt_zero_dom_with_bom(input, LogfmtOptions::default(), false, &mut no_strip).unwrap();
     assert_eq!(no_strip.records.len(), 2);
     assert_eq!(
@@ -256,11 +258,7 @@ fn stream_zero_dom_with_bom_false_preserves_bom_comment_key_and_sniff() {
 
     // Contrast: with `strip_bom = true`, the BOM is stripped, `#k=v` is treated as a comment,
     // and only the CLF record is emitted.
-    let mut with_strip = RecordKeys {
-        src: input,
-        records: Vec::new(),
-        cur_key: None,
-    };
+    let mut with_strip = RecordSink::new(input);
     stream_logfmt_zero_dom_with_bom(input, LogfmtOptions::default(), true, &mut with_strip)
         .unwrap();
     assert_eq!(with_strip.records.len(), 1);
@@ -282,8 +280,8 @@ fn explicit_clf_mode_rejects_logfmt() {
 #[cfg(feature = "cli")]
 #[test]
 fn cli_logfmt_and_clf_end_to_end() {
-    use std::process::Command;
-    let bin = env!("CARGO_BIN_EXE_stury");
+    use crate::common::cli::{cli_err, cli_ok, cli_ok_contains};
+
     let dir = std::env::temp_dir().join(format!("stury_logfmt_e2e_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -296,46 +294,23 @@ fn cli_logfmt_and_clf_end_to_end() {
     log_buf.push_str("id=70 val=oops level=warn extra=hello\n");
     let log_path = dir.join("het.log");
     std::fs::write(&log_path, &log_buf).unwrap();
+    let log_s = log_path.to_str().unwrap();
 
-    // jq MUST keep `extra` and drifted `val` on row 70 (since Logfmt is excluded from `is_table`).
-    let out = Command::new(bin)
-        .args([
+    cli_ok_contains(
+        &[
             "--from",
             "logfmt",
             "select(.id == 70) | {val, extra}",
-            log_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+            log_s,
+        ],
+        None,
+        &["\"oops\"", "\"hello\""],
     );
-    let s = String::from_utf8(out.stdout).unwrap();
-    assert!(s.contains("\"oops\"") && s.contains("\"hello\""), "{s}");
-
-    // validate
-    let v = Command::new(bin)
-        .args(["validate", "--from", "logfmt", log_path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(v.status.success(), "{}", String::from_utf8_lossy(&v.stderr));
-
-    // inspect
-    let ins = Command::new(bin)
-        .args(["inspect", "--from", "logfmt", log_path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        ins.status.success(),
-        "{}",
-        String::from_utf8_lossy(&ins.stderr)
-    );
-    let is = String::from_utf8(ins.stdout).unwrap();
-    assert!(
-        is.contains("\"dialect\": \"logfmt\"") && is.contains("\"records\": 71"),
-        "{is}"
+    cli_ok(&["validate", "--from", "logfmt", log_s], None);
+    cli_ok_contains(
+        &["inspect", "--from", "logfmt", log_s],
+        None,
+        &["\"dialect\": \"logfmt\"", "\"records\": 71"],
     );
 
     // Explicit --from clf / combined-log / access-log / logfmt:clf
@@ -348,63 +323,27 @@ fn cli_logfmt_and_clf_end_to_end() {
         ),
     )
     .unwrap();
+    let clf_s = clf_path.to_str().unwrap();
     for flag in ["clf", "combined-log", "access-log", "logfmt:clf"] {
-        let out = Command::new(bin)
-            .args([
+        cli_ok_contains(
+            &[
                 "--from",
                 flag,
                 "--sql",
                 "SELECT method, status FROM input WHERE status >= 400",
-                clf_path.to_str().unwrap(),
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "flag={flag}: {}",
-            String::from_utf8_lossy(&out.stderr)
+                clf_s,
+            ],
+            None,
+            &["POST", "404"],
         );
-        let s = String::from_utf8(out.stdout).unwrap();
-        assert!(s.contains("POST") && s.contains("404"), "flag={flag}: {s}");
     }
 
-    // --from clf MUST reject plain logfmt lines.
-    let bad = Command::new(bin)
-        .args(["validate", "--from", "clf", log_path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        !bad.status.success(),
-        "expected --from clf to reject logfmt"
-    );
-
-    // --stream & fmt roundtrip
-    let st = Command::new(bin)
-        .args([
-            "fmt",
-            "--from",
-            "logfmt",
-            "--to",
-            "json",
-            log_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        st.status.success(),
-        "{}",
-        String::from_utf8_lossy(&st.stderr)
-    );
-
-    let ins_clf = Command::new(bin)
-        .args(["inspect", "--from", "clf", clf_path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(ins_clf.status.success());
-    let ic = String::from_utf8(ins_clf.stdout).unwrap();
-    assert!(
-        ic.contains("\"dialect\": \"clf\"") && ic.contains("\"clf_records\": 2"),
-        "{ic}"
+    cli_err(&["validate", "--from", "clf", log_s], None);
+    cli_ok(&["fmt", "--from", "logfmt", "--to", "json", log_s], None);
+    cli_ok_contains(
+        &["inspect", "--from", "clf", clf_s],
+        None,
+        &["\"dialect\": \"clf\"", "\"clf_records\": 2"],
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -436,64 +375,18 @@ fn mixed_logfmt_clf_single_open_and_abort_not_swallowed() {
         "host=api status=500\n",
     )
     .as_bytes();
-    struct BalanceSink {
-        depth: i32,
-        opens: usize,
-        abort_on_open: Option<usize>,
-    }
-    impl DemandSink for BalanceSink {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            self.opens += 1;
-            if self.abort_on_open == Some(self.opens) {
-                return ((), SinkAction::Abort);
-            }
-            self.depth += 1;
-            assert_eq!(self.depth, 1, "double on_open on mixed line!");
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            self.depth -= 1;
-            assert_eq!(self.depth, 0);
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            _: u64,
-            _: u32,
-            _: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar_bytes(
-            &mut self,
-            (): (),
-            _: &[u8],
-            _: NodeKind,
-            _: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-    }
-    let mut bs = BalanceSink {
-        depth: 0,
-        opens: 0,
-        abort_on_open: None,
+    let mut bs = ActionSink {
+        check_balance: true,
+        ..ActionSink::new()
     };
     stream_logfmt_zero_dom(mixed, LogfmtOptions::default(), &mut bs).unwrap();
     assert_eq!(bs.opens, 3);
     assert_eq!(bs.depth, 0);
 
-    let mut ab = BalanceSink {
-        depth: 0,
-        opens: 0,
+    let mut ab = ActionSink {
+        check_balance: true,
         abort_on_open: Some(2),
+        ..ActionSink::new()
     };
     let err = stream_logfmt_zero_dom(mixed, LogfmtOptions::default(), &mut ab).unwrap_err();
     assert_eq!(err.kind, ParseErrorKind::SinkAborted);
@@ -501,35 +394,12 @@ fn mixed_logfmt_clf_single_open_and_abort_not_swallowed() {
 
 #[test]
 fn bare_key_stop_offset_in_stream_fast_last() {
-    struct StopOnFirstVal;
-    impl DemandSink for StopOnFirstVal {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            _: u64,
-            _: u32,
-            _: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            if role == NodeRole::Value {
-                ((), SinkAction::Stop)
-            } else {
-                ((), SinkAction::Continue)
-            }
-        }
-    }
-    let input = b"flag next=1\n";
-    let off = stream_logfmt_zero_dom(input, LogfmtOptions::default(), &mut StopOnFirstVal).unwrap();
+    let mut stop_val = ActionSink {
+        on_val_action: SinkAction::Stop,
+        ..ActionSink::new()
+    };
+    let off =
+        stream_logfmt_zero_dom(b"flag next=1\n", LogfmtOptions::default(), &mut stop_val).unwrap();
     assert_eq!(off, 4, "bare key 'flag' Stop offset must be 4");
 }
 
@@ -888,57 +758,6 @@ fn non_slice_read_at_error_offset_with_leading_bom_across_64k() {
 
 #[test]
 fn funnel_next_pair_fast_64_byte_window_boundaries() {
-    struct CaptureSink<'a> {
-        src: &'a [u8],
-        records: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
-        cur_key: Option<Vec<u8>>,
-    }
-    impl DemandSink for CaptureSink<'_> {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            self.records.push(Vec::new());
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            lo: u64,
-            len: u32,
-            _: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            let s = lo as usize;
-            let raw = self.src[s..s + len as usize].to_vec();
-            if role == NodeRole::Key {
-                self.cur_key = Some(raw);
-            } else if let Some(k) = self.cur_key.take() {
-                self.records.last_mut().unwrap().push((k, raw));
-            }
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar_bytes(
-            &mut self,
-            (): (),
-            bytes: &[u8],
-            _: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            if role == NodeRole::Key {
-                self.cur_key = Some(bytes.to_vec());
-            } else if let Some(k) = self.cur_key.take() {
-                self.records.last_mut().unwrap().push((k, bytes.to_vec()));
-            }
-            ((), SinkAction::Continue)
-        }
-    }
-
     let val60 = "a".repeat(60);
     let key62 = "k".repeat(62);
 
@@ -965,7 +784,6 @@ fn funnel_next_pair_fast_64_byte_window_boundaries() {
             ..Default::default()
         };
 
-        // Valid cases via `stream_logfmt_zero_dom`.
         for (label, input, expected) in [
             (
                 "end_off==64+nl",
@@ -994,59 +812,54 @@ fn funnel_next_pair_fast_64_byte_window_boundaries() {
                 ],
             ),
         ] {
-            let mut cap = CaptureSink {
-                src: input,
-                records: Vec::new(),
-                cur_key: None,
-            };
+            let mut cap = RecordSink::new(input);
             let consumed = stream_logfmt_zero_dom(input, opts, &mut cap)
                 .unwrap_or_else(|e| panic!("{label} ({dup:?}) failed: {e:?}"));
             assert_eq!(consumed, input.len(), "{label} ({dup:?})");
             assert_eq!(cap.records, vec![expected], "{label} ({dup:?})");
         }
 
-        // Malformed cases via `stream_logfmt_zero_dom`.
-        for (label, input, exp_kind, exp_off) in [
+        let bad_cases = [
             (
                 "end_off==64+trailing",
                 q_end64_bad.as_bytes(),
                 ParseErrorKind::TrailingBytes,
-                64usize,
+                64u64,
             ),
             (
                 "v_off==63+trailing",
                 voff63_bad_trail.as_bytes(),
                 ParseErrorKind::TrailingBytes,
-                70usize,
+                70u64,
             ),
             (
                 "v_off==63+unterm",
                 voff63_bad_unterm.as_bytes(),
                 ParseErrorKind::UnexpectedEof,
-                63usize,
+                63u64,
             ),
             (
                 "unq_end>=64+emb_quote_unterm",
                 unq_emb_quote_unterm.as_bytes(),
                 ParseErrorKind::UnexpectedByte,
-                60usize,
+                60u64,
             ),
             (
                 "unq_end>=64+emb_quote_paired",
                 unq_emb_quote_paired.as_bytes(),
                 ParseErrorKind::UnexpectedByte,
-                60usize,
+                60u64,
             ),
-        ] {
-            let mut cap = CaptureSink {
-                src: input,
-                records: Vec::new(),
-                cur_key: None,
-            };
+        ];
+        for (label, input, exp_kind, exp_off) in bad_cases {
+            let mut cap = RecordSink::new(input);
             let err = stream_logfmt_zero_dom(input, opts, &mut cap)
                 .expect_err(&format!("{label} ({dup:?}) must fail"));
-            assert_eq!(err.kind, exp_kind, "{label} ({dup:?}) kind");
-            assert_eq!(err.offset, exp_off as u64, "{label} ({dup:?}) offset");
+            assert_eq!(
+                (err.kind, err.offset),
+                (exp_kind, exp_off),
+                "{label} ({dup:?})"
+            );
         }
 
         #[cfg(feature = "__columnar")]
@@ -1056,73 +869,53 @@ fn funnel_next_pair_fast_64_byte_window_boundaries() {
             use stury::model::SourceErrorKind;
             use stury::model::columnar::ScalarValue;
 
-            let t1 = read_logfmt_table_batches(q_end64_nl.as_bytes(), opts, &NeverCancel).unwrap();
-            assert_eq!(t1.names, vec!["k"]);
-            assert_eq!(
-                t1.batches[0].columns[0].slice_row_typed_scalar(0),
-                ScalarValue::Utf8(val60.clone()),
-                "end_off==64+nl ({dup:?})"
-            );
-
-            let t2 = read_logfmt_table_batches(q_end64_sp.as_bytes(), opts, &NeverCancel).unwrap();
-            assert_eq!(t2.names, vec!["k", "z"]);
-            assert_eq!(
-                t2.batches[0].columns[0].slice_row_typed_scalar(0),
-                ScalarValue::Utf8(val60.clone()),
-                "end_off==64+space col 0 ({dup:?})"
-            );
-            assert_eq!(
-                t2.batches[0].columns[1].slice_row_typed_scalar(0),
-                ScalarValue::Utf8(String::from("ok")),
-                "end_off==64+space col 1 ({dup:?})"
-            );
-
-            let t3 =
-                read_logfmt_table_batches(voff63_ok_nl.as_bytes(), opts, &NeverCancel).unwrap();
-            assert_eq!(t3.names, vec![key62.clone()]);
-            assert_eq!(
-                t3.batches[0].columns[0].slice_row_typed_scalar(0),
-                ScalarValue::Utf8(String::from("hello")),
-                "v_off==63+nl ({dup:?})"
-            );
-
-            let t4 =
-                read_logfmt_table_batches(voff63_ok_sp.as_bytes(), opts, &NeverCancel).unwrap();
-            assert_eq!(t4.names, vec![key62.clone(), String::from("z")]);
-            assert_eq!(
-                t4.batches[0].columns[0].slice_row_typed_scalar(0),
-                ScalarValue::Utf8(String::from("hello")),
-                "v_off==63+space col 0 ({dup:?})"
-            );
-            assert_eq!(
-                t4.batches[0].columns[1].slice_row_typed_scalar(0),
-                ScalarValue::Int64(7),
-                "v_off==63+space col 1 ({dup:?})"
-            );
-
-            for (label, input, exp_off) in [
-                ("end_off==64+trailing", q_end64_bad.as_bytes(), 64u64),
-                ("v_off==63+trailing", voff63_bad_trail.as_bytes(), 70u64),
-                ("v_off==63+unterm", voff63_bad_unterm.as_bytes(), 63u64),
+            for (label, input, exp_names, exp_vals) in [
                 (
-                    "unq_end>=64+emb_quote_unterm",
-                    unq_emb_quote_unterm.as_bytes(),
-                    60u64,
+                    "end_off==64+nl",
+                    q_end64_nl.as_bytes(),
+                    vec!["k".to_string()],
+                    vec![ScalarValue::Utf8(val60.clone())],
                 ),
                 (
-                    "unq_end>=64+emb_quote_paired",
-                    unq_emb_quote_paired.as_bytes(),
-                    60u64,
+                    "end_off==64+space",
+                    q_end64_sp.as_bytes(),
+                    vec!["k".to_string(), "z".to_string()],
+                    vec![
+                        ScalarValue::Utf8(val60.clone()),
+                        ScalarValue::Utf8("ok".into()),
+                    ],
+                ),
+                (
+                    "v_off==63+nl",
+                    voff63_ok_nl.as_bytes(),
+                    vec![key62.clone()],
+                    vec![ScalarValue::Utf8("hello".into())],
+                ),
+                (
+                    "v_off==63+space",
+                    voff63_ok_sp.as_bytes(),
+                    vec![key62.clone(), "z".to_string()],
+                    vec![ScalarValue::Utf8("hello".into()), ScalarValue::Int64(7)],
                 ),
             ] {
+                let t = read_logfmt_table_batches(input, opts, &NeverCancel).unwrap();
+                assert_eq!(t.names, exp_names, "{label} ({dup:?}) names");
+                for (ci, want) in exp_vals.iter().enumerate() {
+                    assert_eq!(
+                        t.batches[0].columns[ci].slice_row_typed_scalar(0),
+                        *want,
+                        "{label} ({dup:?}) col {ci}"
+                    );
+                }
+            }
+            for (label, input, _, exp_off) in bad_cases {
                 let err = read_logfmt_table_batches(input, opts, &NeverCancel)
                     .expect_err(&format!("table {label} ({dup:?}) must fail"));
                 assert_eq!(
-                    err.kind,
-                    SourceErrorKind::Corrupt,
-                    "table {label} ({dup:?}) kind"
+                    (err.kind, err.offset),
+                    (SourceErrorKind::Corrupt, Some(exp_off)),
+                    "table {label} ({dup:?})"
                 );
-                assert_eq!(err.offset, Some(exp_off), "table {label} ({dup:?}) offset");
             }
         }
     }

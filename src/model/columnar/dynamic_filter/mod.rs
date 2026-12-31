@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::host::{Executor, SyncLock};
+use crate::model::value_view::ValueView;
 
 use super::hash::{
     hash_bytes, hash_col_row, hash_numeric_decimal128, hash_numeric_i64, hash_numeric_u64,
@@ -21,7 +22,10 @@ use super::predicate::{CmpOp, PredicateOp, ScanPredicate};
 use super::{ColumnData, ColumnVector, LogicalType, ScalarValue, VariantRef, timestamp_to_nanos};
 
 use fuse::ShardedBinaryFuse;
-pub(crate) use sbbf::{Sbbf256, prefetch_read};
+#[allow(unused_imports)]
+pub(crate) use sbbf::{
+    Sbbf256, parquet_sbbf_block_contains, parquet_sbbf_block_offset, prefetch_read,
+};
 
 /// Maximum distinct build keys using exact `InList` representation (Tier 1).
 pub(crate) const TIER1_MAX_KEYS: usize = 150;
@@ -1055,31 +1059,28 @@ impl DynamicFilter {
 }
 
 fn scalars_semantically_equal(a: &ScalarValue, b: &ScalarValue) -> bool {
-    match (a, b) {
-        (ScalarValue::Variant(_), ScalarValue::Variant(_)) => {
-            match (
-                a.variant_parts()
-                    .and_then(|(m, v)| VariantRef::decode(m, v)),
-                b.variant_parts()
-                    .and_then(|(m, v)| VariantRef::decode(m, v)),
-            ) {
-                (Some(va), Some(vb)) => va.cmp_jq_total(&vb) == Ordering::Equal,
-                _ => a == b,
-            }
+    fn dec(s: &ScalarValue) -> Option<VariantRef<'_>> {
+        s.variant_parts()
+            .and_then(|(m, v)| VariantRef::decode(m, v))
+    }
+    let (va, vb) = match (dec(a), dec(b)) {
+        (Some(xa), Some(xb)) => return xa.cmp_jq_total(&xb) == Ordering::Equal,
+        (Some(xa), None) => match xa.as_value_view() {
+            Some(v) => (v, b.as_view()),
+            None => return false,
+        },
+        (None, Some(xb)) => match xb.as_value_view() {
+            Some(v) => (a.as_view(), v),
+            None => return false,
+        },
+        (None, None) => (a.as_view(), b.as_view()),
+    };
+    match (va, vb) {
+        (ValueView::Float64(x), ValueView::Float64(y)) => {
+            super::hash::f64_to_sortable_u64(x) == super::hash::f64_to_sortable_u64(y)
         }
-        (v @ ScalarValue::Variant(_), other) | (other, v @ ScalarValue::Variant(_)) => v
-            .variant_parts()
-            .and_then(|(m, raw)| VariantRef::decode(m, raw))
-            .is_some_and(|vr| {
-                matches!((vr, other), (VariantRef::Float64(x), ScalarValue::Float64(y)) if x.is_nan() && y.is_nan())
-                    || vr.cmp_vs_scalar(other) == Some(Ordering::Equal)
-            }),
-        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
-            super::hash::f64_to_sortable_u64(*x) == super::hash::f64_to_sortable_u64(*y)
-        }
-        _ => a
-            .as_view()
-            .cmp_exact(b.as_view())
+        _ => va
+            .cmp_exact(vb)
             .map_or_else(|| a == b, |o| o == Ordering::Equal),
     }
 }
@@ -1210,106 +1211,118 @@ pub(crate) fn intersect_dict_bitset(
 mod tests {
     use super::*;
 
+    fn df_i64(keys: Vec<i64>, seed: u64, cfg: DynamicFilterConfig) -> DynamicFilter {
+        DynamicFilter::build_from_i64(0, keys, seed, cfg, None)
+    }
+
+    fn cfg_hp(high_penalty_pushdown: bool, probe_build_ratio: f64) -> DynamicFilterConfig {
+        DynamicFilterConfig {
+            high_penalty_pushdown,
+            probe_build_ratio,
+            deduplicated: true,
+            tight_ram: false,
+        }
+    }
+
+    fn df_exact(
+        vals: Vec<ScalarValue>,
+        bounds: (ScalarValue, ScalarValue),
+        seed: u64,
+    ) -> DynamicFilter {
+        let hashes = vals.iter().map(|v| hash_scalar(v, seed)).collect();
+        DynamicFilter::build_from_hashes(
+            0,
+            hashes,
+            Some(bounds),
+            Some(vals),
+            seed,
+            DynamicFilterConfig::default(),
+            None,
+        )
+    }
+
+    fn check_eval_matrix(
+        df: &DynamicFilter,
+        col_nn: &ColumnVector<'_>,
+        col_null: &ColumnVector<'_>,
+        probe: &[i64],
+        bm: &super::super::ValidityBitmap,
+        sel_in: &[u32],
+    ) {
+        let n = probe.len();
+        let mut got = Vec::new();
+        for (col, nullable) in [(col_nn, false), (col_null, true)] {
+            for sel in [None, Some(sel_in)] {
+                let expected: Vec<u32> = match sel {
+                    None => (0..n as u32)
+                        .filter(|&r| {
+                            (!nullable || bm.is_valid(r as usize))
+                                && df.may_match_i64(probe[r as usize])
+                        })
+                        .collect(),
+                    Some(s) => s
+                        .iter()
+                        .copied()
+                        .filter(|&r| {
+                            (!nullable || bm.is_valid(r as usize))
+                                && df.may_match_i64(probe[r as usize])
+                        })
+                        .collect(),
+                };
+                df.eval_column(col, sel, n, &mut got, None);
+                assert_eq!(got, expected);
+            }
+        }
+    }
+
     #[test]
     fn four_tier_selector_picks_expected_tiers_with_zero_false_negatives() {
         let seed = 0x1234_5678_9abc_def0;
-        let t0 =
-            DynamicFilter::build_from_i64(0, vec![], seed, DynamicFilterConfig::default(), None);
+        let t0 = df_i64(vec![], seed, DynamicFilterConfig::default());
         assert_eq!(t0.tier(), DynamicFilterTier::Tier0AlwaysFalse);
         assert!(t0.is_always_false() && t0.is_exact() && !t0.may_match_i64(0));
 
         let dense: Vec<i64> = (100..500).step_by(2).collect();
-        let t1d = DynamicFilter::build_from_i64(
-            0,
-            dense.clone(),
-            seed,
-            DynamicFilterConfig::default(),
-            None,
-        );
+        let t1d = df_i64(dense.clone(), seed, DynamicFilterConfig::default());
         assert_eq!(t1d.tier(), DynamicFilterTier::Tier1Exact);
-        for &k in &dense {
-            assert!(t1d.may_match_i64(k) && !t1d.may_match_i64(k + 1));
-        }
+        assert!(
+            dense
+                .iter()
+                .all(|&k| t1d.may_match_i64(k) && !t1d.may_match_i64(k + 1))
+        );
 
         let sparse: Vec<i64> = (0..100).map(|i| i * 1000).collect();
-        let t1i = DynamicFilter::build_from_i64(
-            0,
-            sparse.clone(),
-            seed,
-            DynamicFilterConfig::default(),
-            None,
-        );
+        let t1i = df_i64(sparse.clone(), seed, DynamicFilterConfig::default());
         assert_eq!(t1i.tier(), DynamicFilterTier::Tier1Exact);
-        for &k in &sparse {
-            assert!(t1i.may_match_i64(k) && !t1i.may_match_i64(k + 1));
-        }
+        assert!(
+            sparse
+                .iter()
+                .all(|&k| t1i.may_match_i64(k) && !t1i.may_match_i64(k + 1))
+        );
 
         let mid: Vec<i64> = (0..2_000).map(|i| i * 17 - 5_000).collect();
-        let t2 = DynamicFilter::build_from_i64(
-            0,
-            mid.clone(),
-            seed,
-            DynamicFilterConfig::default(),
-            None,
-        );
+        let t2 = df_i64(mid.clone(), seed, DynamicFilterConfig::default());
         assert_eq!(t2.tier(), DynamicFilterTier::Tier2Sbbf256);
-        for &k in &mid {
-            assert!(t2.may_match_i64(k));
-        }
+        assert!(mid.iter().all(|&k| t2.may_match_i64(k)));
 
         if !cfg!(miri) {
             let big: Vec<i64> = (0..35_000).map(|i| i * 13 + 7).collect();
-            let t3_16 = DynamicFilter::build_from_i64(
-                0,
-                big.clone(),
-                seed,
-                DynamicFilterConfig {
-                    high_penalty_pushdown: true,
-                    probe_build_ratio: 25.0,
-                    deduplicated: true,
-                    tight_ram: false,
-                },
-                None,
-            );
+            let t3_16 = df_i64(big.clone(), seed, cfg_hp(true, 25.0));
             assert_eq!(t3_16.tier(), DynamicFilterTier::Tier3BinaryFuse16);
-            for &k in &big {
-                assert!(t3_16.may_match_i64(k));
-            }
+            assert!(big.iter().all(|&k| t3_16.may_match_i64(k)));
             let fps16 = (0..20_000i64)
                 .filter(|&i| t3_16.may_match_i64(i * 13 + 8))
                 .count();
             assert!(fps16 <= 5, "BinaryFuse16 FPR too high: {fps16}/20000");
 
-            let t2_low_ratio_hp = DynamicFilter::build_from_i64(
-                0,
-                big.clone(),
-                seed,
-                DynamicFilterConfig {
-                    high_penalty_pushdown: true,
-                    probe_build_ratio: 4.0,
-                    deduplicated: true,
-                    tight_ram: false,
-                },
-                None,
+            assert_eq!(
+                df_i64(big.clone(), seed, cfg_hp(true, 4.0)).tier(),
+                DynamicFilterTier::Tier2Sbbf256
             );
-            assert_eq!(t2_low_ratio_hp.tier(), DynamicFilterTier::Tier2Sbbf256);
 
-            let t2_sbbf = DynamicFilter::build_from_i64(
-                0,
-                big.clone(),
-                seed,
-                DynamicFilterConfig {
-                    high_penalty_pushdown: false,
-                    probe_build_ratio: 4.0,
-                    deduplicated: true,
-                    tight_ram: false,
-                },
-                None,
-            );
+            let t2_sbbf = df_i64(big.clone(), seed, cfg_hp(false, 4.0));
             assert_eq!(t2_sbbf.tier(), DynamicFilterTier::Tier2Sbbf256);
-            for &k in &big {
-                assert!(t2_sbbf.may_match_i64(k));
-            }
+            assert!(big.iter().all(|&k| t2_sbbf.may_match_i64(k)));
         }
     }
 
@@ -1320,25 +1333,16 @@ mod tests {
         #[cfg(feature = "std")]
         {
             let exec = crate::host::ThreadPoolExecutor::new(4);
-            let par = Sbbf256::from_hashes_parallel(&big, Some(&exec));
-            assert_eq!(seq, par);
+            assert_eq!(seq, Sbbf256::from_hashes_parallel(&big, Some(&exec)));
         }
-        for &h in &big {
-            assert!(seq.contains_hash(h));
-        }
+        assert!(big.iter().all(|&h| seq.contains_hash(h)));
     }
 
     #[test]
     fn exact_in_list_matches_cross_type_numerics_and_timestamps() {
         use super::super::TimeUnit;
         let seed = 42;
-        let df_i64 = DynamicFilter::build_from_i64(
-            0,
-            vec![1000, 5000],
-            seed,
-            DynamicFilterConfig::default(),
-            None,
-        );
+        let df_i64 = df_i64(vec![1000, 5000], seed, DynamicFilterConfig::default());
         assert!(df_i64.may_match_scalar(&ScalarValue::Float64(1000.0)));
         assert!(df_i64.may_match_scalar(&ScalarValue::Decimal128 {
             value: 100_000,
@@ -1352,15 +1356,7 @@ mod tests {
             precision: 10,
             scale: 1,
         };
-        let df_dec = DynamicFilter::build_from_hashes(
-            0,
-            vec![hash_scalar(&dec_val, seed)],
-            Some((dec_val.clone(), dec_val.clone())),
-            Some(vec![dec_val]),
-            seed,
-            DynamicFilterConfig::default(),
-            None,
-        );
+        let df_dec = df_exact(vec![dec_val.clone()], (dec_val.clone(), dec_val), seed);
         assert!(df_dec.may_match_scalar(&ScalarValue::Decimal128 {
             value: 10_000,
             precision: 10,
@@ -1368,45 +1364,25 @@ mod tests {
         }));
         assert!(df_dec.may_match_scalar(&ScalarValue::Int64(100)));
 
-        let ts_s = ScalarValue::Timestamp64 {
-            ticks: 5,
-            unit: TimeUnit::Second,
+        let ts = |ticks, unit| ScalarValue::Timestamp64 {
+            ticks,
+            unit,
             tz_id: 0,
         };
-        let df_ts = DynamicFilter::build_from_hashes(
-            0,
-            vec![hash_scalar(&ts_s, seed)],
-            Some((ts_s.clone(), ts_s.clone())),
-            Some(vec![ts_s]),
-            seed,
-            DynamicFilterConfig::default(),
-            None,
-        );
-        assert!(df_ts.may_match_scalar(&ScalarValue::Timestamp64 {
-            ticks: 5_000,
-            unit: TimeUnit::Millisecond,
-            tz_id: 0,
-        }));
-        assert!(!df_ts.may_match_scalar(&ScalarValue::Timestamp64 {
-            ticks: 5_001,
-            unit: TimeUnit::Millisecond,
-            tz_id: 0,
-        }));
+        let ts_s = ts(5, TimeUnit::Second);
+        let df_ts = df_exact(vec![ts_s.clone()], (ts_s.clone(), ts_s), seed);
+        assert!(df_ts.may_match_scalar(&ts(5_000, TimeUnit::Millisecond)));
+        assert!(!df_ts.may_match_scalar(&ts(5_001, TimeUnit::Millisecond)));
     }
 
     #[test]
     fn nan_bounds_omitted_and_float_between_not_tautological() {
-        let df = DynamicFilter::build_from_hashes(
-            0,
-            vec![hash_scalar(&ScalarValue::Float64(f64::NAN), 1)],
-            Some((ScalarValue::Float64(f64::NAN), ScalarValue::Float64(10.0))),
-            Some(vec![ScalarValue::Float64(f64::NAN)]),
+        let df = df_exact(
+            vec![ScalarValue::Float64(f64::NAN)],
+            (ScalarValue::Float64(f64::NAN), ScalarValue::Float64(10.0)),
             1,
-            DynamicFilterConfig::default(),
-            None,
         );
-        assert!(df.bounds().is_none());
-        assert!(df.to_scan_predicates().is_empty());
+        assert!(df.bounds().is_none() && df.to_scan_predicates().is_empty());
 
         let pred = ScanPredicate {
             col: 0,
@@ -1428,13 +1404,7 @@ mod tests {
 
     #[test]
     fn raw_csv_int32_overflow_defers_to_parser() {
-        let df = DynamicFilter::build_from_i64(
-            0,
-            vec![1, 2, 3],
-            7,
-            DynamicFilterConfig::default(),
-            None,
-        );
+        let df = df_i64(vec![1, 2, 3], 7, DynamicFilterConfig::default());
         assert_eq!(
             df.try_may_match_raw_csv_field(b"99999999999", &LogicalType::Int32),
             None
@@ -1453,7 +1423,6 @@ mod tests {
         gate.record_batch(2048, 1250);
         assert!(gate.is_bypassed() && gate.bypass_trips() == 1);
 
-        // 50% selectivity stays active (does not trip).
         let mut active_gate = SelectivityGate::new();
         active_gate.record_batch(4096, 2048);
         assert!(active_gate.is_active());
@@ -1462,33 +1431,15 @@ mod tests {
     #[test]
     fn date32_exact_in_list_requires_exact_values_not_hashes() {
         let seed = 11;
-        let d1 = ScalarValue::Date32(19_000);
-        let d2 = ScalarValue::Date32(25_000);
-        let df_date = DynamicFilter::build_from_hashes(
-            0,
-            vec![hash_scalar(&d1, seed), hash_scalar(&d2, seed)],
-            Some((d1.clone(), d2.clone())),
-            Some(vec![d1, d2]),
-            seed,
-            DynamicFilterConfig::default(),
-            None,
-        );
+        let (d1, d2) = (ScalarValue::Date32(19_000), ScalarValue::Date32(25_000));
+        let df_date = df_exact(vec![d1.clone(), d2.clone()], (d1, d2), seed);
         assert!(df_date.is_exact_for_types(&LogicalType::Date32, &LogicalType::Date32));
         assert!(!df_date.is_exact_for_types(&LogicalType::Int32, &LogicalType::Date32));
         assert!(df_date.may_match_i64(19_000) && !df_date.may_match_i64(19_001));
 
-        // Mixed/non-Date32 exact scalars leave `i64_sorted: None`, so `is_exact_for_types` must
-        // NOT claim Date32 or Int64 exactness (hash-only fallback is not 0% FPR).
+        // Mixed/non-Date32 exact scalars leave `i64_sorted: None`.
         let f1 = ScalarValue::Float64(19_000.0);
-        let df_f64 = DynamicFilter::build_from_hashes(
-            0,
-            vec![hash_scalar(&f1, seed)],
-            Some((f1.clone(), f1.clone())),
-            Some(vec![f1]),
-            seed,
-            DynamicFilterConfig::default(),
-            None,
-        );
+        let df_f64 = df_exact(vec![f1.clone()], (f1.clone(), f1), seed);
         assert!(!df_f64.is_exact_for_types(&LogicalType::Date32, &LogicalType::Date32));
         assert!(!df_f64.is_exact_for_types(&LogicalType::Int64, &LogicalType::Int64));
     }
@@ -1500,13 +1451,7 @@ mod tests {
             .map(|i| i * 19 - 10_000)
             .chain([i64::MIN, i64::MAX])
             .collect();
-        let df = DynamicFilter::build_from_i64(
-            0,
-            build_keys,
-            seed,
-            DynamicFilterConfig::default(),
-            None,
-        );
+        let df = df_i64(build_keys, seed, DynamicFilterConfig::default());
         assert_eq!(df.tier(), DynamicFilterTier::Tier2Sbbf256);
 
         let probe: Vec<i64> = (-12_000..12_000)
@@ -1518,49 +1463,25 @@ mod tests {
         for i in (0..n).step_by(11) {
             bm.set_null(i);
         }
-        let col_non_null =
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(probe.clone()));
-        let col_nullable = ColumnVector::with_validity(
+        let col_nn = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(probe.clone()));
+        let col_null = ColumnVector::with_validity(
             LogicalType::Int64,
             ColumnData::FlatI64(probe.clone()),
             Some(bm.clone()),
         );
         let sel_in: Vec<u32> = (0..n as u32).filter(|&r| r % 3 != 0).collect();
 
-        let expected = |nullable: bool, sel: Option<&[u32]>| -> Vec<u32> {
-            let mut out = Vec::new();
-            let it: Vec<usize> = match sel {
-                None => (0..n).collect(),
-                Some(s) => s.iter().map(|&r| r as usize).collect(),
-            };
-            for r in it {
-                if (!nullable || bm.is_valid(r)) && df.may_match_i64(probe[r]) {
-                    out.push(r as u32);
-                }
-            }
-            out
-        };
-
-        let mut got = Vec::new();
-        df.eval_column(&col_non_null, None, n, &mut got, None);
-        assert_eq!(got, expected(false, None));
-        df.eval_column(&col_non_null, Some(&sel_in), n, &mut got, None);
-        assert_eq!(got, expected(false, Some(&sel_in)));
-        df.eval_column(&col_nullable, None, n, &mut got, None);
-        assert_eq!(got, expected(true, None));
-        df.eval_column(&col_nullable, Some(&sel_in), n, &mut got, None);
-        assert_eq!(got, expected(true, Some(&sel_in)));
+        check_eval_matrix(&df, &col_nn, &col_null, &probe, &bm, &sel_in);
 
         // Single-block SBBF (`mask == 0`, `shift == 64`) must not shift-overflow.
         let one_blk = Sbbf256::with_ndv(1);
         assert_eq!(one_blk.num_blocks(), 1);
-        let df_one = DynamicFilter::from_sbbf256_i64(0, one_blk, 1, (0, 100), seed, false);
-        df_one.eval_column(&col_non_null, None, n, &mut got, None);
+        let mut got = Vec::new();
+        DynamicFilter::from_sbbf256_i64(0, one_blk, 1, (0, 100), seed, false)
+            .eval_column(&col_nn, None, n, &mut got, None);
         assert!(got.is_empty());
 
         // ShardedFuse16 `eval_i64_batch` matches scalar `may_match_i64`.
-        // Use a compact key count under Miri so `make miri` stays fast while still exercising
-        // every branch and unchecked load inside `ShardedBinaryFuse::eval_i64_batch`.
         let df_f = if cfg!(miri) {
             let small_keys: Vec<i64> = (0..256i64).map(|i| i * 19 - 2_000).collect();
             let f16 = ShardedBinaryFuse::try_build_from_i64_slice(&small_keys, seed, 8, None)
@@ -1577,42 +1498,11 @@ mod tests {
             }
         } else {
             let big_keys: Vec<i64> = (0..35_000i64).map(|i| i * 13 - 200_000).collect();
-            let df_f = DynamicFilter::build_from_i64(
-                0,
-                big_keys,
-                seed,
-                DynamicFilterConfig {
-                    high_penalty_pushdown: true,
-                    probe_build_ratio: 30.0,
-                    deduplicated: true,
-                    tight_ram: false,
-                },
-                None,
-            );
+            let df_f = df_i64(big_keys, seed, cfg_hp(true, 30.0));
             assert_eq!(df_f.tier(), DynamicFilterTier::Tier3BinaryFuse16);
             df_f
         };
-        let exp_f = |nullable: bool, sel: Option<&[u32]>| -> Vec<u32> {
-            let mut out = Vec::new();
-            let it: Vec<usize> = match sel {
-                None => (0..n).collect(),
-                Some(s) => s.iter().map(|&r| r as usize).collect(),
-            };
-            for r in it {
-                if (!nullable || bm.is_valid(r)) && df_f.may_match_i64(probe[r]) {
-                    out.push(r as u32);
-                }
-            }
-            out
-        };
-        df_f.eval_column(&col_non_null, None, n, &mut got, None);
-        assert_eq!(got, exp_f(false, None));
-        df_f.eval_column(&col_non_null, Some(&sel_in), n, &mut got, None);
-        assert_eq!(got, exp_f(false, Some(&sel_in)));
-        df_f.eval_column(&col_nullable, None, n, &mut got, None);
-        assert_eq!(got, exp_f(true, None));
-        df_f.eval_column(&col_nullable, Some(&sel_in), n, &mut got, None);
-        assert_eq!(got, exp_f(true, Some(&sel_in)));
+        check_eval_matrix(&df_f, &col_nn, &col_null, &probe, &bm, &sel_in);
     }
 
     struct FallbackExec {
@@ -1642,23 +1532,20 @@ mod tests {
         let expected_h = Sbbf256::from_hashes_parallel(&hashes, None);
         let expected_i = Sbbf256::from_i64_parallel(&keys, seed, None);
 
-        let actives: &[usize] = if cfg!(miri) { &[1] } else { &[1, 2] };
-        for &active in actives {
+        for &active in if cfg!(miri) { &[1][..] } else { &[1, 2][..] } {
             let exec = FallbackExec {
                 reported: 4,
                 active,
             };
             let built_h = Sbbf256::from_hashes_parallel(&hashes, Some(&exec));
-            assert_eq!(built_h, expected_h);
             let built_i = Sbbf256::from_i64_parallel(&keys, seed, Some(&exec));
-            assert_eq!(built_i, expected_i);
+            assert_eq!((&built_h, &built_i), (&expected_h, &expected_i));
             if !cfg!(miri) {
-                for &h in &hashes {
-                    assert!(built_h.contains_hash(h));
-                }
-                for &k in &keys {
-                    assert!(built_i.contains_hash(hash_numeric_i64(k, seed)));
-                }
+                assert!(hashes.iter().all(|&h| built_h.contains_hash(h)));
+                assert!(
+                    keys.iter()
+                        .all(|&k| built_i.contains_hash(hash_numeric_i64(k, seed)))
+                );
             }
         }
 
@@ -1667,11 +1554,8 @@ mod tests {
             let pool = crate::host::ThreadPoolExecutor::new(4);
             let nested_ok = core::sync::atomic::AtomicBool::new(true);
             pool.run_parallel(4, &|wid, _| {
-                if wid == 0 {
-                    let built = Sbbf256::from_hashes_parallel(&hashes, Some(&pool));
-                    if built != expected_h {
-                        nested_ok.store(false, core::sync::atomic::Ordering::Relaxed);
-                    }
+                if wid == 0 && Sbbf256::from_hashes_parallel(&hashes, Some(&pool)) != expected_h {
+                    nested_ok.store(false, core::sync::atomic::Ordering::Relaxed);
                 }
             });
             assert!(nested_ok.load(core::sync::atomic::Ordering::Relaxed));
@@ -1682,40 +1566,39 @@ mod tests {
     #[test]
     fn fuse_and_dynamic_filter_parallel_handle_fallback_active_workers() {
         let seed = 0x9e37_79b9_7f4a_7c15;
-        let exec1 = FallbackExec {
-            reported: 4,
-            active: 1,
-        };
-        let exec2 = FallbackExec {
-            reported: 4,
-            active: 2,
-        };
+        let execs = [
+            FallbackExec {
+                reported: 4,
+                active: 1,
+            },
+            FallbackExec {
+                reported: 4,
+                active: 2,
+            },
+        ];
 
         // ShardedBinaryFuse parallel path (`n >= 32_768`, `parallelism > 1`).
         let fuse_keys: Vec<i64> = (0i64..40_000).map(|i| i * 13 - 250_000).collect();
-        for exec in [&exec1, &exec2] {
+        for exec in &execs {
             let fuse = ShardedBinaryFuse::try_build_from_i64_slice(&fuse_keys, seed, 8, Some(exec))
                 .expect("fallback fuse16 build");
-            for &k in &fuse_keys {
-                assert!(fuse.contains_hash(hash_numeric_i64(k, seed)));
-            }
+            assert!(
+                fuse_keys
+                    .iter()
+                    .all(|&k| fuse.contains_hash(hash_numeric_i64(k, seed)))
+            );
         }
 
         // DynamicFilter::build_from_i64 parallel bounds (`n >= 65_536`, `parallelism > 1`).
         let df_keys: Vec<i64> = (0i64..70_000).map(|i| i * 10).collect();
-        let cfg = DynamicFilterConfig {
-            high_penalty_pushdown: false,
-            probe_build_ratio: 15.0,
-            deduplicated: true,
-            tight_ram: false,
-        };
-        for exec in [&exec1, &exec2] {
+        let cfg = cfg_hp(false, 15.0);
+        for exec in &execs {
             let df = DynamicFilter::build_from_i64(0, df_keys.clone(), seed, cfg, Some(exec));
             assert_eq!(
                 df.bounds(),
                 Some(&(ScalarValue::Int64(0), ScalarValue::Int64(699_990)))
             );
-            for &k in [0i64, 174_990, 350_000, 699_990].iter() {
+            for &k in &[0i64, 174_990, 350_000, 699_990] {
                 assert!(df.may_match_i64(k), "missing key {k}");
             }
         }

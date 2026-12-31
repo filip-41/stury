@@ -45,6 +45,21 @@ impl Rng {
     pub(crate) fn range(&mut self, bound: usize) -> usize {
         (self.next_u64() as usize) % bound
     }
+    pub(crate) fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.range(items.len())]
+    }
+}
+
+fn read_str_table(val: &toml::Value, key: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Some(tbl) = val.get(key).and_then(|v| v.as_table()) {
+        for (k, v) in tbl {
+            if let Some(s) = v.as_str() {
+                out.insert(k.clone(), s.to_owned());
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -67,14 +82,7 @@ pub fn load_manifest(path: &Path) -> Result<FixtureManifest, String> {
         .parse()
         .map_err(|e| format!("parse {}: {e}", path.display()))?;
 
-    let mut generated = BTreeMap::new();
-    if let Some(tbl) = val.get("generated").and_then(|v| v.as_table()) {
-        for (k, v) in tbl {
-            if let Some(s) = v.as_str() {
-                generated.insert(k.clone(), s.to_owned());
-            }
-        }
-    }
+    let generated = read_str_table(&val, "generated");
 
     let mut downloads = Vec::new();
     if let Some(arr) = val.get("download").and_then(|v| v.as_array()) {
@@ -89,15 +97,11 @@ pub fn load_manifest(path: &Path) -> Result<FixtureManifest, String> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_owned();
-            let mut files = BTreeMap::new();
-            if let Some(ft) = item.get("files").and_then(|v| v.as_table()) {
-                for (k, v) in ft {
-                    if let Some(s) = v.as_str() {
-                        files.insert(k.clone(), s.to_owned());
-                    }
-                }
-            }
-            downloads.push(DownloadSpec { dir, base, files });
+            downloads.push(DownloadSpec {
+                dir,
+                base,
+                files: read_str_table(item, "files"),
+            });
         }
     }
 
@@ -137,39 +141,29 @@ pub fn materialize_fixtures(
 
     if opts.check_only {
         let mut failures = Vec::new();
-        for (rel, expected) in &manifest.generated {
-            let p = fixtures_dir.join(rel);
-            match fs::read(&p) {
+        let mut verify =
+            |path: PathBuf, label: String, expected: &str, required: bool| match fs::read(&path) {
                 Ok(bytes) => {
                     let got = sha256_hex(&bytes);
-                    if got != *expected {
-                        failures.push(format!("{rel}: expected {expected}, got {got}"));
+                    if got != expected {
+                        failures.push(format!("{label}: expected {expected}, got {got}"));
                     }
                 }
-                Err(e) => failures.push(format!("{rel}: missing ({e})")),
-            }
+                Err(e) if required => failures.push(format!("{label}: missing ({e})")),
+                Err(_) => eprintln!("note: optional download {label} not yet fetched"),
+            };
+        for (rel, expected) in &manifest.generated {
+            verify(fixtures_dir.join(rel), rel.clone(), expected, true);
         }
         if !opts.generated_only {
             for dl in &manifest.downloads {
                 for (name, expected) in &dl.files {
-                    let p = fixtures_dir.join(&dl.dir).join(name);
-                    match fs::read(&p) {
-                        Ok(bytes) => {
-                            let got = sha256_hex(&bytes);
-                            if got != *expected {
-                                failures.push(format!(
-                                    "{}/{name}: expected {expected}, got {got}",
-                                    dl.dir
-                                ));
-                            }
-                        }
-                        Err(e) if opts.require_downloads => {
-                            failures.push(format!("{}/{name}: missing ({e})", dl.dir));
-                        }
-                        Err(_) => {
-                            eprintln!("note: optional download {}/{name} not yet fetched", dl.dir);
-                        }
-                    }
+                    verify(
+                        fixtures_dir.join(&dl.dir).join(name),
+                        format!("{}/{name}", dl.dir),
+                        expected,
+                        opts.require_downloads,
+                    );
                 }
             }
         }
@@ -369,21 +363,7 @@ fn build_all_generated() -> Result<BTreeMap<String, Vec<u8>>, String> {
     let table_500k_parquet = csv_to_parquet_snappy(&table_500k_csv)?;
 
     // Arrow IPC File (classic Utf8 for universal Arrow 51 / DuckDB / PyArrow compatibility)
-    let mut table_arrow = Vec::new();
-    {
-        let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
-            use_string_view: false,
-            ..ArrowWriteOptions::default()
-        });
-        w.begin(&col_names, &logical_types, &mut table_arrow)
-            .map_err(|e| format!("arrow begin: {e}"))?;
-        for b in &csv_batches {
-            w.write_batch(b, &mut table_arrow)
-                .map_err(|e| format!("arrow write: {e}"))?;
-        }
-        w.finish(&mut table_arrow)
-            .map_err(|e| format!("arrow finish: {e}"))?;
-    }
+    let table_arrow = write_arrow_ipc(&col_names, &logical_types, &csv_batches, "table")?;
 
     // Native .sty (STYF v1.0)
     let table_sty = write_sty_batches(
@@ -409,22 +389,16 @@ fn build_all_generated() -> Result<BTreeMap<String, Vec<u8>>, String> {
 
     // 4. Spreadsheets: XLSX & ODS (4,000 rows x 8 cols)
     let sheet_csv = gen_table_csv(4_000, b',');
-    let workbook_xlsx = stury::convert(
-        &sheet_csv,
-        FormatId::Csv,
-        FormatId::Xlsx,
-        &WriteOptions::default(),
-    )
-    .map_err(|e| format!("xlsx write: {e}"))?;
-    let workbook_ods = stury::convert(
-        &sheet_csv,
-        FormatId::Csv,
-        FormatId::Ods,
-        &WriteOptions::default(),
-    )
-    .map_err(|e| format!("ods write: {e}"))?;
-    files.insert("workbook.xlsx".into(), workbook_xlsx);
-    files.insert("workbook.ods".into(), workbook_ods);
+    for (name, to, label) in [
+        ("workbook.xlsx", FormatId::Xlsx, "xlsx"),
+        ("workbook.ods", FormatId::Ods, "ods"),
+    ] {
+        files.insert(
+            name.into(),
+            stury::convert(&sheet_csv, FormatId::Csv, to, &WriteOptions::default())
+                .map_err(|e| format!("{label} write: {e}"))?,
+        );
+    }
 
     // 5. Markup & Config fixtures (plus compressed config.yaml variants)
     let config_yaml = gen_config_yaml(1_500);
@@ -493,30 +467,28 @@ fn build_all_generated() -> Result<BTreeMap<String, Vec<u8>>, String> {
     files.insert("edit_a.xml".into(), gen_catalog_xml(600));
 
     // 10. Logfmt, Markdown, Protobuf/Textproto, Avro, ORC, and SQLite fixtures
-    let app_logfmt = gen_app_logfmt(20_000);
-    let config_md = gen_config_md(500);
     let service_proto = gen_service_proto();
-    let config_textproto = gen_config_textproto(1_500);
     let logs_pb = gen_logs_pb(&service_proto, 4_000)?;
+    let table_csv_ref = files.get("table.csv").expect("table.csv");
     let table_avro = stury::convert(
-        files.get("table.csv").expect("table.csv"),
+        table_csv_ref,
         FormatId::Csv,
         FormatId::Avro,
         &WriteOptions::default(),
     )
     .map_err(|e| format!("avro write: {e}"))?;
     let table_orc = stury::convert(
-        files.get("table.csv").expect("table.csv"),
+        table_csv_ref,
         FormatId::Csv,
         FormatId::Orc,
         &WriteOptions::default(),
     )
     .map_err(|e| format!("orc write: {e}"))?;
-    let table_sqlite = gen_table_sqlite(files.get("table.csv").expect("table.csv"))?;
-    files.insert("app.logfmt".into(), app_logfmt);
-    files.insert("config.md".into(), config_md);
+    let table_sqlite = gen_table_sqlite(table_csv_ref)?;
+    files.insert("app.logfmt".into(), gen_app_logfmt(20_000));
+    files.insert("config.md".into(), gen_config_md(500));
     files.insert("service.proto".into(), service_proto);
-    files.insert("config.textproto".into(), config_textproto);
+    files.insert("config.textproto".into(), gen_config_textproto(1_500));
     files.insert("logs.pb".into(), logs_pb);
     files.insert("table.avro".into(), table_avro);
     files.insert("table.orc".into(), table_orc);
@@ -530,25 +502,63 @@ fn build_all_generated() -> Result<BTreeMap<String, Vec<u8>>, String> {
     Ok(files)
 }
 
-fn write_parquet_snappy<'a>(
+fn write_parquet_with_opts<'a>(
     col_names: &[&str],
-    logical_types: &[stury::model::columnar::LogicalType],
-    batches: &[stury::model::columnar::VectorBatch<'a>],
+    logical_types: &[LogicalType],
+    batches: &[VectorBatch<'a>],
+    opts: ParquetWriteOptions,
+    label: &str,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
-        compression: CompressionCodec::Snappy,
-        ..ParquetWriteOptions::default()
-    })
-    .map_err(|e| format!("parquet writer: {e}"))?;
+    let mut w =
+        ParquetBatchWriter::with_options(opts).map_err(|e| format!("{label} writer: {e}"))?;
     w.begin(col_names, logical_types, &mut out)
-        .map_err(|e| format!("parquet begin: {e}"))?;
+        .map_err(|e| format!("{label} begin: {e}"))?;
     for b in batches {
         w.write_batch(b, &mut out)
-            .map_err(|e| format!("parquet write: {e}"))?;
+            .map_err(|e| format!("{label} write: {e}"))?;
     }
     w.finish(&mut out)
-        .map_err(|e| format!("parquet finish: {e}"))?;
+        .map_err(|e| format!("{label} finish: {e}"))?;
+    Ok(out)
+}
+
+fn write_parquet_snappy<'a>(
+    col_names: &[&str],
+    logical_types: &[LogicalType],
+    batches: &[VectorBatch<'a>],
+) -> Result<Vec<u8>, String> {
+    write_parquet_with_opts(
+        col_names,
+        logical_types,
+        batches,
+        ParquetWriteOptions {
+            compression: CompressionCodec::Snappy,
+            ..ParquetWriteOptions::default()
+        },
+        "parquet",
+    )
+}
+
+fn write_arrow_ipc<'a>(
+    names: &[&str],
+    types: &[LogicalType],
+    batches: &[VectorBatch<'a>],
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
+        use_string_view: false,
+        ..ArrowWriteOptions::default()
+    });
+    w.begin(names, types, &mut out)
+        .map_err(|e| format!("arrow begin {label}: {e}"))?;
+    for b in batches {
+        w.write_batch(b, &mut out)
+            .map_err(|e| format!("arrow write {label}: {e}"))?;
+    }
+    w.finish(&mut out)
+        .map_err(|e| format!("arrow finish {label}: {e}"))?;
     Ok(out)
 }
 
@@ -939,13 +949,11 @@ fn gen_infra_hcl(count: usize) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn gen_catalog_xml(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x3004);
-    let mut out = String::with_capacity(count * 180);
-    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- Service catalog -->\n<catalog version=\"1.0\">\n");
+fn write_catalog_xml_records(out: &mut String, seed: u64, count: usize) {
+    let mut rng = Rng::new(seed);
     for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
+        let svc = rng.pick(SERVICES);
+        let reg = rng.pick(REGIONS);
         let score = 10 + rng.range(990);
         let _ = writeln!(
             out,
@@ -953,6 +961,12 @@ fn gen_catalog_xml(count: usize) -> Vec<u8> {
         );
     }
     out.push_str("</catalog>\n");
+}
+
+fn gen_catalog_xml(count: usize) -> Vec<u8> {
+    let mut out = String::with_capacity(count * 180);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- Service catalog -->\n<catalog version=\"1.0\">\n");
+    write_catalog_xml_records(&mut out, 0x3004, count);
     out.into_bytes()
 }
 
@@ -1194,7 +1208,6 @@ fn gen_page_edit_html(sections: usize) -> Vec<u8> {
 }
 
 fn gen_catalog_dtd_xml(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x7201);
     let mut out = String::with_capacity(count * 120 + 512);
     out.push_str(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -1208,16 +1221,7 @@ fn gen_catalog_dtd_xml(count: usize) -> Vec<u8> {
   <!ELEMENT active (#PCDATA)>\n\
 ]>\n<catalog version=\"1.0\">\n",
     );
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let score = 10 + rng.range(990);
-        let _ = writeln!(
-            out,
-            "  <record id=\"{i}\" region=\"{reg}\"><service>{svc}</service><score>{score}</score><active>true</active></record>"
-        );
-    }
-    out.push_str("</catalog>\n");
+    write_catalog_xml_records(&mut out, 0x7201, count);
     out.into_bytes()
 }
 
@@ -1272,137 +1276,148 @@ pub(crate) fn make_utf8_col(vals: &[&str]) -> ColumnVector<'static> {
     ColumnVector::new(LogicalType::Utf8, ColumnData::StringView { views, buffers })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_nested_stury_batch(
-    ids: Vec<i64>,
-    svcs: &[&str],
-    regs: &[&str],
-    scores: Vec<i64>,
-    meta_bm: Option<ValidityBitmap>,
-    tag_offs: Vec<u32>,
-    tag_vals: &[&str],
-    map_offs: Vec<u32>,
-    map_keys: &[&str],
-    map_vals: Vec<i64>,
-) -> VectorBatch<'static> {
-    let n = ids.len();
-    let meta_col = ColumnVector::with_validity(
-        LogicalType::Struct(std::sync::Arc::from([
-            (Box::from("service"), LogicalType::Utf8),
-            (Box::from("region"), LogicalType::Utf8),
-            (Box::from("score"), LogicalType::Int64),
-        ])),
-        ColumnData::Struct {
-            fields: vec![
-                (Box::from("service"), make_utf8_col(svcs)),
-                (Box::from("region"), make_utf8_col(regs)),
-                (
-                    Box::from("score"),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(scores)),
-                ),
+pub(crate) struct NestedRows {
+    pub ids: Vec<i64>,
+    pub svcs: Vec<&'static str>,
+    pub regs: Vec<&'static str>,
+    pub scores: Vec<i64>,
+    pub meta_valid: Vec<bool>,
+    pub tag_offs: Vec<u32>,
+    pub tag_vals: Vec<&'static str>,
+    pub map_offs: Vec<u32>,
+    pub map_keys: Vec<&'static str>,
+    pub map_vals: Vec<i64>,
+}
+
+impl NestedRows {
+    pub(crate) fn generate(rng: &mut Rng, start_id: usize, n: usize) -> Self {
+        let mut r = Self {
+            ids: Vec::with_capacity(n),
+            svcs: Vec::with_capacity(n),
+            regs: Vec::with_capacity(n),
+            scores: Vec::with_capacity(n),
+            meta_valid: Vec::with_capacity(n),
+            tag_offs: Vec::with_capacity(n + 1),
+            tag_vals: Vec::with_capacity(n * 2),
+            map_offs: Vec::with_capacity(n + 1),
+            map_keys: Vec::with_capacity(n * 2),
+            map_vals: Vec::with_capacity(n * 2),
+        };
+        r.tag_offs.push(0);
+        r.map_offs.push(0);
+        for i in 0..n {
+            let row_id = (start_id + i) as i64;
+            let svc = rng.pick(SERVICES);
+            let reg = rng.pick(REGIONS);
+            let score = 10 + rng.range(990) as i64;
+            r.ids.push(row_id);
+            r.meta_valid.push(row_id % 17 != 0);
+            r.svcs.push(svc);
+            r.regs.push(reg);
+            r.scores.push(score);
+            r.tag_vals.push(svc);
+            if row_id % 3 != 0 {
+                r.tag_vals.push(reg);
+            }
+            r.tag_offs.push(r.tag_vals.len() as u32);
+            r.map_keys.push("p");
+            r.map_vals.push(score);
+            if row_id % 2 == 0 {
+                r.map_keys.push("r");
+                r.map_vals.push(row_id % 100);
+            }
+            r.map_offs.push(r.map_keys.len() as u32);
+        }
+        r
+    }
+
+    pub(crate) fn to_stury_batch(&self) -> VectorBatch<'static> {
+        let n = self.ids.len();
+        let meta_bm = self.meta_valid.iter().any(|&v| !v).then(|| {
+            let mut bm = ValidityBitmap::all_valid(n);
+            for (i, &v) in self.meta_valid.iter().enumerate() {
+                if !v {
+                    bm.set_null(i);
+                }
+            }
+            bm
+        });
+        let meta_col = ColumnVector::with_validity(
+            LogicalType::Struct(std::sync::Arc::from([
+                (Box::from("service"), LogicalType::Utf8),
+                (Box::from("region"), LogicalType::Utf8),
+                (Box::from("score"), LogicalType::Int64),
+            ])),
+            ColumnData::Struct {
+                fields: vec![
+                    (Box::from("service"), make_utf8_col(&self.svcs)),
+                    (Box::from("region"), make_utf8_col(&self.regs)),
+                    (
+                        Box::from("score"),
+                        ColumnVector::new(
+                            LogicalType::Int64,
+                            ColumnData::FlatI64(self.scores.clone()),
+                        ),
+                    ),
+                ],
+                len: n,
+            },
+            meta_bm,
+        );
+        let tags_col = ColumnVector::new(
+            LogicalType::List(Box::new(LogicalType::Utf8)),
+            ColumnData::List {
+                offsets: self.tag_offs.clone(),
+                values: Box::new(make_utf8_col(&self.tag_vals)),
+            },
+        );
+        let map_entry_lt = LogicalType::Struct(std::sync::Arc::from([
+            (Box::from("key"), LogicalType::Utf8),
+            (Box::from("value"), LogicalType::Int64),
+        ]));
+        let map_entries = ColumnVector::new(
+            map_entry_lt.clone(),
+            ColumnData::Struct {
+                fields: vec![
+                    (Box::from("key"), make_utf8_col(&self.map_keys)),
+                    (
+                        Box::from("value"),
+                        ColumnVector::new(
+                            LogicalType::Int64,
+                            ColumnData::FlatI64(self.map_vals.clone()),
+                        ),
+                    ),
+                ],
+                len: self.map_keys.len(),
+            },
+        );
+        let attrs_col = ColumnVector::new(
+            LogicalType::List(Box::new(map_entry_lt)),
+            ColumnData::List {
+                offsets: self.map_offs.clone(),
+                values: Box::new(map_entries),
+            },
+        );
+        VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(self.ids.clone())),
+                meta_col,
+                tags_col,
+                attrs_col,
             ],
-            len: n,
-        },
-        meta_bm,
-    );
-    let tags_col = ColumnVector::new(
-        LogicalType::List(Box::new(LogicalType::Utf8)),
-        ColumnData::List {
-            offsets: tag_offs,
-            values: Box::new(make_utf8_col(tag_vals)),
-        },
-    );
-    let map_entry_lt = LogicalType::Struct(std::sync::Arc::from([
-        (Box::from("key"), LogicalType::Utf8),
-        (Box::from("value"), LogicalType::Int64),
-    ]));
-    let map_entries = ColumnVector::new(
-        map_entry_lt.clone(),
-        ColumnData::Struct {
-            fields: vec![
-                (Box::from("key"), make_utf8_col(map_keys)),
-                (
-                    Box::from("value"),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(map_vals)),
-                ),
-            ],
-            len: map_keys.len(),
-        },
-    );
-    let attrs_col = ColumnVector::new(
-        LogicalType::List(Box::new(map_entry_lt)),
-        ColumnData::List {
-            offsets: map_offs,
-            values: Box::new(map_entries),
-        },
-    );
-    VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
-            meta_col,
-            tags_col,
-            attrs_col,
-        ],
-        n,
-        0,
-    )
+            n,
+            0,
+        )
+    }
 }
 
 fn gen_nested_parquet(rows: usize) -> Result<Vec<u8>, String> {
     let mut rng = Rng::new(0x7301);
     let mut batches = Vec::new();
-    let batch_size = 2_048usize;
     let mut produced = 0usize;
     while produced < rows {
-        let n = (rows - produced).min(batch_size);
-        let mut ids = Vec::with_capacity(n);
-        let mut svcs = Vec::with_capacity(n);
-        let mut regs = Vec::with_capacity(n);
-        let mut scores = Vec::with_capacity(n);
-        let mut tag_offs = Vec::with_capacity(n + 1);
-        let mut tag_vals = Vec::with_capacity(n * 2);
-        let mut map_offs = Vec::with_capacity(n + 1);
-        let mut map_keys = Vec::with_capacity(n * 2);
-        let mut map_vals = Vec::with_capacity(n * 2);
-        let mut meta_nulls = Vec::new();
-        tag_offs.push(0u32);
-        map_offs.push(0u32);
-        for i in 0..n {
-            let row_id = (produced + i) as i64;
-            ids.push(row_id);
-            let svc = SERVICES[rng.range(SERVICES.len())];
-            let reg = REGIONS[rng.range(REGIONS.len())];
-            let score = 10 + rng.range(990) as i64;
-            if row_id % 17 == 0 {
-                meta_nulls.push(i);
-            }
-            svcs.push(svc);
-            regs.push(reg);
-            scores.push(score);
-            tag_vals.push(svc);
-            if row_id % 3 != 0 {
-                tag_vals.push(reg);
-            }
-            tag_offs.push(tag_vals.len() as u32);
-            map_keys.push("p");
-            map_vals.push(score);
-            if row_id % 2 == 0 {
-                map_keys.push("r");
-                map_vals.push(row_id % 100);
-            }
-            map_offs.push(map_keys.len() as u32);
-        }
-
-        let meta_bm = (!meta_nulls.is_empty()).then(|| {
-            let mut bm = ValidityBitmap::all_valid(n);
-            for r in meta_nulls {
-                bm.set_null(r);
-            }
-            bm
-        });
-        batches.push(build_nested_stury_batch(
-            ids, &svcs, &regs, scores, meta_bm, tag_offs, &tag_vals, map_offs, &map_keys, map_vals,
-        ));
+        let n = (rows - produced).min(2_048);
+        batches.push(NestedRows::generate(&mut rng, produced, n).to_stury_batch());
         produced += n;
     }
 
@@ -1411,24 +1426,19 @@ fn gen_nested_parquet(rows: usize) -> Result<Vec<u8>, String> {
         .iter()
         .map(|c| c.logical_type.clone())
         .collect();
-    let mut out = Vec::new();
-    let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions {
-        compression: CompressionCodec::Snappy,
-        map_columns: vec![3],
-        row_group_rows: 10_000,
-        page_rows: 4_096,
-        ..ParquetWriteOptions::default()
-    })
-    .map_err(|e| format!("nested pq writer: {e}"))?;
-    w.begin(&["id", "meta", "tags", "attrs"], &schema, &mut out)
-        .map_err(|e| format!("nested pq begin: {e}"))?;
-    for b in &batches {
-        w.write_batch(b, &mut out)
-            .map_err(|e| format!("nested pq write: {e}"))?;
-    }
-    w.finish(&mut out)
-        .map_err(|e| format!("nested pq finish: {e}"))?;
-    Ok(out)
+    write_parquet_with_opts(
+        &["id", "meta", "tags", "attrs"],
+        &schema,
+        &batches,
+        ParquetWriteOptions {
+            compression: CompressionCodec::Snappy,
+            map_columns: vec![3],
+            row_group_rows: 10_000,
+            page_rows: 4_096,
+            ..ParquetWriteOptions::default()
+        },
+        "nested pq",
+    )
 }
 
 fn gen_analytical_sql_arrows(n: i64) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -1436,28 +1446,32 @@ fn gen_analytical_sql_arrows(n: i64) -> Result<(Vec<u8>, Vec<u8>), String> {
         |c2_name: &str, c0: &[i64], c1: &[i64], c2: &[f64]| -> Result<Vec<u8>, String> {
             let names = ["sym", "ts", c2_name];
             let types = [LogicalType::Int64, LogicalType::Int64, LogicalType::Float64];
-            let mut out = Vec::new();
-            let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
-                use_string_view: false,
-                ..ArrowWriteOptions::default()
-            });
-            w.begin(&names, &types, &mut out)
-                .map_err(|e| format!("arrow begin {c2_name}: {e}"))?;
-            const CHUNK: usize = 2048;
-            for (seq, s) in (0..c0.len()).step_by(CHUNK).enumerate() {
-                let e = (s + CHUNK).min(c0.len());
-                let cols = vec![
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(c0[s..e].to_vec())),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(c1[s..e].to_vec())),
-                    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(c2[s..e].to_vec())),
-                ];
-                let vb = VectorBatch::dense(cols, e - s, seq as u64);
-                w.write_batch(&vb, &mut out)
-                    .map_err(|e| format!("arrow write {c2_name}: {e}"))?;
-            }
-            w.finish(&mut out)
-                .map_err(|e| format!("arrow finish {c2_name}: {e}"))?;
-            Ok(out)
+            let batches: Vec<_> = (0..c0.len())
+                .step_by(2048)
+                .enumerate()
+                .map(|(seq, s)| {
+                    let e = (s + 2048).min(c0.len());
+                    VectorBatch::dense(
+                        vec![
+                            ColumnVector::new(
+                                LogicalType::Int64,
+                                ColumnData::FlatI64(c0[s..e].to_vec()),
+                            ),
+                            ColumnVector::new(
+                                LogicalType::Int64,
+                                ColumnData::FlatI64(c1[s..e].to_vec()),
+                            ),
+                            ColumnVector::new(
+                                LogicalType::Float64,
+                                ColumnData::FlatF64(c2[s..e].to_vec()),
+                            ),
+                        ],
+                        e - s,
+                        seq as u64,
+                    )
+                })
+                .collect();
+            write_arrow_ipc(&names, &types, &batches, c2_name)
         };
 
     let t_sym: Vec<i64> = (0..n).map(|i| i % 8).collect();

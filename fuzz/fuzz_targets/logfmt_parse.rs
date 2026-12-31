@@ -9,7 +9,8 @@ use stury::formats::logfmt::{
 use stury::host::{InlineExecutor, NeverCancel};
 use stury::model::ValidateSink;
 use stury::model::format::Duplicates;
-use stury::model::write::{FormatWriter, WriteOptions};
+use stury::model::write::WriteOptions;
+use stury_fuzz::write_and_finish_tree;
 
 const MAX_FUZZ_INPUT: usize = 32_768;
 
@@ -52,9 +53,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(tape) = parse_logfmt_tape(bytes, opts)
         && let Ok(mut w) = LogfmtWriter::new(WriteOptions::default())
     {
-        let mut out = Vec::new();
-        let _ = w.write_tree(&tape, None, &mut out);
-        let _ = w.finish(&mut out);
+        let _ = write_and_finish_tree(&mut w, &tape, None);
     }
 
     // 4. Schema sniff + serial & parallel columnar readers.

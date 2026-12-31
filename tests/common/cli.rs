@@ -209,3 +209,76 @@ pub fn cli_json(args: &[&str], stdin: Option<&[u8]>) -> ScalarValue {
 pub fn cli_json_in(cwd: &Path, args: &[&str], stdin: Option<&[u8]>) -> ScalarValue {
     parse_json_scalar(&cli_ok_in(cwd, args, stdin))
 }
+
+/// Runs `stury` with extra environment variables set (still removing `STURY_CONFIG`).
+pub fn run_cli_env(args: &[&str], stdin: Option<&[u8]>, envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(stury_bin());
+    cmd.args(args)
+        .env_remove("STURY_CONFIG")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().expect("spawn stury");
+    if let Some(input) = stdin {
+        let mut sin = child.stdin.take().expect("stdin pipe");
+        if let Err(err) = sin.write_all(input)
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("write stdin: {err}");
+        }
+    }
+    child.wait_with_output().expect("wait stury")
+}
+
+pub type CliOkCase<'a> = (&'a [&'a str], Option<&'a [u8]>, &'a str);
+pub type CliExitCase<'a> = (&'a [&'a str], Option<&'a [u8]>, i32);
+
+#[track_caller]
+pub fn cli_ok_cases(cases: &[CliOkCase<'_>]) {
+    for &(args, stdin, want) in cases {
+        assert_eq!(cli_ok(args, stdin), want, "args={args:?}");
+    }
+}
+
+#[track_caller]
+pub fn cli_exit_cases(cases: &[CliExitCase<'_>]) {
+    for &(args, stdin, code) in cases {
+        cli_expect_raw(args, stdin, code);
+    }
+}
+
+#[track_caller]
+pub fn cli_ok_contains(args: &[&str], stdin: Option<&[u8]>, needles: &[&str]) -> String {
+    let out = cli_ok(args, stdin);
+    for &n in needles {
+        assert!(
+            out.contains(n),
+            "expected {n:?} in stdout for {args:?}:\n{out}"
+        );
+    }
+    out
+}
+
+#[track_caller]
+pub fn cli_err_contains(
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    code: i32,
+    needles: &[&str],
+) -> String {
+    let err = cli_err_code(args, stdin, code);
+    for &n in needles {
+        assert!(
+            err.contains(n),
+            "expected {n:?} in stderr for {args:?}:\n{err}"
+        );
+    }
+    err
+}

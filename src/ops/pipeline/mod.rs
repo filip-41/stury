@@ -26,9 +26,9 @@ use core::fmt;
 use crate::engine::vm::JqRunConfig;
 use crate::engine::{
     BatchSink, BudgetPool, CollectBatchSink, EngineConfig, EngineError, MemoryReservation,
-    WriterBatchSink, estimate_batch_untracked_bytes,
+    estimate_batch_untracked_bytes,
 };
-use crate::host::{ByteWrite, CancelToken, Clock, Executor};
+use crate::host::{CancelToken, Clock, Executor};
 use crate::lang::jq::{JqCompileOptions, compile_jq_with_options};
 use crate::lang::sql::TableSchema;
 #[cfg(test)]
@@ -36,7 +36,7 @@ use crate::model::columnar::ColumnVector;
 use crate::model::columnar::{
     BATCH_SIZE, LogicalType, OwnedBatch, ScalarValue, VectorBatch, widen_logical_type,
 };
-use crate::model::write::{FormatBatchWriter, WriteError};
+use crate::model::write::WriteError;
 #[cfg(all(feature = "cst", feature = "fmt-json"))]
 use crate::ops::anonymize::{
     AnonClass, AnonMode, AnonRule, AnonymizeOptions, Anonymizer, derive_seed_key, parse_key_spec,
@@ -886,22 +886,6 @@ pub fn run_pipeline(
         peak_memory_bytes: budget.peak(),
         stages: stage_reports,
     })
-}
-
-/// Executes `spec` directly into a caller-constructed [`FormatBatchWriter`] over `out`.
-#[allow(clippy::too_many_arguments)]
-pub fn run_pipeline_to_writer(
-    spec: &PipelineSpec,
-    resources: PipelineResources,
-    writer: Box<dyn FormatBatchWriter>,
-    budget: Option<Arc<BudgetPool>>,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-    clock: &dyn Clock,
-    out: &mut dyn ByteWrite,
-) -> Result<PipelineReport, PipelineError> {
-    let mut sink = WriterBatchSink::new(writer, out, Vec::new(), Vec::new());
-    run_pipeline(spec, resources, budget, exec, cancel, clock, &mut sink)
 }
 
 #[cfg(feature = "schema-validate")]

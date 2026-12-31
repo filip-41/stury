@@ -7,8 +7,6 @@ use alloc::vec::Vec;
 use super::{EvalDialect, WindowFrame};
 use crate::model::columnar::{LogicalType, ScalarValue};
 
-pub(crate) const NUM_OPCODES: u8 = 63;
-
 /// `Op::AccStep` flag: backtrack immediately after updating accumulator (`reduce`).
 pub const ACC_STEP_BACKTRACK: u8 = 1 << 0;
 /// Optional step (`?`) flag on `Index`, `Slice`, `JqIter`, `FactStep`, `TryBegin`, `JumpIfAbsent`.
@@ -353,13 +351,6 @@ pub enum Op {
     MakeObject = 60,
     ModifyLens = 61,
     SelectField = 62,
-}
-
-/// Maps a forward [`Op`] to its dual backtrack opcode (`op as u8 + NUM_OPCODES`).
-#[inline(always)]
-#[must_use]
-pub const fn on_backtrack(op: Op) -> u8 {
-    (op as u8) + NUM_OPCODES
 }
 
 /// Strictly 64-bit bytecode instruction pairing [`Op`], `flags`, a 16-bit slot/register index

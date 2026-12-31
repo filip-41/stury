@@ -38,6 +38,29 @@ pub enum CodegenTarget {
     /// Apache Avro 1.11.1 (`.avsc`) JSON schema definition.
     Avro,
 }
+
+impl CodegenTarget {
+    /// Parses a case-insensitive target name or alias (`rust`/`rs`, `typescript`/`ts`,
+    /// `python`/`py`, `sql`/`sql-ddl`/`ddl`, `json-schema`/`jsonschema`/`json`,
+    /// `proto`/`protobuf`, `avro`/`avsc`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "rust" | "rs" => Some(Self::Rust),
+            "typescript" | "ts" => Some(Self::TypeScript),
+            "python" | "py" => Some(Self::Python),
+            "sql" | "sql-ddl" | "ddl" => Some(Self::SqlDdl),
+            "json-schema"
+            | "jsonschema"
+            | "json"
+            | "json-schema-2020-12"
+            | "json-draft-2020-12" => Some(Self::JsonSchema202012),
+            "proto" | "protobuf" => Some(Self::Proto),
+            "avro" | "avsc" => Some(Self::Avro),
+            _ => None,
+        }
+    }
+}
 /// Container style emitted for Python object declarations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]

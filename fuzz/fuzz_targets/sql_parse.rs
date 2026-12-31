@@ -6,12 +6,13 @@ use libfuzzer_sys::fuzz_target;
 use stury::engine::opt::OptimizerConfig;
 use stury::lang::sql::{SqlOptions, TableSchema};
 use stury::model::columnar::{
-    BufferBackingList, ColumnData, ColumnVector, DictKeys, LogicalType, OwnedBatch, ScalarValue,
-    StringView, TimeUnit, VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, variant_enc,
+    BufferBackingList, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, StringView,
+    TimeUnit, VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, variant_enc,
 };
 use stury::ops::query::{BatchTableSource, QueryEngine, QueryOptions};
+use stury_fuzz::{canonical_scalar_debug, dict_string_col};
 
-fn build_input_batch(ts_us: LogicalType, dec10_2: LogicalType, dict_ty: LogicalType) -> OwnedBatch {
+fn build_input_batch(ts_us: LogicalType, dec10_2: LogicalType) -> OwnedBatch {
     // 20 rows (>= 16) with 3-entry low-cardinality Dictionary columns (`name` and `cat`) so
     // `peelable_dict` / `finish_peeled_dict` (requires `0 < dlen < len / 2`) executes during
     // SQL expression/filter evaluation!
@@ -62,38 +63,12 @@ fn build_input_batch(ts_us: LogicalType, dec10_2: LogicalType, dict_ty: LogicalT
         }
     }
 
-    let name_dict = Arc::new(ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![
-                StringView::new_inline(b"alice"),
-                StringView::new_inline(b"bob"),
-                StringView::new_inline(b"carol"),
-            ],
-            buffers: BufferBackingList::Empty,
-        },
-    ));
-    let cat_dict = Arc::new(ColumnVector::new(
-        LogicalType::Utf8,
-        ColumnData::StringView {
-            views: vec![
-                StringView::new_inline(b"alpha"),
-                StringView::new_inline(b"beta"),
-                StringView::new_inline(b"gamma"),
-            ],
-            buffers: BufferBackingList::Empty,
-        },
-    ));
-
     OwnedBatch {
         columns: vec![
             ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
-            ColumnVector::with_validity(
-                dict_ty.clone(),
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(name_keys),
-                    values: name_dict,
-                },
+            dict_string_col(
+                &[b"alice", b"bob", b"carol"],
+                name_keys,
                 Some(null_mask.clone()),
             ),
             ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals)),
@@ -121,14 +96,7 @@ fn build_input_batch(ts_us: LogicalType, dec10_2: LogicalType, dict_ty: LogicalT
                     BufferBackingList::Empty,
                 ))),
             ),
-            ColumnVector::with_validity(
-                dict_ty,
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(cat_keys),
-                    values: cat_dict,
-                },
-                Some(cat_mask),
-            ),
+            dict_string_col(&[b"alpha", b"beta", b"gamma"], cat_keys, Some(cat_mask)),
         ],
         sel: None,
         raw_len: N,
@@ -163,7 +131,7 @@ fn build_engines() -> (QueryEngine, QueryEngine) {
         ("v", LogicalType::Variant),
         ("cat", dict_ty.clone()),
     ]);
-    let input_batch = build_input_batch(ts_us, dec10_2, dict_ty);
+    let input_batch = build_input_batch(ts_us, dec10_2);
 
     let t_schema = TableSchema::from_pairs([
         ("id", LogicalType::Int64),
@@ -217,15 +185,7 @@ fn build_engines() -> (QueryEngine, QueryEngine) {
 fn canonical_rows(rows: &[Vec<ScalarValue>]) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = rows
         .iter()
-        .map(|r| {
-            r.iter()
-                .map(|s| match s {
-                    ScalarValue::Float64(f) if f.is_nan() => String::from("Float64(NaN)"),
-                    ScalarValue::Float64(f) if *f == 0.0 => String::from("Float64(0.0)"),
-                    _ => format!("{s:?}"),
-                })
-                .collect()
-        })
+        .map(|r| r.iter().map(canonical_scalar_debug).collect())
         .collect();
     out.sort();
     out

@@ -50,16 +50,17 @@ fn pos_obj(line: i64, ch: i64) -> SV {
     ])
 }
 
+fn td_uri(uri: &str) -> (Box<str>, SV) {
+    sf("textDocument", s_obj(vec![ss("uri", uri)]))
+}
+
 fn pos_params(uri: &str, line: i64, ch: i64) -> SV {
-    s_obj(vec![
-        sf("textDocument", s_obj(vec![ss("uri", uri)])),
-        sf("position", pos_obj(line, ch)),
-    ])
+    s_obj(vec![td_uri(uri), sf("position", pos_obj(line, ch))])
 }
 
 fn rename_params(uri: &str, line: i64, ch: i64, new_name: &str) -> SV {
     s_obj(vec![
-        sf("textDocument", s_obj(vec![ss("uri", uri)])),
+        td_uri(uri),
         sf("position", pos_obj(line, ch)),
         ss("newName", new_name),
     ])
@@ -67,7 +68,7 @@ fn rename_params(uri: &str, line: i64, ch: i64, new_name: &str) -> SV {
 
 fn code_action_params(uri: &str, sl: i64, sc: i64, el: i64, ec: i64) -> SV {
     s_obj(vec![
-        sf("textDocument", s_obj(vec![ss("uri", uri)])),
+        td_uri(uri),
         sf(
             "range",
             s_obj(vec![
@@ -77,6 +78,28 @@ fn code_action_params(uri: &str, sl: i64, sc: i64, el: i64, ec: i64) -> SV {
         ),
         sf("context", s_obj(vec![sf("diagnostics", SV::List(vec![]))])),
     ])
+}
+
+fn new_no_fmt_state() -> LspState {
+    LspState::new(
+        &CliOptions {
+            lsp_no_formatting: true,
+            ..CliOptions::default()
+        },
+        None,
+        None,
+    )
+}
+
+fn assert_contains_all(haystack: &str, needles: &[&str]) {
+    for &n in needles {
+        assert!(haystack.contains(n), "missing '{n}' in {haystack}");
+    }
+}
+
+fn prep_placeholder(st: &mut LspState, uri: &str, l: i64, c: i64) -> Option<String> {
+    let resp = parse_resp(&st.handle_prepare_rename(SV::Int64(2), Some(&pos_params(uri, l, c))));
+    s_str(s_get(&resp, "result")?, "placeholder").map(str::to_owned)
 }
 
 /// Applies LSP `TextEdit[]` (in reverse offset order) to `text`, verifying UTF-16 positions.
@@ -275,14 +298,7 @@ fn strict_json_single_span_fixes() {
 
 #[test]
 fn cancelled_ids_fifo_capped_and_sort_keys_skips_duplicates() {
-    let mut st = LspState::new(
-        &CliOptions {
-            lsp_no_formatting: true,
-            ..CliOptions::default()
-        },
-        None,
-        None,
-    );
+    let mut st = new_no_fmt_state();
     for i in 0..(MAX_CANCELLED_IDS + 5) {
         st.insert_cancelled_id(format!("i:{i}"));
     }
@@ -317,11 +333,9 @@ fn cancelled_ids_fifo_capped_and_sort_keys_skips_duplicates() {
 
     let sorted_big =
         sort_result(r#"{"z":1e400,"a":999999999999999999999999999999,"m":1.00}"#).expect("sorted");
-    assert!(
-        sorted_big.contains("999999999999999999999999999999")
-            && sorted_big.contains("1.00")
-            && sorted_big.contains("1e400"),
-        "{sorted_big}"
+    assert_contains_all(
+        &sorted_big,
+        &["999999999999999999999999999999", "1.00", "1e400"],
     );
     assert!(
         sorted_big.find("\"a\"").unwrap() < sorted_big.find("\"m\"").unwrap()
@@ -373,30 +387,16 @@ fn find_node_at_offset_skips_inline_typed_arena_and_zero_len_nodes() {
 
 #[test]
 fn missing_method_with_id_returns_invalid_request() {
-    let mut st = LspState::new(
-        &CliOptions {
-            lsp_no_formatting: true,
-            ..CliOptions::default()
-        },
-        None,
-        None,
-    );
+    let mut st = new_no_fmt_state();
     let mut out = Vec::new();
     st.handle_message(br#"{"jsonrpc":"2.0","id":7}"#, &mut out);
     let s = String::from_utf8(out).unwrap();
-    assert!(s.contains("-32600") && s.contains("Missing method"), "{s}");
+    assert_contains_all(&s, &["-32600", "Missing method"]);
 }
 
 #[test]
 fn completion_escapes_json_keys_and_leaves_yaml_raw() {
-    let mut st = LspState::new(
-        &CliOptions {
-            lsp_no_formatting: true,
-            ..CliOptions::default()
-        },
-        None,
-        None,
-    );
+    let mut st = new_no_fmt_state();
     st.docs.insert(
         "file:///a.json".into(),
         DocEntry::new(F::Json, 1, r#"{"a\"b": 1}"#.into(), false),
@@ -583,17 +583,18 @@ fn schema_hover_renders_rich_markdown_across_formats() {
         Some(schema.clone()),
     );
     let md = hover_md(&mut st, "file:///svc.yaml", 2, 1);
-    for needle in [
-        ".port",
-        "integer",
-        "required",
-        "minimum",
-        "maximum",
-        "8080",
-        "TCP listening port",
-    ] {
-        assert!(md.contains(needle), "missing '{needle}' in {md}");
-    }
+    assert_contains_all(
+        &md,
+        &[
+            ".port",
+            "integer",
+            "required",
+            "minimum",
+            "maximum",
+            "8080",
+            "TCP listening port",
+        ],
+    );
 
     // Hover on nested `workers` in TOML with UTF-16 emoji on preceding line.
     let mut st_t = new_state_with_doc(
@@ -603,9 +604,10 @@ fn schema_hover_renders_rich_markdown_across_formats() {
         Some(schema),
     );
     let md_t = hover_md(&mut st_t, "file:///svc.toml", 2, 2);
-    for needle in [".server.workers", "Worker thread count", "required"] {
-        assert!(md_t.contains(needle), "missing '{needle}' in {md_t}");
-    }
+    assert_contains_all(
+        &md_t,
+        &[".server.workers", "Worker thread count", "required"],
+    );
 }
 
 // ============================================================================
@@ -639,52 +641,51 @@ fn lossless_code_actions_preserve_comments_yaml_jsonc_toml() {
         "Add missing required property 'port'",
         yaml,
     );
-    for s in [
-        "port: 8080",
-        "# top banner comment",
-        "# inline host comment",
-        "# inline tls",
-    ] {
-        assert!(added.contains(s), "{added}");
-    }
+    assert_contains_all(
+        &added,
+        &[
+            "port: 8080",
+            "# top banner comment",
+            "# inline host comment",
+            "# inline tls",
+        ],
+    );
     let coerced = apply_action(
         &actions,
         "file:///app.yaml",
         "Coerce '.tls' to boolean",
         yaml,
     );
-    for s in [
-        "tls: true # inline tls",
-        "# top banner comment",
-        "# inline host comment",
-    ] {
-        assert!(coerced.contains(s), "{coerced}");
-    }
+    assert_contains_all(
+        &coerced,
+        &[
+            "tls: true # inline tls",
+            "# top banner comment",
+            "# inline host comment",
+        ],
+    );
     let removed = apply_action(
         &actions,
         "file:///app.yaml",
         "Remove disallowed property 'extra'",
         yaml,
     );
-    assert!(
-        !removed.contains("extra")
-            && removed.contains("# top banner comment")
-            && removed.contains("# inline host comment"),
-        "{removed}"
-    );
+    assert!(!removed.contains("extra"), "{removed}");
+    assert_contains_all(&removed, &["# top banner comment", "# inline host comment"]);
     let sorted = apply_action(&actions, "file:///app.yaml", "Sort object keys", yaml);
     assert!(
         sorted.find("extra:").unwrap() < sorted.find("host:").unwrap()
             && sorted.find("host:").unwrap() < sorted.find("tls:").unwrap(),
         "{sorted}"
     );
-    for s in [
-        "# top banner comment",
-        "# inline host comment",
-        "# inline tls",
-    ] {
-        assert!(sorted.contains(s), "{sorted}");
-    }
+    assert_contains_all(
+        &sorted,
+        &[
+            "# top banner comment",
+            "# inline host comment",
+            "# inline tls",
+        ],
+    );
 
     // 2. JSONC: coerce `"42"` -> `42` preserving comments.
     let jsonc = "// header comment\n{\n  \"host\": \"example.com\",\n  \"port\": \"42\" // port comment\n}\n";
@@ -727,11 +728,8 @@ fn yaml_anchor_alias_definition_and_rename() {
     let yaml = "# shared defaults\ndefaults: &base\n  timeout: 30\nservices:\n  api: *base\n  worker: *base\n";
     let mut st = new_state_with_doc("file:///deploy.yaml", F::Yaml, yaml, None);
     assert_eq!(def_pos(&mut st, "file:///deploy.yaml", 4, 8), Some((1, 10)));
-    let prep = parse_resp(
-        &st.handle_prepare_rename(SV::Int64(2), Some(&pos_params("file:///deploy.yaml", 4, 8))),
-    );
     assert_eq!(
-        s_str(s_get(&prep, "result").unwrap(), "placeholder"),
+        prep_placeholder(&mut st, "file:///deploy.yaml", 4, 8).as_deref(),
         Some("base")
     );
     let (n, renamed) = apply_rename(&mut st, "file:///deploy.yaml", 4, 8, "common", yaml);
@@ -799,23 +797,21 @@ fn hcl_locals_definition_and_rename() {
         def_pos(&mut st, "file:///main.tf", 6, 16).map(|p| p.0),
         Some(2)
     );
-    let prep = parse_resp(
-        &st.handle_prepare_rename(SV::Int64(2), Some(&pos_params("file:///main.tf", 6, 16))),
-    );
     assert_eq!(
-        s_str(s_get(&prep, "result").unwrap(), "placeholder"),
+        prep_placeholder(&mut st, "file:///main.tf", 6, 16).as_deref(),
         Some("env_name")
     );
     let (n, renamed) = apply_rename(&mut st, "file:///main.tf", 2, 4, "stage", hcl);
     assert_eq!(n, 3);
-    for s in [
-        "stage = \"prod\"",
-        "tag = local.stage",
-        "msg = \"deploy-${local.stage}\"",
-        "# terraform config",
-    ] {
-        assert!(renamed.contains(s), "{renamed}");
-    }
+    assert_contains_all(
+        &renamed,
+        &[
+            "stage = \"prod\"",
+            "tag = local.stage",
+            "msg = \"deploy-${local.stage}\"",
+            "# terraform config",
+        ],
+    );
 }
 
 #[test]
@@ -885,10 +881,7 @@ fn universal_formats_completions_and_hover_hcl_ini_dotenv_properties_lua_textpro
         ),
     ] {
         let mut st = new_state_with_doc(uri, fmt, doc, Some(schema.clone()));
-        let md = hover_md(&mut st, uri, l, c);
-        for n in needles {
-            assert!(md.contains(n), "{uri} missing '{n}' in {md}");
-        }
+        assert_contains_all(&hover_md(&mut st, uri, l, c), needles);
     }
     for (uri, fmt, doc, l, c, needle) in [
         (
@@ -947,13 +940,14 @@ fn toml_lossless_code_actions_and_block_to_flow_reflow_preserve_comments() {
         "Coerce '.port' to integer",
         toml,
     );
-    for s in [
-        "port = 8080 # keep port comment",
-        "# toml header",
-        "# keep host comment",
-    ] {
-        assert!(coerced.contains(s), "{coerced}");
-    }
+    assert_contains_all(
+        &coerced,
+        &[
+            "port = 8080 # keep port comment",
+            "# toml header",
+            "# keep host comment",
+        ],
+    );
     let removed = apply_action(
         &actions,
         "file:///cfg.toml",
@@ -1009,13 +1003,14 @@ fn utf16_surrogate_same_line_rename_and_offline_schema_guard() {
     let jc = "// draft-07 schema\n{\n  \"definitions\": {\n    \"Item\": { \"type\": \"string\" } // def\n  },\n  \"items\": { \"$ref\": \"#/definitions/Item\" }\n}\n";
     let mut st_jc = new_state_with_doc("file:///d7.jsonc", F::Jsonc, jc, None);
     let (_, jc_out) = apply_rename(&mut st_jc, "file:///d7.jsonc", 5, 36, "Entry", jc);
-    for s in [
-        "\"Entry\": { \"type\": \"string\" } // def",
-        "\"$ref\": \"#/definitions/Entry\"",
-        "// draft-07 schema",
-    ] {
-        assert!(jc_out.contains(s), "{jc_out}");
-    }
+    assert_contains_all(
+        &jc_out,
+        &[
+            "\"Entry\": { \"type\": \"string\" } // def",
+            "\"$ref\": \"#/definitions/Entry\"",
+            "// draft-07 schema",
+        ],
+    );
 }
 
 // ============================================================================
@@ -1316,14 +1311,7 @@ fn xml_cst_element_path_markdown_format_and_utf8_diag_span() {
 
 #[test]
 fn did_change_cached_line_index_and_bounded_parsed_cache() {
-    let mut st = LspState::new(
-        &CliOptions {
-            lsp_no_formatting: true,
-            ..CliOptions::default()
-        },
-        None,
-        None,
-    );
+    let mut st = new_no_fmt_state();
     let mut sink = Vec::new();
     for (i, uri) in ["file:///1.json", "file:///2.json", "file:///3.json"]
         .iter()
@@ -1433,10 +1421,7 @@ fn lsp_audit_fixes_multiroot_uri_didsave_symbols_and_aria_idrefs() {
     sink.clear();
     st.handle_notification(
         "textDocument/didSave",
-        Some(&s_obj(vec![sf(
-            "textDocument",
-            s_obj(vec![ss("uri", &s2_uri)]),
-        )])),
+        Some(&s_obj(vec![td_uri(&s2_uri)])),
         &mut sink,
     );
     let d_after = st
@@ -1451,13 +1436,10 @@ fn lsp_audit_fixes_multiroot_uri_didsave_symbols_and_aria_idrefs() {
         "{\n  \"server\": {\n    \"port\": 8080\n  }\n}\n",
         None,
     );
-    let sym_resp = parse_resp(&st_sym.handle_document_symbol(
-        SV::Int64(1),
-        Some(&s_obj(vec![sf(
-            "textDocument",
-            s_obj(vec![ss("uri", "file:///sym.json")]),
-        )])),
-    ));
+    let sym_resp = parse_resp(
+        &st_sym
+            .handle_document_symbol(SV::Int64(1), Some(&s_obj(vec![td_uri("file:///sym.json")]))),
+    );
     let SV::List(syms) = s_get(&sym_resp, "result").unwrap() else {
         panic!("expected symbol list: {sym_resp:?}");
     };

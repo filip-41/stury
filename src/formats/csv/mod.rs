@@ -336,7 +336,7 @@ mod tests {
     use super::*;
     use crate::host::{AtomicCancelToken, InlineExecutor, NeverCancel, ReadAt};
     use crate::model::columnar::{
-        BudgetAccount, CmpOp, PredicateOp, ScalarValue, ScanPredicate, VectorBatch,
+        CmpOp, PredicateOp, ScalarValue, ScanPredicate, TestBudget, VectorBatch,
     };
     use alloc::format;
     use alloc::string::String;
@@ -371,45 +371,6 @@ mod tests {
             read_slice_at(&self.data, offset, buf)?;
             self.max_read.fetch_max(buf.len(), Ordering::Relaxed);
             Ok(())
-        }
-    }
-
-    struct TestBudget {
-        limit: usize,
-        used: AtomicUsize,
-    }
-    impl TestBudget {
-        fn new(limit: usize) -> Arc<Self> {
-            Arc::new(Self {
-                limit,
-                used: AtomicUsize::new(0),
-            })
-        }
-        fn used(&self) -> usize {
-            self.used.load(Ordering::Acquire)
-        }
-    }
-    impl BudgetAccount for TestBudget {
-        fn try_reserve(&self, bytes: usize) -> bool {
-            let mut cur = self.used.load(Ordering::Relaxed);
-            loop {
-                let next = cur.saturating_add(bytes);
-                if next > self.limit {
-                    return false;
-                }
-                match self.used.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return true,
-                    Err(actual) => cur = actual,
-                }
-            }
-        }
-        fn release(&self, bytes: usize) {
-            self.used.fetch_sub(bytes, Ordering::AcqRel);
         }
     }
 
@@ -783,7 +744,7 @@ mod tests {
                 &NeverCancel,
             )
             .unwrap()
-            .with_budget(Arc::clone(budget) as Arc<dyn BudgetAccount>)
+            .with_budget(budget.as_account())
         };
         let opts_128 = CsvOptions {
             chunk_size: 128,
@@ -791,7 +752,7 @@ mod tests {
         };
 
         // Full projection reserves budget for >12B strings and releases exact bytes on drop.
-        let budget = TestBudget::new(64 * 1024);
+        let budget = TestBudget::with_limit(64 * 1024);
         let src = open_src(None, opts_128.clone(), &budget);
         let (mut st, mut batch) = (src.new_worker_state(), src.new_batch());
         while let Some(mut m) = src.claim_morsel() {
@@ -808,7 +769,7 @@ mod tests {
         assert_eq!(budget.used(), 0);
 
         // Inline-only projection (`[0, 1]`) allocates zero StringView buffers; slab pool uses 128B.
-        let slab_budget = TestBudget::new(128);
+        let slab_budget = TestBudget::with_limit(128);
         let src_in = open_src(Some(&[0, 1]), opts_128.clone(), &slab_budget);
         let (mut st_in, mut b_in) = (src_in.new_worker_state(), src_in.new_batch());
         while let Some(mut m) = src_in.claim_morsel() {
@@ -829,7 +790,7 @@ mod tests {
         assert_eq!(slab_budget.used(), 0);
 
         // Zero-byte budget rejects both slab acquisition and out-of-line >12B strings with OOM.
-        let zero = TestBudget::new(0);
+        let zero = TestBudget::with_limit(0);
         for (proj, opts) in [(Some(&[0, 1][..]), opts_128), (None, CsvOptions::default())] {
             let src_oom = open_src(proj, opts, &zero);
             let (mut s, mut b, mut m) = (
@@ -981,7 +942,7 @@ mod tests {
         raw.extend_from_slice(b"a,b\n1,\"unclosed_stray_quote");
         raw.resize(300 * 1024, b'x');
         let reader: Arc<dyn ReadAt> = Arc::new(TestReadAt::new(raw));
-        let budget = TestBudget::new(256 * 1024 + 8 * 1024);
+        let budget = TestBudget::with_limit(256 * 1024 + 8 * 1024);
         let schema = sniff_csv_read_at(reader.as_ref(), &opts).unwrap();
         let src = CsvReadAtSource::new(
             reader,
@@ -993,7 +954,7 @@ mod tests {
             &NeverCancel,
         )
         .unwrap()
-        .with_budget(Arc::clone(&budget) as Arc<dyn BudgetAccount>);
+        .with_budget(budget.as_account());
         let (mut st, mut batch, mut m) = (
             src.new_worker_state(),
             src.new_batch(),
@@ -1011,7 +972,7 @@ mod tests {
         big_row.resize(272 * 1024, b'y');
         big_row.extend_from_slice(b"\"\n");
         let ext_reader: Arc<dyn ReadAt> = Arc::new(TestReadAt::new(big_row));
-        let ext_budget = TestBudget::new(256 * 1024 + 64 * 1024);
+        let ext_budget = TestBudget::with_limit(256 * 1024 + 64 * 1024);
         let ext_schema = sniff_csv_read_at(ext_reader.as_ref(), &opts).unwrap();
         let ext_src = CsvReadAtSource::new(
             ext_reader,
@@ -1023,7 +984,7 @@ mod tests {
             &NeverCancel,
         )
         .unwrap()
-        .with_budget(Arc::clone(&ext_budget) as Arc<dyn BudgetAccount>);
+        .with_budget(ext_budget.as_account());
         let (mut ext_st, mut ext_batch, mut ext_m) = (
             ext_src.new_worker_state(),
             ext_src.new_batch(),

@@ -622,24 +622,13 @@ def test_decimal_timedelta_inf_nan_and_model_validator() -> None:
             m3=decimal.Decimal("3"),
             m_half=decimal.Decimal("0.5"),
         ).m1 == decimal.Decimal("100")
-    with pytest.raises(SturyValidationError):
-        DecModel(
-            pos=decimal.Decimal("NaN"),
-            hi=decimal.Decimal("11"),
-            step=decimal.Decimal("1.0"),
-        )
-    with pytest.raises(SturyValidationError):
-        DecModel(
-            pos=decimal.Decimal("sNaN"),
-            hi=decimal.Decimal("11"),
-            step=decimal.Decimal("1.0"),
-        )
-    with pytest.raises(SturyValidationError):
-        DecModel(
-            pos=decimal.Decimal("1"),
-            hi=decimal.Decimal("11"),
-            step=decimal.Decimal("1.2"),
-        )
+    for bad_pos, bad_step in (("NaN", "1.0"), ("sNaN", "1.0"), ("1", "1.2")):
+        with pytest.raises(SturyValidationError):
+            DecModel(
+                pos=decimal.Decimal(bad_pos),
+                hi=decimal.Decimal("11"),
+                step=decimal.Decimal(bad_step),
+            )
 
     # TimeDelta rejects non-finite and out-of-range numeric inputs cleanly.
     class DurModel(Model):
@@ -1334,17 +1323,12 @@ def test_sibling_error_preserves_nested_struct_defaults_and_validators() -> None
     for errs in _run_all(1):
         assert [tuple(e["loc"]) for e in errs] == [("bad",)]
 
-    # Inner @model_validator(mode="after") error is still reported alongside `bad`.
-    for errs in _run_all(0):
-        locs = [tuple(e["loc"]) for e in errs]
-        assert ("bad",) in locs
-        assert ("inner",) in locs
-
-    # Outer @field_validator("inner", mode="after") error is also reported alongside `bad`.
-    for errs in _run_all(2):
-        locs = [tuple(e["loc"]) for e in errs]
-        assert ("bad",) in locs
-        assert ("inner",) in locs
+    # Inner @model_validator(mode="after") (x=0) and outer @field_validator("inner", mode="after") (x=2)
+    # errors are both reported alongside `bad`.
+    for x_val in (0, 2):
+        for errs in _run_all(x_val):
+            locs = [tuple(e["loc"]) for e in errs]
+            assert ("bad",) in locs and ("inner",) in locs
 
 
 def test_parse_bool_str_lax_coercion() -> None:
@@ -1847,14 +1831,17 @@ def test_any_extra_duplicates_passthrough_enum_set_dataclass_and_wrap_depth() ->
     ):
         _assert_dup_err(fns, loc)
 
-    assert ta_any.validate_bytes(b'{"x": 1, "x": 2}', "json", options=first_opt) == {"x": 1}
-    assert ta_any.validate_bytes(b"x: 1\nx: 2\n", "yaml", options=first_opt) == {"x": 1}
-    assert ta_dict_any.validate_bytes(b'{"a": {"x": 1, "x": 2}}', "json", options=first_opt) == {"a": {"x": 1}}
-    assert ta_dict_any.validate_bytes(b"a:\n  x: 1\n  x: 2\n", "yaml", options=first_opt) == {"a": {"x": 1}}
-    assert ExtraAllowFirst.model_validate_json(b'{"ext": {"x": 1, "x": 2}}').model_dump() == {"ext": {"x": 1}}
-    assert ExtraAllowFirst.model_validate_bytes(b"ext:\n  x: 1\n  x: 2\n", "yaml").model_dump() == {"ext": {"x": 1}}
-    assert AnyFieldFirst.model_validate_json(b'{"payload": {"x": 1, "x": 2}}').payload == {"x": 1}
-    assert AnyFieldFirst.model_validate_bytes(b"payload:\n  x: 1\n  x: 2\n", "yaml").payload == {"x": 1}
+    for fn, want in (
+        (lambda: ta_any.validate_bytes(b'{"x": 1, "x": 2}', "json", options=first_opt), {"x": 1}),
+        (lambda: ta_any.validate_bytes(b"x: 1\nx: 2\n", "yaml", options=first_opt), {"x": 1}),
+        (lambda: ta_dict_any.validate_bytes(b'{"a": {"x": 1, "x": 2}}', "json", options=first_opt), {"a": {"x": 1}}),
+        (lambda: ta_dict_any.validate_bytes(b"a:\n  x: 1\n  x: 2\n", "yaml", options=first_opt), {"a": {"x": 1}}),
+        (lambda: ExtraAllowFirst.model_validate_json(b'{"ext": {"x": 1, "x": 2}}').model_dump(), {"ext": {"x": 1}}),
+        (lambda: ExtraAllowFirst.model_validate_bytes(b"ext:\n  x: 1\n  x: 2\n", "yaml").model_dump(), {"ext": {"x": 1}}),
+        (lambda: AnyFieldFirst.model_validate_json(b'{"payload": {"x": 1, "x": 2}}').payload, {"x": 1}),
+        (lambda: AnyFieldFirst.model_validate_bytes(b"payload:\n  x: 1\n  x: 2\n", "yaml").payload, {"x": 1}),
+    ):
+        assert fn() == want
 
     # 2. Already-validated _ModelBase instance passthrough with @model_validator(mode="wrap" | "before").
     wrap_calls: list[str] = []
@@ -2063,125 +2050,84 @@ def test_validator_hooks_duplicate_key_policies(hook_scope: str, hook_mode: str)
 
     def _make_cls(dup_mode: Literal["refuse", "first", "last"]) -> type[Model]:
         cfg: ConfigDict = {"duplicate_keys": dup_mode}
+        dec = (
+            model_validator(mode=hook_mode)  # type: ignore[arg-type]
+            if hook_scope == "model"
+            else field_validator("data", mode=hook_mode)  # type: ignore[arg-type]
+        )
+        if hook_mode == "wrap":
+            def _h(cls: Any, v: Any, handler: Any) -> Any:
+                hook_seen.append(v)
+                return handler(v)
+        else:
+            def _h(cls: Any, v: Any) -> Any:
+                hook_seen.append(v)
+                return v
+
+        hook_fn = dec(classmethod(_h))
         if hook_scope == "model":
-            if hook_mode == "wrap":
-                class _M(Model):
-                    model_config: ConfigDict = cfg
-                    a: int
-                    nested: dict[str, int] = Field(default_factory=dict)
-
-                    @model_validator(mode="wrap")
-                    @classmethod
-                    def _h(cls, v: Any, handler: Any) -> Any:
-                        hook_seen.append(v)
-                        return handler(v)
-                return _M
-
-            class _M2(Model):
+            class _M(Model):
                 model_config: ConfigDict = cfg
                 a: int
                 nested: dict[str, int] = Field(default_factory=dict)
+                _h = hook_fn
+            return _M
 
-                @model_validator(mode=hook_mode)  # type: ignore[arg-type]
-                @classmethod
-                def _h(cls, v: Any) -> Any:
-                    hook_seen.append(v)
-                    return v
-            return _M2
-
-        if hook_mode == "wrap":
-            class _F(Model):
-                model_config: ConfigDict = cfg
-                data: dict[str, int]
-
-                @field_validator("data", mode="wrap")
-                @classmethod
-                def _h(cls, v: Any, handler: Any) -> Any:
-                    hook_seen.append(v)
-                    return handler(v)
-            return _F
-
-        class _F2(Model):
+        class _F(Model):
             model_config: ConfigDict = cfg
             data: dict[str, int]
-
-            @field_validator("data", mode=hook_mode)  # type: ignore[arg-type]
-            @classmethod
-            def _h(cls, v: Any) -> Any:
-                hook_seen.append(v)
-                return v
-        return _F2
+            _h = hook_fn
+        return _F
 
     cls_ref, cls_first, cls_last = _make_cls("refuse"), _make_cls("first"), _make_cls("last")
     if hook_scope == "model":
         j_dup, y_dup, loc = b'{"a": 1, "a": 2}', b"a: 1\na: 2\n", ("a",)
-        _assert_dup_err(
-            (lambda: cls_ref.model_validate_json(j_dup), lambda: cls_ref.model_validate_bytes(y_dup, "yaml")),
-            loc,
-            hook_log=hook_seen,
-        )
-        if hook_mode != "plain":
-            _assert_dup_err(
-                (
-                    lambda: cls_ref.model_validate_json(b'{"a": 1, "nested": {"k": 1, "k": 2}}'),
-                    lambda: cls_ref.model_validate_bytes(b"a: 1\nnested:\n  k: 1\n  k: 2\n", "yaml"),
-                ),
-                ("nested", "k"),
-                hook_log=hook_seen,
-            )
-            for r in (
-                cls_first.model_validate_json(b'{"a": 1, "a": 2, "nested": {"k": 10, "k": 20}}'),
-                cls_first.model_validate_bytes(b"a: 1\na: 2\nnested:\n  k: 10\n  k: 20\n", "yaml"),
-            ):
-                assert r.a == 1 and r.nested == {"k": 10}
-        else:
-            for fn in (lambda: cls_first.model_validate_json(j_dup), lambda: cls_first.model_validate_bytes(y_dup, "yaml")):
-                hook_seen.clear()
-                assert fn() == {"a": 1} and hook_seen == [{"a": 1}]
+    else:
+        j_dup, y_dup, loc = b'{"data": {"k": 1, "k": 2}}', b"data:\n  k: 1\n  k: 2\n", ("data", "k")
+
+    _assert_dup_err(
+        (lambda: cls_ref.model_validate_json(j_dup), lambda: cls_ref.model_validate_bytes(y_dup, "yaml")),
+        loc,
+        hook_log=hook_seen,
+    )
+    _assert_dup_err(
+        (
+            lambda: cls_last.model_validate_bytes(j_dup, "json", options={"duplicates": "refuse"}),
+            lambda: cls_last.model_validate_bytes(y_dup, "yaml", options={"duplicates": "refuse"}),
+        ),
+        loc,
+        hook_log=hook_seen,
+    )
+    if hook_scope == "model" and hook_mode != "plain":
         _assert_dup_err(
             (
-                lambda: cls_last.model_validate_bytes(j_dup, "json", options={"duplicates": "refuse"}),
-                lambda: cls_last.model_validate_bytes(y_dup, "yaml", options={"duplicates": "refuse"}),
+                lambda: cls_ref.model_validate_json(b'{"a": 1, "nested": {"k": 1, "k": 2}}'),
+                lambda: cls_ref.model_validate_bytes(b"a: 1\nnested:\n  k: 1\n  k: 2\n", "yaml"),
             ),
-            loc,
+            ("nested", "k"),
             hook_log=hook_seen,
         )
-        for fn in (
-            lambda: cls_last.model_validate_bytes(j_dup, "json", options={"duplicates": "first"}),
-            lambda: cls_last.model_validate_bytes(y_dup, "yaml", options={"duplicates": "first"}),
+        for r in (
+            cls_first.model_validate_json(b'{"a": 1, "a": 2, "nested": {"k": 10, "k": 20}}'),
+            cls_first.model_validate_bytes(b"a: 1\na: 2\nnested:\n  k: 10\n  k: 20\n", "yaml"),
         ):
-            hook_seen.clear()
-            r = fn()
+            assert r.a == 1 and r.nested == {"k": 10}
+    first_fns = (
+        lambda: cls_first.model_validate_json(j_dup),
+        lambda: cls_first.model_validate_bytes(y_dup, "yaml"),
+        lambda: cls_last.model_validate_bytes(j_dup, "json", options={"duplicates": "first"}),
+        lambda: cls_last.model_validate_bytes(y_dup, "yaml", options={"duplicates": "first"}),
+    )
+    for fn in first_fns:
+        hook_seen.clear()
+        r = fn()
+        if hook_scope == "model":
             if hook_mode == "plain":
                 assert r == {"a": 1} and hook_seen == [{"a": 1}]
             else:
                 assert r.a == 1
-    else:
-        j_dup, y_dup, loc = b'{"data": {"k": 1, "k": 2}}', b"data:\n  k: 1\n  k: 2\n", ("data", "k")
-        _assert_dup_err(
-            (lambda: cls_ref.model_validate_json(j_dup), lambda: cls_ref.model_validate_bytes(y_dup, "yaml")),
-            loc,
-            hook_log=hook_seen,
-        )
-        for fn in (lambda: cls_first.model_validate_json(j_dup), lambda: cls_first.model_validate_bytes(y_dup, "yaml")):
-            hook_seen.clear()
-            assert fn().data == {"k": 1}
-            if hook_mode == "plain":
-                assert hook_seen == [{"k": 1}]
-        _assert_dup_err(
-            (
-                lambda: cls_last.model_validate_bytes(j_dup, "json", options={"duplicates": "refuse"}),
-                lambda: cls_last.model_validate_bytes(y_dup, "yaml", options={"duplicates": "refuse"}),
-            ),
-            loc,
-            hook_log=hook_seen,
-        )
-        for fn in (
-            lambda: cls_last.model_validate_bytes(j_dup, "json", options={"duplicates": "first"}),
-            lambda: cls_last.model_validate_bytes(y_dup, "yaml", options={"duplicates": "first"}),
-        ):
-            hook_seen.clear()
-            assert fn().data == {"k": 1}
+        else:
+            assert r.data == {"k": 1}
             if hook_mode == "plain":
                 assert hook_seen == [{"k": 1}]
 
@@ -2272,9 +2218,8 @@ def test_nested_any_hooks_empty_stream_and_container_enum_duplicates() -> None:
             return None
 
     ta_list_enum = TypeAdapter(ListEnum)
-    assert ta_list_enum.validate_python([1, 2]) is ListEnum.PAIR
-    assert ta_list_enum.validate_json(b"[1, 2]") is ListEnum.PAIR
-    assert ta_list_enum.validate_bytes(b"- 1\n- 2\n", "yaml") is ListEnum.PAIR
+    for r in (ta_list_enum.validate_python([1, 2]), ta_list_enum.validate_json(b"[1, 2]"), ta_list_enum.validate_bytes(b"- 1\n- 2\n", "yaml")):
+        assert r is ListEnum.PAIR
     for fn in (
         lambda: ta_list_enum.validate_python([3, 4]),
         lambda: ta_list_enum.validate_json(b"[3, 4]"),
@@ -2294,28 +2239,34 @@ def test_nested_any_hooks_empty_stream_and_container_enum_duplicates() -> None:
     ):
         assert res.pair is ListEnum.PAIR and res.pairs == [ListEnum.PAIR] and res.by_name == {"p": ListEnum.PAIR}
 
-    for fn in (
-        lambda: ta_list_enum.validate_python([9, 9]),
-        lambda: ta_list_enum.validate_json(b"[9, 9]"),
-        lambda: ta_list_enum.validate_bytes(b"- 9\n- 9\n", "yaml"),
-        lambda: ContainerEnumBox.model_validate({"pair": [9, 9]}),
-        lambda: ContainerEnumBox.model_validate_json(b'{"pair": [9, 9]}'),
-        lambda: ContainerEnumBox.model_validate_bytes(b"pair:\n  - 9\n  - 9\n", "yaml"),
-    ):
-        with pytest.raises(stury.SturyLimitError, match="list enum exploded"):
-            fn()
-
     ta_dict_enum = TypeAdapter(DictEnum)
-    assert ta_dict_enum.validate_python({"k": 1}) is DictEnum.FIRST
-    assert ta_dict_enum.validate_json(b'{"k": 1}') is DictEnum.FIRST
-    assert ta_dict_enum.validate_bytes(b"k: 1\n", "yaml") is DictEnum.FIRST
-    for fn in (
-        lambda: ta_dict_enum.validate_python({"boom": 1}),
-        lambda: ta_dict_enum.validate_json(b'{"boom": 1}'),
-        lambda: ta_dict_enum.validate_bytes(b"boom: 1\n", "yaml"),
+    for r in (ta_dict_enum.validate_python({"k": 1}), ta_dict_enum.validate_json(b'{"k": 1}'), ta_dict_enum.validate_bytes(b"k: 1\n", "yaml")):
+        assert r is DictEnum.FIRST
+
+    for match_msg, fns in (
+        (
+            "list enum exploded",
+            (
+                lambda: ta_list_enum.validate_python([9, 9]),
+                lambda: ta_list_enum.validate_json(b"[9, 9]"),
+                lambda: ta_list_enum.validate_bytes(b"- 9\n- 9\n", "yaml"),
+                lambda: ContainerEnumBox.model_validate({"pair": [9, 9]}),
+                lambda: ContainerEnumBox.model_validate_json(b'{"pair": [9, 9]}'),
+                lambda: ContainerEnumBox.model_validate_bytes(b"pair:\n  - 9\n  - 9\n", "yaml"),
+            ),
+        ),
+        (
+            "dict enum exploded",
+            (
+                lambda: ta_dict_enum.validate_python({"boom": 1}),
+                lambda: ta_dict_enum.validate_json(b'{"boom": 1}'),
+                lambda: ta_dict_enum.validate_bytes(b"boom: 1\n", "yaml"),
+            ),
+        ),
     ):
-        with pytest.raises(stury.SturyLimitError, match="dict enum exploded"):
-            fn()
+        for fn in fns:
+            with pytest.raises(stury.SturyLimitError, match=match_msg):
+                fn()
 
     _assert_dup_err(
         (

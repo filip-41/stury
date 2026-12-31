@@ -20,7 +20,7 @@ use crate::model::write::{
     write_tape_json_compact_at, write_u64_bytes,
 };
 use crate::model::{
-    DemandSink, DocElemRoots, MarkupObject, Node, NodeKind, NodeRole, ParseError, ParseErrorKind,
+    DemandSink, DocElemRoots, MarkupField, Node, NodeKind, NodeRole, ParseError, ParseErrorKind,
     SinkAction, TreeTape, node_flags,
 };
 
@@ -644,34 +644,31 @@ fn walk_tape(
                     dst.null();
                     return;
                 }
-                match tp.resolve_markup_object(idx, is_doc, Some(&[]), false).0 {
-                    MarkupObject::Text(t) => {
-                        dst.str(&String::from_utf8_lossy(&t));
-                    }
-                    MarkupObject::Object {
-                        attrs,
-                        text,
-                        children,
-                    } => {
-                        let mut entries = Vec::with_capacity(
-                            attrs.len() + children.len() + usize::from(text.is_some()),
-                        );
-                        for (ki, vi) in attrs {
-                            if let Some(k) = decode_str_node(tp, ki) {
-                                entries.push(XmlEntry::Single(format!("@{k}"), vi));
-                            }
-                        }
-                        if let Some(t) = text {
-                            entries.push(XmlEntry::Text(String::from_utf8_lossy(&t).into_owned()));
-                        }
-                        for (tag_bytes, list) in children {
-                            let tag = String::from(core::str::from_utf8(tag_bytes).unwrap_or(""));
-                            entries.push(if list.len() == 1 {
-                                XmlEntry::Single(tag, list[0])
-                            } else {
-                                XmlEntry::Multi(tag, list)
-                            });
-                        }
+                match tp
+                    .collect_markup_fields(idx, is_doc, Some(&[]), false, false)
+                    .0
+                {
+                    Err(t) => dst.str(&String::from_utf8_lossy(&t)),
+                    Ok(fields) => {
+                        let mut entries: Vec<XmlEntry> = fields
+                            .into_iter()
+                            .map(|f| match f {
+                                MarkupField::Attr { key, val_idx, .. } => {
+                                    XmlEntry::Single(key, val_idx)
+                                }
+                                MarkupField::Text(t) => {
+                                    XmlEntry::Text(String::from_utf8_lossy(&t).into_owned())
+                                }
+                                MarkupField::Child(tag, ci) => XmlEntry::Single(
+                                    String::from(core::str::from_utf8(tag).unwrap_or("")),
+                                    ci,
+                                ),
+                                MarkupField::Children(tag, ls) => XmlEntry::Multi(
+                                    String::from(core::str::from_utf8(tag).unwrap_or("")),
+                                    ls,
+                                ),
+                            })
+                            .collect();
                         entries.reverse();
                         dst.begin_object();
                         stack.push(WalkFrame::Entries { entries, ptr });

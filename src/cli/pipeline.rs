@@ -40,7 +40,7 @@ use super::out::{
     OutWriter, build_write_options_for, check_binary_stdout_tty, make_cli_batch_writer,
 };
 use super::partition_write::PartitionBatchSink;
-use super::schema::{detect_schema_dialect, load_schema_bytes, parse_schema_dialect_name};
+use super::schema::{detect_schema_dialect, load_schema_bytes};
 
 /// Thin [`BatchSink`] wrapper around [`WriterBatchSink`] that calls [`OutWriter::flush_final`]
 /// on completion (committing compressed streams and atomic file writes).
@@ -207,18 +207,15 @@ fn load_source_table(
     o_src.from = format;
     o_src.sheet = table.map(str::to_owned);
     if let Some(mv) = md_view {
-        use stury::formats::markdown::MarkdownView;
-        o_src.md_view = Some(match mv.trim().to_ascii_lowercase().as_str() {
-            "sections" => MarkdownView::Sections,
-            "tables" => MarkdownView::Tables,
-            "code" => MarkdownView::Code,
-            "links" => MarkdownView::Links,
-            other => {
-                return Err(E::usage(format!(
-                    "stury: invalid pipeline source.md_view '{other}' (expected sections, tables, code, or links)"
-                )));
-            }
-        });
+        let trimmed = mv.trim();
+        o_src.md_view = Some(
+            stury::formats::markdown::MarkdownView::from_name(trimmed).ok_or_else(|| {
+                E::usage(format!(
+                    "stury: invalid pipeline source.md_view '{}' (expected sections, tables, code, or links)",
+                    trimmed.to_ascii_lowercase()
+                ))
+            })?,
+        );
     }
     let primary = probe_primary(&o_src, false, None)?
         .ok_or_else(|| E::usage(format!("stury: pipeline source '{path}' produced no input")))?;
@@ -251,21 +248,17 @@ fn parse_pipeline_schema_dialect(
     o: &CliOptions,
 ) -> Result<SchemaDialect, E> {
     if let Some(raw) = explicit {
-        let trimmed = raw.trim();
-        if let Some(d) = parse_schema_dialect_name(trimmed) {
+        let low = raw.trim().to_ascii_lowercase();
+        if let Some(d) = SchemaDialect::from_name(&low).or_else(|| {
+            low.starts_with("draft-")
+                .then(|| SchemaDialect::from_name(&format!("json-{low}")))
+                .flatten()
+        }) {
             return Ok(d);
         }
-        return match trimmed.to_ascii_lowercase().as_str() {
-            "xsd-1.0" => Ok(SchemaDialect::Xsd10),
-            "json-draft-04" | "draft-04" => Ok(SchemaDialect::JsonDraft04),
-            "json-draft-06" | "draft-06" => Ok(SchemaDialect::JsonDraft06),
-            "json-draft-07" | "draft-07" => Ok(SchemaDialect::JsonDraft07),
-            "json-draft-2019-09" | "draft-2019-09" => Ok(SchemaDialect::JsonDraft201909),
-            "json-draft-2020-12" | "draft-2020-12" => Ok(SchemaDialect::JsonDraft202012),
-            other => Err(E::usage(format!(
-                "stury: unsupported pipeline check schema dialect '{other}'"
-            ))),
-        };
+        return Err(E::usage(format!(
+            "stury: unsupported pipeline check schema dialect '{low}'"
+        )));
     }
     Ok(detect_schema_dialect(
         &path.to_string_lossy(),

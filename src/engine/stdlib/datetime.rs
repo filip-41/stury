@@ -15,8 +15,8 @@ use crate::model::datetime::{
 use crate::model::value_view::ValueView;
 
 use super::{
-    EvalContext, RowState, eval_view_flat_rows, row_state, unbox_view, view_i64, view_req_f64,
-    view_req_i64, view_req_str, view_str,
+    EvalContext, RowState, const_utf8_arg, eval_view_flat_rows, row_state, unbox_view, view_i64,
+    view_req_f64, view_req_i64, view_req_str, view_str,
 };
 use crate::engine::EngineError;
 use crate::engine::filter::{ErrorPolicy, EvalErrorCode};
@@ -1140,13 +1140,7 @@ pub(super) fn eval_time_bucket(
             validate_time_bucket_interval(iv).map_err(EngineError::InvalidPlan)?;
         }
         Some(iv)
-    } else if args[0].is_fast_all_valid()
-        && ctx.arg_errors.first().is_none_or(|m| !m.any_error())
-        && let ColumnData::Constant {
-            value: ScalarValue::Utf8(s),
-            ..
-        } = &args[0].data
-    {
+    } else if let Some(s) = const_utf8_arg(args, ctx, 0) {
         match FrameInterval::parse_str(s) {
             Ok(iv) => {
                 if fail_fast {

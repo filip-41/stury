@@ -30,11 +30,10 @@ use super::asof_keys::{
     PinnedBatchArena, ScaledTolerance, SplitPairSink, build_left_residual_gate,
     build_qualified_mask, classify_eq_key_tier, cmp_eq_rows_exact, cmp_order_scalars_strict,
     col_row_null_absent, encode_eq32, encode_eq64, encode_order_key_u64, encode_order_key_u128,
-    encode_utf8_prefix8, eq_rows_exact, for_each_disqualified_left_row,
-    for_each_matched_hash_group, gallop_advance_ge, gather_packed_pairs, gather_packed_single,
-    hash_eq_keys, mask_is_all_zero, push_disqualified_left_rows, resolve_asof_key_domain,
-    resolve_hash_collisions, validate_asof_tolerance, validate_asof_tolerance_category,
-    validate_generic_order_cols, validate_generic_order_scalar, validate_order_key_types,
+    encode_utf8_prefix8, for_each_disqualified_left_row, for_each_matched_hash_group,
+    gallop_advance_ge, gather_packed_pairs, gather_packed_single, hash_eq_keys, mask_is_all_zero,
+    push_disqualified_left_rows, resolve_asof_key_domain, resolve_hash_collisions,
+    try_for_each_mask_row, validate_generic_order_cols, validate_generic_order_scalar,
     within_scalar_tolerance, within_tol_u64, within_tol_u128,
 };
 use super::asof_sort::{
@@ -1965,7 +1964,11 @@ fn validate_generic_asof_side(
         gate,
         cancel,
     )?;
-    validate_asof_tolerance_category(tolerance, runtime_cat)
+    if let Some(t) = tolerance {
+        t.validate_for_category(runtime_cat)
+            .map_err(EngineError::InvalidPlan)?;
+    }
+    Ok(())
 }
 
 #[inline]
@@ -2030,35 +2033,28 @@ fn execute_asof_generic(
             if collect_unmatched {
                 push_disqualified_left_rows(b, bi as u32, &mask, &mut unmatched);
             }
-            let n_words = b.raw_len.div_ceil(64);
             let col = &b.columns[ord_col];
-            for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-                let mut w = mw;
-                while w != 0 {
-                    let bit = w.trailing_zeros() as usize;
-                    let p = (w_idx << 6) | bit;
-                    let sv = col.slice_row_typed_scalar(p);
-                    if !validate_generic_order_scalar(&sv, cat, tz, Some(saw_ts))? {
-                        if collect_unmatched {
-                            unmatched.push(PackedRowRef::pack(bi as u32, p as u32));
-                        }
-                        w &= w - 1;
-                        continue;
+            try_for_each_mask_row(&mask, b.raw_len, |p| {
+                let sv = col.slice_row_typed_scalar(p);
+                if !validate_generic_order_scalar(&sv, cat, tz, Some(saw_ts))? {
+                    if collect_unmatched {
+                        unmatched.push(PackedRowRef::pack(bi as u32, p as u32));
                     }
-                    let (h, aux) = if has_eq {
-                        hash_eq_keys(b, p, eq_cols, seed)
-                    } else {
-                        (0, 0)
-                    };
-                    entries.push(AsOfGenericEntry24 {
-                        eq_hash: h,
-                        order_prefix: order_prefix_for_col(col, p),
-                        row_ref: PackedRowRef::pack(bi as u32, p as u32),
-                        aux_tag: aux,
-                    });
-                    w &= w - 1;
+                    return Ok::<(), EngineError>(());
                 }
-            }
+                let (h, aux) = if has_eq {
+                    hash_eq_keys(b, p, eq_cols, seed)
+                } else {
+                    (0, 0)
+                };
+                entries.push(AsOfGenericEntry24 {
+                    eq_hash: h,
+                    order_prefix: order_prefix_for_col(col, p),
+                    row_ref: PackedRowRef::pack(bi as u32, p as u32),
+                    aux_tag: aux,
+                });
+                Ok(())
+            })?;
         }
         Ok((entries, unmatched))
     };
@@ -2094,7 +2090,10 @@ fn execute_asof_generic(
     );
     let date_as_nanos =
         saw_timestamp || matches!(asof.tolerance, Some(crate::ir::AsofTolerance::Interval(_)));
-    validate_asof_tolerance_category(asof.tolerance, runtime_cat)?;
+    if let Some(t) = asof.tolerance {
+        t.validate_for_category(runtime_cat)
+            .map_err(EngineError::InvalidPlan)?;
+    }
 
     sort_generic_24(
         &mut l_entries,
@@ -2152,149 +2151,88 @@ fn execute_asof_generic(
     };
 
     let mut emit = MatchChunkEmitter::new(l_cache, r_cache, l_schema, r_schema, acct.cloned());
-    let (mut li, mut ri) = (0usize, 0usize);
-    while li < l_entries.len() {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let h = l_entries[li].eq_hash;
-        let aux = l_entries[li].aux_tag;
-        let mut l_end = li + 1;
-        while l_end < l_entries.len()
-            && (!has_eq
-                || (l_entries[l_end].eq_hash == h
-                    && l_entries[l_end].aux_tag == aux
-                    && eq_rows_exact(
-                        l_arena,
-                        l_entries[li].row_ref,
-                        &spec.left_keys,
-                        l_arena,
-                        l_entries[l_end].row_ref,
-                        &spec.left_keys,
-                        &spec.null_eq,
-                        cmp_mode,
-                    )))
-        {
-            l_end += 1;
-        }
-        if has_eq {
-            ri = gallop_advance_ge(&r_entries, ri, |e| e.eq_hash < h);
-        }
-        let mut r_group: Option<(usize, usize)> = None;
-        if !has_eq {
-            if !r_entries.is_empty() {
-                r_group = Some((0, r_entries.len()));
+    let allow_eq = matches!(asof.cmp, AsofCmp::Ge | AsofCmp::Le);
+    let inv_dir = matches!(asof.cmp, AsofCmp::Le | AsofCmp::Lt);
+    for_each_matched_hash_group(
+        &l_entries,
+        &r_entries,
+        l_arena,
+        r_arena,
+        spec,
+        has_eq,
+        has_eq,
+        has_eq,
+        |l_grp, r_grp| {
+            if cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
             }
-        } else {
-            let mut r_scan_h = ri;
-            while r_scan_h < r_entries.len() && r_entries[r_scan_h].eq_hash == h {
-                let r_aux = r_entries[r_scan_h].aux_tag;
-                let mut r_sub_end = r_scan_h + 1;
-                while r_sub_end < r_entries.len()
-                    && r_entries[r_sub_end].eq_hash == h
-                    && r_entries[r_sub_end].aux_tag == r_aux
-                    && eq_rows_exact(
-                        r_arena,
-                        r_entries[r_scan_h].row_ref,
-                        &spec.right_keys,
-                        r_arena,
-                        r_entries[r_sub_end].row_ref,
-                        &spec.right_keys,
-                        &spec.null_eq,
-                        cmp_mode,
-                    )
-                {
-                    r_sub_end += 1;
+            let Some(r_grp) = r_grp else {
+                if is_left {
+                    for l in l_grp {
+                        emit.push(l.row_ref, PackedRowRef::UNMATCHED, cancel, sink)?;
+                    }
                 }
-                if aux == r_aux
-                    && eq_rows_exact(
-                        l_arena,
-                        l_entries[li].row_ref,
-                        &spec.left_keys,
-                        r_arena,
-                        r_entries[r_scan_h].row_ref,
-                        &spec.right_keys,
-                        &spec.null_eq,
-                        cmp_mode,
-                    )
-                {
-                    r_group = Some((r_scan_h, r_sub_end));
-                    break;
+                return Ok(());
+            };
+            let mut rp = 0usize;
+            let r_val = |idx: usize| -> ScalarValue {
+                let (rb, rpi) = r_grp[idx].row_ref.unpack();
+                r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi)
+            };
+            for (idx, l) in l_grp.iter().enumerate() {
+                if (idx & 1023) == 0 && cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
                 }
-                r_scan_h = r_sub_end;
-            }
-        }
-
-        let Some((rg_start, rg_end)) = r_group else {
-            if is_left {
-                for l in &l_entries[li..l_end] {
+                let (lb, lp) = l.row_ref.unpack();
+                let lv = l_arena.batch(lb).columns[asof.left_col].slice_row_typed_scalar(lp);
+                let matched = if !inv_dir {
+                    let qualifies = |rv: &ScalarValue| {
+                        let ord = cmp_order_scalars_strict(rv, &lv, date_as_nanos);
+                        if allow_eq {
+                            ord != Ordering::Greater
+                        } else {
+                            ord == Ordering::Less
+                        }
+                    };
+                    while rp + 1 < r_grp.len() {
+                        if (rp & 1023) == 0 && cancel.is_cancelled() {
+                            return Err(EngineError::Cancelled);
+                        }
+                        if qualifies(&r_val(rp + 1)) {
+                            rp += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let rv = r_val(rp);
+                    (qualifies(&rv) && tol_ok(&lv, &rv)).then_some(r_grp[rp].row_ref)
+                } else {
+                    while rp < r_grp.len() {
+                        if (rp & 1023) == 0 && cancel.is_cancelled() {
+                            return Err(EngineError::Cancelled);
+                        }
+                        let ord = cmp_order_scalars_strict(&r_val(rp), &lv, date_as_nanos);
+                        if if allow_eq {
+                            ord == Ordering::Less
+                        } else {
+                            ord != Ordering::Greater
+                        } {
+                            rp += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    (rp < r_grp.len() && tol_ok(&r_val(rp), &lv)).then(|| r_grp[rp].row_ref)
+                };
+                if let Some(rr) = matched {
+                    emit.push(l.row_ref, rr, cancel, sink)?;
+                } else if is_left {
                     emit.push(l.row_ref, PackedRowRef::UNMATCHED, cancel, sink)?;
                 }
             }
-            li = l_end;
-            continue;
-        };
-
-        let mut rp = rg_start;
-        for (idx, l) in l_entries[li..l_end].iter().enumerate() {
-            if (idx & 1023) == 0 && cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            let (lb, lp) = l.row_ref.unpack();
-            let lv = l_arena.batch(lb).columns[asof.left_col].slice_row_typed_scalar(lp);
-            let allow_eq = matches!(asof.cmp, AsofCmp::Ge | AsofCmp::Le);
-            let inv_dir = matches!(asof.cmp, AsofCmp::Le | AsofCmp::Lt);
-            let r_val = |idx: usize| -> ScalarValue {
-                let (rb, rpi) = r_entries[idx].row_ref.unpack();
-                r_arena.batch(rb).columns[asof.right_col].slice_row_typed_scalar(rpi)
-            };
-            let matched = if !inv_dir {
-                let qualifies = |rv: &ScalarValue| {
-                    let ord = cmp_order_scalars_strict(rv, &lv, date_as_nanos);
-                    if allow_eq {
-                        ord != Ordering::Greater
-                    } else {
-                        ord == Ordering::Less
-                    }
-                };
-                while rp + 1 < rg_end {
-                    if (rp & 1023) == 0 && cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    if qualifies(&r_val(rp + 1)) {
-                        rp += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let rv = r_val(rp);
-                (qualifies(&rv) && tol_ok(&lv, &rv)).then_some(r_entries[rp].row_ref)
-            } else {
-                while rp < rg_end {
-                    if (rp & 1023) == 0 && cancel.is_cancelled() {
-                        return Err(EngineError::Cancelled);
-                    }
-                    let ord = cmp_order_scalars_strict(&r_val(rp), &lv, date_as_nanos);
-                    if if allow_eq {
-                        ord == Ordering::Less
-                    } else {
-                        ord != Ordering::Greater
-                    } {
-                        rp += 1;
-                    } else {
-                        break;
-                    }
-                }
-                (rp < rg_end && tol_ok(&r_val(rp), &lv)).then(|| r_entries[rp].row_ref)
-            };
-            if let Some(rr) = matched {
-                emit.push(l.row_ref, rr, cancel, sink)?;
-            } else if is_left {
-                emit.push(l.row_ref, PackedRowRef::UNMATCHED, cancel, sink)?;
-            }
-        }
-        li = l_end;
-    }
+            Ok(())
+        },
+    )?;
 
     let entry_bytes = l_entries
         .len()
@@ -2416,30 +2354,24 @@ fn spill_sorted_side(
                 emit.push(r, PackedRowRef::UNMATCHED, cancel, *sink)
             })?;
         }
-        let n_words = b.raw_len.div_ceil(64);
-        for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
-            let mut w = mw;
-            while w != 0 {
-                let bit = w.trailing_zeros() as usize;
-                let p = (w_idx << 6) | bit;
-                if let Some(raw_ok) = encode_order_key_u64(&b.columns[ord_col], p, domain) {
-                    let ok = if inv_dir { !raw_ok } else { raw_ok };
-                    let ek = eq_c.map_or(0, |c| encode_spill_eq(&b.columns[c], p, eq_tier));
-                    run_entries.push((ek, ok, PackedRowRef::pack(bi as u32, p as u32)));
-                    if run_entries.len() >= run_cap {
-                        flush_run(&mut run_entries)?;
-                    }
-                } else if let Some((emit, sink)) = unmatched_out.as_mut() {
-                    emit.push(
-                        PackedRowRef::pack(bi as u32, p as u32),
-                        PackedRowRef::UNMATCHED,
-                        cancel,
-                        *sink,
-                    )?;
+        try_for_each_mask_row(&mask, b.raw_len, |p| {
+            if let Some(raw_ok) = encode_order_key_u64(&b.columns[ord_col], p, domain) {
+                let ok = if inv_dir { !raw_ok } else { raw_ok };
+                let ek = eq_c.map_or(0, |c| encode_spill_eq(&b.columns[c], p, eq_tier));
+                run_entries.push((ek, ok, PackedRowRef::pack(bi as u32, p as u32)));
+                if run_entries.len() >= run_cap {
+                    flush_run(&mut run_entries)?;
                 }
-                w &= w - 1;
+            } else if let Some((emit, sink)) = unmatched_out.as_mut() {
+                emit.push(
+                    PackedRowRef::pack(bi as u32, p as u32),
+                    PackedRowRef::UNMATCHED,
+                    cancel,
+                    *sink,
+                )?;
             }
-        }
+            Ok::<(), EngineError>(())
+        })?;
     }
     flush_run(&mut run_entries)?;
     drop(run_entries);
@@ -2449,56 +2381,141 @@ fn spill_sorted_side(
     Ok(segs)
 }
 
-fn new_spill_col_bufs(schema: &[LogicalType]) -> Vec<ColumnData<'static>> {
-    schema
-        .iter()
-        .map(|ty| {
-            VectorBatch::new_with_schema(core::slice::from_ref(ty), BATCH_SIZE)
-                .columns
-                .pop()
-                .unwrap()
-                .data
-        })
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finish_spill_batch(
-    schema: &[LogicalType],
-    cols: &mut Vec<ColumnData<'static>>,
-    vals: &mut [Option<ValidityBitmap>],
-    abss: &mut [Option<Box<ValidityBitmap>>],
-    arenas: &mut [Vec<u8>],
+struct SpillRowAssembler<'a> {
+    schema: Vec<LogicalType>,
+    cols: Vec<ColumnData<'static>>,
+    vals: Vec<Option<ValidityBitmap>>,
+    abss: Vec<Option<Box<ValidityBitmap>>>,
+    arenas: Vec<Vec<u8>>,
     rows: usize,
     seq: u64,
-    acct: Option<&Arc<dyn BudgetAccount>>,
-    alloc_next: bool,
-) -> Result<OwnedBatch, EngineError> {
-    let mut finished = Vec::with_capacity(schema.len());
-    let trim_bm = |bm: ValidityBitmap| -> ValidityBitmap {
-        if bm.len() == rows {
-            bm
-        } else {
-            ValidityBitmap::from_words(bm.words().to_vec(), rows)
-        }
-    };
-    let old_cols = if alloc_next {
-        core::mem::replace(cols, new_spill_col_bufs(schema))
-    } else {
-        core::mem::take(cols)
-    };
-    for (c, (ty, mut data)) in schema.iter().zip(old_cols).enumerate() {
-        super::super::sort::flush_col_arena(&mut data, &mut arenas[c], acct)?;
-        let v = vals[c].take().map(trim_bm);
-        let a = abss[c].take().map(|bm| Box::new(trim_bm(*bm)));
-        finished.push(ColumnVector::with_validity_and_absent(
-            ty.clone(),
-            data,
-            v,
-            a,
-        ));
+    acct: Option<&'a Arc<dyn BudgetAccount>>,
+}
+
+impl<'a> SpillRowAssembler<'a> {
+    fn alloc_cols(schema: &[LogicalType]) -> Vec<ColumnData<'static>> {
+        schema
+            .iter()
+            .map(|ty| {
+                VectorBatch::new_with_schema(core::slice::from_ref(ty), BATCH_SIZE)
+                    .columns
+                    .pop()
+                    .unwrap()
+                    .data
+            })
+            .collect()
     }
-    Ok(VectorBatch::dense(finished, rows, seq))
+
+    fn new(
+        l_schema: &[LogicalType],
+        r_schema: &[LogicalType],
+        seq: u64,
+        acct: Option<&'a Arc<dyn BudgetAccount>>,
+    ) -> Self {
+        let schema: Vec<LogicalType> = l_schema.iter().chain(r_schema.iter()).cloned().collect();
+        let n = schema.len();
+        Self {
+            cols: Self::alloc_cols(&schema),
+            vals: vec![None; n],
+            abss: vec![None; n],
+            arenas: (0..n).map(|_| Vec::new()).collect(),
+            schema,
+            rows: 0,
+            seq,
+            acct,
+        }
+    }
+
+    fn push_null(&mut self, c: usize, is_absent: bool) {
+        self.vals[c]
+            .get_or_insert_with(|| ValidityBitmap::all_valid(BATCH_SIZE))
+            .set_null(self.rows);
+        if is_absent {
+            self.abss[c]
+                .get_or_insert_with(|| Box::new(ValidityBitmap::all_null(BATCH_SIZE)))
+                .set_valid(self.rows);
+        }
+        super::super::sort::push_default_slot(&mut self.cols[c]);
+    }
+
+    fn push_row(
+        &mut self,
+        lb: &OwnedBatch,
+        lr: usize,
+        l_cols: usize,
+        r_vals: Option<&[ScalarValue]>,
+        sink: &mut dyn BatchSink,
+    ) -> Result<(), EngineError> {
+        for c in 0..l_cols {
+            let src = &lb.columns[c];
+            let (is_null, is_abs) = col_row_null_absent(src, lr);
+            if is_null {
+                self.push_null(c, is_abs);
+            } else {
+                super::super::sort::copy_non_null_row_budgeted(
+                    src,
+                    lr,
+                    &mut self.cols[c],
+                    &mut self.arenas[c],
+                    self.acct,
+                )?;
+            }
+        }
+        for c in 0..(self.schema.len() - l_cols) {
+            let dst_c = l_cols + c;
+            match r_vals {
+                Some(rv) if !rv[c].is_null_or_absent() => {
+                    super::super::sort::push_scalar_into_col_data_budgeted(
+                        &rv[c],
+                        &mut self.cols[dst_c],
+                        &mut self.arenas[dst_c],
+                        self.acct,
+                    )?;
+                }
+                _ => self.push_null(dst_c, r_vals.is_some_and(|rv| rv[c].is_absent())),
+            }
+        }
+        self.rows += 1;
+        if self.rows >= BATCH_SIZE {
+            self.flush(true, sink)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, alloc_next: bool, sink: &mut dyn BatchSink) -> Result<(), EngineError> {
+        if self.rows == 0 {
+            return Ok(());
+        }
+        let rows = self.rows;
+        let trim_bm = |bm: ValidityBitmap| -> ValidityBitmap {
+            if bm.len() == rows {
+                bm
+            } else {
+                ValidityBitmap::from_words(bm.words().to_vec(), rows)
+            }
+        };
+        let old_cols = if alloc_next {
+            core::mem::replace(&mut self.cols, Self::alloc_cols(&self.schema))
+        } else {
+            core::mem::take(&mut self.cols)
+        };
+        let mut finished = Vec::with_capacity(self.schema.len());
+        for (c, (ty, mut data)) in self.schema.iter().zip(old_cols).enumerate() {
+            super::super::sort::flush_col_arena(&mut data, &mut self.arenas[c], self.acct)?;
+            let v = self.vals[c].take().map(trim_bm);
+            let a = self.abss[c].take().map(|bm| Box::new(trim_bm(*bm)));
+            finished.push(ColumnVector::with_validity_and_absent(
+                ty.clone(),
+                data,
+                v,
+                a,
+            ));
+        }
+        let seq = self.seq;
+        self.seq += 1;
+        self.rows = 0;
+        sink.push_batch(VectorBatch::dense(finished, rows, seq))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2628,13 +2645,7 @@ fn execute_asof_spilled(
         false,
     )?;
 
-    let out_schema: Vec<LogicalType> = l_schema.iter().chain(r_schema.iter()).cloned().collect();
-    let total_cols = out_schema.len();
-    let mut out_cols = new_spill_col_bufs(&out_schema);
-    let mut out_vals: Vec<Option<ValidityBitmap>> = vec![None; total_cols];
-    let mut out_abss: Vec<Option<Box<ValidityBitmap>>> = vec![None; total_cols];
-    let mut str_arenas: Vec<Vec<u8>> = (0..total_cols).map(|_| Vec::new()).collect();
-    let mut out_rows = 0usize;
+    let mut out = SpillRowAssembler::new(l_schema, r_schema, seq, acct);
 
     let mut cur_r_eq: Option<u64> = None;
     let mut best_r_ok: u64 = 0;
@@ -2697,92 +2708,11 @@ fn execute_asof_spilled(
             }
         });
         if matched.is_some() || is_left {
-            for c in 0..l_schema.len() {
-                let src = &lb.columns[c];
-                let (is_null, is_abs) = col_row_null_absent(src, lr);
-                if is_null {
-                    let bm =
-                        out_vals[c].get_or_insert_with(|| ValidityBitmap::all_valid(BATCH_SIZE));
-                    bm.set_null(out_rows);
-                    if is_abs {
-                        let ab = out_abss[c]
-                            .get_or_insert_with(|| Box::new(ValidityBitmap::all_null(BATCH_SIZE)));
-                        ab.set_valid(out_rows);
-                    }
-                    super::super::sort::push_default_slot(&mut out_cols[c]);
-                } else {
-                    super::super::sort::copy_non_null_row_budgeted(
-                        src,
-                        lr,
-                        &mut out_cols[c],
-                        &mut str_arenas[c],
-                        acct,
-                    )?;
-                }
-            }
-            let r_opt = matched.map(Vec::as_slice);
-            for c in 0..r_schema.len() {
-                let dst_c = l_schema.len() + c;
-                match r_opt {
-                    Some(rvals) if !rvals[c].is_null_or_absent() => {
-                        super::super::sort::push_scalar_into_col_data_budgeted(
-                            &rvals[c],
-                            &mut out_cols[dst_c],
-                            &mut str_arenas[dst_c],
-                            acct,
-                        )?;
-                    }
-                    Some(rvals) if rvals[c].is_absent() => {
-                        let bm = out_vals[dst_c]
-                            .get_or_insert_with(|| ValidityBitmap::all_valid(BATCH_SIZE));
-                        bm.set_null(out_rows);
-                        let ab = out_abss[dst_c]
-                            .get_or_insert_with(|| Box::new(ValidityBitmap::all_null(BATCH_SIZE)));
-                        ab.set_valid(out_rows);
-                        super::super::sort::push_default_slot(&mut out_cols[dst_c]);
-                    }
-                    _ => {
-                        let bm = out_vals[dst_c]
-                            .get_or_insert_with(|| ValidityBitmap::all_valid(BATCH_SIZE));
-                        bm.set_null(out_rows);
-                        super::super::sort::push_default_slot(&mut out_cols[dst_c]);
-                    }
-                }
-            }
-            out_rows += 1;
-            if out_rows >= BATCH_SIZE {
-                let batch = finish_spill_batch(
-                    &out_schema,
-                    &mut out_cols,
-                    &mut out_vals,
-                    &mut out_abss,
-                    &mut str_arenas,
-                    out_rows,
-                    seq,
-                    acct,
-                    true,
-                )?;
-                seq += 1;
-                out_rows = 0;
-                sink.push_batch(batch)?;
-            }
+            out.push_row(lb, lr, l_schema.len(), matched.map(Vec::as_slice), sink)?;
         }
         l_heap.advance_root(&mut l_cursors)?;
     }
-    if out_rows > 0 {
-        let batch = finish_spill_batch(
-            &out_schema,
-            &mut out_cols,
-            &mut out_vals,
-            &mut out_abss,
-            &mut str_arenas,
-            out_rows,
-            seq,
-            acct,
-            false,
-        )?;
-        sink.push_batch(batch)?;
-    }
+    out.flush(false, sink)?;
 
     Ok(spilled.load(AtomicOrdering::Relaxed))
 }
@@ -2836,10 +2766,16 @@ pub(crate) fn execute_asof_merge_join(
             "ASOF JOIN ordering column out of bounds",
         ));
     }
-    let (runtime_cat, runtime_tz) =
-        validate_order_key_types(&[&left_schema[asof.left_col], &right_schema[asof.right_col]])?;
-    validate_asof_tolerance(asof.tolerance)?;
-    validate_asof_tolerance_category(asof.tolerance, runtime_cat)?;
+    let (runtime_cat, runtime_tz) = crate::ir::validate_order_key_types(&[
+        &left_schema[asof.left_col],
+        &right_schema[asof.right_col],
+    ])
+    .map_err(EngineError::InvalidPlan)?;
+    if let Some(t) = asof.tolerance {
+        t.validate().map_err(EngineError::InvalidPlan)?;
+        t.validate_for_category(runtime_cat)
+            .map_err(EngineError::InvalidPlan)?;
+    }
 
     let flat_left: Vec<LogicalType> = left_schema.iter().map(unwrap_dict_type).collect();
     let flat_right: Vec<LogicalType> = right_schema.iter().map(unwrap_dict_type).collect();

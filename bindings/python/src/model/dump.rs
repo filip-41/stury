@@ -323,8 +323,28 @@ fn dump_model_to_py_body<'py>(
         }
     }
 
-    let dict = dump_struct_fields_to_dict(py, obj, base, compiled, sp, opts, depth, active)?;
-    Ok(dict.into_any())
+    let out = PyDict::new(py);
+    let child_opts = opts.nested();
+    visit_struct_entries::<false, _>(
+        py,
+        obj,
+        base,
+        compiled,
+        sp,
+        opts,
+        opts.json_mode,
+        |key, py_key, raw_val| {
+            let dumped = dump_value_to_py_inner(py, raw_val, &child_opts, depth + 1, active)?;
+            if opts.exclude_none && dumped.is_none() {
+                return Ok(());
+            }
+            match py_key {
+                Some(k) => out.set_item(k, dumped),
+                None => out.set_item(key, dumped),
+            }
+        },
+    )?;
+    Ok(out.into_any())
 }
 
 fn matches_default<'py>(
@@ -347,19 +367,27 @@ fn matches_default<'py>(
     }
 }
 
+/// Visits all serializable struct entries (declared fields, `@computed_field` properties, and
+/// `extra="allow"` items), applying `exclude`, `by_alias`, `exclude_unset`, `include`/`exclude`,
+/// `exclude_defaults`, and `@field_serializer` hooks before invoking `on_entry`.
+///
+/// Monomorphized and `#[inline(always)]` so Python-dict and direct-JSON targets pay zero dynamic
+/// dispatch and zero intermediate allocations.
 #[allow(clippy::too_many_arguments)]
-fn dump_struct_fields_to_dict<'py>(
+#[inline(always)]
+fn visit_struct_entries<'py, const STRINGIFY_EXTRA_KEYS: bool, F>(
     py: Python<'py>,
     obj: &Bound<'py, PyAny>,
     base: &Bound<'py, _ModelBase>,
     compiled: &Bound<'py, _CompiledModel>,
     sp: &StructPlan,
     opts: &DumpOptions,
-    depth: usize,
-    active: &mut HashSet<usize>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let out = PyDict::new(py);
-    let child_opts = opts.nested();
+    json_mode: bool,
+    mut on_entry: F,
+) -> PyResult<()>
+where
+    F: FnMut(&str, Option<&Bound<'py, PyAny>>, Bound<'py, PyAny>) -> PyResult<()>,
+{
     let slots = base.get().snapshot_slots(py);
     for (idx, fp) in sp.fields.iter().enumerate() {
         if fp.exclude {
@@ -371,8 +399,7 @@ fn dump_struct_fields_to_dict<'py>(
         } else {
             &fp.name
         };
-        let is_set = base.get().is_field_set(idx);
-        if should_skip_field(&fp.name, key, is_set, opts) {
+        if should_skip_field(&fp.name, key, base.get().is_field_set(idx), opts) {
             continue;
         }
         let Some(raw_val) = slots.get(idx) else {
@@ -382,23 +409,8 @@ fn dump_struct_fields_to_dict<'py>(
         if opts.exclude_defaults && matches_default(py, compiled, fp.default, &val_bound) {
             continue;
         }
-        let ser = if fp.serializer.is_some() {
-            let raw_ser = apply_field_serializer(
-                py,
-                compiled,
-                obj,
-                fp.serializer,
-                val_bound,
-                opts.json_mode,
-            )?;
-            dump_value_to_py_inner(py, raw_ser, &child_opts, depth + 1, active)?
-        } else {
-            dump_value_to_py_inner(py, val_bound, &child_opts, depth + 1, active)?
-        };
-        if opts.exclude_none && ser.is_none() {
-            continue;
-        }
-        out.set_item(key, ser)?;
+        let val = apply_field_serializer(py, compiled, obj, fp.serializer, val_bound, json_mode)?;
+        on_entry(key, None, val)?;
     }
 
     // Include `@computed_field` properties.
@@ -414,30 +426,29 @@ fn dump_struct_fields_to_dict<'py>(
         let Some(func) = compiled.get().computed_fn(py, cf.hook_id) else {
             continue;
         };
-        let raw = func.bind(py).call1((obj,))?;
-        let dumped = dump_value_to_py_inner(py, raw, &child_opts, depth + 1, active)?;
-        if opts.exclude_none && dumped.is_none() {
-            continue;
-        }
-        out.set_item(key, dumped)?;
+        on_entry(key, None, func.bind(py).call1((obj,))?)?;
     }
 
     // Include `extra="allow"` dictionary items.
     if let Some(extra_py) = base.get().extra_clone(py) {
         for (k, v) in extra_py.bind(py).iter() {
-            let ks: String = k.extract()?;
+            let k_str = if let Ok(s) = k.cast::<PyString>() {
+                s.clone()
+            } else if STRINGIFY_EXTRA_KEYS {
+                k.str()?
+            } else {
+                let _ = k.extract::<String>()?;
+                k.str()?
+            };
+            let ks = k_str.to_cow()?;
             if should_skip_field(&ks, &ks, true, opts) {
                 continue;
             }
-            let dumped = dump_value_to_py_inner(py, v, &child_opts, depth + 1, active)?;
-            if opts.exclude_none && dumped.is_none() {
-                continue;
-            }
-            out.set_item(k, dumped)?;
+            on_entry(&ks, Some(&k), v)?;
         }
     }
 
-    Ok(out)
+    Ok(())
 }
 
 pub fn dump_value_to_py<'py>(
@@ -557,6 +568,27 @@ fn write_json_indent(out: &mut Vec<u8>, level: usize) {
     }
 }
 
+#[inline(always)]
+fn write_json_sep(out: &mut Vec<u8>, first: &mut bool, next_indent: Option<usize>) {
+    if !*first {
+        out.push(b',');
+    }
+    *first = false;
+    if let Some(d) = next_indent {
+        write_json_indent(out, d);
+    }
+}
+
+#[inline(always)]
+fn write_json_key(out: &mut Vec<u8>, first: &mut bool, key: &str, next_indent: Option<usize>) {
+    write_json_sep(out, first, next_indent);
+    write_json_str_bytes(key, out);
+    out.push(b':');
+    if next_indent.is_some() {
+        out.push(b' ');
+    }
+}
+
 /// Unwraps `Enum.value` chains and child `_ModelBase` instances that define `@model_serializer`
 /// hooks once before checking `opts.exclude_none`, keeping `model_dump_json(exclude_none=True)`
 /// aligned with `model_dump(mode="json", exclude_none=True)` without double-invoking hooks.
@@ -615,50 +647,6 @@ fn resolve_json_field_value<'py>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_json_field_entry(
-    py: Python<'_>,
-    key: &str,
-    val: Bound<'_, PyAny>,
-    opts: &DumpOptions,
-    child_opts: &DumpOptions,
-    out: &mut Vec<u8>,
-    depth: usize,
-    indent_depth: Option<usize>,
-    next_indent: Option<usize>,
-    first: &mut bool,
-    active: &mut HashSet<usize>,
-) -> PyResult<()> {
-    let mut pushed_ids = Vec::new();
-    let res = (|| -> PyResult<()> {
-        let (val, val_depth) = if opts.exclude_none {
-            resolve_json_field_value(py, val, child_opts, depth + 1, active, &mut pushed_ids)?
-        } else {
-            (val, depth + 1)
-        };
-        if opts.exclude_none && val.is_none() {
-            return Ok(());
-        }
-        if !*first {
-            out.push(b',');
-        }
-        *first = false;
-        if let Some(d) = next_indent {
-            write_json_indent(out, d);
-        }
-        write_json_str_bytes(key, out);
-        out.push(b':');
-        if indent_depth.is_some() {
-            out.push(b' ');
-        }
-        emit_json_depth(py, &val, child_opts, out, val_depth, next_indent, active)
-    })();
-    for pid in pushed_ids {
-        active.remove(&pid);
-    }
-    res
-}
-
 /// Emits a Python object directly as RFC 8259 JSON bytes, preserving arbitrary-precision
 /// `Decimal` (via `is_finite()` + `str(obj)`, NEVER `__format__("f")`) and `> 128`-bit `int`.
 pub fn emit_json_bytes(
@@ -667,14 +655,15 @@ pub fn emit_json_bytes(
     opts: &DumpOptions,
     out: &mut Vec<u8>,
 ) -> PyResult<()> {
+    let _ = py;
     let mut active = HashSet::new();
     let indent_depth = (!opts.compact).then_some(0);
-    emit_json_depth(py, obj, opts, out, 0, indent_depth, &mut active)
+    emit_json_depth(obj.py(), obj, opts, out, 0, indent_depth, &mut active)
 }
 
-fn emit_json_depth(
-    py: Python<'_>,
-    obj: &Bound<'_, PyAny>,
+fn emit_json_depth<'py>(
+    py: Python<'py>,
+    obj: &Bound<'py, PyAny>,
     opts: &DumpOptions,
     out: &mut Vec<u8>,
     depth: usize,
@@ -690,127 +679,69 @@ fn emit_json_depth(
     }
     let next_indent = indent_depth.map(|d| d + 1);
     if obj.is_instance_of::<_ModelBase>() {
-        let pid = obj.as_ptr() as usize;
-        if !active.insert(pid) {
-            return Err(SturyError::new_err(
-                "circular reference detected during model serialization",
-            ));
-        }
-        let res = (|| -> PyResult<()> {
+        return with_cycle_guard(active, obj.as_ptr() as usize, |active| {
             let base = obj.cast::<_ModelBase>()?;
+            let child_opts = opts.nested();
             if let Some(compiled_py) = base.get().compiled_clone(py) {
                 let compiled = compiled_py.bind(py);
-                if let Some(sp) = compiled.get().plan().root_struct() {
+                if let Some(sp) = compiled.get().plan().root_struct()
+                    && sp.model_serializers.is_empty()
+                {
                     // Fast path: emit model fields directly to JSON bytes without allocating an intermediate dict
                     // when there are no model_serializers.
-                    if sp.model_serializers.is_empty() {
-                        let child_opts = opts.nested();
-                        let slots = base.get().snapshot_slots(py);
-                        out.push(b'{');
-                        let mut first = true;
-                        for (idx, fp) in sp.fields.iter().enumerate() {
-                            if fp.exclude {
-                                continue;
-                            }
-                            // `by_alias=True` strictly prefers `serialization_alias` (or field `alias`), never `validation_alias`.
-                            let key = if opts.by_alias {
-                                fp.serialization_alias.as_deref().unwrap_or(&fp.name)
-                            } else {
-                                &fp.name
-                            };
-                            let is_set = base.get().is_field_set(idx);
-                            if should_skip_field(&fp.name, key, is_set, opts) {
-                                continue;
-                            }
-                            let Some(raw_val) = slots.get(idx) else {
-                                continue;
-                            };
-                            let val_b = raw_val.bind(py).clone();
-                            if opts.exclude_defaults
-                                && matches_default(py, compiled, fp.default, &val_b)
-                            {
-                                continue;
-                            }
-                            let ser = apply_field_serializer(
-                                py,
-                                compiled,
-                                obj,
-                                fp.serializer,
-                                val_b,
-                                true,
-                            )?;
-                            emit_json_field_entry(
-                                py,
-                                key,
-                                ser,
-                                opts,
-                                &child_opts,
-                                out,
-                                depth,
-                                indent_depth,
-                                next_indent,
-                                &mut first,
-                                active,
-                            )?;
-                        }
-                        for cf in sp.computed_fields.iter() {
-                            let key = if opts.by_alias {
-                                cf.alias.as_deref().unwrap_or(&cf.name)
-                            } else {
-                                &cf.name
-                            };
-                            if should_skip_field(&cf.name, key, true, opts) {
-                                continue;
-                            }
-                            let Some(func) = compiled.get().computed_fn(py, cf.hook_id) else {
-                                continue;
-                            };
-                            let raw = func.bind(py).call1((obj,))?;
-                            emit_json_field_entry(
-                                py,
-                                key,
-                                raw,
-                                opts,
-                                &child_opts,
-                                out,
-                                depth,
-                                indent_depth,
-                                next_indent,
-                                &mut first,
-                                active,
-                            )?;
-                        }
-                        if let Some(extra_py) = base.get().extra_clone(py) {
-                            for (k, v) in extra_py.bind(py).iter() {
-                                let ks = k.str()?.to_cow()?.into_owned();
-                                if should_skip_field(&ks, &ks, true, opts) {
-                                    continue;
+                    out.push(b'{');
+                    let mut first = true;
+                    visit_struct_entries::<true, _>(
+                        py,
+                        obj,
+                        base,
+                        compiled,
+                        sp,
+                        opts,
+                        true,
+                        |key, _py_key, val| {
+                            let mut pushed_ids = Vec::new();
+                            let res = (|| -> PyResult<()> {
+                                let (val, val_depth) = if opts.exclude_none {
+                                    resolve_json_field_value(
+                                        py,
+                                        val,
+                                        &child_opts,
+                                        depth + 1,
+                                        active,
+                                        &mut pushed_ids,
+                                    )?
+                                } else {
+                                    (val, depth + 1)
+                                };
+                                if opts.exclude_none && val.is_none() {
+                                    return Ok(());
                                 }
-                                emit_json_field_entry(
+                                write_json_key(out, &mut first, key, next_indent);
+                                emit_json_depth(
                                     py,
-                                    &ks,
-                                    v,
-                                    opts,
+                                    &val,
                                     &child_opts,
                                     out,
-                                    depth,
-                                    indent_depth,
+                                    val_depth,
                                     next_indent,
-                                    &mut first,
                                     active,
-                                )?;
+                                )
+                            })();
+                            for pid in pushed_ids {
+                                active.remove(&pid);
                             }
-                        }
-                        if !first && let Some(d) = indent_depth {
-                            write_json_indent(out, d);
-                        }
-                        out.push(b'}');
-                        return Ok(());
+                            res
+                        },
+                    )?;
+                    if !first && let Some(d) = indent_depth {
+                        write_json_indent(out, d);
                     }
+                    out.push(b'}');
+                    return Ok(());
                 }
             }
             let dumped = dump_model_to_py_body(py, obj, opts, depth, active)?;
-            let child_opts = opts.nested();
             emit_json_depth(
                 py,
                 &dumped,
@@ -820,9 +751,7 @@ fn emit_json_depth(
                 indent_depth,
                 active,
             )
-        })();
-        active.remove(&pid);
-        return res;
+        });
     }
 
     // Check `bool` strictly BEFORE `int` (bool subclasses int in Python).
@@ -918,13 +847,7 @@ fn emit_json_depth(
             let mut first = true;
             for item in obj.try_iter()? {
                 let item = item?;
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                if let Some(d) = next_indent {
-                    write_json_indent(out, d);
-                }
+                write_json_sep(out, &mut first, next_indent);
                 emit_json_depth(py, &item, opts, out, depth + 1, next_indent, active)?;
             }
             if !first && let Some(d) = indent_depth {
@@ -944,19 +867,8 @@ fn emit_json_depth(
             out.push(b'{');
             let mut first = true;
             for (k, v) in dict.iter() {
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                if let Some(d) = next_indent {
-                    write_json_indent(out, d);
-                }
                 let ks = k.str()?;
-                write_json_str_bytes(&ks.to_cow()?, out);
-                out.push(b':');
-                if indent_depth.is_some() {
-                    out.push(b' ');
-                }
+                write_json_key(out, &mut first, &ks.to_cow()?, next_indent);
                 emit_json_depth(py, &v, opts, out, depth + 1, next_indent, active)?;
             }
             if !first && let Some(d) = indent_depth {

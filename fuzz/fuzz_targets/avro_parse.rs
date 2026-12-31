@@ -9,7 +9,7 @@ use stury::formats::avro::{
 };
 use stury::host::{NeverCancel, OwnedReadAt, ReadAt};
 use stury::model::columnar::{ColumnData, ColumnVector, LogicalType, ValidityBitmap, VectorBatch};
-use stury_fuzz::fuzz_read_at;
+use stury_fuzz::{batch_row_count, fuzz_read_at, select_projection_bits};
 
 const MAX_FUZZ_INPUT: usize = 65_536;
 
@@ -38,16 +38,9 @@ fuzz_target!(|data: &[u8]| {
     // 2. Random-access reader (both slice-backed and non-slice ReadAt).
     let reader = fuzz_read_at(bytes, (mode & 1) != 0);
     if let Ok(meta) = read_avro_header(reader.as_ref(), &opts) {
-        let ncols = meta.schema.columns().len();
         let mut proj_opts = opts.clone();
-        if ncols > 0 && (proj_bits & 0x80) != 0 {
-            let proj: Vec<usize> = (0..ncols.min(7))
-                .filter(|&i| (proj_bits & (1u8 << i)) != 0)
-                .collect();
-            if !proj.is_empty() {
-                proj_opts.projection = Some(proj);
-            }
-        }
+        proj_opts.projection =
+            select_projection_bits(meta.schema.columns().len(), proj_bits, false);
         let _ = AvroFileSource::new(Arc::clone(&reader), proj_opts.clone());
         let _ = read_avro_file(Arc::clone(&reader), proj_opts, &NeverCancel);
     }
@@ -90,8 +83,7 @@ fuzz_target!(|data: &[u8]| {
             let rt_reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(encoded));
             let (_meta, batches) =
                 read_avro_file(rt_reader, opts, &NeverCancel).expect("Avro roundtrip read");
-            let total: usize = batches.iter().map(VectorBatch::len).sum();
-            assert_eq!(total, rows);
+            assert_eq!(batch_row_count(&batches), rows);
         }
     }
 });

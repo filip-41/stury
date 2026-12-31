@@ -1884,6 +1884,7 @@ fn sort_dense_indices_parallel_with_threshold(
 mod tests {
     use super::super::cmp_multi_keys;
     use super::*;
+    use crate::engine::test_util::{col_f64, col_i64, col_u64, make_outline_utf8_col, total_rows};
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, LogicalType, StringView, ValidityBitmap,
     };
@@ -1902,6 +1903,27 @@ mod tests {
             for wid in 0..self.active {
                 task(wid, self.active);
             }
+        }
+    }
+
+    fn assert_valid_sorted_perm(
+        batch: &VectorBatch<'_>,
+        got: &[u32],
+        keys: &[SortKey],
+        mode: CmpMode,
+    ) {
+        let n = batch.len();
+        assert_eq!(got.len(), n);
+        let mut seen = vec![false; n];
+        for &idx in got {
+            seen[idx as usize] = true;
+        }
+        assert!(seen.iter().all(|&b| b));
+        for w in got.windows(2) {
+            assert_ne!(
+                cmp_multi_keys(batch, w[0] as usize, w[1] as usize, keys, mode),
+                core::cmp::Ordering::Greater
+            );
         }
     }
 
@@ -2099,7 +2121,7 @@ mod tests {
                         ColumnData::FlatI64(i64s),
                         Some(bm),
                     ),
-                    ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(u64s)),
+                    col_u64(u64s),
                     ColumnVector::new(
                         LogicalType::Decimal {
                             precision: 38,
@@ -2124,24 +2146,7 @@ mod tests {
                     32,
                 )
                 .unwrap();
-                assert_eq!(got.len(), n);
-                let mut seen = vec![false; n];
-                for &idx in &got {
-                    seen[idx as usize] = true;
-                }
-                assert!(seen.iter().all(|&b| b));
-                for w in got.windows(2) {
-                    assert_ne!(
-                        cmp_multi_keys(
-                            &batch,
-                            w[0] as usize,
-                            w[1] as usize,
-                            &keys,
-                            CmpMode::Sql3vl
-                        ),
-                        core::cmp::Ordering::Greater
-                    );
-                }
+                assert_valid_sorted_perm(&batch, &got, &keys, CmpMode::Sql3vl);
             }
         }
     }
@@ -2152,37 +2157,25 @@ mod tests {
         use crate::host::NeverCancel;
 
         let signed_nan = f64::from_bits(0xFFF8_0000_0000_0042);
-        let mut vals = Vec::with_capacity(96);
-        let mut ids = Vec::with_capacity(96);
-        for i in 0..96usize {
-            ids.push(i as i64);
-            vals.push(match i {
-                3 => -0.0f64,
-                7 => 0.0f64,
+        let vals: Vec<f64> = (0..96usize)
+            .map(|i| match i {
+                3 => -0.0,
+                7 => 0.0,
                 11 => signed_nan,
                 _ => ((96 - i) as f64) * 1.25,
-            });
-        }
-        let sel: Vec<u32> = (0..80u32).collect();
-        let batch = VectorBatch {
-            columns: vec![
-                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals)),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
-            ],
-            sel: Some(sel),
-            raw_len: 96,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+            })
+            .collect();
+        let mut batch =
+            VectorBatch::dense(vec![col_f64(vals), col_i64((0..96i64).collect())], 96, 0);
+        batch.sel = Some((0..80u32).collect());
         let batches = [batch];
         let (codec, total) = RowAddrCodec::try_for_batches(&batches).unwrap();
+        let keys = [SortKey::asc(0), SortKey::asc(1)];
         let sr = sort_batches_rows_with_threshold(
             &batches,
             codec,
             total,
-            &[SortKey::asc(0), SortKey::asc(1)],
+            &keys,
             CmpMode::Sql3vl,
             None,
             &InlineExecutor,
@@ -2192,7 +2185,7 @@ mod tests {
         assert!(sr.primary_reconstruct().is_none());
         let out = sort_batches(
             &batches,
-            &[SortKey::asc(0), SortKey::asc(1)],
+            &keys,
             CmpMode::Sql3vl,
             &InlineExecutor,
             &NeverCancel,
@@ -2208,8 +2201,7 @@ mod tests {
             })
             .collect();
         assert_eq!(bits.len(), 80);
-        assert!(bits.contains(&(-0.0f64).to_bits()));
-        assert!(bits.contains(&signed_nan.to_bits()));
+        assert!(bits.contains(&(-0.0f64).to_bits()) && bits.contains(&signed_nan.to_bits()));
     }
 
     #[test]
@@ -2339,20 +2331,8 @@ mod tests {
             ))
         };
         let make_outline_dict = |prefix: &str| {
-            let mut arena = Vec::new();
-            let mut views = Vec::new();
-            for i in 0..8 {
-                let s = alloc::format!("{prefix}_long_outline_string_{i:02}");
-                let off = arena.len() as u32;
-                arena.extend_from_slice(s.as_bytes());
-                views.push(StringView::new_outline(s.as_bytes(), 0, off));
-            }
-            Arc::new(ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views,
-                    buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
-                },
+            Arc::new(make_outline_utf8_col(
+                (0..8).map(|i| alloc::format!("{prefix}_long_outline_string_{i:02}")),
             ))
         };
         let shared = make_inline_dict("sh_");
@@ -2481,7 +2461,7 @@ mod tests {
             &NeverCancel,
         )
         .unwrap();
-        assert_eq!(ok.iter().map(VectorBatch::len).sum::<usize>(), 512);
+        assert_eq!(total_rows(&ok), 512);
         assert_eq!(spill_pool.used(), 0);
     }
 
@@ -2507,9 +2487,11 @@ mod tests {
             })
             .collect();
         let i128s: Vec<i128> = (0..n).map(|_| (next() as i64) as i128).collect();
-        let mut arena = Vec::new();
-        let mut views = Vec::with_capacity(n);
-        let mut bm = ValidityBitmap::all_valid(n);
+        let (mut arena, mut views, mut bm) = (
+            Vec::new(),
+            Vec::with_capacity(n),
+            ValidityBitmap::all_valid(n),
+        );
         for i in 0..n {
             if i.is_multiple_of(17) {
                 bm.set_null(i);
@@ -2523,7 +2505,7 @@ mod tests {
         }
         let batch = VectorBatch::dense(
             vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(i64s)),
+                col_i64(i64s),
                 ColumnVector::with_validity(
                     LogicalType::Utf8,
                     ColumnData::StringView {
@@ -2539,13 +2521,12 @@ mod tests {
                     },
                     ColumnData::FlatI128(i128s),
                 ),
-                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(f64s)),
+                col_f64(f64s),
             ],
             n,
             0,
         );
         let exec = crate::host::ThreadPoolExecutor::new(if cfg!(miri) { 2 } else { 4 });
-
         for keys in [
             vec![SortKey::asc(0), SortKey::desc(2)],
             vec![SortKey::desc(1), SortKey::asc(0)],
@@ -2560,18 +2541,7 @@ mod tests {
                 64,
             )
             .unwrap();
-            assert_eq!(par.len(), n);
-            let mut seen = vec![false; n];
-            for &idx in &par {
-                seen[idx as usize] = true;
-            }
-            assert!(seen.iter().all(|&b| b));
-            for w in par.windows(2) {
-                assert_ne!(
-                    cmp_multi_keys(&batch, w[0] as usize, w[1] as usize, &keys, CmpMode::Sql3vl),
-                    core::cmp::Ordering::Greater
-                );
-            }
+            assert_valid_sorted_perm(&batch, &par, &keys, CmpMode::Sql3vl);
         }
     }
 

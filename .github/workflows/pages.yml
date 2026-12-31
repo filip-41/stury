@@ -38,13 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: pages-wasm
-      - name: Cache Binaryen
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: build/tools/binaryen
-          key: binaryen-version_123-linux-x86_64
-      - name: Install Binaryen (wasm-opt)
-        run: bash tools/install_binaryen.sh
+      - uses: ./.github/actions/install-binaryen
       - name: Build and optimize stury.wasm (wasm32-wasip1 + SIMD128)
         run: bash tools/ci/opt_wasi.sh build/wasm/stury.wasm
       - name: Assemble versioned playground bundle

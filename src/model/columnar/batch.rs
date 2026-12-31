@@ -356,10 +356,7 @@ impl<'src> VectorBatch<'src> {
                 col.compact_by_sel(&sel);
             }
             if let Some(bm) = &self.outlier_mask {
-                let mut c = ValidityBitmap::with_capacity(sel.len());
-                for &idx in &sel {
-                    c.push((idx as usize) < bm.len() && bm.is_valid(idx as usize));
-                }
+                let c = bm.compact_by_sel(&sel);
                 self.outlier_mask = (c.count_valid() > 0).then_some(c);
             }
             if let Some(old_rows) = self.outlier_rows.take() {
@@ -511,24 +508,13 @@ pub fn concat_batches(
                 None,
             );
         }
-        if let Some(bm) = nb.outlier_mask {
-            let dst_bm = out
-                .outlier_mask
-                .get_or_insert_with(|| ValidityBitmap::all_null(base_row));
-            while dst_bm.len() < base_row {
-                dst_bm.push(false);
-            }
-            for r in 0..nb.raw_len {
-                dst_bm.push(r < bm.len() && bm.is_valid(r));
-            }
-        } else if let Some(dst_bm) = &mut out.outlier_mask {
-            while dst_bm.len() < base_row {
-                dst_bm.push(false);
-            }
-            for _ in 0..nb.raw_len {
-                dst_bm.push(false);
-            }
-        }
+        out.outlier_mask = ValidityBitmap::concat(
+            out.outlier_mask.as_ref(),
+            base_row,
+            nb.outlier_mask.as_ref(),
+            nb.raw_len,
+            false,
+        );
         if let Some(nr) = nb.outlier_rows {
             let dst = out.outlier_rows.get_or_insert_with(OutlierRows::default);
             for (row, sv) in nr.entries {
@@ -635,46 +621,13 @@ mod tests {
 
     #[test]
     fn compact_dead_buffers_with_budget_preserves_tracking_and_handles_denial() {
-        use core::sync::atomic::{AtomicUsize, Ordering};
-
-        struct CappedBudget {
-            limit: usize,
-            used: AtomicUsize,
-        }
-        impl BudgetAccount for CappedBudget {
-            fn try_reserve(&self, bytes: usize) -> bool {
-                let mut cur = self.used.load(Ordering::Relaxed);
-                loop {
-                    let Some(next) = cur.checked_add(bytes) else {
-                        return false;
-                    };
-                    if next > self.limit {
-                        return false;
-                    }
-                    match self.used.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => return true,
-                        Err(actual) => cur = actual,
-                    }
-                }
-            }
-            fn release(&self, bytes: usize) {
-                self.used.fetch_sub(bytes, Ordering::AcqRel);
-            }
-        }
+        use crate::model::columnar::TestBudget;
 
         let big = b"0123456789_keep_this____________________________________________________________________________________________________________________________________________________________________________________";
         assert_eq!(big.len(), 200);
 
-        let budget = Arc::new(CappedBudget {
-            limit: 256,
-            used: AtomicUsize::new(0),
-        });
-        let acct: Arc<dyn BudgetAccount> = Arc::clone(&budget) as Arc<dyn BudgetAccount>;
+        let budget = TestBudget::with_limit(256);
+        let acct = budget.as_account();
 
         let mut b = VectorBatch::new_with_schema(&[LogicalType::Utf8], 4);
         if let ColumnData::StringView { views, buffers } = &mut b.columns[0].data {
@@ -684,22 +637,19 @@ mod tests {
         b.raw_len = 1;
 
         let mut owned = b.into_owned_with_budget(Some(&acct)).unwrap();
-        assert_eq!(budget.used.load(Ordering::Acquire), 200);
+        assert_eq!(budget.used(), 200);
 
         assert!(owned.compact_dead_buffers());
-        assert_eq!(budget.used.load(Ordering::Acquire), 20);
+        assert_eq!(budget.used(), 20);
         assert_eq!(
             owned.columns[0].slice_row_scalar(0),
             ScalarValue::Utf8(alloc::string::String::from("0123456789_keep_this"))
         );
         drop(owned);
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used(), 0);
 
-        let tight = Arc::new(CappedBudget {
-            limit: 205,
-            used: AtomicUsize::new(0),
-        });
-        let tight_acct: Arc<dyn BudgetAccount> = Arc::clone(&tight) as Arc<dyn BudgetAccount>;
+        let tight = TestBudget::with_limit(205);
+        let tight_acct = tight.as_account();
         let mut b2 = VectorBatch::new_with_schema(&[LogicalType::Utf8], 2);
         if let ColumnData::StringView { views, buffers } = &mut b2.columns[0].data {
             let idx2 = buffers.push(BufferBacking::Borrowed(big));
@@ -708,15 +658,15 @@ mod tests {
         b2.raw_len = 1;
 
         let mut owned2 = b2.into_owned_with_budget(Some(&tight_acct)).unwrap();
-        assert_eq!(tight.used.load(Ordering::Acquire), 200);
+        assert_eq!(tight.used(), 200);
         assert!(!owned2.compact_dead_buffers_with_budget(Some(&tight_acct)));
-        assert_eq!(tight.used.load(Ordering::Acquire), 200);
+        assert_eq!(tight.used(), 200);
         assert_eq!(
             owned2.columns[0].slice_row_scalar(0),
             ScalarValue::Utf8(alloc::string::String::from("0123456789_keep_this"))
         );
         drop(owned2);
-        assert_eq!(tight.used.load(Ordering::Acquire), 0);
+        assert_eq!(tight.used(), 0);
     }
 
     #[test]

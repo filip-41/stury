@@ -663,14 +663,12 @@ pub(crate) struct ManifestReplay {
 pub(crate) struct ManifestCheckpoint {
     valid_len: u64,
     prefix_crc: Crc32c,
-    state: CatalogState,
 }
 
 pub(crate) struct ManifestLog {
     writer: BlockLogWriter,
     manifest_id: SegmentId,
     prefix_crc: Crc32c,
-    state: CatalogState,
 }
 
 impl ManifestLog {
@@ -684,7 +682,6 @@ impl ManifestLog {
             writer: BlockLogWriter::create(vfs, &name, manifest_id)?,
             manifest_id,
             prefix_crc: Crc32c::new(),
-            state: initial_state.clone(),
         };
         let (valid_len, crc_masked) =
             log.append_edits(&[VersionEdit::Snapshot(initial_state.clone())])?;
@@ -754,7 +751,6 @@ impl ManifestLog {
                 writer,
                 manifest_id,
                 prefix_crc,
-                state: state.clone(),
             })
         } else {
             None
@@ -771,7 +767,6 @@ impl ManifestLog {
         ManifestCheckpoint {
             valid_len: self.writer.len(),
             prefix_crc: self.prefix_crc,
-            state: self.state.clone(),
         }
     }
 
@@ -779,26 +774,19 @@ impl ManifestLog {
     pub(crate) fn rollback(&mut self, ckpt: ManifestCheckpoint) -> Result<(), DbError> {
         self.writer.truncate_to(ckpt.valid_len)?;
         self.prefix_crc = ckpt.prefix_crc;
-        self.state = ckpt.state;
         Ok(())
     }
 
-    /// Appends a batch of [`VersionEdit`]s, updates in-memory [`CatalogState`], and returns
-    /// `(new_valid_len, new_masked_prefix_crc)`.
+    /// Appends a batch of [`VersionEdit`]s and returns `(new_valid_len, new_masked_prefix_crc)`.
     pub(crate) fn append_edits(&mut self, edits: &[VersionEdit]) -> Result<(u64, u32), DbError> {
         if edits.is_empty() {
             return Ok((self.writer.len(), self.prefix_crc_masked()));
-        }
-        let mut next_state = self.state.clone();
-        for edit in edits {
-            next_state.apply_edit(edit.clone())?;
         }
         let mut encoded = Vec::new();
         VersionEdit::encode_batch(edits, &mut encoded)?;
         let valid_len =
             self.writer
                 .append_record_with_crc(&encoded, 0, false, Some(&mut self.prefix_crc))?;
-        self.state = next_state;
         Ok((valid_len, self.prefix_crc_masked()))
     }
 
@@ -829,12 +817,6 @@ mod tests {
         derive_db_uuid,
     };
     use alloc::vec;
-
-    impl ManifestLog {
-        const fn state(&self) -> &CatalogState {
-            &self.state
-        }
-    }
 
     fn sample_slot(
         generation: u64,
@@ -950,17 +932,19 @@ mod tests {
             total_bytes: 8192,
             dead_bytes: 512,
         };
-        let (len2, crc2) = mlog
-            .append_edits(&[
-                VersionEdit::CreateTable(tdef),
-                VersionEdit::AddSegment(seg),
-                VersionEdit::AddVLog(vmeta),
-                VersionEdit::UpdateSegmentDeletes(5, vec![0x03]),
-                VersionEdit::SetMinLiveWal(4),
-            ])
-            .unwrap();
+        let batch_edits = vec![
+            VersionEdit::CreateTable(tdef),
+            VersionEdit::AddSegment(seg),
+            VersionEdit::AddVLog(vmeta),
+            VersionEdit::UpdateSegmentDeletes(5, vec![0x03]),
+            VersionEdit::SetMinLiveWal(4),
+        ];
+        let (len2, crc2) = mlog.append_edits(&batch_edits).unwrap();
         mlog.sync_data().unwrap();
-        let expected_state = mlog.state().clone();
+        let mut expected_state = init.clone();
+        for e in batch_edits {
+            expected_state.apply_edit(e).unwrap();
+        }
 
         // Append torn garbage at EOF of MANIFEST-1 and verify open_at_checkpoint truncates cleanly.
         let mname = SegmentKind::Manifest.file_name(1);
@@ -988,7 +972,12 @@ mod tests {
             .unwrap();
         assert!(len3 > len2);
         mlog.rollback(ckpt).unwrap();
-        assert_eq!(mlog.state(), &expected_state);
+        assert_eq!(
+            ManifestLog::open_at_checkpoint(&vfs, 1, len2, crc2, true)
+                .unwrap()
+                .state,
+            expected_state
+        );
         assert_eq!(vfs.raw_bytes(&mname).unwrap().len() as u64, len2);
 
         // Retire + ClearRetiredBefore.
@@ -999,12 +988,11 @@ mod tests {
                 VersionEdit::ClearRetiredBefore(13),
             ])
             .unwrap();
+        let replay3 = ManifestLog::open_at_checkpoint(&vfs, 1, len4, crc4, true).unwrap();
         assert_eq!(
-            mlog.state().retired_files,
+            replay3.state.retired_files,
             vec![(15, SegmentKind::VLog.file_name(6))]
         );
-        let replay3 = ManifestLog::open_at_checkpoint(&vfs, 1, len4, crc4, true).unwrap();
-        assert_eq!(replay3.state, *mlog.state());
 
         // Reject retired_files OOM bomb and non-segment retired filenames ("CURRENT").
         let mut bomb = Vec::new();

@@ -19,7 +19,7 @@ use stury::formats::yaml::YamlSchema;
 use stury::io::{OutputCodec, StreamEncoding};
 use stury::model::format::FormatId;
 use stury::model::write::BinaryFormat;
-use stury::ops::diff::MergeFavor;
+use stury::ops::diff::{ConflictStrategy, MergeFavor};
 use stury::ops::schema::SchemaDialect;
 
 use super::diag::CliError;
@@ -294,15 +294,6 @@ pub(crate) enum CliFactsPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum MergeStrategyArg {
-    #[default]
-    Strict,
-    Ours,
-    Theirs,
-    ConflictMarkers,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum QueryLang {
     Sq,
     #[default]
@@ -440,7 +431,7 @@ pub(crate) struct CliOptions {
     pub(crate) stat: bool,
     pub(crate) no_moves: bool,
     pub(crate) keys: Vec<String>,
-    pub(crate) merge_strategy: MergeStrategyArg,
+    pub(crate) merge_strategy: ConflictStrategy,
     pub(crate) diff_preview: bool,
     pub(crate) create: bool,
     pub(crate) verify: bool,

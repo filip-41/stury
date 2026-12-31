@@ -1329,12 +1329,17 @@ import "std/net" as net;
 fn cst_update_all_verbs_snapshot_swap_set_optional_and_conflicts() {
     let eng = QueryEngine::new();
     let opts = SqRunOptions::default();
+    let upd = |prog: &str, src: &[u8], fmt: FormatId| -> String {
+        let res = eng
+            .update_doc_sq(prog, src, fmt, EditOptions::default(), &opts)
+            .unwrap();
+        String::from_utf8(res.bytes).unwrap()
+    };
 
     // All verbs + JSONC comment preservation
     let jsonc = "{\n  // keep this header comment\n  \"title\": \"old\",\n  \"temp\": 1,\n  \"old\": \"x\",\n  \"tags\": [\"a\", \"b\"],\n  \"labels\": {\"env\": \"dev\"}\n}\n";
-    let res = eng
-        .update_doc_sq(
-            r#"
+    let out_str = upd(
+        r#"
 update {
     set input.title = 'new'
     set input.ans = 42
@@ -1345,65 +1350,49 @@ update {
     merge input.labels = { env: 'prod', tier: 'core' }
 }
 "#,
-            jsonc.as_bytes(),
-            FormatId::Jsonc,
-            EditOptions::default(),
-            &opts,
-        )
-        .expect("jsonc update");
-    let out_str = core::str::from_utf8(&res.bytes).unwrap();
-    assert!(
-        out_str.contains("// keep this header comment"),
-        "JSONC comment lost: {out_str}"
+        jsonc.as_bytes(),
+        FormatId::Jsonc,
     );
-    assert!(out_str.contains("\"new\""));
-    assert!(out_str.contains("\"renamed\""));
+    for needle in [
+        "// keep this header comment",
+        "\"new\"",
+        "\"renamed\"",
+        "\"head\"",
+        "\"tail\"",
+    ] {
+        assert!(out_str.contains(needle), "missing {needle}: {out_str}");
+    }
     assert!(!out_str.contains("\"temp\""));
-    assert!(out_str.contains("\"head\""));
-    assert!(out_str.contains("\"tail\""));
 
-    // Snapshot swap (`set a = b; set b = a`)
-    let swap = eng
-        .update_doc_sq(
+    // Snapshot swap (`set a = b; set b = a`), `set?` vs `set` absent, same-anchor order, autovivify
+    assert_eq!(
+        upd(
             "update { set input.a = input.b; set input.b = input.a }",
             br#"{"a":1,"b":2}"#,
-            FormatId::Json,
-            EditOptions::default(),
-            &opts,
-        )
-        .expect("snapshot swap");
-    assert_eq!(
-        core::str::from_utf8(&swap.bytes).unwrap(),
+            FormatId::Json
+        ),
         r#"{"a":2,"b":1}"#
     );
-
-    // `set x = absent` -> RUNTIME ERROR vs `set? x = absent` -> skip!
-    let err_absent = eng.update_doc_sq(
-        "update { set input.a = absent }",
-        br#"{"a":1}"#,
-        FormatId::Json,
-        EditOptions::default(),
-        &opts,
-    );
-    assert!(err_absent.is_err(), "set x = absent must error");
-
-    let skip_absent = eng
-        .update_doc_sq(
-            "update { set? input.a = absent; set input.b = 2 }",
+    assert!(
+        eng.update_doc_sq(
+            "update { set input.a = absent }",
             br#"{"a":1}"#,
             FormatId::Json,
             EditOptions::default(),
-            &opts,
+            &opts
         )
-        .expect("set? x = absent must skip");
-    let skip_str = core::str::from_utf8(&skip_absent.bytes).unwrap();
-    assert!(skip_str.contains("\"a\":1"));
-    assert!(skip_str.contains("\"b\":2"));
+        .is_err(),
+        "set x = absent must error"
+    );
+    let skip_str = upd(
+        "update { set? input.a = absent; set input.b = 2 }",
+        br#"{"a":1}"#,
+        FormatId::Json,
+    );
+    assert!(skip_str.contains("\"a\":1") && skip_str.contains("\"b\":2"));
 
-    // Same-anchor multi-insert, append, prepend ordering
-    let anchor = eng
-        .update_doc_sq(
-            r#"
+    let anchor = upd(
+        r#"
 update {
     insert 'x' before input.tags[1]
     insert 'y' before input.tags[1]
@@ -1415,29 +1404,16 @@ update {
     prepend input.tags = 'Q'
 }
 "#,
-            br#"{"tags":["a","b"]}"#,
-            FormatId::Json,
-            EditOptions::default(),
-            &opts,
-        )
-        .expect("same-anchor order");
-    let anchor_val = eval_one("input.tags", core::str::from_utf8(&anchor.bytes).unwrap());
-    assert_eq!(anchor_val, r#"["P","Q","a","p","q","x","y","b","A","B"]"#);
-
-    // Autovivify nested path
-    let auto = eng
-        .update_doc_sq(
-            "update { set input.a.b = 7 }",
-            br#"{}"#,
-            FormatId::Json,
-            EditOptions::default(),
-            &opts,
-        )
-        .expect("autovivify");
-    assert_eq!(
-        eval_one("input.a.b", core::str::from_utf8(&auto.bytes).unwrap()),
-        "7"
+        br#"{"tags":["a","b"]}"#,
+        FormatId::Json,
     );
+    assert_eq!(
+        eval_one("input.tags", &anchor),
+        r#"["P","Q","a","p","q","x","y","b","A","B"]"#
+    );
+
+    let auto = upd("update { set input.a.b = 7 }", br#"{}"#, FormatId::Json);
+    assert_eq!(eval_one("input.a.b", &auto), "7");
 
     // 3-pass conflict validator rejections
     for bad in [
@@ -1447,54 +1423,39 @@ update {
         "update { drop input.tags[0]; insert 9 before input.tags[0] }",
         "update { set input.b.@comment = 'x'; set input.b.@comment_head = 'y' }",
     ] {
-        let r = eng.update_doc_sq(
-            bad,
-            br#"{"a":{"x":1},"b":2,"tags":[1,2,3]}"#,
-            FormatId::Json,
-            EditOptions::default(),
-            &opts,
+        assert!(
+            eng.update_doc_sq(
+                bad,
+                br#"{"a":{"x":1},"b":2,"tags":[1,2,3]}"#,
+                FormatId::Json,
+                EditOptions::default(),
+                &opts
+            )
+            .is_err(),
+            "expected conflict error for `{bad}`"
         );
-        assert!(r.is_err(), "expected conflict error for `{bad}`");
     }
 
-    // YAML lossless CST round-trip preserving comments
-    let yaml_src = "# service config\nname: api\nreplicas: 2\n";
-    let yaml_res = eng
-        .update_doc_sq(
-            "update { set input.replicas = 5 }",
-            yaml_src.as_bytes(),
-            FormatId::Yaml,
-            EditOptions::default(),
-            &opts,
-        )
-        .expect("yaml update");
-    let yaml_out = core::str::from_utf8(&yaml_res.bytes).unwrap();
-    assert!(
-        yaml_out.contains("# service config"),
-        "YAML comment lost: {yaml_out}"
+    // YAML & XML lossless CST round-trips preserving comments
+    let yaml_out = upd(
+        "update { set input.replicas = 5 }",
+        b"# service config\nname: api\nreplicas: 2\n",
+        FormatId::Yaml,
     );
     assert!(
-        yaml_out.contains("replicas: 5"),
-        "YAML value not updated: {yaml_out}"
+        yaml_out.contains("# service config") && yaml_out.contains("replicas: 5"),
+        "{yaml_out}"
     );
 
-    // XML lossless CST round-trip preserving comments/attrs
-    let xml_src = "<!-- cfg --><root><port>80</port></root>";
-    let xml_res = eng
-        .update_doc_sq(
-            "update { set input.root.port = '443' }",
-            xml_src.as_bytes(),
-            FormatId::Xml,
-            EditOptions::default(),
-            &opts,
-        )
-        .expect("xml update");
-    let xml_out = core::str::from_utf8(&xml_res.bytes).unwrap();
-    assert!(
-        xml_out.contains("<!-- cfg -->"),
-        "XML comment lost: {xml_out}"
+    let xml_out = upd(
+        "update { set input.root.port = '443' }",
+        b"<!-- cfg --><root><port>80</port></root>",
+        FormatId::Xml,
     );
-    assert!(xml_out.contains("443"), "XML value not updated: {xml_out}");
+    assert!(
+        xml_out.contains("<!-- cfg -->") && xml_out.contains("443"),
+        "{xml_out}"
+    );
 
     // Expression-level `doc update { ... }` on synthetic & raw documents
     expect_one(
@@ -2414,33 +2375,38 @@ fn fast_json_check_surgical_update_and_line_tape_builtins() {
             verify: true,
             ..EditOptions::default()
         };
-        let bad_tail = br#"{"org":"acme","version":2,"rest":[1,2,}"#;
         assert!(
-            eng.update_doc_sq(v_prog, bad_tail, FormatId::Json, vopts, &opts)
-                .is_err(),
+            eng.update_doc_sq(
+                v_prog,
+                br#"{"org":"acme","version":2,"rest":[1,2,}"#,
+                FormatId::Json,
+                vopts,
+                &opts
+            )
+            .is_err(),
             "syntax error in skipped tail must be rejected"
         );
-        let dup_tail = br#"{"org":"old","version":1,"nested":[1,2,3],"org":"acme"}"#;
-        let dup_res = eng
-            .update_doc_sq(v_prog, dup_tail, FormatId::Json, vopts, &opts)
-            .expect("duplicate key in tail falls back cleanly");
-        assert_eq!(
-            dup_res.bytes,
-            br#"{"org":"old","version":3,"nested":[1,2,3],"org":"acme-v2"}"#
-        );
-        let esc_tail = br#"{"org":"old","version":1,"\u006frg":"acme"}"#;
-        let esc_res = eng
-            .update_doc_sq(v_prog, esc_tail, FormatId::Json, vopts, &opts)
-            .expect("unicode-escaped key in tail falls back cleanly");
-        assert_eq!(
-            esc_res.bytes,
-            br#"{"org":"old","version":3,"\u006frg":"acme-v2"}"#
-        );
-        let obj_val = br#"{"org":{"a":1},"version":2}"#;
-        let obj_res = eng
-            .update_doc_sq(v_prog, obj_val, FormatId::Json, vopts, &opts)
-            .expect("non-scalar value falls back to CST");
-        assert_eq!(obj_res.bytes, br#"{"org":"acme-v2","version":3}"#);
+        for (input, want) in [
+            (
+                &br#"{"org":"old","version":1,"nested":[1,2,3],"org":"acme"}"#[..],
+                &br#"{"org":"old","version":3,"nested":[1,2,3],"org":"acme-v2"}"#[..],
+            ),
+            (
+                br#"{"org":"old","version":1,"\u006frg":"acme"}"#,
+                br#"{"org":"old","version":3,"\u006frg":"acme-v2"}"#,
+            ),
+            (
+                br#"{"org":{"a":1},"version":2}"#,
+                br#"{"org":"acme-v2","version":3}"#,
+            ),
+        ] {
+            assert_eq!(
+                eng.update_doc_sq(v_prog, input, FormatId::Json, vopts, &opts)
+                    .unwrap()
+                    .bytes,
+                want
+            );
+        }
         let u64_eng = QueryEngine::new().with_param("big", ScalarValue::UInt64(u64::MAX));
         let u64_res = u64_eng
             .update_doc_sq(

@@ -435,14 +435,19 @@ pub fn rescale_decimal(val: i128, src_scale: i8, prec: u8, dst_scale: i8) -> Opt
     })
 }
 
+#[inline]
+pub(crate) fn scalar_as_i128(v: &ScalarValue) -> Option<i128> {
+    match *v {
+        ScalarValue::Int32(n) => Some(i128::from(n)),
+        ScalarValue::Int64(n) => Some(i128::from(n)),
+        ScalarValue::UInt64(n) => Some(i128::from(n)),
+        ScalarValue::Int128(n) => Some(n),
+        _ => None,
+    }
+}
+
 pub(crate) fn narrow_int_scalar(val: &ScalarValue, target: &LogicalType) -> Option<ScalarValue> {
-    let raw = match *val {
-        ScalarValue::Int32(n) => i128::from(n),
-        ScalarValue::Int64(n) => i128::from(n),
-        ScalarValue::UInt64(n) => i128::from(n),
-        ScalarValue::Int128(n) => n,
-        _ => return None,
-    };
+    let raw = scalar_as_i128(val)?;
     match target.unwrap_dict() {
         LogicalType::Int32 => i32::try_from(raw).ok().map(ScalarValue::Int32),
         LogicalType::Int64 => i64::try_from(raw).ok().map(ScalarValue::Int64),
@@ -1127,6 +1132,7 @@ mod test_vfs {
     use alloc::string::String;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     use crate::host::{IoError, ReadAt, StoreFile, StoreLock, StoreVfs, SyncLock, WriteAt};
 
@@ -1142,12 +1148,16 @@ mod test_vfs {
     #[derive(Clone)]
     pub(crate) struct MemStoreVfs {
         state: Arc<SyncLock<MemState>>,
+        pub(crate) fail_sync: Arc<AtomicBool>,
+        pub(crate) fail_enospc: Arc<AtomicBool>,
     }
 
     impl MemStoreVfs {
         pub(crate) fn new() -> Self {
             Self {
                 state: Arc::new(SyncLock::new(MemState::default())),
+                fail_sync: Arc::new(AtomicBool::new(false)),
+                fail_enospc: Arc::new(AtomicBool::new(false)),
             }
         }
         pub(crate) fn raw_bytes(&self, name: &str) -> Option<Vec<u8>> {
@@ -1162,16 +1172,17 @@ mod test_vfs {
 
     struct MemFile {
         name: String,
-        state: Arc<SyncLock<MemState>>,
+        vfs: MemStoreVfs,
     }
 
     impl ReadAt for MemFile {
         fn len(&self) -> u64 {
-            self.state
+            self.vfs
+                .state
                 .with(|s| s.files.get(&self.name).map_or(0, |v| v.len() as u64))
         }
         fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            self.state.with(|s| {
+            self.vfs.state.with(|s| {
                 let data = s.files.get(&self.name).ok_or(IoError::NotFound)?;
                 let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
                 let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
@@ -1184,7 +1195,10 @@ mod test_vfs {
 
     impl WriteAt for MemFile {
         fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
-            self.state.with(|s| {
+            if self.vfs.fail_enospc.load(Ordering::Acquire) {
+                return Err(IoError::StorageFull);
+            }
+            self.vfs.state.with(|s| {
                 let data = s.files.get_mut(&self.name).ok_or(IoError::NotFound)?;
                 let start = usize::try_from(offset).map_err(|_| IoError::InvalidInput)?;
                 let end = start.checked_add(buf.len()).ok_or(IoError::InvalidInput)?;
@@ -1199,7 +1213,7 @@ mod test_vfs {
 
     impl StoreFile for MemFile {
         fn set_len(&self, new_len: u64) -> Result<(), IoError> {
-            self.state.with(|s| {
+            self.vfs.state.with(|s| {
                 let data = s.files.get_mut(&self.name).ok_or(IoError::NotFound)?;
                 let len = usize::try_from(new_len).map_err(|_| IoError::InvalidInput)?;
                 data.resize(len, 0);
@@ -1207,7 +1221,10 @@ mod test_vfs {
             })
         }
         fn sync_data(&self) -> Result<(), IoError> {
-            self.state.with(|s| {
+            if self.vfs.fail_sync.load(Ordering::Acquire) {
+                return Err(IoError::Other);
+            }
+            self.vfs.state.with(|s| {
                 s.sync_data_count += 1;
                 Ok(())
             })
@@ -1248,7 +1265,7 @@ mod test_vfs {
     impl StoreLock for MemLock {}
     impl Drop for MemLock {
         fn drop(&mut self) {
-            self.file.state.with(|s| {
+            self.file.vfs.state.with(|s| {
                 if self.shared {
                     if let Some(c) = s.shared_locks.get_mut(&self.file.name) {
                         *c = c.saturating_sub(1);
@@ -1271,7 +1288,7 @@ mod test_vfs {
                 }
                 Ok(Box::new(MemFile {
                     name: String::from(name),
-                    state: Arc::clone(&self.state),
+                    vfs: self.clone(),
                 }) as Box<dyn StoreFile>)
             })
         }
@@ -1282,7 +1299,7 @@ mod test_vfs {
                 }
                 Ok(Box::new(MemFile {
                     name: String::from(name),
-                    state: Arc::clone(&self.state),
+                    vfs: self.clone(),
                 }) as Box<dyn ReadAt>)
             })
         }
@@ -1294,7 +1311,7 @@ mod test_vfs {
                 s.files.insert(String::from(name), Vec::new());
                 Ok(Box::new(MemFile {
                     name: String::from(name),
-                    state: Arc::clone(&self.state),
+                    vfs: self.clone(),
                 }) as Box<dyn StoreFile>)
             })
         }
@@ -1315,6 +1332,9 @@ mod test_vfs {
             self.state.with(|s| Ok(s.files.keys().cloned().collect()))
         }
         fn sync_dir(&self) -> Result<(), IoError> {
+            if self.fail_sync.load(Ordering::Acquire) {
+                return Err(IoError::Other);
+            }
             self.state.with(|s| {
                 s.sync_dir_count += 1;
                 Ok(())
@@ -1332,7 +1352,7 @@ mod test_vfs {
                 Ok(Box::new(MemLock {
                     file: MemFile {
                         name: String::from(name),
-                        state: Arc::clone(&self.state),
+                        vfs: self.clone(),
                     },
                     shared: false,
                 }) as Box<dyn StoreLock>)
@@ -1348,7 +1368,7 @@ mod test_vfs {
                 Ok(Box::new(MemLock {
                     file: MemFile {
                         name: String::from(name),
-                        state: Arc::clone(&self.state),
+                        vfs: self.clone(),
                     },
                     shared: true,
                 }) as Box<dyn StoreLock>)

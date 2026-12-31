@@ -20,7 +20,7 @@ use crate::model::columnar::{
     BudgetAccount, ColumnData, ColumnPredicate, ColumnStats, ColumnVector, DynamicFilter,
     DynamicFilterSlot, LogicalType, OwnedBatch, ScalarValue, ScanPredicate, SelectivityGate,
     TableStats, ValidityBitmap, VectorBatch, apply_dynamic_filters_to_batch, apply_scan_predicates,
-    coerce_scalar_to_type, eval_column_predicate, widen_logical_type,
+    coerce_column_for_stream, coerce_scalar_to_type, eval_column_predicate, widen_logical_type,
 };
 #[cfg(feature = "fmt-json")]
 use crate::model::columnar::{CmpOp, PredicateOp, col_spec_for_logical_type};
@@ -717,43 +717,7 @@ fn coerce_column_to_type(
             col.absent().cloned().map(Box::new),
         ));
     }
-    let abs = col.absent().cloned().map(Box::new);
-    if col.logical_type == LogicalType::Null {
-        return Ok(null_constant_col(target.clone(), raw_len, abs));
-    }
-    let val = col.validity().cloned();
-    if let Some(flat) = match (target, &col.data) {
-        (LogicalType::Int64, ColumnData::FlatI32(v)) => Some(ColumnData::FlatI64(
-            v.iter().map(|&x| i64::from(x)).collect(),
-        )),
-        (LogicalType::Float64, ColumnData::FlatI32(v)) => Some(ColumnData::FlatF64(
-            v.iter().map(|&x| f64::from(x)).collect(),
-        )),
-        (LogicalType::Float64, ColumnData::FlatI64(v)) => {
-            Some(ColumnData::FlatF64(v.iter().map(|&x| x as f64).collect()))
-        }
-        (LogicalType::Float64, ColumnData::FlatU64(v)) => {
-            Some(ColumnData::FlatF64(v.iter().map(|&x| x as f64).collect()))
-        }
-        _ => None,
-    } {
-        return Ok(ColumnVector::with_validity_and_absent(
-            target.clone(),
-            flat,
-            val,
-            abs,
-        ));
-    }
-    let vals: Vec<ScalarValue> = (0..raw_len)
-        .map(|r| coerce_scalar_to_type(target, col.slice_row_typed_scalar(r)))
-        .collect();
-    scalars_to_column(target.clone(), &vals).map_err(|e| {
-        SourceError::new(
-            "union",
-            SourceErrorKind::InvalidArgument,
-            alloc::format!("{e}"),
-        )
-    })
+    coerce_column_for_stream(col, target, raw_len)
 }
 
 /// In-memory [`TableSource`] backed by named [`OwnedBatch`]es.
@@ -1764,14 +1728,6 @@ impl NdjsonTableSource {
     /// Infers a [`TableSchema`] from up to 64 leading JSON object lines in `bytes`.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, EngineError> {
         Self::from_read_at(read_at_vec(bytes))
-    }
-
-    /// Infers a [`TableSchema`] from up to 64 leading records in `bytes` using `framing`.
-    pub fn from_bytes_with_framing(
-        bytes: Vec<u8>,
-        framing: crate::formats::json::Framing,
-    ) -> Result<Self, EngineError> {
-        Self::from_read_at_with_framing(read_at_vec(bytes), framing)
     }
 
     /// Infers a [`TableSchema`] by sampling up to 64 non-empty JSON lines in `reader`.
@@ -3232,15 +3188,10 @@ impl TableSource for SqliteTableSource {
 }
 
 fn read_all_from_read_at(reader: &dyn crate::host::ReadAt) -> Result<Vec<u8>, EngineError> {
-    if let Some(sl) = reader.as_slice() {
-        return Ok(sl.to_vec());
-    }
-    let len = usize::try_from(reader.len()).map_err(|_| EngineError::OutOfMemory)?;
-    let mut buf = vec![0u8; len];
-    if len > 0 {
-        reader.read_exact_at(0, &mut buf)?;
-    }
-    Ok(buf)
+    crate::ops::read_all_bounded(reader, None).map_err(|e| match e {
+        crate::ops::ReadAllError::Io(io) => EngineError::from(io),
+        _ => EngineError::OutOfMemory,
+    })
 }
 
 /// Opens a [`TableSource`] for any enabled tabular, columnar, or tree format backed by `reader`.
@@ -3379,88 +3330,97 @@ mod tests {
     use crate::ops::query::QueryEngine;
 
     #[cfg(feature = "fmt-logfmt")]
+    fn scan_single_batch(
+        src: &dyn TableSource,
+        proj: Option<&[usize]>,
+        preds: &[ScanPredicate],
+        dyn_slot: Option<Arc<DynamicFilterSlot>>,
+    ) -> OwnedBatch {
+        let ms = src
+            .open_source(proj, preds, dyn_slot, None, &InlineExecutor, &NeverCancel)
+            .unwrap();
+        let mut cur = ms.new_cursor();
+        let mut batch = VectorBatch::new_with_schema(ms.schema(), 0);
+        assert!(cur.next_batch(&mut batch, &NeverCancel).unwrap());
+        let mut extra = VectorBatch::new_with_schema(ms.schema(), 0);
+        assert!(!cur.next_batch(&mut extra, &NeverCancel).unwrap());
+        batch
+    }
+
+    #[cfg(feature = "fmt-logfmt")]
+    fn batch_ids(batch: &VectorBatch<'_>) -> Vec<i64> {
+        (0..batch.len())
+            .map(|i| batch.sel.as_ref().map_or(i, |s| s[i] as usize))
+            .map(|r| match batch.columns[0].slice_row_typed_scalar(r) {
+                ScalarValue::Int64(v) => v,
+                other => panic!("unexpected id: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "fmt-logfmt")]
+    fn sql_primary_rows(src: Arc<dyn TableSource>, sql: &str) -> Vec<Vec<ScalarValue>> {
+        QueryEngine::new()
+            .with_primary(src)
+            .query_sql_serial(sql)
+            .unwrap()
+            .rows()
+    }
+
+    #[cfg(feature = "fmt-logfmt")]
     #[test]
     fn logfmt_table_source_sql_and_clf_and_max_rows() {
-        let data = b"\
-level=info status=200 ms=12.5 msg=\"ok\"
-level=error status=500 ms=99.0 msg=\"boom\"
-level=info status=200 ms=5.0 msg=\"fast\"
-"
-        .to_vec();
+        let data = b"level=info status=200 ms=12.5 msg=\"ok\"\nlevel=error status=500 ms=99.0 msg=\"boom\"\nlevel=info status=200 ms=5.0 msg=\"fast\"\n".to_vec();
         let src = Arc::new(LogfmtTableSource::from_bytes(data.clone()).unwrap());
-        let eng = QueryEngine::new().with_primary(src);
-        let res = eng
-            .query_sql_serial(
+        assert_eq!(
+            sql_primary_rows(
+                src,
                 "SELECT level, COUNT(*) AS n, MAX(status) AS max_st FROM input GROUP BY level ORDER BY level",
-            )
-            .unwrap()
-            .batches;
-        assert_eq!(res.len(), 1);
-        let b = &res[0];
-        assert_eq!(b.len(), 2);
-        assert_eq!(
-            b.columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Utf8(String::from("error"))
-        );
-        assert_eq!(
-            b.columns[1].slice_row_typed_scalar(0),
-            ScalarValue::Int64(1)
-        );
-        assert_eq!(
-            b.columns[2].slice_row_typed_scalar(0),
-            ScalarValue::Int64(500)
-        );
-        assert_eq!(
-            b.columns[0].slice_row_typed_scalar(1),
-            ScalarValue::Utf8(String::from("info"))
-        );
-        assert_eq!(
-            b.columns[1].slice_row_typed_scalar(1),
-            ScalarValue::Int64(2)
+            ),
+            vec![
+                vec![
+                    ScalarValue::Utf8("error".into()),
+                    ScalarValue::Int64(1),
+                    ScalarValue::Int64(500)
+                ],
+                vec![
+                    ScalarValue::Utf8("info".into()),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(200)
+                ],
+            ]
         );
 
-        // max_rows cap
         let capped = Arc::new(
             LogfmtTableSource::from_bytes(data)
                 .unwrap()
                 .with_max_rows(2),
         );
-        let c_res = QueryEngine::new()
-            .with_primary(capped)
-            .query_sql_serial("SELECT COUNT(*) FROM input")
-            .unwrap()
-            .batches;
         assert_eq!(
-            c_res[0].columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Int64(2)
+            sql_primary_rows(capped, "SELECT COUNT(*) FROM input"),
+            vec![vec![ScalarValue::Int64(2)]]
         );
 
-        // CLF access log query
         let clf = br#"127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] "GET /a HTTP/1.1" 200 100
 10.0.0.2 - - [10/Oct/2000:13:55:37 -0700] "POST /b HTTP/1.1" 404 - "https://ex.com" "curl/8"
 "#
         .to_vec();
         let clf_src = Arc::new(LogfmtTableSource::from_bytes(clf).unwrap());
-        let clf_res = QueryEngine::new()
-            .with_primary(clf_src)
-            .query_sql_serial("SELECT method, status FROM input WHERE status >= 400")
-            .unwrap()
-            .batches;
-        assert_eq!(clf_res[0].len(), 1);
         assert_eq!(
-            clf_res[0].columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Utf8(String::from("POST"))
-        );
-        assert_eq!(
-            clf_res[0].columns[1].slice_row_typed_scalar(0),
-            ScalarValue::Int64(404)
+            sql_primary_rows(
+                clf_src,
+                "SELECT method, status FROM input WHERE status >= 400"
+            ),
+            vec![vec![
+                ScalarValue::Utf8("POST".into()),
+                ScalarValue::Int64(404)
+            ]]
         );
     }
 
     #[cfg(feature = "fmt-logfmt")]
     #[test]
     fn logfmt_table_source_multi_batch_sql_and_drift_rejected() {
-        // 1. Multi-batch (> 2,048 rows) SQL GROUP BY / SUM / ORDER BY with schema match.
         let mut multi = Vec::new();
         for i in 0..2100usize {
             let grp = if i % 2 == 0 { "even" } else { "odd" };
@@ -3471,39 +3431,22 @@ level=info status=200 ms=5.0 msg=\"fast\"
             m_src.table_schema().columns[1].logical_type,
             LogicalType::Int64
         );
-        let m_res = QueryEngine::new()
-            .with_primary(m_src)
-            .query_sql_serial("SELECT grp, SUM(val) AS total FROM input GROUP BY grp ORDER BY grp")
-            .unwrap()
-            .batches;
-        assert_eq!(m_res[0].len(), 2);
+        let d1050 = ScalarValue::Decimal128 {
+            value: 1050,
+            precision: 38,
+            scale: 0,
+        };
         assert_eq!(
-            m_res[0].columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Utf8(String::from("even"))
-        );
-        assert_eq!(
-            m_res[0].columns[1].slice_row_typed_scalar(0),
-            ScalarValue::Decimal128 {
-                value: 1050,
-                precision: 38,
-                scale: 0,
-            }
-        );
-        assert_eq!(
-            m_res[0].columns[0].slice_row_typed_scalar(1),
-            ScalarValue::Utf8(String::from("odd"))
-        );
-        assert_eq!(
-            m_res[0].columns[1].slice_row_typed_scalar(1),
-            ScalarValue::Decimal128 {
-                value: 1050,
-                precision: 38,
-                scale: 0,
-            }
+            sql_primary_rows(
+                m_src,
+                "SELECT grp, SUM(val) AS total FROM input GROUP BY grp ORDER BY grp"
+            ),
+            vec![
+                vec![ScalarValue::Utf8("even".into()), d1050.clone()],
+                vec![ScalarValue::Utf8("odd".into()), d1050],
+            ]
         );
 
-        // 2. Post-sample drift in batch 2 (> 2,048 rows) returns explicit TypeMismatch instead of
-        //    folding "oops" into group key 0 or silent NULL.
         let mut drifted = Vec::new();
         for i in 0..2050usize {
             drifted.extend_from_slice(alloc::format!("id={i} val=10\n").as_bytes());
@@ -3514,61 +3457,48 @@ level=info status=200 ms=5.0 msg=\"fast\"
             d_src.table_schema().columns[1].logical_type,
             LogicalType::Int64
         );
-        let err = QueryEngine::new()
-            .with_primary(d_src)
-            .query_sql_serial("SELECT val, COUNT(*) FROM input GROUP BY val ORDER BY val")
-            .unwrap_err();
-        let msg = alloc::format!("{err}");
-        assert!(msg.contains("drifted"), "expected drift error, got: {msg}");
+        let msg = alloc::format!(
+            "{}",
+            QueryEngine::new()
+                .with_primary(d_src)
+                .query_sql_serial("SELECT val, COUNT(*) FROM input GROUP BY val ORDER BY val")
+                .unwrap_err()
+        );
+        assert!(msg.contains("drifted"), "got: {msg}");
 
-        // 3. Overflowing numeric literal `1e999` during sample inference stays Utf8 (never `inf`).
         let ovf_src = LogfmtTableSource::from_bytes(b"id=1 val=1e999\n".to_vec()).unwrap();
         assert_eq!(
             ovf_src.table_schema().columns[1].logical_type,
             LogicalType::Utf8
         );
-        let ovf_batches = ovf_src
+        let ovf_b = ovf_src
             .scan(None, &[], &InlineExecutor, &NeverCancel)
             .unwrap();
         assert_eq!(
-            ovf_batches[0].columns[1].slice_row_typed_scalar(0),
-            ScalarValue::Utf8(String::from("1e999"))
+            ovf_b[0].columns[1].slice_row_typed_scalar(0),
+            ScalarValue::Utf8("1e999".into())
         );
 
-        // 4. Utf8 target stringifies post-sample drifted numbers/bools cleanly instead of "".
         let mut utf8_drift = Vec::new();
         for i in 0..65 {
             utf8_drift.extend_from_slice(alloc::format!("id={i} v=hello\n").as_bytes());
         }
-        utf8_drift.extend_from_slice(b"id=65 v=123\n");
-        utf8_drift.extend_from_slice(b"id=66 v=true\n");
-        utf8_drift.extend_from_slice(b"id=67 v=1.5\n");
+        utf8_drift.extend_from_slice(b"id=65 v=123\nid=66 v=true\nid=67 v=1.5\n");
         let u_src = LogfmtTableSource::from_bytes(utf8_drift).unwrap();
         assert_eq!(
             u_src.table_schema().columns[1].logical_type,
             LogicalType::Utf8
         );
-        let u_batches = u_src
+        let u_b = u_src
             .scan(None, &[], &InlineExecutor, &NeverCancel)
             .unwrap();
-        assert_eq!(
-            u_batches[0].columns[1].slice_row_typed_scalar(0),
-            ScalarValue::Utf8(String::from("hello"))
-        );
-        assert_eq!(
-            u_batches[0].columns[1].slice_row_typed_scalar(65),
-            ScalarValue::Utf8(String::from("123"))
-        );
-        assert_eq!(
-            u_batches[0].columns[1].slice_row_typed_scalar(66),
-            ScalarValue::Utf8(String::from("true"))
-        );
-        assert_eq!(
-            u_batches[0].columns[1].slice_row_typed_scalar(67),
-            ScalarValue::Utf8(String::from("1.5"))
-        );
+        for (row, exp) in [(0, "hello"), (65, "123"), (66, "true"), (67, "1.5")] {
+            assert_eq!(
+                u_b[0].columns[1].slice_row_typed_scalar(row),
+                ScalarValue::Utf8(exp.into())
+            );
+        }
 
-        // 5. Int64 + UInt64 mixed in first 64 lines widens to Decimal(20, 0) and accepts own rows.
         let dec_src =
             LogfmtTableSource::from_bytes(b"x=-1\nx=18446744073709551615\n".to_vec()).unwrap();
         assert_eq!(
@@ -3599,39 +3529,35 @@ level=info status=200 ms=5.0 msg=\"fast\"
             }
         );
 
-        // 6. has_gt_2p53 guard: sample mixing Int64(>2^53) + Float64 infers Variant; post-sample
-        //    Int64(>2^53) drifting into Float64 returns TypeMismatch.
         let sample_big =
             LogfmtTableSource::from_bytes(b"v=9007199254740993\nv=1.5\n".to_vec()).unwrap();
         assert_eq!(
             sample_big.table_schema().columns[0].logical_type,
             LogicalType::Variant
         );
-        let mut drift_big = Vec::new();
-        for _ in 0..65 {
-            drift_big.extend_from_slice(b"v=1.5\n");
-        }
+        let mut drift_big = b"v=1.5\n".repeat(65);
         drift_big.extend_from_slice(b"v=9007199254740993\n");
         let drift_big_src = LogfmtTableSource::from_bytes(drift_big).unwrap();
         assert_eq!(
             drift_big_src.table_schema().columns[0].logical_type,
             LogicalType::Float64
         );
-        let big_err = drift_big_src
-            .scan(None, &[], &InlineExecutor, &NeverCancel)
-            .unwrap_err();
-        assert!(alloc::format!("{big_err}").contains("drifted"));
+        assert!(
+            alloc::format!(
+                "{}",
+                drift_big_src
+                    .scan(None, &[], &InlineExecutor, &NeverCancel)
+                    .unwrap_err()
+            )
+            .contains("drifted")
+        );
 
-        // 7. BOM-prefixed file preserves exact byte offset on drift/syntax error.
-        let mut bom_err_buf = b"\xEF\xBB\xBF".to_vec();
-        bom_err_buf.extend_from_slice(b"v=1\n");
-        for _ in 0..64 {
-            bom_err_buf.extend_from_slice(b"v=1\n");
-        }
-        let err_off = bom_err_buf.len();
-        bom_err_buf.extend_from_slice(b"v=oops\n");
-        let bom_src = LogfmtTableSource::from_bytes(bom_err_buf).unwrap();
-        let bom_err = bom_src
+        let mut bom_buf = b"\xEF\xBB\xBF".to_vec();
+        bom_buf.extend_from_slice(&b"v=1\n".repeat(65));
+        let err_off = bom_buf.len();
+        bom_buf.extend_from_slice(b"v=oops\n");
+        let bom_err = LogfmtTableSource::from_bytes(bom_buf)
+            .unwrap()
             .scan(None, &[], &InlineExecutor, &NeverCancel)
             .unwrap_err();
         match bom_err {
@@ -3645,122 +3571,76 @@ level=info status=200 ms=5.0 msg=\"fast\"
     fn logfmt_table_source_raw_predicates_with_dynamic_filter_slot() {
         use crate::model::columnar::{CmpOp, PredicateOp};
 
-        let data = b"\
-id=1 service=auth status=200
-id=2 service=auth status=503
-id=3 service=pay status=500
-id=4 service=pay status=204
-id=5 service=auth status=502
-id=6 service=edge status=504
-"
-        .to_vec();
+        let data = b"id=1 service=auth status=200\nid=2 service=auth status=503\nid=3 service=pay status=500\nid=4 service=pay status=204\nid=5 service=auth status=502\nid=6 service=edge status=504\n".to_vec();
         let src = Arc::new(LogfmtTableSource::from_bytes(data).unwrap());
+        let mk_slot = |col, op| {
+            let slot = Arc::new(DynamicFilterSlot::new());
+            slot.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
+                col,
+                op,
+            }])));
+            slot
+        };
 
-        // 1. Raw-pushable predicate (`status >= 500`) alongside a populated `DynamicFilterSlot`
-        //    (`service = "auth"`). `raw_len == 4` proves raw-byte pushdown ran inside
-        //    `LogfmtProjectedReader` while `len() == 2` proves `FilteredDynSource` applied the
-        //    dynamic filter slot on top without re-filtering the raw predicate.
-        let dyn_slot = Arc::new(DynamicFilterSlot::new());
-        dyn_slot.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
-            col: 1,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("auth"))),
-        }])));
-        let raw_preds = [ScanPredicate {
-            col: 2,
-            op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(500)),
-        }];
-        let ms = src
-            .open_source(
-                Some(&[0, 1, 2]),
-                &raw_preds,
-                Some(Arc::clone(&dyn_slot)),
-                None,
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap();
-        let mut cur = ms.new_cursor();
-        let mut batch = VectorBatch::new_with_schema(ms.schema(), 0);
-        assert!(cur.next_batch(&mut batch, &NeverCancel).unwrap());
-        assert_eq!(
-            batch.raw_len, 4,
-            "status >= 500 must be pushed into LogfmtProjectedReader even with DynamicFilterSlot"
+        let batch = scan_single_batch(
+            src.as_ref(),
+            Some(&[0, 1, 2]),
+            &[ScanPredicate {
+                col: 2,
+                op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(500)),
+            }],
+            Some(mk_slot(
+                1,
+                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8("auth".into())),
+            )),
         );
-        assert_eq!(batch.len(), 2);
-        let surviving: Vec<(i64, String, i64)> = (0..batch.len())
+        assert_eq!((batch.raw_len, batch.len()), (4, 2));
+        let surviving: Vec<_> = (0..batch.len())
             .map(|i| batch.sel.as_ref().map_or(i, |s| s[i] as usize))
             .map(|r| {
-                let id = match batch.columns[0].slice_row_typed_scalar(r) {
-                    ScalarValue::Int64(v) => v,
-                    other => panic!("unexpected id: {other:?}"),
-                };
-                let svc = match batch.columns[1].slice_row_typed_scalar(r) {
-                    ScalarValue::Utf8(s) => s,
-                    other => panic!("unexpected service: {other:?}"),
-                };
-                let st = match batch.columns[2].slice_row_typed_scalar(r) {
-                    ScalarValue::Int64(v) => v,
-                    other => panic!("unexpected status: {other:?}"),
-                };
-                (id, svc, st)
+                (
+                    batch.columns[0].slice_row_typed_scalar(r),
+                    batch.columns[1].slice_row_typed_scalar(r),
+                    batch.columns[2].slice_row_typed_scalar(r),
+                )
             })
             .collect();
         assert_eq!(
             surviving,
             vec![
-                (2, String::from("auth"), 503),
-                (5, String::from("auth"), 502),
+                (
+                    ScalarValue::Int64(2),
+                    ScalarValue::Utf8("auth".into()),
+                    ScalarValue::Int64(503)
+                ),
+                (
+                    ScalarValue::Int64(5),
+                    ScalarValue::Utf8("auth".into()),
+                    ScalarValue::Int64(502)
+                ),
             ]
         );
-        assert!(!cur.next_batch(&mut batch, &NeverCancel).unwrap());
 
-        // 2. Non-raw-pushable predicate (`InList`) alongside a `DynamicFilterSlot` falls back to
-        //    `FilteredDynSource` for both the static predicate and the slot.
-        let dyn_slot2 = Arc::new(DynamicFilterSlot::new());
-        dyn_slot2.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
-            col: 2,
-            op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(500)),
-        }])));
-        let non_raw_preds = [ScanPredicate {
-            col: 0,
-            op: PredicateOp::InList(vec![
-                ScalarValue::Int64(2),
-                ScalarValue::Int64(3),
-                ScalarValue::Int64(4),
-            ]),
-        }];
-        let ms2 = src
-            .open_source(
-                Some(&[0, 1, 2]),
-                &non_raw_preds,
-                Some(dyn_slot2),
-                None,
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap();
-        let mut cur2 = ms2.new_cursor();
-        let mut batch2 = VectorBatch::new_with_schema(ms2.schema(), 0);
-        assert!(cur2.next_batch(&mut batch2, &NeverCancel).unwrap());
-        assert_eq!(batch2.raw_len, 6);
-        let ids2: Vec<i64> = (0..batch2.len())
-            .map(|i| batch2.sel.as_ref().map_or(i, |s| s[i] as usize))
-            .map(|r| match batch2.columns[0].slice_row_typed_scalar(r) {
-                ScalarValue::Int64(v) => v,
-                other => panic!("unexpected id: {other:?}"),
-            })
-            .collect();
-        assert_eq!(ids2, vec![2, 3]);
-        assert!(!cur2.next_batch(&mut batch2, &NeverCancel).unwrap());
+        let batch2 = scan_single_batch(
+            src.as_ref(),
+            Some(&[0, 1, 2]),
+            &[ScanPredicate {
+                col: 0,
+                op: PredicateOp::InList([2, 3, 4].into_iter().map(ScalarValue::Int64).collect()),
+            }],
+            Some(mk_slot(
+                2,
+                PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(500)),
+            )),
+        );
+        assert_eq!((batch2.raw_len, batch_ids(&batch2)), (6, vec![2, 3]));
 
-        // 3. End-to-end SQL INNER JOIN with `WHERE status >= 500` driving dynamic filter pushdown
-        //    onto `LogfmtTableSource`.
         let allowed = Arc::new(
             BatchTableSource::from_rows(
                 TableSchema::from_pairs([("service", LogicalType::Utf8)]),
                 &[
-                    vec![ScalarValue::Utf8(String::from("auth"))],
-                    vec![ScalarValue::Utf8(String::from("edge"))],
+                    vec![ScalarValue::Utf8("auth".into())],
+                    vec![ScalarValue::Utf8("edge".into())],
                 ],
             )
             .unwrap(),
@@ -3769,9 +3649,7 @@ id=6 service=edge status=504
             .with_table("logs", src)
             .with_table("svc", allowed)
             .query_sql_serial(
-                "SELECT l.id, l.service, l.status FROM logs l \
-                 INNER JOIN svc s ON l.service = s.service \
-                 WHERE l.status >= 500 ORDER BY l.id",
+                "SELECT l.id, l.service, l.status FROM logs l INNER JOIN svc s ON l.service = s.service WHERE l.status >= 500 ORDER BY l.id",
             )
             .unwrap()
             .rows();
@@ -3780,18 +3658,18 @@ id=6 service=edge status=504
             vec![
                 vec![
                     ScalarValue::Int64(2),
-                    ScalarValue::Utf8(String::from("auth")),
-                    ScalarValue::Int64(503),
+                    ScalarValue::Utf8("auth".into()),
+                    ScalarValue::Int64(503)
                 ],
                 vec![
                     ScalarValue::Int64(5),
-                    ScalarValue::Utf8(String::from("auth")),
-                    ScalarValue::Int64(502),
+                    ScalarValue::Utf8("auth".into()),
+                    ScalarValue::Int64(502)
                 ],
                 vec![
                     ScalarValue::Int64(6),
-                    ScalarValue::Utf8(String::from("edge")),
-                    ScalarValue::Int64(504),
+                    ScalarValue::Utf8("edge".into()),
+                    ScalarValue::Int64(504)
                 ],
             ]
         );
@@ -3801,16 +3679,9 @@ id=6 service=edge status=504
     #[test]
     fn logfmt_table_source_partial_static_pushdown_with_mixed_predicates() {
         use crate::model::columnar::{CmpOp, PredicateOp};
+        use crate::model::format::Duplicates;
 
-        let data = b"\
-id=1 service=auth status=200
-id=2 service=auth status=503
-id=3 service=pay status=500
-id=4 service=pay status=204
-id=5 service=auth status=502
-id=6 service=edge status=504
-"
-        .to_vec();
+        let data = b"id=1 service=auth status=200\nid=2 service=auth status=503\nid=3 service=pay status=500\nid=4 service=pay status=204\nid=5 service=auth status=502\nid=6 service=edge status=504\n".to_vec();
         let src = Arc::new(LogfmtTableSource::from_bytes(data.clone()).unwrap());
         let mixed_preds = [
             ScanPredicate {
@@ -3819,205 +3690,76 @@ id=6 service=edge status=504
             },
             ScanPredicate {
                 col: 0,
-                op: PredicateOp::InList(vec![
-                    ScalarValue::Int64(1),
-                    ScalarValue::Int64(2),
-                    ScalarValue::Int64(3),
-                    ScalarValue::Int64(5),
-                ]),
+                op: PredicateOp::InList([1, 2, 3, 5].into_iter().map(ScalarValue::Int64).collect()),
             },
         ];
 
-        // 1. Mixed static predicates without DynamicFilterSlot: `status >= 500` is pushed into
-        //    `LogfmtProjectedReader` (`raw_len == 4`), while `id IN (1,2,3,5)` runs residually in
-        //    `FilteredDynSource` (`len() == 3`: ids 2, 3, 5).
-        let ms = src
-            .open_source(
-                Some(&[0, 1, 2]),
-                &mixed_preds,
-                None,
-                None,
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap();
-        let mut cur = ms.new_cursor();
-        let mut batch = VectorBatch::new_with_schema(ms.schema(), 0);
-        assert!(cur.next_batch(&mut batch, &NeverCancel).unwrap());
-        assert_eq!(
-            batch.raw_len, 4,
-            "raw-pushable Cmp(Ge, 500) must run inside LogfmtProjectedReader even when mixed with InList"
-        );
-        let ids1: Vec<i64> = (0..batch.len())
-            .map(|i| batch.sel.as_ref().map_or(i, |s| s[i] as usize))
-            .map(|r| match batch.columns[0].slice_row_typed_scalar(r) {
-                ScalarValue::Int64(v) => v,
-                other => panic!("unexpected id: {other:?}"),
-            })
-            .collect();
-        assert_eq!(ids1, vec![2, 3, 5]);
-        assert!(!cur.next_batch(&mut batch, &NeverCancel).unwrap());
+        let b1 = scan_single_batch(src.as_ref(), Some(&[0, 1, 2]), &mixed_preds, None);
+        assert_eq!((b1.raw_len, batch_ids(&b1)), (4, vec![2, 3, 5]));
 
-        // 2. Mixed static predicates alongside a `DynamicFilterSlot` (`service = "auth"`):
-        //    `raw_len == 4` (raw pushdown) and `len() == 2` (ids 2, 5 after InList + slot).
         let dyn_slot = Arc::new(DynamicFilterSlot::new());
         dyn_slot.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
             col: 1,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("auth"))),
+            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8("auth".into())),
         }])));
-        let ms2 = src
-            .open_source(
-                Some(&[0, 1, 2]),
-                &mixed_preds,
-                Some(Arc::clone(&dyn_slot)),
-                None,
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap();
-        let mut cur2 = ms2.new_cursor();
-        let mut batch2 = VectorBatch::new_with_schema(ms2.schema(), 0);
-        assert!(cur2.next_batch(&mut batch2, &NeverCancel).unwrap());
-        assert_eq!(batch2.raw_len, 4);
-        let ids2: Vec<i64> = (0..batch2.len())
-            .map(|i| batch2.sel.as_ref().map_or(i, |s| s[i] as usize))
-            .map(|r| match batch2.columns[0].slice_row_typed_scalar(r) {
-                ScalarValue::Int64(v) => v,
-                other => panic!("unexpected id: {other:?}"),
-            })
-            .collect();
-        assert_eq!(ids2, vec![2, 5]);
-        assert!(!cur2.next_batch(&mut batch2, &NeverCancel).unwrap());
-
-        // 3. When `raw_active` is `false` (e.g. `Duplicates::Refuse`), ALL static predicates
-        //    (both `Cmp(Ge, 500)` and `InList`) plus the `DynamicFilterSlot` run in
-        //    `FilteredDynSource` without losing the raw-pushable predicate.
-        let src_refuse = Arc::new(
-            LogfmtTableSource::from_read_at_with_options(
-                read_at_vec(data.clone()),
-                crate::formats::logfmt::LogfmtOptions {
-                    duplicates: crate::model::format::Duplicates::Refuse,
-                    ..Default::default()
-                },
-            )
-            .unwrap(),
+        let b2 = scan_single_batch(
+            src.as_ref(),
+            Some(&[0, 1, 2]),
+            &mixed_preds,
+            Some(Arc::clone(&dyn_slot)),
         );
-        let ms3 = src_refuse
-            .open_source(
-                Some(&[0, 1, 2]),
-                &mixed_preds,
-                Some(dyn_slot),
-                None,
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap();
-        let mut cur3 = ms3.new_cursor();
-        let mut batch3 = VectorBatch::new_with_schema(ms3.schema(), 0);
-        assert!(cur3.next_batch(&mut batch3, &NeverCancel).unwrap());
-        assert_eq!(batch3.raw_len, 6);
-        let ids3: Vec<i64> = (0..batch3.len())
-            .map(|i| batch3.sel.as_ref().map_or(i, |s| s[i] as usize))
-            .map(|r| match batch3.columns[0].slice_row_typed_scalar(r) {
-                ScalarValue::Int64(v) => v,
-                other => panic!("unexpected id: {other:?}"),
-            })
-            .collect();
-        assert_eq!(ids3, vec![2, 5]);
-        assert!(!cur3.next_batch(&mut batch3, &NeverCancel).unwrap());
+        assert_eq!((b2.raw_len, batch_ids(&b2)), (4, vec![2, 5]));
 
-        // 4. `with_max_rows(3)` pre-filter row-cap parity under partial pushdown vs
-        //    `Duplicates::Refuse`: only the first 3 scanned rows (`id=1,2,3`) are considered,
-        //    yielding `[2, 3]` (not `[2, 3, 5]`), with `raw_len == 2` vs `3`.
-        let src_capped = Arc::new(
-            LogfmtTableSource::from_bytes(data.clone())
-                .unwrap()
-                .with_max_rows(3),
-        );
-        let src_refuse_capped = Arc::new(
+        let mk_refuse = |d: Vec<u8>| {
             LogfmtTableSource::from_read_at_with_options(
-                read_at_vec(data),
+                read_at_vec(d),
                 crate::formats::logfmt::LogfmtOptions {
-                    duplicates: crate::model::format::Duplicates::Refuse,
+                    duplicates: Duplicates::Refuse,
                     ..Default::default()
                 },
             )
             .unwrap()
-            .with_max_rows(3),
-        );
-        let extract_ids = |batch: &VectorBatch<'_>| -> Vec<i64> {
-            (0..batch.len())
-                .map(|i| batch.sel.as_ref().map_or(i, |s| s[i] as usize))
-                .map(|r| match batch.columns[0].slice_row_typed_scalar(r) {
-                    ScalarValue::Int64(v) => v,
-                    other => panic!("unexpected id: {other:?}"),
-                })
-                .collect()
         };
-        let ms_cap = src_capped
-            .open_source(
-                Some(&[0, 1, 2]),
-                &mixed_preds,
-                None,
-                None,
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap();
-        let mut cur_cap = ms_cap.new_cursor();
-        let mut batch_cap = VectorBatch::new_with_schema(ms_cap.schema(), 0);
-        assert!(cur_cap.next_batch(&mut batch_cap, &NeverCancel).unwrap());
-        assert_eq!(batch_cap.raw_len, 2);
-        let ids_cap = extract_ids(&batch_cap);
-        assert!(!cur_cap.next_batch(&mut batch_cap, &NeverCancel).unwrap());
-
-        let ms_refuse_cap = src_refuse_capped
-            .open_source(
-                Some(&[0, 1, 2]),
-                &mixed_preds,
-                None,
-                None,
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap();
-        let mut cur_refuse_cap = ms_refuse_cap.new_cursor();
-        let mut batch_refuse_cap = VectorBatch::new_with_schema(ms_refuse_cap.schema(), 0);
-        assert!(
-            cur_refuse_cap
-                .next_batch(&mut batch_refuse_cap, &NeverCancel)
-                .unwrap()
+        let b3 = scan_single_batch(
+            &mk_refuse(data.clone()),
+            Some(&[0, 1, 2]),
+            &mixed_preds,
+            Some(dyn_slot),
         );
-        assert_eq!(batch_refuse_cap.raw_len, 3);
-        let ids_refuse_cap = extract_ids(&batch_refuse_cap);
-        assert!(
-            !cur_refuse_cap
-                .next_batch(&mut batch_refuse_cap, &NeverCancel)
-                .unwrap()
-        );
-        assert_eq!(ids_cap, vec![2, 3]);
-        assert_eq!(ids_cap, ids_refuse_cap);
+        assert_eq!((b3.raw_len, batch_ids(&b3)), (6, vec![2, 5]));
 
-        // 5. `TypeMismatch` parity when a row dropped by the raw-pushed predicate (`status=200`)
-        //    has a drifted residual-predicate column (`id=oops`).
+        let b_cap = scan_single_batch(
+            &LogfmtTableSource::from_bytes(data.clone())
+                .unwrap()
+                .with_max_rows(3),
+            Some(&[0, 1, 2]),
+            &mixed_preds,
+            None,
+        );
+        let b_ref_cap = scan_single_batch(
+            &mk_refuse(data).with_max_rows(3),
+            Some(&[0, 1, 2]),
+            &mixed_preds,
+            None,
+        );
+        assert_eq!((b_cap.raw_len, b_ref_cap.raw_len), (2, 3));
+        assert_eq!(batch_ids(&b_cap), vec![2, 3]);
+        assert_eq!(batch_ids(&b_cap), batch_ids(&b_ref_cap));
+
         let drift_head = "id=1 service=auth status=503\n";
         let drift_data =
             alloc::format!("{drift_head}status=200 id=oops service=auth\n").into_bytes();
         let drift_schema = src.table_schema();
-        for dup in [
-            crate::model::format::Duplicates::Last,
-            crate::model::format::Duplicates::First,
-            crate::model::format::Duplicates::Refuse,
-        ] {
-            let drift_src = Arc::new(LogfmtTableSource::from_read_at_with_schema(
+        for dup in [Duplicates::Last, Duplicates::First, Duplicates::Refuse] {
+            let drift_src = LogfmtTableSource::from_read_at_with_schema(
                 read_at_vec(drift_data.clone()),
                 drift_schema.clone(),
                 crate::formats::logfmt::LogfmtOptions {
                     duplicates: dup,
                     ..Default::default()
                 },
-            ));
-            let ms_drift = drift_src
+            );
+            let ms = drift_src
                 .open_source(
                     Some(&[0, 1, 2]),
                     &mixed_preds,
@@ -4027,11 +3769,9 @@ id=6 service=edge status=504
                     &NeverCancel,
                 )
                 .unwrap();
-            let mut cur_drift = ms_drift.new_cursor();
-            let mut batch_drift = VectorBatch::new_with_schema(ms_drift.schema(), 0);
-            let err = cur_drift
-                .next_batch(&mut batch_drift, &NeverCancel)
-                .unwrap_err();
+            let mut cur = ms.new_cursor();
+            let mut b = VectorBatch::new_with_schema(ms.schema(), 0);
+            let err = cur.next_batch(&mut b, &NeverCancel).unwrap_err();
             assert_eq!(
                 err.kind,
                 crate::model::SourceErrorKind::TypeMismatch,
@@ -4043,31 +3783,30 @@ id=6 service=edge status=504
 
     #[test]
     fn union_table_source_widening_filename_exact_count_and_mismatch() {
-        let s1 = TableSchema::from_pairs([("id", LogicalType::Int32), ("v", LogicalType::Int64)]);
-        let s2 = TableSchema::from_pairs([("id", LogicalType::Int64), ("v", LogicalType::Float64)]);
-        let t1: Arc<dyn TableSource> = Arc::new(
-            BatchTableSource::from_rows(
-                s1,
-                &[
-                    vec![ScalarValue::Int32(1), ScalarValue::Int64(10)],
-                    vec![ScalarValue::Int32(2), ScalarValue::Int64(20)],
-                ],
+        let mk_tbl = |cols: &[(&str, LogicalType)],
+                      rows: &[Vec<ScalarValue>]|
+         -> Arc<dyn TableSource> {
+            Arc::new(
+                BatchTableSource::from_rows(TableSchema::from_pairs(cols.iter().cloned()), rows)
+                    .unwrap(),
             )
-            .unwrap(),
+        };
+        let t1 = mk_tbl(
+            &[("id", LogicalType::Int32), ("v", LogicalType::Int64)],
+            &[
+                vec![ScalarValue::Int32(1), ScalarValue::Int64(10)],
+                vec![ScalarValue::Int32(2), ScalarValue::Int64(20)],
+            ],
         );
-        let t2: Arc<dyn TableSource> = Arc::new(
-            BatchTableSource::from_rows(
-                s2,
-                &[vec![ScalarValue::Int64(3), ScalarValue::Float64(30.5)]],
-            )
-            .unwrap(),
+        let t2 = mk_tbl(
+            &[("id", LogicalType::Int64), ("v", LogicalType::Float64)],
+            &[vec![ScalarValue::Int64(3), ScalarValue::Float64(30.5)]],
         );
-
         let u = Arc::new(
             UnionTableSource::new(
                 vec![
-                    (String::from("a.csv"), Arc::clone(&t1)),
-                    (String::from("b.csv"), Arc::clone(&t2)),
+                    ("a.csv".into(), Arc::clone(&t1)),
+                    ("b.csv".into(), Arc::clone(&t2)),
                 ],
                 true,
                 false,
@@ -4077,69 +3816,66 @@ id=6 service=edge status=504
         assert_eq!(u.exact_row_count(), Some(3));
         assert!(u.row_lookup().is_none());
         let eng = QueryEngine::new().with_primary(u);
-        let cnt = eng.query_sql_serial("SELECT COUNT(*) FROM input").unwrap();
-        assert_eq!(cnt.rows(), vec![vec![ScalarValue::Int64(3)]]);
-        let rows = eng
-            .query_sql_serial("SELECT id, v, _filename FROM input ORDER BY id")
-            .unwrap()
-            .rows();
         assert_eq!(
-            rows,
+            eng.query_sql_serial("SELECT COUNT(*) FROM input")
+                .unwrap()
+                .rows(),
+            vec![vec![ScalarValue::Int64(3)]]
+        );
+        assert_eq!(
+            eng.query_sql_serial("SELECT id, v, _filename FROM input ORDER BY id")
+                .unwrap()
+                .rows(),
             vec![
                 vec![
                     ScalarValue::Int64(1),
                     ScalarValue::Float64(10.0),
-                    ScalarValue::Utf8(String::from("a.csv")),
+                    ScalarValue::Utf8("a.csv".into())
                 ],
                 vec![
                     ScalarValue::Int64(2),
                     ScalarValue::Float64(20.0),
-                    ScalarValue::Utf8(String::from("a.csv")),
+                    ScalarValue::Utf8("a.csv".into())
                 ],
                 vec![
                     ScalarValue::Int64(3),
                     ScalarValue::Float64(30.5),
-                    ScalarValue::Utf8(String::from("b.csv")),
+                    ScalarValue::Utf8("b.csv".into())
                 ],
             ]
         );
-        let pruned = eng
-            .query_sql_serial("SELECT id FROM input WHERE _filename = 'b.csv'")
-            .unwrap()
-            .rows();
-        assert_eq!(pruned, vec![vec![ScalarValue::Int64(3)]]);
-
-        // Schema mismatch error names file and columns when `null_missing_columns == false`.
-        let s3 =
-            TableSchema::from_pairs([("id", LogicalType::Int64), ("extra", LogicalType::Utf8)]);
-        let t3: Arc<dyn TableSource> = Arc::new(
-            BatchTableSource::from_rows(
-                s3,
-                &[vec![
-                    ScalarValue::Int64(4),
-                    ScalarValue::Utf8(String::from("x")),
-                ]],
-            )
-            .unwrap(),
+        assert_eq!(
+            eng.query_sql_serial("SELECT id FROM input WHERE _filename = 'b.csv'")
+                .unwrap()
+                .rows(),
+            vec![vec![ScalarValue::Int64(3)]]
         );
-        let err = UnionTableSource::new(
-            vec![
-                (String::from("a.csv"), Arc::clone(&t1)),
-                (String::from("bad.csv"), Arc::clone(&t3)),
-            ],
-            false,
-            false,
-        )
-        .err()
-        .unwrap();
-        let emsg = alloc::format!("{err}");
-        assert!(emsg.contains("bad.csv"), "{emsg}");
-        assert!(emsg.contains("v") && emsg.contains("extra"), "{emsg}");
 
-        // `null_missing_columns == true` pads missing columns with NULL.
+        let t3 = mk_tbl(
+            &[("id", LogicalType::Int64), ("extra", LogicalType::Utf8)],
+            &[vec![ScalarValue::Int64(4), ScalarValue::Utf8("x".into())]],
+        );
+        let emsg = alloc::format!(
+            "{}",
+            UnionTableSource::new(
+                vec![
+                    ("a.csv".into(), Arc::clone(&t1)),
+                    ("bad.csv".into(), Arc::clone(&t3))
+                ],
+                false,
+                false,
+            )
+            .err()
+            .unwrap()
+        );
+        assert!(
+            emsg.contains("bad.csv") && emsg.contains("v") && emsg.contains("extra"),
+            "{emsg}"
+        );
+
         let u_pad = Arc::new(
             UnionTableSource::new(
-                vec![(String::from("a.csv"), t1), (String::from("bad.csv"), t3)],
+                vec![("a.csv".into(), t1), ("bad.csv".into(), t3)],
                 true,
                 true,
             )
@@ -4150,12 +3886,20 @@ id=6 service=edge status=504
             .query_sql_serial("SELECT id, v, extra, _filename FROM input ORDER BY id")
             .unwrap()
             .rows();
-        assert_eq!(pad_rows.len(), 3);
-        assert_eq!(pad_rows[0][2], ScalarValue::Null);
-        assert_eq!(pad_rows[2][1], ScalarValue::Null);
-        assert_eq!(pad_rows[2][2], ScalarValue::Utf8(String::from("x")));
-
-        // Default `open_source_with_hint` delegates cleanly.
+        assert_eq!(
+            (
+                pad_rows.len(),
+                &pad_rows[0][2],
+                &pad_rows[2][1],
+                &pad_rows[2][2]
+            ),
+            (
+                3,
+                &ScalarValue::Null,
+                &ScalarValue::Null,
+                &ScalarValue::Utf8("x".into())
+            )
+        );
         let ms = eng_pad
             .primary_source()
             .unwrap()
@@ -4171,8 +3915,6 @@ id=6 service=edge status=504
             .unwrap();
         assert_eq!(ms.schema().len(), 4);
 
-        // Regression: `UnionTableSource` preserves `Dictionary` columns without ScalarValue boxing
-        // and reflects single-child parallelism.
         let dict_vals = ColumnVector::new(
             LogicalType::Utf8,
             ColumnData::StringView {
@@ -4183,30 +3925,28 @@ id=6 service=edge status=504
                 buffers: crate::model::columnar::BufferBackingList::Empty,
             },
         );
-        let dict_col = ColumnVector::wrap_dictionary(vec![0, 1, 0], &dict_vals);
-        let dict_batch = VectorBatch::dense(vec![dict_col], 3, 0);
+        let dict_batch = VectorBatch::dense(
+            vec![ColumnVector::wrap_dictionary(vec![0, 1, 0], &dict_vals)],
+            3,
+            0,
+        );
         let dict_src: Arc<dyn TableSource> = Arc::new(BatchTableSource::new(
             TableSchema::from_pairs([("tag", LogicalType::Utf8)]),
             vec![dict_batch.clone(), dict_batch],
         ));
         let u_single =
-            UnionTableSource::new(vec![(String::from("only.parquet"), dict_src)], false, false)
-                .unwrap();
+            UnionTableSource::new(vec![("only.parquet".into(), dict_src)], false, false).unwrap();
         let u_ms = u_single
             .open_source(None, &[], None, None, &InlineExecutor, &NeverCancel)
             .unwrap();
-        assert!(
-            u_ms.suggested_parallelism() >= 2,
-            "single-file union must inherit child suggested_parallelism (got {})",
-            u_ms.suggested_parallelism()
-        );
+        assert!(u_ms.suggested_parallelism() >= 2);
         let mut cur = u_ms.new_cursor();
         let mut out_b = VectorBatch::new_with_schema(u_ms.schema(), 0);
         assert!(cur.next_batch(&mut out_b, &NeverCancel).unwrap());
-        assert!(
-            matches!(out_b.columns[0].data, ColumnData::Dictionary { .. }),
-            "dictionary encoding must be preserved through UnionTableSource"
-        );
+        assert!(matches!(
+            out_b.columns[0].data,
+            ColumnData::Dictionary { .. }
+        ));
     }
 
     #[cfg(all(
@@ -4220,31 +3960,22 @@ id=6 service=edge status=504
         use crate::formats::orc::{OrcBatchWriter, OrcCodec, OrcWriteOptions};
         use crate::host::FileReadAt;
         use crate::model::write::FormatBatchWriter;
-        use crate::ops::query::QueryEngine;
 
         let n = 3_000usize;
-        let groups: Vec<String> = (0..n)
-            .map(|i| {
-                String::from(match i % 3 {
-                    0 => "a",
-                    1 => "b",
-                    _ => "c",
-                })
-            })
-            .collect();
-        let vals: Vec<i64> = (0..n).map(|i| (i % 10) as i64).collect();
         let grp_col = crate::engine::stdlib::scalars_to_column(
             LogicalType::Utf8,
-            &groups
-                .into_iter()
-                .map(ScalarValue::Utf8)
+            &(0..n)
+                .map(|i| ScalarValue::Utf8(["a", "b", "c"][i % 3].into()))
                 .collect::<Vec<_>>(),
         )
         .unwrap();
         let batch = VectorBatch::dense(
             vec![
                 grp_col,
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
+                ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64((0..n).map(|i| (i % 10) as i64).collect()),
+                ),
             ],
             n,
             0,
@@ -4271,25 +4002,25 @@ id=6 service=edge status=504
             n
         ));
         std::fs::write(&path, &bytes).unwrap();
-        let file_ra: Arc<dyn crate::host::ReadAt> = Arc::new(FileReadAt::open(&path).unwrap());
-        let src = Arc::new(OrcTableSource::from_read_at(file_ra).unwrap());
+        let src = Arc::new(
+            OrcTableSource::from_read_at(Arc::new(FileReadAt::open(&path).unwrap())).unwrap(),
+        );
         assert_eq!(src.exact_row_count(), Some(n as u64));
-
-        let res = QueryEngine::new()
+        let rows = QueryEngine::new()
             .with_table("t", src)
             .query_sql_serial(
                 "SELECT grp, COUNT(*) AS cnt, SUM(val) AS total FROM t GROUP BY grp ORDER BY grp",
             )
-            .unwrap();
+            .unwrap()
+            .rows();
         let _ = std::fs::remove_file(&path);
-        let rows = res.rows();
         assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0][0], ScalarValue::Utf8(String::from("a")));
-        assert_eq!(rows[0][1], ScalarValue::Int64(1000));
-        assert_eq!(rows[1][0], ScalarValue::Utf8(String::from("b")));
-        assert_eq!(rows[1][1], ScalarValue::Int64(1000));
-        assert_eq!(rows[2][0], ScalarValue::Utf8(String::from("c")));
-        assert_eq!(rows[2][1], ScalarValue::Int64(1000));
+        for (i, g) in ["a", "b", "c"].into_iter().enumerate() {
+            assert_eq!(
+                (&rows[i][0], &rows[i][1]),
+                (&ScalarValue::Utf8(g.into()), &ScalarValue::Int64(1000))
+            );
+        }
         let grand_total: i64 = rows
             .iter()
             .map(|r| match &r[2] {
@@ -4298,7 +4029,7 @@ id=6 service=edge status=504
                 ScalarValue::Decimal128 {
                     value, scale: 0, ..
                 } => *value as i64,
-                other => panic!("unexpected sum scalar: {other:?}"),
+                other => panic!("unexpected sum: {other:?}"),
             })
             .sum();
         assert_eq!(grand_total, 13_500);

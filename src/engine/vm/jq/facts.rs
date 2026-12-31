@@ -4,10 +4,13 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::model::facts::{FactKind, FactSpan, FactStyle, NamespaceTable};
+use crate::engine::nav::index::{
+    ElementView, TapeElementView, collect_descendant_text, elem_ns_uri, elem_tag_qname,
+};
+use crate::model::facts::{FactKind, FactSpan, FactStyle};
 use crate::model::{Node, NodeKind as NK, NodeRole, TreeTape};
 
-use super::super::store::{VmStore, tape_key_bytes};
+use super::super::store::VmStore;
 use super::super::value::{ArenaSlotKind as ASK, FactOverlay, ValueHandle as VH, ValueTag as VT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,17 +130,6 @@ fn classify_fact_comment(
 }
 
 #[inline]
-fn element_range(nodes: &[Node], nidx: usize) -> Option<(usize, usize)> {
-    let &node = nodes.get(nidx)?;
-    (node.kind() == Some(NK::Element)).then(|| {
-        (
-            nidx + 1,
-            nidx.saturating_add(node.n() as usize).min(nodes.len()),
-        )
-    })
-}
-
-#[inline]
 fn markup_content_range(tape: &TreeTape<'_>, nidx: usize) -> Option<(usize, usize)> {
     let nodes = tape.nodes();
     let &node = nodes.get(nidx)?;
@@ -153,7 +145,7 @@ fn markup_content_range(tape: &TreeTape<'_>, nidx: usize) -> Option<(usize, usiz
 
 #[inline]
 fn alloc_tape_str(tape: &TreeTape<'_>, node: Node, store: &mut VmStore<'_>) -> VH {
-    let b = tape_key_bytes(tape, node, &mut Vec::new()).to_vec();
+    let b = tape.decode_key_bytes(node, &mut Vec::new()).to_vec();
     store.alloc_owned_str(&b)
 }
 
@@ -171,7 +163,7 @@ pub(crate) fn canonical_fact_name(raw: &str) -> &str {
 fn is_repeated_fact(name: &str) -> bool {
     matches!(
         name,
-        "comment" | "comment_inline" | "comment_foot" | "pi" | "directives" | "attrs"
+        "comment" | "comment_inline" | "comment_foot" | "pi" | "attrs"
     )
 }
 
@@ -181,8 +173,6 @@ const READONLY_FACTS: &[&str] = &[
     "content",
     "pi",
     "doctype",
-    "directives",
-    "merge",
     "tag_number",
     "template_syntax",
     "ext_type",
@@ -206,12 +196,8 @@ const ALL_FACTS: &[&str] = &[
     "namespace",
     "content",
     "attrs",
-    "formula",
-    "link",
     "doctype",
     "pi",
-    "directives",
-    "merge",
     "cdata",
     "ext_type",
     "ext_data",
@@ -332,36 +318,45 @@ pub(crate) fn eval_fact_step(
         return Ok(empty_or_missing(store));
     }
 
+    let is_elem = nodes[nidx as usize].kind() == Some(NK::Element);
     if is_attr {
-        let Some((tag_idx, end)) = element_range(nodes, nidx as usize) else {
-            return Ok(missing);
-        };
-        let (mut cur, mut tmp) = (tag_idx + 1, Vec::new());
-        while cur + 1 < end && nodes[cur + 1].kind() == Some(NK::Attr) {
-            if tape_key_bytes(tape, nodes[cur], &mut tmp) == name.as_bytes() {
-                return Ok(alloc_tape_str(tape, nodes[cur + 1], store));
-            }
-            cur += 2;
-        }
-        return Ok(missing);
+        return Ok(
+            if is_elem
+                && let Some(val) =
+                    TapeElementView::new(tape, nidx).attr_value(name.as_bytes(), false)
+            {
+                let owned = val.to_vec();
+                store.alloc_owned_str(&owned)
+            } else {
+                missing
+            },
+        );
     }
 
     let facts = store.tape_facts(tid);
     match cname {
-        "name" => Ok(element_range(nodes, nidx as usize)
-            .and_then(|(t, _)| nodes.get(t).copied())
-            .map_or(missing, |tn| alloc_tape_str(tape, tn, store))),
+        "name" => Ok(if is_elem {
+            let qn = elem_tag_qname(tape, nidx);
+            if qn.is_empty() {
+                missing
+            } else {
+                let owned = qn.to_vec();
+                store.alloc_owned_str(&owned)
+            }
+        } else {
+            missing
+        }),
         "attrs" => {
-            let Some((tag_idx, end)) = element_range(nodes, nidx as usize) else {
+            if !is_elem {
                 return Ok(empty_or_missing(store));
-            };
-            let (mut cur, mut pairs) = (tag_idx + 1, Vec::new());
-            while cur + 1 < end && nodes[cur + 1].kind() == Some(NK::Attr) {
+            }
+            let fc = tape.first_content(nidx);
+            let mut pairs = Vec::new();
+            for cur in (nidx as usize + 2..fc.saturating_sub(1)).step_by(2) {
                 pairs.push((
                     alloc_tape_str(tape, nodes[cur], store),
                     alloc_tape_str(tape, nodes[cur + 1], store),
                 ));
-                cur += 2;
             }
             Ok(if sq_mode {
                 let list = pairs
@@ -380,28 +375,17 @@ pub(crate) fn eval_fact_step(
             })
         }
         "content" => {
-            let Some((start, end)) = element_range(nodes, nidx as usize) else {
+            if !is_elem {
                 return Ok(missing);
-            };
-            let (mut text, mut tmp) = (Vec::new(), Vec::new());
-            for &ch in &nodes[start..end] {
-                if ch.kind() == Some(NK::Text) {
-                    text.extend_from_slice(tape_key_bytes(tape, ch, &mut tmp));
-                }
             }
-            Ok(store.alloc_owned_str(&text))
+            let mut text = String::new();
+            collect_descendant_text(tape, nidx, &mut text);
+            Ok(store.alloc_owned_str(text.as_bytes()))
         }
         "namespace" => {
-            if let Some((tag_idx, _)) = element_range(nodes, nidx as usize)
-                && let Some(ns) = tape.ns_scopes()
-                && let Some(&tn) = nodes.get(tag_idx)
-            {
-                let mut tmp = Vec::new();
-                let (prefix, _) = NamespaceTable::split_qname(tape_key_bytes(tape, tn, &mut tmp));
-                if let Some(uri) = ns
-                    .resolve_in_scope(nidx, prefix)
-                    .and_then(|id| ns.uri_bytes(id))
-                {
+            if is_elem {
+                let uri = elem_ns_uri(tape, nidx);
+                if !uri.is_empty() {
                     let ub = uri.to_vec();
                     return Ok(store.alloc_owned_str(&ub));
                 }
@@ -419,7 +403,10 @@ pub(crate) fn eval_fact_step(
             let self_kind = nodes[nidx as usize].kind();
             if self_kind == Some(NK::Comment) {
                 if want == CommentPlacement::Head {
-                    items.push(tape_key_bytes(tape, nodes[nidx as usize], &mut tmp).to_vec());
+                    items.push(
+                        tape.decode_key_bytes(nodes[nidx as usize], &mut tmp)
+                            .to_vec(),
+                    );
                 }
             } else {
                 if want == CommentPlacement::Head
@@ -428,7 +415,7 @@ pub(crate) fn eval_fact_step(
                     while cur < end {
                         let ch = nodes[cur];
                         if ch.kind() == Some(NK::Comment) {
-                            items.push(tape_key_bytes(tape, ch, &mut tmp).to_vec());
+                            items.push(tape.decode_key_bytes(ch, &mut tmp).to_vec());
                             cur += 1;
                         } else if ch.kind() == Some(NK::String)
                             && ch.role() == Some(NodeRole::Key)
@@ -510,8 +497,8 @@ pub(crate) fn eval_fact_step(
             })
         }
         "tag" | "anchor" | "alias" | "doctype" | "cdata" | "style" | "tag_number"
-        | "template_syntax" | "formula" | "link" | "directives" | "merge" | "ext_type"
-        | "ext_data" | "msgpack_ext" | "raw_bigint" | "raw_decimal" | "raw_numeric" => {
+        | "template_syntax" | "ext_type" | "ext_data" | "msgpack_ext" | "raw_bigint"
+        | "raw_decimal" | "raw_numeric" => {
             if let Some(f) = facts {
                 for ent in f.entries().iter().filter(|e| e.node == nidx) {
                     match (cname, ent.kind) {

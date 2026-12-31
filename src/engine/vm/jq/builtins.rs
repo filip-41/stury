@@ -18,12 +18,10 @@ use super::super::jq_math::{abs_exact, handle_as_f64, try_eval_math_builtin_id};
 use super::super::jq_time::{
     eval_fromrfc3339, eval_gmtime, eval_mktime, eval_strftime, eval_strptime, eval_torfc3339,
 };
-use super::super::store::{
-    JsonParseHook, MAX_JSON_DEPTH, TapeView, VmStore, decode_tree_scalar_inline, tape_next_sibling,
-};
+use super::super::store::{JsonParseHook, MAX_JSON_DEPTH, TapeView, VmStore, tape_next_sibling};
 use super::super::value::{ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT};
 use super::format::eval_jq_format;
-use super::json_ser::{format_json_short, write_handle_json_with_work};
+use super::json_ser::{format_json_short, handle_to_json_checked};
 use super::ops::{cmp_jq_checked, eval_jq_add, eval_jq_binop, jq_equal_checked};
 use super::regex::eval_match_impl;
 use super::{
@@ -50,34 +48,15 @@ pub(crate) enum BuiltinOutcome {
     Backtrack,
 }
 
-fn tojson_checked(
-    input: VH,
-    store: &mut VmStore<'_>,
-    limits: EvalLimits<'_>,
-) -> Result<VH, String> {
-    let mut out = String::new();
-    let mut work = 0usize;
-    let res = write_handle_json_with_work(
-        input,
-        store,
-        &mut out,
-        limits.str_limit(),
-        &mut work,
-        limits.max_work,
-        limits.cancel,
-    );
-    limits.charge_work(work);
-    res?;
-    Ok(store.alloc_owned_str(out.as_bytes()))
-}
-
 #[inline]
 fn shallow_tree_node(tape: &TreeTape<'_>, tid: u32, nidx: u32, store: &mut VmStore<'_>) -> VH {
     let cn = tape.nodes()[nidx as usize];
     if cn.is_container() {
         VH::from_tree_node(tid, nidx)
     } else {
-        decode_tree_scalar_inline(tape, cn).unwrap_or_else(|| store.tree_node_to_handle(tid, nidx))
+        TapeView::from_tape(tape)
+            .decode_scalar_inline(cn)
+            .unwrap_or_else(|| store.tree_node_to_handle(tid, nidx))
     }
 }
 
@@ -232,7 +211,10 @@ pub(crate) fn eval_native_builtin_id(
         (Op::JQ_BI_FLATTEN_IMPL, 1) => eval_flatten(input, args[0], store, env.limits)?,
         (Op::JQ_BI_BSEARCH, 1) => eval_bsearch(input, uargs[0], store, env.limits.cancel)?,
         (Op::JQ_BI_TOSTRING, 0) if matches!(input.tag(), VT::StrInline | VT::StrSpan) => input,
-        (Op::JQ_BI_TOJSON | Op::JQ_BI_TOSTRING, 0) => tojson_checked(input, store, env.limits)?,
+        (Op::JQ_BI_TOJSON | Op::JQ_BI_TOSTRING, 0) => {
+            let s = handle_to_json_checked(input, store, env.limits)?;
+            store.alloc_owned_str(s.as_bytes())
+        }
         (Op::JQ_BI_FROMJSON, 0) => {
             let b = s_err!(input, "only strings can be parsed")
                 .as_bytes()
@@ -324,9 +306,8 @@ pub(crate) fn eval_native_builtin_id(
             store,
         ),
         (Op::JQ_BI_DEBUG | Op::JQ_BI_STDERR, 0) => {
-            let jh = tojson_checked(input, store, env.limits)?;
             env.debug_out
-                .push(String::from(store.str_ref(&jh).unwrap_or("")));
+                .push(handle_to_json_checked(input, store, env.limits)?);
             input
         }
         (Op::JQ_BI_BUILTINS, 0) => arr!(

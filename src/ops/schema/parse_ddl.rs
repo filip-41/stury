@@ -595,8 +595,7 @@ pub fn parse_ddl_tables(sql: &str) -> Result<Vec<(String, SchemaDoc)>, SchemaErr
     parse_ddl_tables_with_options(sql, &SchemaLoadOptions::default())
 }
 
-/// Parses all tables from SQL DDL with explicit [`SchemaLoadOptions`].
-pub fn parse_ddl_tables_with_options(
+fn parse_ddl_tables_with_options(
     sql: &str,
     opts: &SchemaLoadOptions,
 ) -> Result<Vec<(String, SchemaDoc)>, SchemaError> {

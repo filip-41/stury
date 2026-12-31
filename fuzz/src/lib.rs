@@ -7,10 +7,17 @@ use std::sync::{Arc, OnceLock};
 use arbitrary::{Arbitrary, Unstructured};
 use stury::host::{ByteRead, IoError, OwnedReadAt, ReadAt, ThreadPoolExecutor};
 use stury::model::columnar::{
-    BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
-    LogicalType, ScalarValue, StringView, TimeUnit, ValidityBitmap, VectorBatch,
+    BudgetAccount, BufferBacking, BufferBackingList, CmpOp, ColumnData, ColumnVector, DictKeys,
+    LogicalType, ScalarValue, StringView, TimeUnit, VARIANT_EMPTY_METADATA, ValidityBitmap,
+    VectorBatch, variant_enc,
 };
-use stury::model::cst::{CstTree, NodeId};
+use stury::model::cst::{
+    CommentPolicy, CstTree, NodeId, SourceBuf, SourceEncoding, TextEdit, apply_edits,
+};
+use stury::model::facts::TreeFacts;
+use stury::model::write::{FormatBatchWriter, FormatWriter};
+use stury::model::{Node, NodeKind, TreeTape};
+use stury::ops::edit::{CommitResult, ValueSpec};
 
 /// `ReadAt` wrapper without an `as_slice` fast-path so copy-based random-access paths are fuzzed.
 pub struct NonSliceReadAt(pub Vec<u8>);
@@ -444,11 +451,7 @@ pub fn build_fuzz_batch(
             },
         )
     };
-    let dict_lt = LogicalType::Dict {
-        key_bits: 16,
-        value_type: Box::new(LogicalType::Utf8),
-    };
-    let dict_values = Arc::new(string_view_column(LogicalType::Utf8, cfg.dict_words, None));
+    let dict_col = dict_string_col(cfg.dict_words, dict_keys, val_opt.clone());
 
     let (mut names, mut columns) = (
         vec![
@@ -462,13 +465,7 @@ pub fn build_fuzz_batch(
             sv(LogicalType::Utf8, s_views, s_buf),
             sv(LogicalType::Binary, b_views, b_buf),
             col(LogicalType::Date32, ColumnData::FlatI32(dates)),
-            col(
-                dict_lt,
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(dict_keys),
-                    values: dict_values,
-                },
-            ),
+            dict_col,
         ],
     );
     if ext {
@@ -563,4 +560,268 @@ pub fn build_fuzz_batch(
         outlier_rows: None,
     };
     (names, schema, batch)
+}
+
+/// Builds a U16 dictionary-encoded `Utf8` column from dictionary words and key indices.
+pub fn dict_string_col(
+    words: &[&[u8]],
+    keys: Vec<u16>,
+    validity: Option<ValidityBitmap>,
+) -> ColumnVector<'static> {
+    ColumnVector::with_validity(
+        LogicalType::Dict {
+            key_bits: 16,
+            value_type: Box::new(LogicalType::Utf8),
+        },
+        ColumnData::Dictionary {
+            keys: DictKeys::U16(keys),
+            values: Arc::new(string_view_column(LogicalType::Utf8, words, None)),
+        },
+        validity,
+    )
+}
+
+/// Frames `(metadata, value)` bytes with a 4-byte LE metadata length prefix.
+pub fn frame_variant(meta: &[u8], val: &[u8]) -> Vec<u8> {
+    let mut framed = Vec::with_capacity(4 + meta.len() + val.len());
+    framed.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    framed.extend_from_slice(meta);
+    framed.extend_from_slice(val);
+    framed
+}
+
+/// Encodes a `ScalarValue` as a framed `ScalarValue::Variant` with empty metadata.
+pub fn encode_variant_scalar(sc: &ScalarValue) -> ScalarValue {
+    let mut raw = Vec::new();
+    variant_enc::encode_scalar(&mut raw, sc);
+    ScalarValue::Variant(frame_variant(&VARIANT_EMPTY_METADATA, &raw))
+}
+
+/// Selects a column projection from a fuzz bitmask byte (bit 7 enables projection).
+pub fn select_projection_bits(ncols: usize, bits: u8, fallback_zero: bool) -> Option<Vec<usize>> {
+    if ncols == 0 || (bits & 0x80) == 0 {
+        return None;
+    }
+    let mut proj: Vec<usize> = (0..ncols.min(7))
+        .filter(|&i| (bits & (1u8 << i)) != 0)
+        .collect();
+    if proj.is_empty() {
+        if fallback_zero {
+            proj.push(0);
+        } else {
+            return None;
+        }
+    }
+    Some(proj)
+}
+
+/// Maps a 3-bit selector to a `CmpOp`.
+pub fn cmp_op_for_byte(b: u8) -> CmpOp {
+    match b & 7 {
+        0 => CmpOp::Eq,
+        1 => CmpOp::Ne,
+        2 => CmpOp::Lt,
+        3 => CmpOp::Le,
+        4 => CmpOp::Gt,
+        _ => CmpOp::Ge,
+    }
+}
+
+/// Returns total active row count across `batches`.
+pub fn batch_row_count(batches: &[VectorBatch<'_>]) -> usize {
+    batches.iter().map(VectorBatch::len).sum()
+}
+
+/// Materializes all active rows from `batches` using either typed or raw scalar extraction.
+pub fn flatten_rows(batches: &[VectorBatch<'_>], typed: bool) -> Vec<Vec<ScalarValue>> {
+    let mut rows = Vec::new();
+    for b in batches {
+        for r in 0..b.len() {
+            let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+            rows.push(
+                b.columns
+                    .iter()
+                    .map(|c| {
+                        if typed {
+                            c.slice_row_typed_scalar(phys)
+                        } else {
+                            c.slice_row_scalar(phys)
+                        }
+                    })
+                    .collect(),
+            );
+        }
+    }
+    rows
+}
+
+/// Exact scalar equality using `f64::to_bits` (with optional `NaN == NaN`).
+pub fn scalar_bits_eq(a: &ScalarValue, b: &ScalarValue, nan_eq: bool) -> bool {
+    match (a, b) {
+        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
+            (nan_eq && x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()
+        }
+        _ => a == b,
+    }
+}
+
+/// Asserts two row tables match cell-by-cell under `scalar_bits_eq`.
+pub fn assert_row_tables_eq(
+    a: &[Vec<ScalarValue>],
+    b: &[Vec<ScalarValue>],
+    nan_eq: bool,
+    label: &str,
+) {
+    assert_eq!(a.len(), b.len(), "{label}: row count mismatch");
+    for (ri, (ra, rb)) in a.iter().zip(b.iter()).enumerate() {
+        assert_eq!(ra.len(), rb.len(), "{label}: row {ri} col count mismatch");
+        for (ci, (va, vb)) in ra.iter().zip(rb.iter()).enumerate() {
+            assert!(
+                scalar_bits_eq(va, vb, nan_eq),
+                "{label}: row {ri} col {ci} mismatch: {va:?} vs {vb:?}"
+            );
+        }
+    }
+}
+
+/// Canonical debug representation normalizing `NaN` and `-0.0` for sorted row comparisons.
+pub fn canonical_scalar_debug(s: &ScalarValue) -> String {
+    match s {
+        ScalarValue::Float64(f) if f.is_nan() => String::from("Float64(NaN)"),
+        ScalarValue::Float64(f) if *f == 0.0 => String::from("Float64(0.0)"),
+        _ => format!("{s:?}"),
+    }
+}
+
+/// Writes a `TreeTape` (+ optional `TreeFacts`) and finishes `w`, returning output bytes on `Ok`.
+pub fn write_and_finish_tree<W: FormatWriter>(
+    w: &mut W,
+    tape: &TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    (w.write_tree(tape, facts, &mut out).is_ok() && w.finish(&mut out).is_ok()).then_some(out)
+}
+
+/// Writes a `ScalarValue` and finishes `w`, returning output bytes on `Ok`.
+pub fn write_and_finish_scalar<W: FormatWriter>(
+    w: &mut W,
+    scalar: &ScalarValue,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    (w.write_scalar(scalar, &mut out).is_ok() && w.finish(&mut out).is_ok()).then_some(out)
+}
+
+/// Writes one or more `VectorBatch`es and finishes `w`, returning output bytes on `Ok`.
+pub fn write_and_finish_batches<W: FormatBatchWriter>(
+    w: &mut W,
+    names: &[&str],
+    schema: &[LogicalType],
+    batches: &[&VectorBatch<'_>],
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    if w.begin(names, schema, &mut out).is_err() {
+        return None;
+    }
+    for batch in batches {
+        if w.write_batch(batch, &mut out).is_err() {
+            return None;
+        }
+    }
+    w.finish(&mut out).is_ok().then_some(out)
+}
+
+/// Asserts that `edits` are non-overlapping, in-bounds for `src`, and reconstruct `expected`.
+pub fn assert_text_edits_reproduce(src: &[u8], edits: &[TextEdit], expected: &[u8], ctx: &str) {
+    let mut prev_end = 0usize;
+    for e in edits {
+        assert!(
+            e.start <= e.end && e.end <= src.len() && e.start >= prev_end,
+            "{ctx}: invalid TextEdit bounds {e:?} for src_len={}",
+            src.len()
+        );
+        prev_end = e.end;
+    }
+    assert_eq!(
+        apply_edits(src, edits),
+        expected,
+        "{ctx}: apply_edits mismatch"
+    );
+}
+
+/// Asserts that a non-plain-UTF-8 `CommitResult` re-encodes and decodes back to `res.bytes`.
+pub fn assert_encoding_roundtrip(res: &CommitResult, ctx: &str) {
+    if !matches!(res.encoding, SourceEncoding::Utf8 { has_bom: false }) {
+        let reencoded = res.render_original_encoding();
+        let decoded = SourceBuf::from_encoded(&reencoded, res.encoding)
+            .unwrap_or_else(|e| panic!("{ctx}: re-encoded output must decode cleanly: {e:?}"));
+        assert_eq!(
+            decoded.as_bytes(),
+            res.bytes.as_slice(),
+            "{ctx}: original-encoding round-trip mismatch"
+        );
+    }
+}
+
+/// Decodes a `TreeTape` key node into a UTF-8 `String`.
+pub fn decode_tape_key(tape: &TreeTape<'_>, key_node: Node, buf: &mut Vec<u8>) -> Option<String> {
+    if key_node.is_container() {
+        return None;
+    }
+    match key_node.kind() {
+        Some(NodeKind::String) => matches!(tape.decode_string(key_node, buf), Some(Ok(())))
+            .then(|| core::str::from_utf8(buf).ok().map(String::from))
+            .flatten(),
+        Some(NodeKind::True) => Some(String::from("true")),
+        Some(NodeKind::False) => Some(String::from("false")),
+        Some(NodeKind::Null) => Some(String::from("null")),
+        _ => tape
+            .raw_bytes(key_node)
+            .and_then(|b| core::str::from_utf8(b).ok())
+            .map(String::from),
+    }
+}
+
+/// Maps a boolean flag to `CommentPolicy`.
+pub fn comment_policy_for_bit(preserve: bool) -> CommentPolicy {
+    if preserve {
+        CommentPolicy::PreserveDetached
+    } else {
+        CommentPolicy::DeleteAttached
+    }
+}
+
+/// Builds a fuzz `ValueSpec` from a selector byte (`rich` adds multi-line/escaped strings).
+pub fn make_value_spec(sel: u8, rich: bool) -> ValueSpec {
+    if rich {
+        match sel & 7 {
+            0 => ValueSpec::Null,
+            1 => ValueSpec::Bool((sel & 8) != 0),
+            2 => ValueSpec::Int(if (sel & 8) != 0 { -42 } else { 1337 }),
+            3 => ValueSpec::Float(if (sel & 8) != 0 { 3.5 } else { -0.25 }),
+            4 => ValueSpec::String(String::from("yes")),
+            5 => ValueSpec::String(String::from("hello\nworld & <tag> \"q\" 's'")),
+            6 => ValueSpec::Array(vec![
+                ValueSpec::Int(1),
+                ValueSpec::String(String::from("x")),
+            ]),
+            _ => ValueSpec::Object(vec![
+                (String::from("k1"), ValueSpec::Bool(true)),
+                (String::from("k2"), ValueSpec::String(String::from("v"))),
+            ]),
+        }
+    } else {
+        match sel % 7 {
+            0 => ValueSpec::Null,
+            1 => ValueSpec::Bool((sel & 8) != 0),
+            2 => ValueSpec::Int(i64::from(sel as i8)),
+            3 => ValueSpec::Float(f64::from(sel) * 0.5),
+            4 => ValueSpec::String(String::from("fuzz_val")),
+            5 => ValueSpec::Array(vec![
+                ValueSpec::Int(1),
+                ValueSpec::String(String::from("x")),
+            ]),
+            _ => ValueSpec::Object(vec![(String::from("k"), ValueSpec::Bool(true))]),
+        }
+    }
 }

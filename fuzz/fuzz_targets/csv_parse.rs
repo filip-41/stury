@@ -4,41 +4,51 @@ use std::sync::Arc;
 
 use libfuzzer_sys::fuzz_target;
 use stury::formats::csv::{
-    CsvOptions, CsvReadAtSource, CsvSource, read_csv_batches, read_csv_read_at_batches, sniff_csv,
-    sniff_csv_read_at,
+    CsvError, CsvOptions, CsvReadAtSource, CsvSchema, CsvSource, read_csv_batches,
+    read_csv_read_at_batches, sniff_csv, sniff_csv_read_at,
 };
 use stury::host::{InlineExecutor, NeverCancel, ReadAt};
 use stury::model::columnar::{
-    BudgetAccount, CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate, VectorBatch,
+    BudgetAccount, LogicalType, PredicateOp, ScalarValue, ScanPredicate, VectorBatch,
 };
-use stury_fuzz::{NonSliceReadAt, TrackingBudget, shared_pool};
+use stury_fuzz::{
+    NonSliceReadAt, TrackingBudget, assert_row_tables_eq, batch_row_count, cmp_op_for_byte,
+    flatten_rows, shared_pool,
+};
 
-fn scalar_bits_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
+fn assert_csv_parity(
+    a: &Result<(CsvSchema, Vec<VectorBatch<'_>>), CsvError>,
+    b: &Result<(CsvSchema, Vec<VectorBatch<'_>>), CsvError>,
+    opts: &CsvOptions,
+    label: &str,
+) -> Option<(CsvSchema, usize)> {
     match (a, b) {
-        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
-            (x.is_nan() && y.is_nan()) || x.to_bits() == y.to_bits()
+        (Ok((sa, ba)), Ok((sb, bb))) => {
+            assert_eq!(sa, sb, "{label} schema mismatch (opts={opts:?})");
+            let rows_a = batch_row_count(ba);
+            assert_eq!(
+                rows_a,
+                batch_row_count(bb),
+                "{label} row count mismatch (opts={opts:?})"
+            );
+            assert_row_tables_eq(
+                &flatten_rows(ba, false),
+                &flatten_rows(bb, false),
+                true,
+                label,
+            );
+            Some((sa.clone(), rows_a))
         }
-        _ => a == b,
-    }
-}
-
-fn batch_row_count(batches: &[VectorBatch<'_>]) -> usize {
-    batches.iter().map(VectorBatch::len).sum()
-}
-
-fn collect_rows(batches: &[VectorBatch<'_>]) -> Vec<Vec<ScalarValue>> {
-    let mut rows = Vec::new();
-    for b in batches {
-        for r in 0..b.len() {
-            let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-            let mut row = Vec::with_capacity(b.columns.len());
-            for c in &b.columns {
-                row.push(c.slice_row_scalar(phys));
-            }
-            rows.push(row);
+        (Err(ea), Err(eb)) => {
+            assert_eq!(ea, eb, "{label} error mismatch (opts={opts:?})");
+            None
         }
+        _ => panic!(
+            "{label} Ok/Err mismatch (opts={opts:?}): a={:?}, b={:?}",
+            a.as_ref().map(|(s, b)| (s.columns.len(), b.len())),
+            b.as_ref().map(|(s, b)| (s.columns.len(), b.len()))
+        ),
     }
-    rows
 }
 
 fn make_col0_predicate(b1: u8, ty: &LogicalType) -> ScanPredicate {
@@ -48,14 +58,7 @@ fn make_col0_predicate(b1: u8, ty: &LogicalType) -> ScanPredicate {
             op: PredicateOp::IsNotNull,
         };
     }
-    let cmp = match (b1 >> 1) & 7 {
-        0 => CmpOp::Eq,
-        1 => CmpOp::Ne,
-        2 => CmpOp::Lt,
-        3 => CmpOp::Le,
-        4 => CmpOp::Gt,
-        _ => CmpOp::Ge,
-    };
+    let cmp = cmp_op_for_byte(b1 >> 1);
     let val = match ty {
         LogicalType::Int64 => ScalarValue::Int64(i64::from((b1 as i8) >> 4)),
         LogicalType::Float64 => ScalarValue::Float64(f64::from((b1 as i8) >> 4) * 0.5),
@@ -136,41 +139,7 @@ fuzz_target!(|data: &[u8]| {
         &NeverCancel,
     );
 
-    let ok_schema_and_rows = match (&res_slice, &res_read_at) {
-        (Ok((sa, ba)), Ok((sb, bb))) => {
-            assert_eq!(sa, sb, "read_csv schema mismatch (opts={opts:?})");
-            let rows_a = batch_row_count(ba);
-            let rows_b = batch_row_count(bb);
-            assert_eq!(
-                rows_a, rows_b,
-                "read_csv row count mismatch (opts={opts:?})"
-            );
-            let vals_a = collect_rows(ba);
-            let vals_b = collect_rows(bb);
-            assert_eq!(vals_a.len(), vals_b.len());
-            for (ri, (ra, rb)) in vals_a.iter().zip(vals_b.iter()).enumerate() {
-                assert_eq!(ra.len(), rb.len(), "row {ri} col count mismatch");
-                for (ci, (va, vb)) in ra.iter().zip(rb.iter()).enumerate() {
-                    assert!(
-                        scalar_bits_eq(va, vb),
-                        "row {ri} col {ci} mismatch: slice={va:?} vs read_at={vb:?}"
-                    );
-                }
-            }
-            Some((sa.clone(), rows_a))
-        }
-        (Err(ea), Err(eb)) => {
-            assert_eq!(ea, eb, "read_csv error mismatch (opts={opts:?})");
-            None
-        }
-        _ => panic!(
-            "read_csv Ok/Err mismatch (opts={opts:?}): slice={:?}, read_at={:?}",
-            res_slice.as_ref().map(|(s, b)| (s.columns.len(), b.len())),
-            res_read_at
-                .as_ref()
-                .map(|(s, b)| (s.columns.len(), b.len()))
-        ),
-    };
+    let ok_schema_and_rows = assert_csv_parity(&res_slice, &res_read_at, &opts, "read_csv");
 
     // 2b. Multi-threaded 2-worker speculative slice chunking parity (`ThreadPoolExecutor` vs
     //     single-threaded `InlineExecutor`) on non-trivial inputs.
@@ -183,35 +152,7 @@ fuzz_target!(|data: &[u8]| {
             shared_pool(),
             &NeverCancel,
         );
-        match (&res_slice, &res_mt) {
-            (Ok((sa, ba)), Ok((sb, bb))) => {
-                assert_eq!(sa, sb, "read_csv MT schema mismatch (opts={opts:?})");
-                let vals_a = collect_rows(ba);
-                let vals_b = collect_rows(bb);
-                assert_eq!(
-                    vals_a.len(),
-                    vals_b.len(),
-                    "read_csv MT row count mismatch (opts={opts:?})"
-                );
-                for (ri, (ra, rb)) in vals_a.iter().zip(vals_b.iter()).enumerate() {
-                    assert_eq!(ra.len(), rb.len(), "MT row {ri} col count mismatch");
-                    for (ci, (va, vb)) in ra.iter().zip(rb.iter()).enumerate() {
-                        assert!(
-                            scalar_bits_eq(va, vb),
-                            "MT row {ri} col {ci} mismatch: 1T={va:?} vs 2T={vb:?}"
-                        );
-                    }
-                }
-            }
-            (Err(ea), Err(eb)) => {
-                assert_eq!(ea, eb, "read_csv MT error mismatch (opts={opts:?})");
-            }
-            _ => panic!(
-                "read_csv 1T vs 2T Ok/Err mismatch (opts={opts:?}): 1T={:?}, 2T={:?}",
-                res_slice.as_ref().map(|(s, b)| (s.columns.len(), b.len())),
-                res_mt.as_ref().map(|(s, b)| (s.columns.len(), b.len()))
-            ),
-        }
+        let _ = assert_csv_parity(&res_slice, &res_mt, &opts, "read_csv MT");
     }
 
     // 3. Exercise CsvSource::new with a ScanPredicate on column 0 when ncols > 0.

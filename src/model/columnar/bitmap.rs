@@ -212,12 +212,46 @@ impl ValidityBitmap {
         Some(bm)
     }
 
-    /// Produces a new bitmap containing the validity bits at the row indices in `sel`.
+    /// Concatenates two optional bitmaps of lengths `a_len` and `b_len`, filling absent sides or
+    /// short tails with `default_bit`, and eliding the result to `None` when every bit equals
+    /// `default_bit`.
+    #[must_use]
+    pub(crate) fn concat(
+        a: Option<&Self>,
+        a_len: usize,
+        b: Option<&Self>,
+        b_len: usize,
+        default_bit: bool,
+    ) -> Option<Self> {
+        if a.is_none() && b.is_none() {
+            return None;
+        }
+        let mut bm = Self::with_capacity(a_len + b_len);
+        for (side, len) in [(a, a_len), (b, b_len)] {
+            for i in 0..len {
+                bm.push(match side {
+                    None => default_bit,
+                    Some(v) if i < v.len() => v.is_valid(i),
+                    Some(_) => default_bit,
+                });
+            }
+        }
+        let keep = if default_bit {
+            !bm.all_are_valid()
+        } else {
+            bm.count_valid() > 0
+        };
+        keep.then_some(bm)
+    }
+
+    /// Produces a new bitmap containing the validity bits at the row indices in `sel` (treating
+    /// out-of-range indices on short bitmaps as `false`).
     #[must_use]
     pub fn compact_by_sel(&self, sel: &[u32]) -> Self {
         let mut out = Self::with_capacity(sel.len());
         for &idx in sel {
-            out.push(self.is_valid(idx as usize));
+            let i = idx as usize;
+            out.push(i < self.len && self.is_valid(i));
         }
         out
     }

@@ -644,40 +644,19 @@ pub(crate) fn resolve_yaml_scalar_with_schema<'a>(
 
 #[inline]
 fn classify_json_int(s: &[u8]) -> bool {
-    let body = s.strip_prefix(b"-").unwrap_or(s);
-    !body.is_empty() && (body.len() == 1 || body[0] != b'0') && body.iter().all(u8::is_ascii_digit)
+    !s.starts_with(b"+")
+        && matches!(
+            classify_core_num(s),
+            Some(NumClass::DecInt(_, body, _)) if body.len() == 1 || body[0] != b'0'
+        )
 }
 
 #[inline]
 fn classify_json_float(s: &[u8]) -> bool {
-    let body = s.strip_prefix(b"-").unwrap_or(s);
-    let e_pos = body.iter().position(|&b| matches!(b, b'e' | b'E'));
-    let mantissa = e_pos.map_or(body, |p| &body[..p]);
-    let dot_pos = mantissa.iter().position(|&b| b == b'.');
-    if dot_pos.is_none() && e_pos.is_none() {
-        return false;
-    }
-    let (int_p, frac_p) = dot_pos.map_or((mantissa, None), |p| {
-        (&mantissa[..p], Some(&mantissa[p + 1..]))
-    });
-    if int_p.is_empty()
-        || (int_p.len() > 1 && int_p[0] == b'0')
-        || !int_p.iter().all(u8::is_ascii_digit)
-        || frac_p.is_some_and(|f| f.is_empty() || !f.iter().all(u8::is_ascii_digit))
-    {
-        return false;
-    }
-    match e_pos {
-        Some(p) => {
-            let ep = &body[p + 1..];
-            let d = ep
-                .strip_prefix(b"+")
-                .or_else(|| ep.strip_prefix(b"-"))
-                .unwrap_or(ep);
-            !d.is_empty() && d.iter().all(u8::is_ascii_digit)
-        }
-        None => true,
-    }
+    matches!(
+        classify_core_num(s),
+        Some(NumClass::Float(_, _, _, _, true))
+    )
 }
 
 #[inline]
@@ -1036,26 +1015,6 @@ pub fn format_yaml_string(
         nl,
     };
     format_yaml_string_ctx(s, preferred, is_key, ctx)
-}
-
-#[must_use]
-pub(crate) fn format_yaml_string_bytes(
-    s: &str,
-    preferred: Option<YamlScalarStyle>,
-    flow: bool,
-    is_key: bool,
-    policy: QuotingPolicy,
-    block_indent: usize,
-    nl: &[u8],
-) -> Vec<u8> {
-    let ctx = ScalarFmtCtx {
-        flow,
-        policy,
-        block_indent,
-        indent_step: 2,
-        nl,
-    };
-    format_yaml_string_ctx(s, preferred, is_key, ctx).2
 }
 
 #[must_use]

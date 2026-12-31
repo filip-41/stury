@@ -70,6 +70,24 @@ pub fn check_all_zero(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == 0)
 }
 
+/// Formats 16 big-endian UUID bytes as lowercase RFC 4122 (`8-4-4-4-12`), preserving unsigned
+/// 16-byte lexicographic order.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn format_uuid_rfc4122(raw: &[u8; 16], out: &mut [u8; 36]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut o = 0usize;
+    for (i, &b) in raw.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out[o] = b'-';
+            o += 1;
+        }
+        out[o] = HEX[(b >> 4) as usize];
+        out[o + 1] = HEX[(b & 0xF) as usize];
+        o += 2;
+    }
+}
+
 /// Generic bounds-checked little-endian slice cursor mapping errors via `fn(&'static str) -> E`.
 #[derive(Debug)]
 pub struct LeCursor<'a, E = ()> {

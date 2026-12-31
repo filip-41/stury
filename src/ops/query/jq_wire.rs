@@ -242,14 +242,19 @@ pub(super) fn intern_col_keys(names: &[String], count: usize, store: &mut VmStor
         .collect()
 }
 
+pub(super) fn params_map_to_vars(
+    params: &BTreeMap<String, ScalarValue>,
+    store: &mut VmStore<'_>,
+) -> BTreeMap<String, VH> {
+    params
+        .iter()
+        .map(|(k, v)| (k.clone(), store.from_scalar(v)))
+        .collect()
+}
+
 fn params_to_vars(engine: Option<&QueryEngine>, store: &mut VmStore<'_>) -> BTreeMap<String, VH> {
     engine
-        .map(|e| {
-            e.params_map()
-                .iter()
-                .map(|(k, v)| (k.clone(), store.from_scalar(v)))
-                .collect()
-        })
+        .map(|e| params_map_to_vars(e.params_map(), store))
         .unwrap_or_default()
 }
 

@@ -6,6 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::super::builders::F64_EXACT_INT_LIMIT;
+use super::super::vector::for_flat_data;
 use super::super::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys,
     LogicalType, ScalarValue, StringView, ValidityBitmap,
@@ -24,31 +25,6 @@ pub(crate) enum VariantScalar {
     I64(i64),
     F64(f64),
     Str(StringView),
-}
-
-macro_rules! for_flat_data {
-    (pair $a:expr, $b:expr, |$d:ident, $s:ident| $body:expr, { $($rest:tt)* }) => {
-        match ($a, $b) {
-            (ColumnData::FlatI32($d), ColumnData::FlatI32($s)) => $body,
-            (ColumnData::FlatI64($d), ColumnData::FlatI64($s)) => $body,
-            (ColumnData::FlatU64($d), ColumnData::FlatU64($s)) => $body,
-            (ColumnData::FlatI128($d), ColumnData::FlatI128($s)) => $body,
-            (ColumnData::FlatF64($d), ColumnData::FlatF64($s)) => $body,
-            (ColumnData::FlatBool($d), ColumnData::FlatBool($s)) => $body,
-            $($rest)*
-        }
-    };
-    (pad $data:expr, $pad_len:expr, $pad_first:expr, { $($rest:tt)* }) => {
-        match $data {
-            ColumnData::FlatI32(v) => ColumnData::FlatI32(pad_slice(v, 0, $pad_len, $pad_first)),
-            ColumnData::FlatI64(v) => ColumnData::FlatI64(pad_slice(v, 0, $pad_len, $pad_first)),
-            ColumnData::FlatU64(v) => ColumnData::FlatU64(pad_slice(v, 0, $pad_len, $pad_first)),
-            ColumnData::FlatI128(v) => ColumnData::FlatI128(pad_slice(v, 0, $pad_len, $pad_first)),
-            ColumnData::FlatF64(v) => ColumnData::FlatF64(pad_slice(v, 0.0, $pad_len, $pad_first)),
-            ColumnData::FlatBool(v) => ColumnData::FlatBool(pad_slice(v, 0, $pad_len, $pad_first)),
-            $($rest)*
-        }
-    };
 }
 
 macro_rules! enc_container {
@@ -445,33 +421,6 @@ fn has_i64_gt_2p53(vals: &[i64], col: &ColumnVector<'_>) -> bool {
         .any(|(i, &v)| (all_valid || col.is_valid(i)) && v.unsigned_abs() > F64_EXACT_INT_LIMIT)
 }
 
-fn concat_bitmap(
-    a: Option<&ValidityBitmap>,
-    a_len: usize,
-    b: Option<&ValidityBitmap>,
-    b_len: usize,
-    default_bit: bool,
-) -> Option<ValidityBitmap> {
-    if a.is_none() && b.is_none() {
-        return None;
-    }
-    let mut bm = ValidityBitmap::with_capacity(a_len + b_len);
-    for (side, len) in [(a, a_len), (b, b_len)] {
-        for i in 0..len {
-            bm.push(match side {
-                None => default_bit,
-                Some(v) => (default_bit || i < v.len()) && v.is_valid(i),
-            });
-        }
-    }
-    let keep = if default_bit {
-        !bm.all_are_valid()
-    } else {
-        bm.count_valid() > 0
-    };
-    keep.then_some(bm)
-}
-
 fn can_append_same_type(dst: &ColumnVector<'_>, src: &ColumnVector<'_>) -> bool {
     let compatible = dst.logical_type == src.logical_type
         || matches!(
@@ -550,8 +499,9 @@ fn append_same_type_unchecked<'src>(dst: &mut ColumnVector<'src>, src: &ColumnVe
         }
         _ => unreachable!("verified by can_append_same_type"),
     });
-    let val = concat_bitmap(dst.validity(), dst_len, src.validity(), src_len, true);
-    let abs = concat_bitmap(dst.absent(), dst_len, src.absent(), src_len, false).map(Box::new);
+    let val = ValidityBitmap::concat(dst.validity(), dst_len, src.validity(), src_len, true);
+    let abs =
+        ValidityBitmap::concat(dst.absent(), dst_len, src.absent(), src_len, false).map(Box::new);
     dst.set_validity_and_absent(val, abs);
 }
 
@@ -627,7 +577,7 @@ fn pack_repeated_view<'src>(
     (vec![sv; len], buffers)
 }
 
-fn materialize_const_into_flat<'src>(
+pub(crate) fn materialize_const_into_flat<'src>(
     ty: &LogicalType,
     val: &ScalarValue,
     len: usize,
@@ -651,6 +601,13 @@ fn materialize_const_into_flat<'src>(
             ScalarValue::Timestamp64 { ticks, tz_id, unit },
         ) if tu == unit && tz == tz_id => ColumnData::FlatI64(vec![*ticks; len]),
         (LogicalType::Float64, ScalarValue::Float64(v)) => ColumnData::FlatF64(vec![*v; len]),
+        (
+            LogicalType::Decimal {
+                precision: 38,
+                scale: 0,
+            },
+            ScalarValue::Int128(v),
+        ) => ColumnData::FlatI128(vec![*v; len]),
         (
             LogicalType::Decimal { precision, scale },
             ScalarValue::Decimal128 {
@@ -691,75 +648,80 @@ fn prepend_or_append_null_side<'src>(
     merged_abs: Option<Box<ValidityBitmap>>,
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Option<ColumnVector<'src>> {
-    let data = for_flat_data!(pad &typed.data, null_len, null_first, {
-        ColumnData::StringView { views, buffers } => ColumnData::StringView {
-            views: pad_slice(views, StringView::EMPTY, null_len, null_first),
-            buffers: buffers.clone(),
-        },
-        ColumnData::Variant(vc) => {
-            let mut meta = vc.metadata.clone();
-            meta.pad_null_rows(null_len, null_first);
-            ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
-                meta,
-                pad_slice(&vc.values, VariantColumn::null_view(), null_len, null_first),
-                vc.buffers.clone(),
-            )))
-        }
-        ColumnData::Dictionary { keys, values } => {
-            if values.is_empty() && null_len > 0 {
-                return None;
-            }
-            ColumnData::Dictionary {
-                keys: match keys {
-                    DictKeys::U16(k) => DictKeys::U16(pad_slice(k, 0, null_len, null_first)),
-                    DictKeys::U32(k) => DictKeys::U32(pad_slice(k, 0, null_len, null_first)),
-                },
-                values: Arc::clone(values),
-            }
-        }
-        ColumnData::Constant { value, len } => {
-            let flat = materialize_const_into_flat(&typed.logical_type, value, *len, budget)?;
-            let tmp = ColumnVector::new(typed.logical_type.clone(), flat);
-            return prepend_or_append_null_side(
-                &tmp, null_len, null_first, merged_val, merged_abs, budget,
-            );
-        }
-        ColumnData::Struct { fields, len } => {
-            let null_bm = (null_len > 0).then(|| ValidityBitmap::all_null(null_len));
-            let mut out_fields = Vec::with_capacity(fields.len());
-            for (name, fcol) in fields {
-                let ((ev, ea), fl) = (effective_bitmaps(fcol), fcol.len());
-                let ((va, la, vb, lb), (aa, ab)) = if null_first {
-                    ((null_bm.as_ref(), null_len, ev.as_ref(), fl), (None, ea.as_ref()))
-                } else {
-                    ((ev.as_ref(), fl, null_bm.as_ref(), null_len), (ea.as_ref(), None))
-                };
-                let cval = concat_bitmap(va, la, vb, lb, true);
-                let cabs = concat_bitmap(aa, la, ab, lb, false).map(Box::new);
-                let padded = if fcol.logical_type == LogicalType::Null {
-                    ColumnVector::with_validity_and_absent(
-                        LogicalType::Null,
-                        ColumnData::Constant { value: ScalarValue::Null, len: fl + null_len },
-                        cval,
-                        cabs,
-                    )
-                } else {
-                    prepend_or_append_null_side(fcol, null_len, null_first, cval, cabs, budget)?
-                };
-                out_fields.push((name.clone(), padded));
-            }
-            ColumnData::Struct { fields: out_fields, len: *len + null_len }
-        }
-        ColumnData::List { offsets, values } => ColumnData::List {
-            offsets: if offsets.is_empty() {
-                vec![0; null_len + 1]
-            } else {
-                let pad = if null_first { 0 } else { *offsets.last().unwrap_or(&0) };
-                pad_slice(offsets, pad, null_len, null_first)
+    let data = for_flat_data!(
+        map &typed.data,
+        v => pad_slice(v, Default::default(), null_len, null_first),
+        other => match other {
+            ColumnData::StringView { views, buffers } => ColumnData::StringView {
+                views: pad_slice(views, StringView::EMPTY, null_len, null_first),
+                buffers: buffers.clone(),
             },
-            values: values.clone(),
-        },
-    });
+            ColumnData::Variant(vc) => {
+                let mut meta = vc.metadata.clone();
+                meta.pad_null_rows(null_len, null_first);
+                ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
+                    meta,
+                    pad_slice(&vc.values, VariantColumn::null_view(), null_len, null_first),
+                    vc.buffers.clone(),
+                )))
+            }
+            ColumnData::Dictionary { keys, values } => {
+                if values.is_empty() && null_len > 0 {
+                    return None;
+                }
+                ColumnData::Dictionary {
+                    keys: match keys {
+                        DictKeys::U16(k) => DictKeys::U16(pad_slice(k, 0, null_len, null_first)),
+                        DictKeys::U32(k) => DictKeys::U32(pad_slice(k, 0, null_len, null_first)),
+                    },
+                    values: Arc::clone(values),
+                }
+            }
+            ColumnData::Constant { value, len } => {
+                let flat = materialize_const_into_flat(&typed.logical_type, value, *len, budget)?;
+                let tmp = ColumnVector::new(typed.logical_type.clone(), flat);
+                return prepend_or_append_null_side(
+                    &tmp, null_len, null_first, merged_val, merged_abs, budget,
+                );
+            }
+            ColumnData::Struct { fields, len } => {
+                let null_bm = (null_len > 0).then(|| ValidityBitmap::all_null(null_len));
+                let mut out_fields = Vec::with_capacity(fields.len());
+                for (name, fcol) in fields {
+                    let ((ev, ea), fl) = (effective_bitmaps(fcol), fcol.len());
+                    let ((va, la, vb, lb), (aa, ab)) = if null_first {
+                        ((null_bm.as_ref(), null_len, ev.as_ref(), fl), (None, ea.as_ref()))
+                    } else {
+                        ((ev.as_ref(), fl, null_bm.as_ref(), null_len), (ea.as_ref(), None))
+                    };
+                    let cval = ValidityBitmap::concat(va, la, vb, lb, true);
+                    let cabs = ValidityBitmap::concat(aa, la, ab, lb, false).map(Box::new);
+                    let padded = if fcol.logical_type == LogicalType::Null {
+                        ColumnVector::with_validity_and_absent(
+                            LogicalType::Null,
+                            ColumnData::Constant { value: ScalarValue::Null, len: fl + null_len },
+                            cval,
+                            cabs,
+                        )
+                    } else {
+                        prepend_or_append_null_side(fcol, null_len, null_first, cval, cabs, budget)?
+                    };
+                    out_fields.push((name.clone(), padded));
+                }
+                ColumnData::Struct { fields: out_fields, len: *len + null_len }
+            }
+            ColumnData::List { offsets, values } => ColumnData::List {
+                offsets: if offsets.is_empty() {
+                    vec![0; null_len + 1]
+                } else {
+                    let pad = if null_first { 0 } else { *offsets.last().unwrap_or(&0) };
+                    pad_slice(offsets, pad, null_len, null_first)
+                },
+                values: values.clone(),
+            },
+            _ => unreachable!(),
+        }
+    );
     Some(ColumnVector::with_validity_and_absent(
         typed.logical_type.clone(),
         data,
@@ -863,7 +825,7 @@ fn merge_and_promote_into<'src>(
     let ((eff_a_val, eff_a_abs), (eff_b_val, eff_b_abs)) =
         (effective_bitmaps(a), effective_bitmaps(b));
     let cat = |x: &Option<ValidityBitmap>, y: &Option<ValidityBitmap>, def| {
-        concat_bitmap(x.as_ref(), a.len(), y.as_ref(), b.len(), def)
+        ValidityBitmap::concat(x.as_ref(), a.len(), y.as_ref(), b.len(), def)
     };
     let (merged_val, merged_abs) = (
         cat(&eff_a_val, &eff_b_val, true),

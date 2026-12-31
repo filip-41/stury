@@ -1965,21 +1965,11 @@ mod tests {
         }
         writer.finish(&mut buf).unwrap();
 
-        struct AtomicBudget(core::sync::atomic::AtomicUsize);
-        impl BudgetAccount for AtomicBudget {
-            fn try_reserve(&self, bytes: usize) -> bool {
-                self.0.fetch_add(bytes, Ordering::AcqRel);
-                true
-            }
-            fn release(&self, bytes: usize) {
-                self.0.fetch_sub(bytes, Ordering::AcqRel);
-            }
-        }
-        let budget_acct = Arc::new(AtomicBudget(core::sync::atomic::AtomicUsize::new(0)));
+        let budget_acct = crate::model::columnar::TestBudget::unlimited();
         let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(buf));
         let opts = ParquetReadOptions {
             target_parallelism: 4,
-            budget: Some(Arc::clone(&budget_acct) as Arc<dyn BudgetAccount>),
+            budget: Some(budget_acct.as_account()),
             ..ParquetReadOptions::default()
         };
         let src = ParquetSource::with_options(reader, opts).unwrap();
@@ -2019,7 +2009,7 @@ mod tests {
         drop(first_vals_arc);
         drop(batch);
         assert_eq!(
-            budget_acct.0.load(Ordering::Acquire),
+            budget_acct.used(),
             0,
             "RgSharedDicts must release row-group dict buffers once all sub-morsels complete"
         );

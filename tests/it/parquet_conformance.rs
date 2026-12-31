@@ -10,13 +10,14 @@
 
 use std::sync::Arc;
 
+use crate::common::columnar::{collect_rows, total_rows};
 use crate::common::mocks::{
     CountingReadAt, NonSliceReadAt, TempFileGuard, TrackBudget, duckdb_bin, run_duckdb,
 };
 use crate::common::parquet_fixture::{
-    ColChunkSpec, ColSchema, ColStats, RowGroupSpec, ThriftWriter, build_indexed_i64_parquet,
-    data_page_v1_header, data_page_v2_header, dict_page_header, encode_column_index,
-    encode_offset_index, encode_plain_byte_array, finish_parquet, finish_single_col_parquet,
+    ColChunkSpec, ColSchema, ColStats, ParquetFileBuilder, RowGroupSpec, ThriftWriter,
+    build_indexed_i64_parquet, build_single_page_parquet, build_utf8_dict_parquet,
+    data_page_v1_header, data_page_v2_header, dict_page_header, encode_plain_byte_array,
 };
 
 use stury::formats::parquet::{
@@ -32,22 +33,33 @@ use stury::model::columnar::{
     ScanPredicate, TimeUnit, VectorBatch,
 };
 
-fn total_rows(batches: &[OwnedBatch]) -> usize {
-    batches.iter().map(OwnedBatch::len).sum()
+fn read_pq(bytes: Vec<u8>, preds: Vec<ScanPredicate>) -> Result<Vec<OwnedBatch>, ParquetError> {
+    read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(bytes)),
+        None,
+        preds,
+        &InlineExecutor,
+        &NeverCancel,
+    )
 }
 
-fn collect_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
-    let mut rows = Vec::new();
-    for b in batches {
-        for r in 0..b.len() {
-            let mut row = Vec::with_capacity(b.columns.len());
-            for col in &b.columns {
-                row.push(col.slice_row_scalar(r));
-            }
-            rows.push(row);
-        }
+fn read_pq_ok(bytes: Vec<u8>, preds: Vec<ScanPredicate>) -> Vec<OwnedBatch> {
+    read_pq(bytes, preds).expect("read_parquet_batches")
+}
+
+fn read_pq_rows(bytes: Vec<u8>, preds: Vec<ScanPredicate>) -> Vec<Vec<ScalarValue>> {
+    collect_rows(&read_pq_ok(bytes, preds))
+}
+
+fn read_pq_err(bytes: Vec<u8>, preds: Vec<ScanPredicate>) -> ParquetError {
+    read_pq(bytes, preds).expect_err("expected ParquetError")
+}
+
+fn pred_cmp(col: usize, op: CmpOp, val: ScalarValue) -> ScanPredicate {
+    ScanPredicate {
+        col,
+        op: PredicateOp::Cmp(op, val),
     }
-    rows
 }
 
 #[test]
@@ -709,41 +721,20 @@ fn multi_row_group_pruning_and_nested_column_rejection() {
 
 #[test]
 fn corrupt_rle_dictionary_after_skipped_batch_returns_err() {
-    // 2 columns, 2,500 rows:
-    // - col 0 (`id`: REQUIRED INT64, PLAIN) = 0..2500
-    // - col 1 (`tag`: REQUIRED BYTE_ARRAY UTF8, RLE_DICTIONARY) with 2 dict entries ["a", "b"],
-    //   where rows 0..2048 use code 0 and rows 2048..2500 use corrupt code 5 >= dict_len (2).
-    // Filtering `id >= 2048` skips batch 0 (triggering `skip_rows_in_page` on col 1) and decodes
-    // batch 1; validation must reject the corrupt dictionary code cleanly with zero panic.
     let total_rows = 2500i64;
-    let mut file = b"PAR1".to_vec();
+    let mut b = ParquetFileBuilder::new();
 
     // Column 0: PLAIN INT64 0..2500
-    let col0_off = file.len() as i64;
     let mut col0_payload = Vec::with_capacity(total_rows as usize * 8);
     for i in 0..total_rows {
         col0_payload.extend_from_slice(&i.to_le_bytes());
     }
-    file.extend_from_slice(&data_page_v1_header(
-        col0_payload.len() as i32,
-        col0_payload.len() as i32,
-        total_rows as i32,
-        0,
-    ));
-    file.extend_from_slice(&col0_payload);
-    let col0_total = file.len() as i64 - col0_off;
+    let (col0_off, col0_sz) = b.push_v1_page(&col0_payload, total_rows as i32, 0);
 
     // Column 1: DictionaryPage (2 entries: "a", "b") + RLE_DICTIONARY DataPage (2048x0, 452x5)
-    let col1_dict_off = file.len() as i64;
     let dict_payload = encode_plain_byte_array(&[b"a", b"b"]);
-    file.extend_from_slice(&dict_page_header(
-        dict_payload.len() as i32,
-        dict_payload.len() as i32,
-        2,
-    ));
-    file.extend_from_slice(&dict_payload);
+    let (col1_dict_off, _) = b.push_dict_page(&dict_payload, 2);
 
-    let col1_data_off = file.len() as i64;
     let mut rle_payload = vec![3u8]; // bit_width = 3 (allows codes 0..7)
     for (count, val) in [(2048u64, 0u8), (452u64, 5u8)] {
         let mut tw = ThriftWriter::new();
@@ -751,40 +742,27 @@ fn corrupt_rle_dictionary_after_skipped_batch_returns_err() {
         rle_payload.extend_from_slice(&tw.0);
         rle_payload.push(val);
     }
-    file.extend_from_slice(&data_page_v1_header(
-        rle_payload.len() as i32,
-        rle_payload.len() as i32,
-        total_rows as i32,
-        8,
-    ));
-    file.extend_from_slice(&rle_payload);
-    let col1_total = file.len() as i64 - col1_dict_off;
+    let (col1_data_off, _) = b.push_v1_page(&rle_payload, total_rows as i32, 8);
+    let col1_total = b.pos() - col1_dict_off;
 
     let mut col1_cc = ColChunkSpec::plain("tag", 6, total_rows, col1_data_off, col1_total);
     col1_cc.encodings = &[8, 0];
     col1_cc.file_offset = col1_dict_off;
     col1_cc.dict_page_offset = Some(col1_dict_off);
-    finish_parquet(
-        &mut file,
+    let file = b.finish(
         &[ColSchema::req("id", 2), ColSchema::utf8("tag", 0)],
         &[RowGroupSpec {
             columns: vec![
-                ColChunkSpec::plain("id", 2, total_rows, col0_off, col0_total),
+                ColChunkSpec::plain("id", 2, total_rows, col0_off, i64::from(col0_sz)),
                 col1_cc,
             ],
-            total_byte_size: col0_total + col1_total,
+            total_byte_size: i64::from(col0_sz) + col1_total,
             num_rows: total_rows,
         }],
         total_rows,
     );
 
-    let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(file));
-    let pred = ScanPredicate {
-        col: 0,
-        op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(2048)),
-    };
-    let err =
-        read_parquet_batches(reader, None, vec![pred], &InlineExecutor, &NeverCancel).unwrap_err();
+    let err = read_pq_err(file, vec![pred_cmp(0, CmpOp::Ge, ScalarValue::Int64(2048))]);
     assert!(
         matches!(err, ParquetError::Corrupt(_)),
         "expected Corrupt on OOB dictionary code after skip, got {err:?}"
@@ -794,25 +772,19 @@ fn corrupt_rle_dictionary_after_skipped_batch_returns_err() {
 #[test]
 fn malicious_i32_max_num_values_returns_err_cleanly() {
     fn build_single_col_file(page_header: &[u8], page_payload: &[u8], is_dict: bool) -> Vec<u8> {
-        let mut file = b"PAR1".to_vec();
-        let off = file.len() as i64;
-        file.extend_from_slice(page_header);
-        file.extend_from_slice(page_payload);
-        let total = file.len() as i64 - off;
-        let mut cc = ColChunkSpec::plain("x", 1, 1, off, total);
+        let mut b = ParquetFileBuilder::new();
+        let (off, sz) = b.push_page(page_header, page_payload);
+        let mut cc = ColChunkSpec::plain("x", 1, 1, off, i64::from(sz));
         if is_dict {
             cc.dict_page_offset = Some(off);
         }
-        finish_single_col_parquet(&mut file, ColSchema::opt("x", 1), cc, total, 1, 1);
-        file
+        b.finish_single_col(ColSchema::opt("x", 1), cc, i64::from(sz), 1, 1)
     }
 
     // 1. Malicious DataPage with num_values = i32::MAX (must not abort with OOM).
     let payload = [4u8, 0, 0, 0, 0x03, 0xAA, 0, 0, 0, 0, 0, 0];
     let dph = data_page_v1_header(payload.len() as i32, payload.len() as i32, i32::MAX, 0);
-    let bad_data = build_single_col_file(&dph, &payload, false);
-    let r1: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(bad_data));
-    let e1 = read_parquet_batches(r1, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap_err();
+    let e1 = read_pq_err(build_single_col_file(&dph, &payload, false), Vec::new());
     assert!(
         matches!(e1, ParquetError::OutOfMemory | ParquetError::Corrupt(_)),
         "expected OutOfMemory or Corrupt for i32::MAX DataPage, got {e1:?}"
@@ -825,9 +797,10 @@ fn malicious_i32_max_num_values_returns_err_cleanly() {
         dict_payload.len() as i32,
         i32::MAX,
     );
-    let bad_dict = build_single_col_file(&dict_hdr, &dict_payload, true);
-    let r2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(bad_dict));
-    let e2 = read_parquet_batches(r2, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap_err();
+    let e2 = read_pq_err(
+        build_single_col_file(&dict_hdr, &dict_payload, true),
+        Vec::new(),
+    );
     assert!(
         matches!(e2, ParquetError::OutOfMemory | ParquetError::Corrupt(_)),
         "expected OutOfMemory or Corrupt for i32::MAX DictionaryPage, got {e2:?}"
@@ -836,28 +809,14 @@ fn malicious_i32_max_num_values_returns_err_cleanly() {
 
 #[test]
 fn malicious_huge_row_group_num_rows_caps_sub_morsels() {
-    // Regression test for ASan fuzzer finding: a corrupt Parquet footer declaring trillions of
-    // rows in a single RowGroup previously caused `split_row_ranges` to allocate millions of
-    // sub-morsels and OOM inside `ParquetSource::with_options`.
-    let mut file = b"PAR1".to_vec();
-    let off = file.len() as i64;
-    // Minimal 1-value PLAIN INT32 DataPage (non-null, value = 42).
+    let mut b = ParquetFileBuilder::new();
     let payload = [2u8, 0, 0, 0, 0x02, 0x01, 42, 0, 0, 0];
-    file.extend_from_slice(&data_page_v1_header(
-        payload.len() as i32,
-        payload.len() as i32,
-        1,
-        0,
-    ));
-    file.extend_from_slice(&payload);
-    let total = file.len() as i64 - off;
-
+    let (off, sz) = b.push_v1_page(&payload, 1, 0);
     let forged_rows: i64 = 10_000_000_000_000;
-    finish_single_col_parquet(
-        &mut file,
+    let file = b.finish_single_col(
         ColSchema::opt("x", 1),
-        ColChunkSpec::plain("x", 1, forged_rows, off, total),
-        total,
+        ColChunkSpec::plain("x", 1, forged_rows, off, i64::from(sz)),
+        i64::from(sz),
         forged_rows,
         forged_rows,
     );
@@ -881,7 +840,7 @@ fn malicious_huge_row_group_num_rows_caps_sub_morsels() {
         read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap_err();
     assert!(
         matches!(err, ParquetError::Corrupt(_)),
-        "expected Corrupt when forged RowGroup runs out of page data, got {err:?}"
+        "expected Corrupt, got {err:?}"
     );
 }
 
@@ -892,152 +851,85 @@ fn invalid_utf8_rejected_in_plain_and_dictionary_string_pages_but_allowed_in_bin
         dict_entries: Option<&[&[u8]]>,
         plain_entries: Option<&[&[u8]]>,
     ) -> Vec<u8> {
-        let mut file = b"PAR1".to_vec();
-        let chunk_start = file.len() as i64;
-        let mut dict_off = None;
-
-        if let Some(entries) = dict_entries {
-            dict_off = Some(file.len() as i64);
+        let mut b = ParquetFileBuilder::new();
+        let chunk_start = b.pos();
+        let dict_off = dict_entries.map(|entries| {
             let payload = encode_plain_byte_array(entries);
-            file.extend_from_slice(&dict_page_header(
-                payload.len() as i32,
-                payload.len() as i32,
-                entries.len() as i32,
-            ));
-            file.extend_from_slice(&payload);
-        }
-
-        let data_off = file.len() as i64;
-        let num_rows: i64 = if let Some(entries) = plain_entries {
+            b.push_dict_page(&payload, entries.len() as i32).0
+        });
+        let (data_off, num_rows) = if let Some(entries) = plain_entries {
             let payload = encode_plain_byte_array(entries);
-            file.extend_from_slice(&data_page_v1_header(
-                payload.len() as i32,
-                payload.len() as i32,
-                entries.len() as i32,
-                0,
-            ));
-            file.extend_from_slice(&payload);
-            entries.len() as i64
+            (
+                b.push_v1_page(&payload, entries.len() as i32, 0).0,
+                entries.len() as i64,
+            )
         } else {
-            // RLE_DICTIONARY data page referencing dict code 0 for 2 rows:
-            // bit_width = 1, RLE repeat count=2 (header = 2<<1 = 4), value = 0
-            let payload = [1u8, 4u8, 0u8];
-            file.extend_from_slice(&data_page_v1_header(
-                payload.len() as i32,
-                payload.len() as i32,
-                2,
-                8,
-            ));
-            file.extend_from_slice(&payload);
-            2
+            (b.push_v1_page(&[1u8, 4u8, 0u8], 2, 8).0, 2)
         };
-
-        let total = file.len() as i64 - chunk_start;
+        let total = b.pos() - chunk_start;
         let mut schema = if is_utf8 {
             ColSchema::utf8("s", 0)
         } else {
             ColSchema::req("s", 6)
         };
         schema.logical_type_string = is_utf8;
-        let enc: &[i32] = if dict_off.is_some() { &[8] } else { &[0] };
         let mut cc = ColChunkSpec::plain("s", 6, num_rows, data_off, total);
-        cc.encodings = enc;
+        cc.encodings = if dict_off.is_some() { &[8] } else { &[0] };
         cc.file_offset = chunk_start;
         cc.dict_page_offset = dict_off;
-        finish_single_col_parquet(&mut file, schema, cc, total, num_rows, num_rows);
-        file
+        b.finish_single_col(schema, cc, total, num_rows, num_rows)
     }
 
     let bad_slices: &[&[&[u8]]] = &[
         &[b"good", &[0xFF, 0xFE]],
-        &[b"good", &[0xED, 0xA0, 0x80]], // UTF-16 surrogate
-        &[&[0xC3], &[0xA9]],             // split multi-byte sequence across adjacent rows
+        &[b"good", &[0xED, 0xA0, 0x80]],
+        &[&[0xC3], &[0xA9]],
     ];
-
     for &entries in bad_slices {
-        // 1. PLAIN STRING page MUST reject invalid UTF-8.
-        let plain_utf8 = build_byte_array_parquet(true, None, Some(entries));
-        let r1: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(plain_utf8));
-        let err1 =
-            read_parquet_batches(r1, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap_err();
-        assert!(
-            matches!(err1, ParquetError::Corrupt(_)),
-            "PLAIN STRING must reject invalid UTF-8 {entries:?}, got {err1:?}"
+        assert!(matches!(
+            read_pq_err(
+                build_byte_array_parquet(true, None, Some(entries)),
+                Vec::new()
+            ),
+            ParquetError::Corrupt(_)
+        ));
+        assert!(matches!(
+            read_pq_err(
+                build_byte_array_parquet(true, Some(entries), None),
+                Vec::new()
+            ),
+            ParquetError::Corrupt(_)
+        ));
+        let batches = read_pq_ok(
+            build_byte_array_parquet(false, None, Some(entries)),
+            Vec::new(),
         );
-
-        // 2. DICTIONARY STRING page MUST reject invalid UTF-8 even if the invalid entry is unused.
-        let dict_utf8 = build_byte_array_parquet(true, Some(entries), None);
-        let r2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(dict_utf8));
-        let err2 =
-            read_parquet_batches(r2, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap_err();
-        assert!(
-            matches!(err2, ParquetError::Corrupt(_)),
-            "DICT STRING must reject invalid UTF-8 {entries:?}, got {err2:?}"
-        );
-
-        // 3. Raw BINARY column with the exact same bytes MUST succeed.
-        let plain_bin = build_byte_array_parquet(false, None, Some(entries));
-        let r3: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(plain_bin));
-        let batches =
-            read_parquet_batches(r3, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
         assert_eq!(total_rows(&batches), entries.len());
     }
 }
 
 #[test]
 fn dictionary_state_caches_arc_column_vector_across_batches() {
-    use stury::model::columnar::{ColumnData, VectorBatch};
-
-    // Build a 1-column RLE_DICTIONARY UTF-8 Parquet file with 6,000 rows (> 2 batches of 2,048).
     let num_rows = 6_000usize;
     let dict_entries: &[&[u8]] = &[
         b"alpha_long_dict_entry_000",
         b"beta_long_dict_entry_0001",
         b"gamma_long_dict_entry_002",
     ];
-    let dict_payload = encode_plain_byte_array(dict_entries);
-
-    // RLE_DICTIONARY data page: bit_width = 2, single repeat run of value 1 for `num_rows` rows.
     let mut data_payload = vec![2u8]; // bit_width = 2
     let mut tw = ThriftWriter::new();
     tw.uleb((num_rows as u64) << 1);
     data_payload.extend_from_slice(&tw.0);
-    data_payload.push(1u8); // repeated value = dict code 1
+    data_payload.push(1u8);
 
-    let mut file = b"PAR1".to_vec();
-    let dict_off = file.len() as i64;
-    file.extend_from_slice(&dict_page_header(
-        dict_payload.len() as i32,
-        dict_payload.len() as i32,
-        dict_entries.len() as i32,
-    ));
-    file.extend_from_slice(&dict_payload);
-
-    let data_off = file.len() as i64;
-    file.extend_from_slice(&data_page_v1_header(
-        data_payload.len() as i32,
-        data_payload.len() as i32,
-        num_rows as i32,
-        8,
-    ));
-    file.extend_from_slice(&data_payload);
-
-    let total = file.len() as i64 - dict_off;
-    let mut cc = ColChunkSpec::plain("tag", 6, num_rows as i64, data_off, total);
-    cc.encodings = &[8];
-    cc.file_offset = dict_off;
-    cc.dict_page_offset = Some(dict_off);
-    finish_single_col_parquet(
-        &mut file,
-        ColSchema::utf8("tag", 0),
-        cc,
-        total,
-        num_rows as i64,
-        num_rows as i64,
-    );
-
-    let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(file));
-    let src = ParquetSource::new(reader, None, Vec::new(), None).unwrap();
+    let file = build_utf8_dict_parquet("tag", dict_entries, &data_payload, num_rows as i64);
+    let src = ParquetSource::new(
+        Arc::new(OwnedReadAt::from_vec(file)),
+        None,
+        Vec::new(),
+        None,
+    )
+    .unwrap();
     let mut m = src.claim_morsel().unwrap();
     let mut st = src.new_worker_state();
     let schema = src.logical_schema();
@@ -1063,25 +955,15 @@ fn dictionary_state_caches_arc_column_vector_across_batches() {
 #[test]
 fn runtime_row_group_stats_retained_without_static_predicates_and_prunes_before_io() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use stury::model::columnar::VectorBatch;
 
-    // Build a 2-row-group INT64 Parquet file: RG0 has [10, 20], RG1 has [100, 200].
-    let mut file = b"PAR1".to_vec();
+    let mut b = ParquetFileBuilder::new();
     let mut rg_info = Vec::new();
     for &(v0, v1) in &[(10i64, 20i64), (100i64, 200i64)] {
-        let off = file.len() as i64;
-        let mut payload = Vec::new();
+        let mut payload = Vec::with_capacity(16);
         payload.extend_from_slice(&v0.to_le_bytes());
         payload.extend_from_slice(&v1.to_le_bytes());
-        file.extend_from_slice(&data_page_v1_header(
-            payload.len() as i32,
-            payload.len() as i32,
-            2,
-            0,
-        ));
-        file.extend_from_slice(&payload);
-        let sz = file.len() as i64 - off;
-        rg_info.push((off, sz, v0.to_le_bytes(), v1.to_le_bytes()));
+        let (off, sz) = b.push_v1_page(&payload, 2, 0);
+        rg_info.push((off, i64::from(sz), v0.to_le_bytes(), v1.to_le_bytes()));
     }
     let rgs: Vec<RowGroupSpec<'_>> = rg_info
         .iter()
@@ -1100,7 +982,7 @@ fn runtime_row_group_stats_retained_without_static_predicates_and_prunes_before_
             }
         })
         .collect();
-    finish_parquet(&mut file, &[ColSchema::req("k", 2)], &rgs, 4);
+    let file = b.finish(&[ColSchema::req("k", 2)], &rgs, 4);
 
     struct TrackedReadAt {
         data: Vec<u8>,
@@ -1112,7 +994,6 @@ fn runtime_row_group_stats_retained_without_static_predicates_and_prunes_before_
             self.data.len() as u64
         }
         fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-            // Note: footer read checks tail + 4-byte magic at offset 0; page reads touch >= 4.
             if offset >= 4 && offset < self.rg0_end {
                 self.rg0_reads.fetch_add(1, Ordering::Relaxed);
             }
@@ -1128,7 +1009,6 @@ fn runtime_row_group_stats_retained_without_static_predicates_and_prunes_before_
         rg0_reads: AtomicUsize::new(0),
         rg0_end: (rg_info[0].0 + rg_info[0].1) as u64,
     });
-    // Open with EMPTY static predicates — stats MUST still be retained!
     let src = ParquetSource::new(
         Arc::clone(&tracked) as Arc<dyn ReadAt>,
         None,
@@ -1144,17 +1024,13 @@ fn runtime_row_group_stats_retained_without_static_predicates_and_prunes_before_
     assert_eq!(st0.null_count, Some(0));
     assert_eq!(st0.row_count, 2);
 
-    let runtime_pred = [ScanPredicate {
-        col: 0,
-        op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(100)),
-    }];
+    let runtime_pred = [pred_cmp(0, CmpOp::Ge, ScalarValue::Int64(100))];
     assert!(!src.row_group_may_match(0, &runtime_pred));
     assert!(src.row_group_may_match(1, &runtime_pred));
 
     tracked.rg0_reads.store(0, Ordering::SeqCst);
     let mut ws = src.new_worker_state();
-    let schema = src.logical_schema();
-    let mut out = VectorBatch::new_with_schema(&schema, 16);
+    let mut out = VectorBatch::new_with_schema(&src.logical_schema(), 16);
     let mut m = src
         .claim_morsel_with_filter(&runtime_pred)
         .expect("RG1 survives");
@@ -1168,7 +1044,7 @@ fn runtime_row_group_stats_retained_without_static_predicates_and_prunes_before_
     assert_eq!(
         tracked.rg0_reads.load(Ordering::SeqCst),
         0,
-        "pruned RG0 must never be read from ReadAt"
+        "pruned RG0 must never be read"
     );
 }
 
@@ -1184,46 +1060,30 @@ fn data_page_v2_does_not_blindly_trust_num_nulls_zero_when_def_levels_present() 
         for &v in non_null_vals {
             payload.extend_from_slice(&v.to_le_bytes());
         }
-        let mut file = b"PAR1".to_vec();
-        let off = file.len() as i64;
-        file.extend_from_slice(&data_page_v2_header(
-            payload.len() as i32,
-            payload.len() as i32,
+        let mut b = ParquetFileBuilder::new();
+        let (off, sz) = b.push_v2_page(
+            &payload,
             num_values,
             header_num_nulls,
-            num_values,
             0,
             def_levels.len() as i32,
-            0,
             Some(false),
-        ));
-        file.extend_from_slice(&payload);
-        let sz = file.len() as i64 - off;
-        finish_single_col_parquet(
-            &mut file,
-            ColSchema::opt("x", 1),
-            ColChunkSpec::plain("x", 1, i64::from(num_values), off, sz),
-            sz,
-            i64::from(num_values),
-            i64::from(num_values),
         );
-        file
+        let n = i64::from(num_values);
+        b.finish_single_col(
+            ColSchema::opt("x", 1),
+            ColChunkSpec::plain("x", 1, n, off, i64::from(sz)),
+            i64::from(sz),
+            n,
+            n,
+        )
     }
 
-    // 1. Lying header claims `num_nulls = 0`, while bit-packed def_levels encode `[1, 0, 1, 0]`
-    //    (header = (1 << 1) | 1 = 3 for 1 group of 8 bits, byte = 0b0000_0101 = 0x05) with only
-    //    2 non-null values `[10, 30]`. Must decode exact nulls safely rather than failing or reading OOB.
-    let lying = build_v2_int32_page(4, 0, &[0x03, 0x05], &[10, 30]);
-    let batches = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(lying)),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
     assert_eq!(
-        collect_rows(&batches),
+        read_pq_rows(
+            build_v2_int32_page(4, 0, &[0x03, 0x05], &[10, 30]),
+            Vec::new()
+        ),
         vec![
             vec![ScalarValue::Int32(10)],
             vec![ScalarValue::Null],
@@ -1231,87 +1091,33 @@ fn data_page_v2_does_not_blindly_trust_num_nulls_zero_when_def_levels_present() 
             vec![ScalarValue::Null],
         ]
     );
-
-    // 2. Lying header claims `num_nulls = 0` with corrupt/truncated def_levels -> Corrupt error.
-    let corrupt_def = build_v2_int32_page(4, 0, &[0x03], &[10, 20, 30, 40]);
-    let err = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(corrupt_def)),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap_err();
-    assert!(matches!(err, ParquetError::Corrupt(_)));
-
-    // 3. Header claims `num_nulls = 2` with empty def_levels (`def_len == 0`) -> Corrupt error.
-    let missing_def = build_v2_int32_page(4, 2, &[], &[10, 20]);
-    let err2 = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(missing_def)),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap_err();
-    assert!(matches!(err2, ParquetError::Corrupt(_)));
+    assert!(matches!(
+        read_pq_err(
+            build_v2_int32_page(4, 0, &[0x03], &[10, 20, 30, 40]),
+            Vec::new()
+        ),
+        ParquetError::Corrupt(_)
+    ));
+    assert!(matches!(
+        read_pq_err(build_v2_int32_page(4, 2, &[], &[10, 20]), Vec::new()),
+        ParquetError::Corrupt(_)
+    ));
 }
 
 #[test]
 fn dict_column_honors_dynamic_predicate_and_float_between_excludes_nan() {
-    // 1. Dictionary-encoded UTF-8 column ["a", "b", "c"] (3 rows: codes 0, 1, 2) with BOTH
-    //    a static predicate (`s >= "a"`) and a `DynamicFilterSlot::publish` predicate (`s == "b"`)
-    //    published before `init_morsel`.
-    let build_utf8_dict_parquet =
-        |entries: &[&[u8]], data_payload: &[u8], num_rows: i64| -> Vec<u8> {
-            let mut file = b"PAR1".to_vec();
-            let dict_off = file.len() as i64;
-            let dict_payload = encode_plain_byte_array(entries);
-            file.extend_from_slice(&dict_page_header(
-                dict_payload.len() as i32,
-                dict_payload.len() as i32,
-                entries.len() as i32,
-            ));
-            file.extend_from_slice(&dict_payload);
-            let data_off = file.len() as i64;
-            file.extend_from_slice(&data_page_v1_header(
-                data_payload.len() as i32,
-                data_payload.len() as i32,
-                num_rows as i32,
-                8,
-            ));
-            file.extend_from_slice(data_payload);
-            let total = file.len() as i64 - dict_off;
-            let mut cc = ColChunkSpec::plain("s", 6, num_rows, data_off, total);
-            cc.encodings = &[8];
-            cc.file_offset = dict_off;
-            cc.dict_page_offset = Some(dict_off);
-            finish_single_col_parquet(
-                &mut file,
-                ColSchema::utf8("s", 0),
-                cc,
-                total,
-                num_rows,
-                num_rows,
-            );
-            file
-        };
-    // RLE_DICTIONARY data page: bit_width=2, 1 bit-packed group of 8 values [0, 1, 2, 0, ...]:
-    // header = (1 << 1) | 1 = 3; packed 2-bit codes for [0, 1, 2, 0] = 0b00_10_01_00 = 0x24, 0x00.
-    let dict_file = build_utf8_dict_parquet(&[b"a", b"b", b"c"], &[2u8, 3u8, 0x24u8, 0x00u8], 3);
-
+    let dict_file =
+        build_utf8_dict_parquet("s", &[b"a", b"b", b"c"], &[2u8, 3u8, 0x24u8, 0x00u8], 3);
     let slot = Arc::new(DynamicFilterSlot::new());
-    slot.publish(Arc::new(ColumnPredicate::new(vec![ScanPredicate {
-        col: 0,
-        op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8("b".into())),
-    }])));
+    slot.publish(Arc::new(ColumnPredicate::new(vec![pred_cmp(
+        0,
+        CmpOp::Eq,
+        ScalarValue::Utf8("b".into()),
+    )])));
     let src = ParquetSource::with_options(
         Arc::new(OwnedReadAt::from_vec(dict_file.clone())),
         ParquetReadOptions {
-            predicates: vec![ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Utf8("a".into())),
-            }],
+            predicates: vec![pred_cmp(0, CmpOp::Ge, ScalarValue::Utf8("a".into()))],
             dynamic_filter: Some(Arc::clone(&slot)),
             ..Default::default()
         },
@@ -1328,73 +1134,65 @@ fn dict_column_honors_dynamic_predicate_and_float_between_excludes_nan() {
     }
     assert_eq!(got, vec![ScalarValue::Utf8("b".into())]);
 
-    // 2. Float64 column with [1.0, NaN, 5.0] and Parquet stats min=1.0, max=5.0, null_count=0:
-    //    `Between { lo: 0.0, hi: 10.0 }` must NOT be treated as tautological, so NaN is filtered.
-    let mut dbl_file = b"PAR1".to_vec();
-    let dbl_off = dbl_file.len() as i64;
+    // 2. Float64 column with [1.0, NaN, 5.0] and stats [1.0, 5.0], null_count=0.
     let mut dbl_payload = Vec::new();
     for v in [1.0f64, f64::NAN, 5.0f64] {
         dbl_payload.extend_from_slice(&v.to_le_bytes());
     }
-    dbl_file.extend_from_slice(&data_page_v1_header(
-        dbl_payload.len() as i32,
-        dbl_payload.len() as i32,
-        3,
-        0,
-    ));
-    dbl_file.extend_from_slice(&dbl_payload);
-    let dbl_total = dbl_file.len() as i64 - dbl_off;
     let (min_b, max_b) = (1.0f64.to_le_bytes(), 5.0f64.to_le_bytes());
-    let mut dbl_cc = ColChunkSpec::plain("x", 5, 3, dbl_off, dbl_total);
-    dbl_cc.stats = Some(ColStats {
-        null_count: Some(0),
-        max_value: Some(&max_b),
-        min_value: Some(&min_b),
-        ..Default::default()
-    });
-    finish_single_col_parquet(
-        &mut dbl_file,
+    let dbl_hdr = data_page_v1_header(dbl_payload.len() as i32, dbl_payload.len() as i32, 3, 0);
+    let dbl_file = build_single_page_parquet(
         ColSchema::req("x", 5),
-        dbl_cc,
-        dbl_total,
+        0,
+        0,
+        dbl_payload.len() as i32,
+        &dbl_hdr,
+        &dbl_payload,
         3,
-        3,
+        Some(ColStats {
+            null_count: Some(0),
+            max_value: Some(&max_b),
+            min_value: Some(&min_b),
+            ..Default::default()
+        }),
     );
-
-    let batches = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(dbl_file)),
-        None,
-        vec![ScanPredicate {
-            col: 0,
-            op: PredicateOp::Between {
-                lo: ScalarValue::Float64(0.0),
-                hi: ScalarValue::Float64(10.0),
-                lo_inclusive: true,
-                hi_inclusive: true,
-            },
-        }],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
     assert_eq!(
-        collect_rows(&batches),
+        read_pq_rows(
+            dbl_file,
+            vec![ScanPredicate {
+                col: 0,
+                op: PredicateOp::Between {
+                    lo: ScalarValue::Float64(0.0),
+                    hi: ScalarValue::Float64(10.0),
+                    lo_inclusive: true,
+                    hi_inclusive: true,
+                },
+            }],
+        ),
         vec![
             vec![ScalarValue::Float64(1.0)],
-            vec![ScalarValue::Float64(5.0)],
+            vec![ScalarValue::Float64(5.0)]
         ]
     );
 
-    // 3. Mid-morsel `DynamicFilterSlot::publish_filters` applies cleanly to subsequent batches
-    //    even on a dict-encoded column that already had a static predicate.
+    let make_utf8_df = |s: &str| {
+        Arc::new(DynamicFilter::build_from_hashes(
+            0,
+            vec![stury::model::columnar::hash::hash_bytes(s.as_bytes(), 7)],
+            Some((ScalarValue::Utf8(s.into()), ScalarValue::Utf8(s.into()))),
+            Some(vec![ScalarValue::Utf8(s.into())]),
+            7,
+            DynamicFilterConfig::default(),
+            None,
+        ))
+    };
+
+    // 3. Mid-morsel `DynamicFilterSlot::publish_filters` applies cleanly.
     let mid_slot = Arc::new(DynamicFilterSlot::new());
     let mid_src = ParquetSource::with_options(
         Arc::new(OwnedReadAt::from_vec(dict_file)),
         ParquetReadOptions {
-            predicates: vec![ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Utf8("a".into())),
-            }],
+            predicates: vec![pred_cmp(0, CmpOp::Ge, ScalarValue::Utf8("a".into()))],
             dynamic_filter: Some(Arc::clone(&mid_slot)),
             ..Default::default()
         },
@@ -1403,17 +1201,7 @@ fn dict_column_honors_dynamic_predicate_and_float_between_excludes_nan() {
     let mut mid_state = mid_src.new_worker_state();
     let mut mid_out = VectorBatch::new_with_schema(&mid_src.logical_schema(), BATCH_SIZE);
     let mut mid_morsel = mid_src.claim_morsel().unwrap();
-    // Publish after claim_morsel (still before init_morsel) with BOTH filters + predicate.
-    let df_c = Arc::new(DynamicFilter::build_from_hashes(
-        0,
-        vec![stury::model::columnar::hash::hash_bytes(b"c", 7)],
-        Some((ScalarValue::Utf8("c".into()), ScalarValue::Utf8("c".into()))),
-        Some(vec![ScalarValue::Utf8("c".into())]),
-        7,
-        DynamicFilterConfig::default(),
-        None,
-    ));
-    mid_slot.publish_filters(vec![df_c]);
+    mid_slot.publish_filters(vec![make_utf8_df("c")]);
     let mut mid_rows = Vec::new();
     while mid_src
         .next_batch(&mut mid_morsel, &mut mid_state, &mut mid_out)
@@ -1425,44 +1213,19 @@ fn dict_column_honors_dynamic_predicate_and_float_between_excludes_nan() {
     }
     assert_eq!(mid_rows, vec![ScalarValue::Utf8("c".into())]);
 
-    // 4. Stale gen-1 baked DF in `DictPredicateFilter` must NOT be reused after a gen-2 update
-    //    changes the dynamic filter mid-morsel across multiple batches.
-    // RLE_DICTIONARY data page with 2048 x 0 ("a") followed by 2048 x 1 ("b") = 4096 rows:
-    // bit_width = 1, RLE run header = (2048 << 1) = 4096 -> uleb128 [0x80, 0x20], value byte.
+    // 4. Stale gen-1 baked DF in `DictPredicateFilter` must NOT be reused after gen-2 update.
     let dict2_file = build_utf8_dict_parquet(
+        "s",
         &[b"a", b"b"],
         &[1u8, 0x80, 0x20, 0x00, 0x80, 0x20, 0x01],
         4096,
     );
-
     let gen_slot = Arc::new(DynamicFilterSlot::new());
-    let df_a = Arc::new(DynamicFilter::build_from_hashes(
-        0,
-        vec![stury::model::columnar::hash::hash_bytes(b"a", 7)],
-        Some((ScalarValue::Utf8("a".into()), ScalarValue::Utf8("a".into()))),
-        Some(vec![ScalarValue::Utf8("a".into())]),
-        7,
-        DynamicFilterConfig::default(),
-        None,
-    ));
-    let df_b = Arc::new(DynamicFilter::build_from_hashes(
-        0,
-        vec![stury::model::columnar::hash::hash_bytes(b"b", 7)],
-        Some((ScalarValue::Utf8("b".into()), ScalarValue::Utf8("b".into()))),
-        Some(vec![ScalarValue::Utf8("b".into())]),
-        7,
-        DynamicFilterConfig::default(),
-        None,
-    ));
-    // Gen 1: baked into `DictPredicateFilter` during `init_morsel` (excludes "b").
-    gen_slot.publish_filters(vec![df_a]);
+    gen_slot.publish_filters(vec![make_utf8_df("a")]);
     let gen_src = ParquetSource::with_options(
         Arc::new(OwnedReadAt::from_vec(dict2_file)),
         ParquetReadOptions {
-            predicates: vec![ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Utf8("a".into())),
-            }],
+            predicates: vec![pred_cmp(0, CmpOp::Ge, ScalarValue::Utf8("a".into()))],
             dynamic_filter: Some(Arc::clone(&gen_slot)),
             ..Default::default()
         },
@@ -1478,8 +1241,7 @@ fn dict_column_honors_dynamic_predicate_and_float_between_excludes_nan() {
         ScalarValue::Utf8("a".into())
     );
 
-    // Gen 2: switches filter to "b" mid-morsel; stale gen-1 dict bitset MUST NOT drop "b"!
-    gen_slot.publish_filters(vec![df_b]);
+    gen_slot.publish_filters(vec![make_utf8_df("b")]);
     assert!(gen_src.next_batch(&mut gm, &mut gs, &mut go).unwrap());
     assert_eq!(go.len(), 2048);
     assert_eq!(
@@ -1495,8 +1257,6 @@ fn build_decimal_stats_parquet(
     scale: i32,
     vals: &[i128],
 ) -> Vec<u8> {
-    let mut file = b"PAR1".to_vec();
-    let data_off = file.len() as i64;
     let encode_val = |v: i128| -> Vec<u8> {
         match phys_type {
             1 => (v as i32).to_le_bytes().to_vec(),
@@ -1511,24 +1271,13 @@ fn build_decimal_stats_parquet(
     }
     let min_bytes = encode_val(*vals.iter().min().unwrap());
     let max_bytes = encode_val(*vals.iter().max().unwrap());
-    file.extend_from_slice(&data_page_v1_header(
+    let hdr = data_page_v1_header(
         payload.len() as i32,
         payload.len() as i32,
         vals.len() as i32,
         0,
-    ));
-    file.extend_from_slice(&payload);
-    let total_bytes = file.len() as i64 - data_off;
-    let n = vals.len() as i64;
-    let mut cc = ColChunkSpec::plain("price", phys_type, n, data_off, total_bytes);
-    cc.stats = Some(ColStats {
-        null_count: Some(0),
-        max_value: Some(&max_bytes),
-        min_value: Some(&min_bytes),
-        ..Default::default()
-    });
-    finish_single_col_parquet(
-        &mut file,
+    );
+    build_single_page_parquet(
         ColSchema::decimal(
             "price",
             phys_type,
@@ -1537,12 +1286,19 @@ fn build_decimal_stats_parquet(
             precision,
             scale,
         ),
-        cc,
-        total_bytes,
-        n,
-        n,
-    );
-    file
+        0,
+        0,
+        payload.len() as i32,
+        &hdr,
+        &payload,
+        vals.len() as i64,
+        Some(ColStats {
+            null_count: Some(0),
+            max_value: Some(&max_bytes),
+            min_value: Some(&min_bytes),
+            ..Default::default()
+        }),
+    )
 }
 
 #[test]
@@ -1634,109 +1390,43 @@ fn decimal_stats_preserve_scale_for_pruning_and_between_tautology() {
 #[test]
 fn malformed_offset_index_returns_corrupt_error() {
     let build_crafted_oi = |page_header_rows: i32, rg_rows: i64, first_rows: &[i64]| -> Vec<u8> {
-        let mut file = b"PAR1".to_vec();
-        let data_off = file.len() as i64;
+        let mut b = ParquetFileBuilder::new();
+        let data_off = b.pos();
         let mut locs = Vec::new();
         for (p_idx, &fr) in first_rows.iter().enumerate() {
-            let p_off = file.len() as i64;
             let mut payload = Vec::new();
             for r in 0..page_header_rows {
                 payload.extend_from_slice(&((p_idx as i64) * 100 + i64::from(r)).to_le_bytes());
             }
-            let ph = data_page_v1_header(
-                payload.len() as i32,
-                payload.len() as i32,
-                page_header_rows,
-                0,
-            );
-            let sz = (ph.len() + payload.len()) as i32;
-            file.extend_from_slice(&ph);
-            file.extend_from_slice(&payload);
+            let (p_off, sz) = b.push_v1_page(&payload, page_header_rows, 0);
             locs.push((p_off, sz, fr));
         }
-        let total_bytes = file.len() as i64 - data_off;
-
-        let oi = encode_offset_index(&locs);
-        let oi_loc = (file.len() as i64, oi.len() as i32);
-        file.extend_from_slice(&oi);
-
+        let total_bytes = b.pos() - data_off;
+        let oi_loc = b.push_offset_index(&locs);
         let null_pages = vec![false; locs.len()];
         let mins = vec![0i64.to_le_bytes().to_vec(); locs.len()];
         let maxs = vec![10_000i64.to_le_bytes().to_vec(); locs.len()];
-        let ci = encode_column_index(&null_pages, &mins, &maxs, 0, None);
-        let ci_loc = (file.len() as i64, ci.len() as i32);
-        file.extend_from_slice(&ci);
+        let ci_loc = b.push_column_index(&null_pages, &mins, &maxs, 0, None);
 
         let mut cc = ColChunkSpec::plain("id", 2, rg_rows, data_off, total_bytes);
         cc.offset_index = Some(oi_loc);
         cc.column_index = Some(ci_loc);
-        finish_single_col_parquet(
-            &mut file,
-            ColSchema::req("id", 2),
-            cc,
-            total_bytes,
-            rg_rows,
-            rg_rows,
-        );
-        file
+        b.finish_single_col(ColSchema::req("id", 2), cc, total_bytes, rg_rows, rg_rows)
     };
 
-    let pred = vec![ScanPredicate {
-        col: 0,
-        op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(0)),
-    }];
-
-    // Case 1: Non-monotonic first_row_index (`p_start > p_end`: page 0 starts at 6, page 1 at 2).
-    let bad_decreasing = build_crafted_oi(4, 8, &[6, 2]);
-    let res1 = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(bad_decreasing)),
-        None,
-        pred.clone(),
-        &InlineExecutor,
-        &NeverCancel,
-    );
-    assert!(matches!(res1, Err(ParquetError::Corrupt(_))));
-
-    // Case 2: Out-of-bounds `p_end > rg_rows` (`first_row_index = [0, 99]`, `rg_rows = 8`).
-    let bad_oob = build_crafted_oi(4, 8, &[0, 99]);
-    let res2 = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(bad_oob)),
-        None,
-        pred.clone(),
-        &InlineExecutor,
-        &NeverCancel,
-    );
-    assert!(matches!(res2, Err(ParquetError::Corrupt(_))));
-
-    // Case 3: PageHeader row count (4) disagrees with OffsetIndex span (`0..6` = 6 rows).
-    let bad_mismatch = build_crafted_oi(4, 8, &[0, 6]);
-    let res3 = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(bad_mismatch)),
-        None,
-        pred.clone(),
-        &InlineExecutor,
-        &NeverCancel,
-    );
-    assert!(matches!(res3, Err(ParquetError::Corrupt(_))));
-
-    // Case 4: Corrupt OffsetIndex with page_locations[0].first_row_index > 0 (`[4]`, `rg_rows = 8`).
-    let bad_nonzero_start = build_crafted_oi(4, 8, &[4]);
-    let res4 = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(bad_nonzero_start)),
-        None,
-        pred,
-        &InlineExecutor,
-        &NeverCancel,
-    );
-    assert!(matches!(res4, Err(ParquetError::Corrupt(_))));
+    let pred = vec![pred_cmp(0, CmpOp::Ge, ScalarValue::Int64(0))];
+    for first_rows in [&[6i64, 2][..], &[0, 99], &[0, 6], &[4]] {
+        assert!(matches!(
+            read_pq_err(build_crafted_oi(4, 8, first_rows), pred.clone()),
+            ParquetError::Corrupt(_)
+        ));
+    }
 }
 
 #[test]
 fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
-    // Helper to write a single-column Parquet file with customizable schema element, codec,
-    // page header + payload, and optional column-chunk statistics.
     #[allow(clippy::too_many_arguments)]
-    fn build_single_col_parquet(
+    fn build_col(
         phys_type: i32,
         rep_type: i32,
         converted_type: Option<i32>,
@@ -1748,19 +1438,6 @@ fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
         num_rows: i64,
         stats_min_max: Option<(&[u8], &[u8])>,
     ) -> Vec<u8> {
-        let mut file = b"PAR1".to_vec();
-        let data_off = file.len() as i64;
-        file.extend_from_slice(page_header);
-        file.extend_from_slice(page_payload);
-        let total_bytes = file.len() as i64 - data_off;
-        let mut cc = ColChunkSpec::plain("c", phys_type, num_rows, data_off, total_bytes);
-        cc.codec = codec;
-        cc.stats = stats_min_max.map(|(min_v, max_v)| ColStats {
-            null_count: Some(0),
-            max_value: Some(max_v),
-            min_value: Some(min_v),
-            ..Default::default()
-        });
         let schema = ColSchema {
             name: "c",
             phys_type,
@@ -1771,69 +1448,45 @@ fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
             precision,
             logical_type_string: false,
         };
-        finish_single_col_parquet(&mut file, schema, cc, total_bytes, num_rows, num_rows);
-        file
-    }
-
-    fn make_v2_header(
-        size: i32,
-        num_values: i32,
-        num_nulls: i32,
-        encoding: i32,
-        def_len: i32,
-        is_compressed: bool,
-    ) -> Vec<u8> {
-        data_page_v2_header(
-            size,
-            size,
-            num_values,
-            num_nulls,
-            num_values,
-            encoding,
-            def_len,
+        let stats = stats_min_max.map(|(min_v, max_v)| ColStats {
+            null_count: Some(0),
+            max_value: Some(max_v),
+            min_value: Some(min_v),
+            ..Default::default()
+        });
+        build_single_page_parquet(
+            schema,
+            codec,
             0,
-            Some(is_compressed),
+            page_payload.len() as i32,
+            page_header,
+            page_payload,
+            num_rows,
+            stats,
         )
-    }
-
-    fn make_v1_header(uncomp: i32, comp: i32, num_values: i32, encoding: i32) -> Vec<u8> {
-        data_page_v1_header(uncomp, comp, num_values, encoding)
     }
 
     // 1. DataPageV2 BOOLEAN with Encoding::Rle (4-byte LE length prefix + 4 × true).
     let bool_payload = [0x02u8, 0x00, 0x00, 0x00, 0x08, 0x01];
-    let v2_bool_hdr = make_v2_header(6, 4, 0, 3 /* RLE */, 0, false);
-    let f_bool = build_single_col_parquet(
-        0, // BOOLEAN
-        0, // REQUIRED
+    let v2_bool_hdr = data_page_v2_header(6, 6, 4, 0, 4, 3, 0, 0, Some(false));
+    let f_bool = build_col(
+        0,
+        0,
         None,
         None,
         None,
-        0, // UNCOMPRESSED
+        0,
         &v2_bool_hdr,
         &bool_payload,
         4,
         None,
     );
-    let batches = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(f_bool.clone())),
-        None,
-        vec![],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
     assert_eq!(
-        collect_rows(&batches),
-        vec![
-            vec![ScalarValue::Bool(true)],
-            vec![ScalarValue::Bool(true)],
-            vec![ScalarValue::Bool(true)],
-            vec![ScalarValue::Bool(true)],
-        ]
+        read_pq_rows(f_bool.clone(), vec![]),
+        vec![vec![ScalarValue::Bool(true)]; 4]
     );
 
-    // 2. OOB projection `Some(&[usize::MAX])` returns InvalidArgument cleanly (no panic/OOM).
+    // 2. OOB projection `Some(&[usize::MAX])` returns InvalidArgument cleanly.
     let oob_res = ParquetSource::new(
         Arc::new(OwnedReadAt::from_vec(f_bool)),
         Some(&[usize::MAX]),
@@ -1843,97 +1496,73 @@ fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
     assert!(matches!(oob_res, Err(ParquetError::InvalidArgument(_))));
 
     // 3. All-null compressed DataPageV2 with 0-byte value payload (ZSTD) + RLE BOOLEAN.
-    // Def levels: 4 × 0 (repeat run: header 0x08, value 0x00).
     let all_null_def = [0x08u8, 0x00];
-    let v2_all_null_hdr = make_v2_header(2, 4, 4, 3 /* RLE */, 2, true);
-    let f_all_null = build_single_col_parquet(
-        0, // BOOLEAN
-        1, // OPTIONAL
+    let v2_all_null_hdr = data_page_v2_header(2, 2, 4, 4, 4, 3, 2, 0, Some(true));
+    let f_all_null = build_col(
+        0,
+        1,
         None,
         None,
         None,
-        6, // ZSTD
+        6,
         &v2_all_null_hdr,
         &all_null_def,
         4,
         None,
     );
-    let an_batches = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(f_all_null)),
-        None,
-        vec![],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
     assert_eq!(
-        collect_rows(&an_batches),
-        vec![
-            vec![ScalarValue::Null],
-            vec![ScalarValue::Null],
-            vec![ScalarValue::Null],
-            vec![ScalarValue::Null],
-        ]
+        read_pq_rows(f_all_null, vec![]),
+        vec![vec![ScalarValue::Null]; 4]
     );
 
     // 4. DECIMAL on Int64 (precision <= 9) and ByteArray (with Decimal128 stats pruning).
     let mut i64_dec_payload = Vec::new();
     i64_dec_payload.extend_from_slice(&12345i64.to_le_bytes());
     i64_dec_payload.extend_from_slice(&(-6789i64).to_le_bytes());
-    let i64_dec_hdr = make_v1_header(16, 16, 2, 0 /* PLAIN */);
-    let f_i64_dec = build_single_col_parquet(
-        2,       // INT64
-        0,       // REQUIRED
-        Some(5), // DECIMAL
-        Some(2),
-        Some(7), // p <= 9 -> FlatI32
-        0,
-        &i64_dec_hdr,
-        &i64_dec_payload,
-        2,
-        None,
-    );
-    let d1 = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(f_i64_dec)),
-        None,
+    let i64_dec_hdr = data_page_v1_header(16, 16, 2, 0);
+    let d1 = read_pq_ok(
+        build_col(
+            2,
+            0,
+            Some(5),
+            Some(2),
+            Some(7),
+            0,
+            &i64_dec_hdr,
+            &i64_dec_payload,
+            2,
+            None,
+        ),
         vec![],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     assert_eq!(
         d1[0].columns[0].logical_type,
         LogicalType::Decimal {
             precision: 7,
-            scale: 2,
+            scale: 2
         }
     );
     assert_eq!(
         collect_rows(&d1),
         vec![
             vec![ScalarValue::Int32(12345)],
-            vec![ScalarValue::Int32(-6789)],
+            vec![ScalarValue::Int32(-6789)]
         ]
     );
 
-    // ByteArray DECIMAL(20, 2): values 1000 (0x03E8) and 2000 (0x07D0) with BE stats.
-    let mut ba_payload = Vec::new();
-    for v in [&[0x03u8, 0xE8u8], &[0x07u8, 0xD0u8]] {
-        ba_payload.extend_from_slice(&(v.len() as u32).to_le_bytes());
-        ba_payload.extend_from_slice(v);
-    }
-    let ba_hdr = make_v1_header(ba_payload.len() as i32, ba_payload.len() as i32, 2, 0);
-    let f_ba_dec = build_single_col_parquet(
-        6,       // BYTE_ARRAY
-        0,       // REQUIRED
-        Some(5), // DECIMAL
+    let ba_payload = encode_plain_byte_array(&[&[0x03u8, 0xE8], &[0x07u8, 0xD0]]);
+    let ba_hdr = data_page_v1_header(ba_payload.len() as i32, ba_payload.len() as i32, 2, 0);
+    let f_ba_dec = build_col(
+        6,
+        0,
+        Some(5),
         Some(2),
         Some(20),
         0,
         &ba_hdr,
         &ba_payload,
         2,
-        Some((&[0x03u8, 0xE8u8], &[0x07u8, 0xD0u8])),
+        Some((&[0x03u8, 0xE8], &[0x07u8, 0xD0])),
     );
     let ba_reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(f_ba_dec));
     let ba_batches = read_parquet_batches(
@@ -1948,150 +1577,114 @@ fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
         ba_batches[0].columns[0].logical_type,
         LogicalType::Decimal {
             precision: 20,
-            scale: 2,
+            scale: 2
         }
     );
     assert_eq!(
         collect_rows(&ba_batches),
         vec![
             vec![ScalarValue::Int128(1000)],
-            vec![ScalarValue::Int128(2000)],
+            vec![ScalarValue::Int128(2000)]
         ]
     );
-    // Pruning against ByteArray Decimal128 stats: 50.00 (unscaled 5000) > max 20.00 -> pruned.
     let pruned_src = ParquetSource::new(
         ba_reader,
         None,
-        vec![ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(50)),
-        }],
+        vec![pred_cmp(0, CmpOp::Gt, ScalarValue::Int64(50))],
         None,
     )
     .unwrap();
     assert_eq!(pruned_src.stats().row_groups_pruned, 1);
 
     // 5. 1-value DELTA_BINARY_PACKED with miniblocks_per_block (8) > data.len() (5).
-    // Header: block_size=256 (0x80, 0x02), miniblocks=8 (0x08), total_values=1 (0x01), first=42 (zigzag 84 = 0x54).
     let delta1_payload = [0x80u8, 0x02, 0x08, 0x01, 0x54];
-    let delta1_hdr = make_v2_header(5, 1, 0, 5 /* DELTA_BINARY_PACKED */, 0, false);
-    let f_delta1 = build_single_col_parquet(
-        1, // INT32
-        0,
-        None,
-        None,
-        None,
-        0,
-        &delta1_hdr,
-        &delta1_payload,
-        1,
-        None,
-    );
-    let d1_batches = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(f_delta1)),
-        None,
-        vec![],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let delta1_hdr = data_page_v2_header(5, 5, 1, 0, 1, 5, 0, 0, Some(false));
     assert_eq!(
-        collect_rows(&d1_batches),
+        read_pq_rows(
+            build_col(
+                1,
+                0,
+                None,
+                None,
+                None,
+                0,
+                &delta1_hdr,
+                &delta1_payload,
+                1,
+                None
+            ),
+            vec![]
+        ),
         vec![vec![ScalarValue::Int32(42)]]
     );
 
     // 6. Legacy ConvertedType::TIMESTAMP_MILLIS (9) and TIMESTAMP_MICROS (10) map to UTC (tz_id: 1).
     for (ct, expected_unit) in [(9, TimeUnit::Millisecond), (10, TimeUnit::Microsecond)] {
         let ts_payload = 1_700_000_000_000i64.to_le_bytes();
-        let ts_hdr = make_v1_header(8, 8, 1, 0);
-        let f_ts = build_single_col_parquet(
-            2, // INT64
-            0,
-            Some(ct),
-            None,
-            None,
-            0,
-            &ts_hdr,
-            &ts_payload,
-            1,
-            None,
-        );
+        let ts_hdr = data_page_v1_header(8, 8, 1, 0);
+        let f_ts = build_col(2, 0, Some(ct), None, None, 0, &ts_hdr, &ts_payload, 1, None);
         let src =
             ParquetSource::new(Arc::new(OwnedReadAt::from_vec(f_ts)), None, vec![], None).unwrap();
         assert_eq!(
             src.logical_schema()[0],
             LogicalType::Timestamp64 {
                 unit: expected_unit,
-                tz_id: 1,
+                tz_id: 1
             }
         );
     }
 }
 
-fn make_plain_v1_page_hdr(uncomp: i32, comp: i32, num_values: i32) -> Vec<u8> {
-    data_page_v1_header(uncomp, comp, num_values, 0)
-}
-
 #[test]
 fn float_double_nan_zone_map_never_falsely_prunes_row_group() {
-    // Build a real DOUBLE Parquet file with values [1.0, NaN, 5.0] and spec-compliant Parquet
-    // statistics that omit NaN from min_value/max_value (min = 1.0, max = 5.0, null_count = 0).
-    let mut file = b"PAR1".to_vec();
-    let data_off = file.len() as i64;
     let mut payload = Vec::with_capacity(24);
     for v in [1.0f64, f64::NAN, 5.0f64] {
         payload.extend_from_slice(&v.to_le_bytes());
     }
-    file.extend_from_slice(&make_plain_v1_page_hdr(
-        payload.len() as i32,
-        payload.len() as i32,
-        3,
-    ));
-    file.extend_from_slice(&payload);
-    let total_bytes = file.len() as i64 - data_off;
     let (min_b, max_b) = (1.0f64.to_le_bytes(), 5.0f64.to_le_bytes());
-    let mut cc = ColChunkSpec::plain("x", 5, 3, data_off, total_bytes);
-    cc.stats = Some(ColStats {
-        null_count: Some(0),
-        max_value: Some(&max_b),
-        min_value: Some(&min_b),
-        ..Default::default()
-    });
-    finish_single_col_parquet(&mut file, ColSchema::req("x", 5), cc, total_bytes, 3, 3);
+    let hdr = data_page_v1_header(payload.len() as i32, payload.len() as i32, 3, 0);
+    let file = build_single_page_parquet(
+        ColSchema::req("x", 5),
+        0,
+        0,
+        payload.len() as i32,
+        &hdr,
+        &payload,
+        3,
+        Some(ColStats {
+            null_count: Some(0),
+            max_value: Some(&max_b),
+            min_value: Some(&min_b),
+            ..Default::default()
+        }),
+    );
     let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(file));
 
     // `!= 1.0`, `> 5.0`, `>= 10.0`, and `= NaN` MUST NOT prune the row group!
-    for op in [
-        PredicateOp::Cmp(CmpOp::Ne, ScalarValue::Float64(1.0)),
-        PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Float64(5.0)),
-        PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Float64(10.0)),
-        PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Float64(f64::NAN)),
+    for (op, val) in [
+        (CmpOp::Ne, 1.0),
+        (CmpOp::Gt, 5.0),
+        (CmpOp::Ge, 10.0),
+        (CmpOp::Eq, f64::NAN),
     ] {
         let src = ParquetSource::new(
             Arc::clone(&reader),
             None,
-            vec![ScanPredicate {
-                col: 0,
-                op: op.clone(),
-            }],
+            vec![pred_cmp(0, op, ScalarValue::Float64(val))],
             None,
         )
         .unwrap();
         assert_eq!(
             src.stats().row_groups_pruned,
             0,
-            "op={op:?} must not prune DOUBLE RG that may contain NaN"
+            "op={op:?} {val} must not prune DOUBLE RG"
         );
     }
 
-    // `!= 1.0` end-to-end returns both `NaN` and `5.0` (exact IEEE-754 + SQL parity).
     let ne_batches = read_parquet_batches(
         Arc::clone(&reader),
         None,
-        vec![ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Ne, ScalarValue::Float64(1.0)),
-        }],
+        vec![pred_cmp(0, CmpOp::Ne, ScalarValue::Float64(1.0))],
         &InlineExecutor,
         &NeverCancel,
     )
@@ -2101,14 +1694,10 @@ fn float_double_nan_zone_map_never_falsely_prunes_row_group() {
     assert!(matches!(ne_rows[0][0], ScalarValue::Float64(v) if v.is_nan()));
     assert_eq!(ne_rows[1][0], ScalarValue::Float64(5.0));
 
-    // Finite out-of-range equality `= 99.0` CAN safely prune `[1.0, 5.0]`.
     let eq_src = ParquetSource::new(
         Arc::clone(&reader),
         None,
-        vec![ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Float64(99.0)),
-        }],
+        vec![pred_cmp(0, CmpOp::Eq, ScalarValue::Float64(99.0))],
         None,
     )
     .unwrap();
@@ -2117,7 +1706,6 @@ fn float_double_nan_zone_map_never_falsely_prunes_row_group() {
 
 #[test]
 fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pages() {
-    // Helper: XXH64(seed = 0) + SBBF block insertion per Apache Parquet BloomFilter spec.
     fn xxh64(input: &[u8]) -> u64 {
         const P1: u64 = 0x9E37_79B1_85EB_CA87;
         const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
@@ -2162,60 +1750,44 @@ fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pa
         0x9efc_4947,
         0x5c6b_fb31,
     ];
-    let build_sbbf_parquet = |values: &[i64], corrupt_page_for_prune_proof: bool| -> Vec<u8> {
-        let mut file = Vec::from(&b"PAR1"[..]);
-        let data_off = file.len() as i64;
-        let mut payload = Vec::new();
-        for &v in values {
-            payload.extend_from_slice(&v.to_le_bytes());
-        }
-        if corrupt_page_for_prune_proof {
-            // Invalid Thrift PageHeader: if SBBF failed to prune, opening the page would fail!
-            file.extend_from_slice(&[0xFF; 32]);
+    let build_bloom_parquet = |values: &[i64],
+                               corrupt_page: bool,
+                               union_tags: [i16; 3],
+                               populate_bits: bool|
+     -> Vec<u8> {
+        let mut b = ParquetFileBuilder::new();
+        let (data_off, total_bytes) = if corrupt_page {
+            b.push_raw(&[0xFF; 32])
         } else {
-            let hdr = make_plain_v1_page_hdr(
-                payload.len() as i32,
-                payload.len() as i32,
-                values.len() as i32,
-            );
-            file.extend_from_slice(&hdr);
-            file.extend_from_slice(&payload);
-        }
-        let total_bytes = file.len() as i64 - data_off;
-
-        // Write 1024-byte (32-block) Parquet SBBF with Thrift BloomFilterHeader.
-        let bloom_off = file.len() as i64;
-        let mut bh = ThriftWriter::new();
-        let mut bl = 0i16;
-        bh.field_i32(&mut bl, 1, 1024); // numBytes = 1024
-        for fid in [2i16, 3, 4] {
-            bh.field(&mut bl, fid, 12); // union { 1: struct {} }
-            let mut ul = 0i16;
-            bh.field(&mut ul, 1, 12);
-            bh.stop();
-            bh.stop();
-        }
-        bh.stop();
+            let mut payload = Vec::new();
+            for &v in values {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+            b.push_v1_page(&payload, values.len() as i32, 0)
+        };
         let mut bitset = vec![0u8; 1024];
-        for &v in values {
-            let h = xxh64(&v.to_le_bytes());
-            let blk = ((((h >> 32) * 32) >> 32) as usize) * 32;
-            let key = h as u32;
-            for (i, &s) in SALT.iter().enumerate() {
-                let mut w =
-                    u32::from_le_bytes(bitset[blk + i * 4..blk + i * 4 + 4].try_into().unwrap());
-                w |= 1u32 << (key.wrapping_mul(s) >> 27);
-                bitset[blk + i * 4..blk + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+        if populate_bits {
+            for &v in values {
+                let h = xxh64(&v.to_le_bytes());
+                let blk = ((((h >> 32) * 32) >> 32) as usize) * 32;
+                let key = h as u32;
+                for (i, &s) in SALT.iter().enumerate() {
+                    let mut w = u32::from_le_bytes(
+                        bitset[blk + i * 4..blk + i * 4 + 4].try_into().unwrap(),
+                    );
+                    w |= 1u32 << (key.wrapping_mul(s) >> 27);
+                    bitset[blk + i * 4..blk + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                }
             }
         }
-        file.extend_from_slice(&bh.0);
-        file.extend_from_slice(&bitset);
-        let bloom_len = (file.len() as i64 - bloom_off) as i32;
-
-        // Footer with wide stats [0, 1_000_000] (so zone-map alone CANNOT prune 500_000!)
+        let (bloom_off, bloom_len) = b.push_bloom_filter(union_tags, &bitset);
+        assert!(
+            (10..=32).contains(&(bloom_len as usize - (1usize << (bloom_len as usize).ilog2()))),
+            "bloom_len={bloom_len} should fall in algebraic header window"
+        );
         let (min_b, max_b) = (0i64.to_le_bytes(), 1_000_000i64.to_le_bytes());
         let n = values.len() as i64;
-        let mut cc = ColChunkSpec::plain("id", 2, n, data_off, total_bytes);
+        let mut cc = ColChunkSpec::plain("id", 2, n, data_off, i64::from(total_bytes));
         cc.stats = Some(ColStats {
             null_count: Some(0),
             max_value: Some(&max_b),
@@ -2224,38 +1796,28 @@ fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pa
         });
         cc.bloom_offset = Some(bloom_off);
         cc.bloom_length = Some(bloom_len);
-        finish_single_col_parquet(&mut file, ColSchema::req("id", 2), cc, total_bytes, n, n);
-        file
+        b.finish_single_col(ColSchema::req("id", 2), cc, i64::from(total_bytes), n, n)
     };
 
     let vals = [10i64, 42, 999_999];
-    // 1. Valid page: present key matches cleanly; absent key returns 0 rows.
-    let valid_reader: Arc<dyn ReadAt> =
-        Arc::new(OwnedReadAt::from_vec(build_sbbf_parquet(&vals, false)));
-    let hit = read_parquet_batches(
-        Arc::clone(&valid_reader),
-        None,
-        vec![ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42)),
-        }],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(collect_rows(&hit), vec![vec![ScalarValue::Int64(42)]]);
+    assert_eq!(
+        read_pq_rows(
+            build_bloom_parquet(&vals, false, [1, 1, 1], true),
+            vec![pred_cmp(0, CmpOp::Eq, ScalarValue::Int64(42))]
+        ),
+        vec![vec![ScalarValue::Int64(42)]]
+    );
 
-    // 2. Corrupt page proof: absent `Eq`, `InList`, and `DynamicFilter` MUST prune via SBBF
-    //    WITHOUT ever reading or decoding the page!
-    let proof_reader: Arc<dyn ReadAt> =
-        Arc::new(OwnedReadAt::from_vec(build_sbbf_parquet(&vals, true)));
+    let proof_reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(build_bloom_parquet(
+        &vals,
+        true,
+        [1, 1, 1],
+        true,
+    )));
     let miss_eq = read_parquet_batches(
         Arc::clone(&proof_reader),
         None,
-        vec![ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(500_000)),
-        }],
+        vec![pred_cmp(0, CmpOp::Eq, ScalarValue::Int64(500_000))],
         &InlineExecutor,
         &NeverCancel,
     )
@@ -2308,91 +1870,22 @@ fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pa
         "Tier-1 DynamicFilter must prune via Parquet SBBF"
     );
 
-    // 3. Unknown BloomFilterHeader union tags (non-standard algorithm / hash / compression) with
-    //    an all-zero bitset and `bloom_filter_length` in `10 <= L - (1 << ilog2(L)) <= 32` MUST
-    //    conservatively return `true` (never prune present rows!), on both slice & non-slice ReadAt.
-    let build_unknown_bloom_parquet = |values: &[i64], bad_union_fid: i16| -> Vec<u8> {
-        let mut file = b"PAR1".to_vec();
-        let data_off = file.len() as i64;
-        let mut payload = Vec::new();
-        for &v in values {
-            payload.extend_from_slice(&v.to_le_bytes());
-        }
-        file.extend_from_slice(&make_plain_v1_page_hdr(
-            payload.len() as i32,
-            payload.len() as i32,
-            values.len() as i32,
-        ));
-        file.extend_from_slice(&payload);
-        let total_bytes = file.len() as i64 - data_off;
-
-        let bloom_off = file.len() as i64;
-        let mut bh = ThriftWriter::new();
-        let mut bl = 0i16;
-        bh.field_i32(&mut bl, 1, 1024); // numBytes = 1024
-        for fid in [2i16, 3, 4] {
-            bh.field(&mut bl, fid, 12); // union
-            let mut ul = 0i16;
-            // Use unknown union tag 2 for `bad_union_fid`, standard tag 1 otherwise.
-            let union_tag = if fid == bad_union_fid { 2 } else { 1 };
-            bh.field(&mut ul, union_tag, 12);
-            bh.stop();
-            bh.stop();
-        }
-        bh.stop();
-        // Deliberately all-zero bitset: if header validation were bypassed, `id = 42` would be
-        // falsely pruned!
-        file.extend_from_slice(&bh.0);
-        file.extend_from_slice(&vec![0u8; 1024]);
-        let bloom_len = (file.len() as i64 - bloom_off) as i32;
-        assert!(
-            (10..=32).contains(&(bloom_len as usize - (1usize << (bloom_len as usize).ilog2()))),
-            "bloom_len={bloom_len} should fall in algebraic header window"
-        );
-
-        let (min_b, max_b) = (0i64.to_le_bytes(), 1_000_000i64.to_le_bytes());
-        let n = values.len() as i64;
-        let mut cc = ColChunkSpec::plain("id", 2, n, data_off, total_bytes);
-        cc.stats = Some(ColStats {
-            null_count: Some(0),
-            max_value: Some(&max_b),
-            min_value: Some(&min_b),
-            ..Default::default()
-        });
-        cc.bloom_offset = Some(bloom_off);
-        cc.bloom_length = Some(bloom_len);
-        finish_single_col_parquet(&mut file, ColSchema::req("id", 2), cc, total_bytes, n, n);
-        file
-    };
-
-    for bad_fid in [2i16, 3, 4] {
-        let raw = build_unknown_bloom_parquet(&vals, bad_fid);
-        let pred = vec![ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42)),
-        }];
-        let slice_reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(raw.clone()));
-        let got_slice = read_parquet_batches(
-            slice_reader,
-            None,
-            pred.clone(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+    // 3. Unknown BloomFilterHeader union tags with all-zero bitset MUST conservatively return true.
+    for (idx, tags) in [(2i16, [2, 1, 1]), (3, [1, 2, 1]), (4, [1, 1, 2])] {
+        let raw = build_bloom_parquet(&vals, false, tags, false);
+        let pred = vec![pred_cmp(0, CmpOp::Eq, ScalarValue::Int64(42))];
         assert_eq!(
-            collect_rows(&got_slice),
+            read_pq_rows(raw.clone(), pred.clone()),
             vec![vec![ScalarValue::Int64(42)]],
-            "slice reader must not prune present row on unknown bloom union field {bad_fid}"
+            "slice reader must not prune on unknown bloom union field {idx}"
         );
-
         let ra_reader: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(raw));
         let got_ra =
             read_parquet_batches(ra_reader, None, pred, &InlineExecutor, &NeverCancel).unwrap();
         assert_eq!(
             collect_rows(&got_ra),
             vec![vec![ScalarValue::Int64(42)]],
-            "non-slice ReadAt must not prune present row on unknown bloom union field {bad_fid}"
+            "non-slice ReadAt must not prune on unknown bloom union field {idx}"
         );
     }
 }
@@ -2407,9 +1900,7 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
         StringView, VARIANT_EMPTY_METADATA, VariantColumn, VectorBatch,
     };
     use stury::model::format::FormatId;
-    use stury::model::write::{
-        FormatBatchWriter, FormatWriter, WriteError, WriteOptions, format_decimal128,
-    };
+    use stury::model::write::{FormatBatchWriter, FormatWriter, WriteError, format_decimal128};
 
     fn build_nested_variant_object(depth: usize) -> (Vec<u8>, Vec<u8>) {
         // Metadata with 1 key "a": v1, off_size=1, dict_size=1, offsets=[0, 1], "a".
@@ -2467,11 +1958,7 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
                 (false, build_nested_variant_array(depth)),
             ] {
                 let sv = ScalarValue::variant(&meta, &val);
-                let opts = {
-                    let mut __o = WriteOptions::default();
-                    __o.compact = true;
-                    __o
-                };
+                let opts = crate::common::compact_write_opts();
 
                 // 1. JsonWriter::write_scalar
                 let mut out_jw = Vec::new();
@@ -2515,11 +2002,7 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
             // Depth > MAX_JSON_WRITE_DEPTH (10_000) returns clean Err(UnsupportedValue) without crashing.
             let (too_meta, too_val) = build_nested_variant_object(10_005);
             let too_sv = ScalarValue::variant(&too_meta, &too_val);
-            let opts = {
-                let mut __o = WriteOptions::default();
-                __o.compact = true;
-                __o
-            };
+            let opts = crate::common::compact_write_opts();
             let mut sink = Vec::new();
             let mut jw = JsonWriter::new(FormatId::Json, opts.clone()).unwrap();
             assert!(matches!(
@@ -2561,11 +2044,7 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
         3,
         0,
     );
-    let opts = {
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    };
+    let opts = crate::common::compact_write_opts();
     let mut jb_out = Vec::new();
     let mut jbw = JsonBatchWriter::new(FormatId::Ndjson, opts.clone()).unwrap();
     jbw.begin(&["d"], core::slice::from_ref(&dec_ty), &mut jb_out)
@@ -2646,158 +2125,80 @@ fn yaml_non_string_keys_render_consistently_across_json_writer_and_converter() {
 
 #[test]
 fn parquet_delta_rle_compression_and_offset_index_security_guards() {
-    fn build_single_page_parquet(
-        phys_ty: i32,
-        codec: i32,
-        enc: i32,
-        num_rows: i32,
-        uncomp_size: i32,
-        payload: &[u8],
-    ) -> Vec<u8> {
-        let mut file = b"PAR1".to_vec();
-        let off = file.len() as i64;
-        file.extend_from_slice(&data_page_v1_header(
-            uncomp_size,
-            payload.len() as i32,
-            num_rows,
-            enc,
-        ));
-        file.extend_from_slice(payload);
-        let total = file.len() as i64 - off;
-        let encs = [enc];
-        let mut cc = ColChunkSpec::plain("c", phys_ty, i64::from(num_rows), off, total);
-        cc.encodings = &encs;
-        cc.codec = codec;
-        cc.total_uncompressed = i64::from(uncomp_size);
-        finish_single_col_parquet(
-            &mut file,
-            ColSchema::req("c", phys_ty),
-            cc,
-            total,
-            i64::from(num_rows),
-            i64::from(num_rows),
-        );
-        file
-    }
+    let build_v1 =
+        |phys_ty: i32, codec: i32, enc: i32, num_rows: i32, uncomp_size: i32, payload: &[u8]| {
+            let hdr = data_page_v1_header(uncomp_size, payload.len() as i32, num_rows, enc);
+            build_single_page_parquet(
+                ColSchema::req("c", phys_ty),
+                codec,
+                enc,
+                uncomp_size,
+                &hdr,
+                payload,
+                i64::from(num_rows),
+                None,
+            )
+        };
 
-    // 1. 12-byte DELTA_BINARY_PACKED bomb (block_size = 1<<30, miniblocks=1, total_values=33.5M)
-    //    rejected immediately without allocating 256 MiB.
-    let mut delta_bomb = Vec::new();
-    let push_uleb = |mut v: u64, dst: &mut Vec<u8>| loop {
-        let mut b = (v & 0x7F) as u8;
-        v >>= 7;
-        if v != 0 {
-            b |= 0x80;
-        }
-        dst.push(b);
-        if v == 0 {
-            break;
-        }
-    };
-    push_uleb(1 << 30, &mut delta_bomb);
-    push_uleb(1, &mut delta_bomb);
-    push_uleb(33_554_432, &mut delta_bomb);
-    delta_bomb.extend_from_slice(&[0, 0, 0]);
-    let pq_delta = build_single_page_parquet(
-        2, // INT64
-        0, // UNCOMPRESSED
-        5, // DELTA_BINARY_PACKED
-        1,
-        delta_bomb.len() as i32,
-        &delta_bomb,
-    );
-    let err = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(pq_delta)),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap_err();
-    assert!(matches!(err, ParquetError::Corrupt(_)));
+    // 1. 12-byte DELTA_BINARY_PACKED bomb (block_size = 1<<30, miniblocks=1, total_values=33.5M).
+    let mut tw = ThriftWriter::new();
+    tw.uleb(1 << 30);
+    tw.uleb(1);
+    tw.uleb(33_554_432);
+    tw.0.extend_from_slice(&[0, 0, 0]);
+    assert!(matches!(
+        read_pq_err(build_v1(2, 0, 5, 1, tw.0.len() as i32, &tw.0), Vec::new()),
+        ParquetError::Corrupt(_)
+    ));
 
     // 2. 1-byte compressed payloads claiming 256 MiB fail immediately without preallocating 256 MiB.
     for codec in [1, 2, 6, 7] {
-        // SNAPPY=1, GZIP=2, ZSTD=6, LZ4_RAW=7
-        let pq_comp = build_single_page_parquet(
-            1, // INT32
-            codec,
-            0, // PLAIN
-            4,
-            256 * 1024 * 1024,
-            &[0xFF],
-        );
-        let err = read_parquet_batches(
-            Arc::new(OwnedReadAt::from_vec(pq_comp)),
-            None,
+        let err = read_pq_err(
+            build_v1(1, codec, 0, 4, 256 * 1024 * 1024, &[0xFF]),
             Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap_err();
+        );
         assert!(
             matches!(err, ParquetError::Corrupt(_)),
-            "codec={codec} expected Corrupt error, got {err:?}"
+            "codec={codec} got {err:?}"
         );
     }
 
     // 3. Tiny RLE boolean page declaring 20M rows rejected by per-page row cap.
     let rle_bool = [4u8, 0, 0, 0, 0x80, 0x80, 0x80, 0x10];
-    let pq_rle = build_single_page_parquet(
-        0, // BOOLEAN
-        0, // UNCOMPRESSED
-        3, // RLE
-        20_000_000,
-        rle_bool.len() as i32,
-        &rle_bool,
-    );
-    let err = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(pq_rle)),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap_err();
-    assert!(matches!(err, ParquetError::OutOfMemory));
+    assert!(matches!(
+        read_pq_err(
+            build_v1(0, 0, 3, 20_000_000, rle_bool.len() as i32, &rle_bool),
+            Vec::new()
+        ),
+        ParquetError::OutOfMemory
+    ));
 
     // 4. Duplicate DictionaryPage in a single column chunk rejected cleanly.
-    let mut dup_dict = b"PAR1".to_vec();
-    let d_off = dup_dict.len() as i64;
+    let mut b = ParquetFileBuilder::new();
+    let d_off = b.pos();
     let dict_val = 42i32.to_le_bytes();
     for _ in 0..2 {
-        dup_dict.extend_from_slice(&dict_page_header(4, 4, 1));
-        dup_dict.extend_from_slice(&dict_val);
+        b.push_dict_page(&dict_val, 1);
     }
-    let data_off = dup_dict.len() as i64;
-    dup_dict.extend_from_slice(&data_page_v1_header(1, 1, 1, 8));
-    dup_dict.push(0u8);
-    let total = dup_dict.len() as i64 - d_off;
+    let (data_off, _) = b.push_v1_page(&[0u8], 1, 8);
+    let total = b.pos() - d_off;
     let mut cc = ColChunkSpec::plain("c", 1, 1, data_off, total);
     cc.encodings = &[8];
     cc.file_offset = d_off;
     cc.dict_page_offset = Some(d_off);
-    finish_single_col_parquet(&mut dup_dict, ColSchema::req("c", 1), cc, total, 1, 1);
-    let err = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(dup_dict)),
-        None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap_err();
-    assert!(matches!(err, ParquetError::Corrupt(_)));
+    let dup_dict = b.finish_single_col(ColSchema::req("c", 1), cc, total, 1, 1);
+    assert!(matches!(
+        read_pq_err(dup_dict, Vec::new()),
+        ParquetError::Corrupt(_)
+    ));
 }
 
 #[test]
 fn parquet_zstd_corrupt_high_expansion_page_rejects_without_eager_alloc() {
-    // 8 KiB corrupt Zstd frame (valid 128 KiB window header + 2,048 fake 1-byte compressed blocks)
-    // inside a Parquet DATA_PAGE declaring 256 MiB uncompressed_page_size must fail immediately
-    // through incremental Zstd decompression without allocating 256 MiB.
     let mut zstd_corrupt = Vec::new();
     zstd_corrupt.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-    zstd_corrupt.push(0x00); // no FCS, single_segment = 0
-    zstd_corrupt.push(7u8 << 3); // 128 KiB window
+    zstd_corrupt.push(0x00);
+    zstd_corrupt.push(7u8 << 3);
     for i in 0..2048usize {
         let last = u32::from(i + 1 == 2048);
         let hdr: u32 = (1u32 << 3) | (2u32 << 1) | last;
@@ -2805,28 +2206,19 @@ fn parquet_zstd_corrupt_high_expansion_page_rejects_without_eager_alloc() {
         zstd_corrupt.push(0xFF);
     }
 
-    let mut file = b"PAR1".to_vec();
-    let page_off = file.len() as i64;
-    file.extend_from_slice(&data_page_v1_header(
-        256 * 1024 * 1024,
-        zstd_corrupt.len() as i32,
-        1,
+    let hdr = data_page_v1_header(256 * 1024 * 1024, zstd_corrupt.len() as i32, 1, 0);
+    let file = build_single_page_parquet(
+        ColSchema::req("c", 1),
+        6,
         0,
-    ));
-    file.extend_from_slice(&zstd_corrupt);
-    let total = file.len() as i64 - page_off;
-    let mut cc = ColChunkSpec::plain("c", 1, 1, page_off, total);
-    cc.codec = 6; // CompressionCodec::ZSTD
-    cc.total_uncompressed = 256 * 1024 * 1024;
-    finish_single_col_parquet(&mut file, ColSchema::req("c", 1), cc, total, 1, 1);
-
-    let err = read_parquet_batches(
-        Arc::new(OwnedReadAt::from_vec(file)),
+        256 * 1024 * 1024,
+        &hdr,
+        &zstd_corrupt,
+        1,
         None,
-        Vec::new(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap_err();
-    assert!(matches!(err, ParquetError::Corrupt(_)));
+    );
+    assert!(matches!(
+        read_pq_err(file, Vec::new()),
+        ParquetError::Corrupt(_)
+    ));
 }

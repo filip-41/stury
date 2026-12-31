@@ -20,27 +20,24 @@ function createCjsBridge(esmPath) {
     }
   }
 
-  class CompiledQuery {
-    constructor() {
-      throw new SturyError("usage", "use compileQuery() after await init()");
-    }
+  function makeHandleProxy(name, factory) {
+    const cls = {
+      [name]: class {
+        constructor() {
+          throw new SturyError("usage", `use ${factory}() after await init()`);
+        }
 
-    static [Symbol.hasInstance](instance) {
-      if (this === CompiledQuery && loadedMod && instance instanceof loadedMod.CompiledQuery) return true;
-      return Function.prototype[Symbol.hasInstance].call(this, instance);
-    }
+        static [Symbol.hasInstance](instance) {
+          if (this === cls && loadedMod && instance instanceof loadedMod[name]) return true;
+          return Function.prototype[Symbol.hasInstance].call(this, instance);
+        }
+      },
+    }[name];
+    return cls;
   }
 
-  class CompiledSchema {
-    constructor() {
-      throw new SturyError("usage", "use compileSchema() after await init()");
-    }
-
-    static [Symbol.hasInstance](instance) {
-      if (this === CompiledSchema && loadedMod && instance instanceof loadedMod.CompiledSchema) return true;
-      return Function.prototype[Symbol.hasInstance].call(this, instance);
-    }
-  }
+  const CompiledQuery = makeHandleProxy("CompiledQuery", "compileQuery");
+  const CompiledSchema = makeHandleProxy("CompiledSchema", "compileSchema");
 
   function load() {
     if (!loadedPromise) {
@@ -67,34 +64,25 @@ function createCjsBridge(esmPath) {
     return loadedMod;
   }
 
-  return {
+  const api = {
     load,
     async init(input) {
-      const m = await load();
-      return m.init(input);
+      return (await load()).init(input);
     },
     SturyError,
     CompiledQuery,
     CompiledSchema,
-    version: () => reqMod().version(),
-    sniff: (input) => reqMod().sniff(input),
-    validate: (input, format, maxInputBytes) => reqMod().validate(input, format, maxInputBytes),
-    format: (input, fmt, opts) => reqMod().format(input, fmt, opts),
-    convert: (input, to, opts) => reqMod().convert(input, to, opts),
-    query: (expr, input, opts) => reqMod().query(expr, input, opts),
-    diff: (oldInput, newInput, opts) => reqMod().diff(oldInput, newInput, opts),
-    merge: (base, ours, theirs, opts) => reqMod().merge(base, ours, theirs, opts),
-    outline: (input, opts) => reqMod().outline(input, opts),
-    compileQuery: (expr, lang, maxDepth) => reqMod().compileQuery(expr, lang, maxDepth),
-    compileSchema: (schemaDoc, dialect, maxInputBytes) =>
-      reqMod().compileSchema(schemaDoc, dialect, maxInputBytes),
-    schema: {
-      infer: (input, fmt, maxInputBytes) => reqMod().schema.infer(input, fmt, maxInputBytes),
-      validate: (schemaDoc, input, opts) => reqMod().schema.validate(schemaDoc, input, opts),
-      codegen: (schemaDoc, target, opts) => reqMod().schema.codegen(schemaDoc, target, opts),
-      diff: (oldSchema, newSchema, opts) => reqMod().schema.diff(oldSchema, newSchema, opts),
-    },
+    schema: Object.fromEntries(
+      ["infer", "validate", "codegen", "diff"].map((k) => [k, (...a) => reqMod().schema[k](...a)]),
+    ),
   };
+  for (const k of [
+    "version", "sniff", "validate", "format", "convert", "query",
+    "diff", "merge", "outline", "compileQuery", "compileSchema",
+  ]) {
+    api[k] = (...a) => reqMod()[k](...a);
+  }
+  return api;
 }
 
 module.exports = { createCjsBridge };

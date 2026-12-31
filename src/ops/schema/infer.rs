@@ -370,9 +370,7 @@ impl PathStats {
             .filter_map(|(i, &fmt)| ((self.format_mask & (1u16 << i)) != 0).then_some(fmt))
             .collect()
     }
-    /// Returns `true` if string top-k tracking overflowed its bounded capacity.
-    #[must_use]
-    pub const fn str_top_k_overflow(&self) -> bool {
+    const fn str_top_k_overflow(&self) -> bool {
         (self.flags & F_TOPK_OVF) != 0
     }
     /// Returns a privacy-aware [`PathStatsSnapshot`] omitting raw KLL samples and category
@@ -2360,6 +2358,12 @@ mod tests {
         }
         inf
     }
+    fn root_obj(doc: &SchemaDoc) -> &ObjectSpec {
+        let Constraint::Object(obj) = doc.constraint(doc.root) else {
+            panic!("expected root object");
+        };
+        obj
+    }
     fn prop(doc: &SchemaDoc, obj: &ObjectSpec, name: &str) -> SchemaNodeId {
         obj.find_prop(doc.symbols.lookup(name).unwrap())
             .unwrap()
@@ -2408,18 +2412,19 @@ mod tests {
                         s0.type_counts,
                         s0.int_bounds,
                         s0.num_bounds,
-                        s0.lens
+                        s0.lens,
+                        &s0.str_top_k
                     ),
                     (
                         s1.total_count,
                         s1.type_counts,
                         s1.int_bounds,
                         s1.num_bounds,
-                        s1.lens
+                        s1.lens,
+                        &s1.str_top_k
                     ),
                     "path={key}"
                 );
-                assert_eq!(s0.str_top_k, s1.str_top_k, "path={key}");
             }
         }
         assert!(
@@ -2452,12 +2457,10 @@ mod tests {
             inf.observe_json(line.as_bytes()).unwrap();
         }
         let doc = inf.finish().unwrap();
-        assert!(doc.compiled);
-        let Constraint::Object(obj) = doc.constraint(doc.root) else {
-            panic!("expected root object");
-        };
+        let obj = root_obj(&doc);
         assert!(
-            matches!(doc.constraint(prop(&doc, obj, "status")), Constraint::Enum(l) if l.len() == 3)
+            doc.compiled
+                && matches!(doc.constraint(prop(&doc, obj, "status")), Constraint::Enum(l) if l.len() == 3)
         );
         assert!(matches!(
             doc.constraint(prop(&doc, obj, "unique")),
@@ -2510,9 +2513,7 @@ mod tests {
             .unwrap();
         }
         let doc = inf.finish().unwrap();
-        let Constraint::Object(obj) = doc.constraint(doc.root) else {
-            panic!("expected root object");
-        };
+        let obj = root_obj(&doc);
         assert!(
             obj.props.is_empty()
                 && doc
@@ -2532,7 +2533,7 @@ mod tests {
         }
         let doc = inf.finish().unwrap();
         let Constraint::Array(arr) = doc.constraint(doc.root) else {
-            panic!("expected array");
+            panic!("expected array")
         };
         let prefix = doc.prefix_items(arr);
         assert_eq!(prefix.len(), 3);
@@ -2550,10 +2551,7 @@ mod tests {
         inf.observe_json(obj_kv(120, "k", |i| format!("{i}")).as_bytes())
             .unwrap();
         assert!(inf.active_path_count() <= 33 && inf.collapsed_path_count() > 0);
-        let doc = inf.finish().unwrap();
-        assert!(
-            matches!(doc.constraint(doc.root), Constraint::Object(spec) if spec.additional_props.is_some())
-        );
+        assert!(root_obj(&inf.finish().unwrap()).additional_props.is_some());
     }
 
     #[test]
@@ -2564,11 +2562,8 @@ mod tests {
             inf.observe_tape(&tape).unwrap();
         }
         let doc1 = inf.finish().unwrap();
-        let Constraint::Object(obj1) = doc1.constraint(doc1.root) else {
-            panic!();
-        };
         assert!(matches!(
-            doc1.constraint(prop(&doc1, obj1, "code")),
+            doc1.constraint(prop(&doc1, root_obj(&doc1), "code")),
             Constraint::Const(_)
         ));
 
@@ -2588,24 +2583,20 @@ mod tests {
                 )
             })
             .unwrap();
-        assert_eq!(pass, 2);
-        let Constraint::Object(obj2) = doc2.constraint(doc2.root) else {
-            panic!();
-        };
-        assert!(matches!(
-            doc2.constraint(prop(&doc2, obj2, "code")),
-            Constraint::TypeOnly(ST::STRING)
-        ));
+        assert!(
+            pass == 2
+                && matches!(
+                    doc2.constraint(prop(&doc2, root_obj(&doc2), "code")),
+                    Constraint::TypeOnly(ST::STRING)
+                )
+        );
 
         let mut nd = SchemaInferrer::new(InferOptions::default());
         assert_eq!(nd.observe_ndjson(b"{\"a\":1}\n{\"a\":2.5}\n").unwrap(), 2);
         let nd_doc = nd.finish().unwrap();
-        let Constraint::Object(no) = nd_doc.constraint(nd_doc.root) else {
-            panic!();
-        };
         assert!(
             nd_doc
-                .node(prop(&nd_doc, no, "a"))
+                .node(prop(&nd_doc, root_obj(&nd_doc), "a"))
                 .unwrap()
                 .types
                 .contains(ST::JSON_NUM)
@@ -2630,9 +2621,7 @@ mod tests {
             0,
         );
         let doc = infer_batches(&[batch], &["count", "color"], InferOptions::default()).unwrap();
-        let Constraint::Object(obj) = doc.constraint(doc.root) else {
-            panic!();
-        };
+        let obj = root_obj(&doc);
         assert_eq!((obj.props.len(), obj.required.len()), (2, 2));
     }
 
@@ -2641,9 +2630,9 @@ mod tests {
         let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
         assert!(inf_recs(&[deep.as_bytes()]).active_path_count() <= 2 * MAX_DEPTH + 2);
 
-        let long_key = "k".repeat(300);
         let wide = format!(
-            r#"{{"{long_key}":0,{}}}"#,
+            r#"{{"{}":0,{}}}"#,
+            "k".repeat(300),
             (0..160)
                 .map(|i| format!(r#""f{i}":{i}"#))
                 .collect::<Vec<_>>()
@@ -2659,8 +2648,7 @@ mod tests {
         assert!(tu::check_json(&inf_wide.finish().unwrap(), wide.as_bytes()).valid);
 
         let short_s = inf_recs(&[br#"{"s":"a"}"#]);
-        let big = format!(r#"{{"s":"{}"}}"#, "x".repeat(200));
-        let long_s = inf_recs(&[big.as_bytes()]);
+        let long_s = inf_recs(&[format!(r#"{{"s":"{}"}}"#, "x".repeat(200)).as_bytes()]);
         assert!(
             long_s.path_stats("/s").unwrap().estimated_bytes()
                 > short_s.path_stats("/s").unwrap().estimated_bytes() + 100
@@ -2705,9 +2693,8 @@ mod tests {
         });
         let obj = obj_kv(12, "k", |i| format!(r#"{{"x":{i}}}"#));
         inf.observe_json(obj.as_bytes()).unwrap();
-        assert!(inf.active_path_count() <= 6);
         let mv = inf.path_stats("/{*}").expect("expected collapsed MapVal");
-        assert!(mv.type_counts[6] > 0 && mv.type_counts[2] == 0);
+        assert!(inf.active_path_count() <= 6 && mv.type_counts[6] > 0 && mv.type_counts[2] == 0);
         assert!(tu::check_json(&inf.finish().unwrap(), obj.as_bytes()).valid);
     }
 
@@ -2738,7 +2725,7 @@ mod tests {
             let doc = inf_recs(recs).finish().unwrap();
             if expect_obj_slot1 {
                 let Constraint::Array(arr) = doc.constraint(doc.root) else {
-                    panic!();
+                    panic!()
                 };
                 let pref = doc.prefix_items(arr);
                 assert!(
@@ -2799,21 +2786,14 @@ mod tests {
     fn exact_decimal128_bounds_for_large_int_and_float() {
         let recs: &[&[u8]] = &[br#"{"v":9007199254740993}"#, br#"{"v":1.5}"#];
         let doc = inf_recs(recs).finish().unwrap();
-        for r in recs {
-            assert!(tu::check_json(&doc, r).valid);
-        }
-        let Constraint::Object(obj) = doc.constraint(doc.root) else {
-            panic!();
-        };
-        assert!(
-            matches!(doc.constraint(prop(&doc, obj, "v")), Constraint::Numeric(ns) if ns.max == Some(Decimal128::from_i128(9_007_199_254_740_993)))
-        );
-
+        assert!(recs.iter().all(|r| tu::check_json(&doc, r).valid));
+        assert!(matches!(
+            doc.constraint(prop(&doc, root_obj(&doc), "v")),
+            Constraint::Numeric(ns) if ns.max == Some(Decimal128::from_i128(9_007_199_254_740_993))
+        ));
         let recs2: &[&[u8]] = &[br#"{"v":1e100}"#, br#"{"v":1.5}"#];
         let doc2 = inf_recs(recs2).finish().unwrap();
-        for r in recs2 {
-            assert!(tu::check_json(&doc2, r).valid);
-        }
+        assert!(recs2.iter().all(|r| tu::check_json(&doc2, r).valid));
     }
 
     #[test]
@@ -2829,24 +2809,22 @@ mod tests {
                 )
             })
             .collect();
-        let refs: Vec<&[u8]> = recs.iter().map(|s| s.as_bytes()).collect();
+        let refs: Vec<&[u8]> = recs.iter().map(String::as_bytes).collect();
         let doc = inf_recs(&refs).finish().unwrap();
-        let Constraint::Object(root) = doc.constraint(doc.root) else {
-            panic!();
-        };
-        assert!(root.props.is_empty());
+        let root = root_obj(&doc);
         let Constraint::Object(val_obj) = doc.constraint(root.additional_props.unwrap()) else {
-            panic!();
+            panic!()
         };
         assert!(
-            val_obj
-                .find_prop(doc.symbols.lookup("age").unwrap())
-                .is_some()
+            root.props.is_empty()
+                && val_obj
+                    .find_prop(doc.symbols.lookup("age").unwrap())
+                    .is_some()
         );
-        for r in &refs {
-            assert!(tu::check_json(&doc, r).valid);
-        }
-        assert!(!tu::check_json(&doc, br#"{"u99":{"age":"nope"}}"#).valid);
+        assert!(
+            refs.iter().all(|r| tu::check_json(&doc, r).valid)
+                && !tu::check_json(&doc, br#"{"u99":{"age":"nope"}}"#).valid
+        );
 
         let mut inf_p = SchemaInferrer::new(InferOptions {
             max_active_paths: 10,
@@ -2854,9 +2832,7 @@ mod tests {
         });
         refs.iter().for_each(|r| inf_p.observe_json(r).unwrap());
         let doc_p = inf_p.finish().unwrap();
-        for r in &refs {
-            assert!(tu::check_json(&doc_p, r).valid);
-        }
+        assert!(refs.iter().all(|r| tu::check_json(&doc_p, r).valid));
 
         let arecs: Vec<String> = (0..6)
             .map(|i| {
@@ -2870,19 +2846,16 @@ mod tests {
                 )
             })
             .collect();
-        let arefs: Vec<&[u8]> = arecs.iter().map(|s| s.as_bytes()).collect();
+        let arefs: Vec<&[u8]> = arecs.iter().map(String::as_bytes).collect();
         let doc_a = inf_recs(&arefs).finish().unwrap();
-        let Constraint::Object(ra) = doc_a.constraint(doc_a.root) else {
-            panic!();
-        };
         assert!(matches!(
-            doc_a.constraint(ra.additional_props.unwrap()),
+            doc_a.constraint(root_obj(&doc_a).additional_props.unwrap()),
             Constraint::Array(_)
         ));
-        for r in &arefs {
-            assert!(tu::check_json(&doc_a, r).valid);
-        }
-        assert!(!tu::check_json(&doc_a, br#"{"k99":["bad"]}"#).valid);
+        assert!(
+            arefs.iter().all(|r| tu::check_json(&doc_a, r).valid)
+                && !tu::check_json(&doc_a, br#"{"k99":["bad"]}"#).valid
+        );
     }
 
     #[test]
@@ -2901,11 +2874,10 @@ mod tests {
         let (mut ab, mut ba) = (a.clone(), b.clone());
         ab.merge(&b);
         ba.merge(&a);
-        assert_eq!(
-            ab.path_stats("").unwrap().shapes,
-            ba.path_stats("").unwrap().shapes
+        assert!(
+            ab.path_stats("").unwrap().shapes == ba.path_stats("").unwrap().shapes
+                && ab.path_stats("").unwrap().shapes[0].count == 3
         );
-        assert_eq!(ab.path_stats("").unwrap().shapes[0].count, 3);
 
         let (mut s1, mut s2) = (
             PathStats::new(&InferOptions::default()),
@@ -2943,16 +2915,15 @@ mod tests {
         let (mut mab, mut mba) = (ma.clone(), mb.clone());
         mab.merge(&mb);
         mba.merge(&ma);
-        assert_eq!(
-            mab.paths.keys().collect::<Vec<_>>(),
-            mba.paths.keys().collect::<Vec<_>>()
-        );
-        assert!(mab.active_path_count() <= 6 && mab.path_stats("/{*}/x").is_some());
         assert!(
-            mab.paths
-                .keys()
-                .filter(|k| k.len() > 1)
-                .all(|k| mab.paths.contains_key(&k[..k.len() - 1]))
+            mab.paths.keys().collect::<Vec<_>>() == mba.paths.keys().collect::<Vec<_>>()
+                && mab.active_path_count() <= 6
+                && mab.path_stats("/{*}/x").is_some()
+                && mab
+                    .paths
+                    .keys()
+                    .filter(|k| k.len() > 1)
+                    .all(|k| mab.paths.contains_key(&k[..k.len() - 1]))
         );
     }
 
@@ -2995,9 +2966,7 @@ mod tests {
             )
             .unwrap();
             let xdoc = infer_tape(&xtape, InferOptions::default()).unwrap();
-            let Constraint::Object(obj) = xdoc.constraint(xdoc.root) else {
-                panic!();
-            };
+            let obj = root_obj(&xdoc);
             assert!(
                 xdoc.symbols
                     .lookup("@id")
@@ -3020,20 +2989,6 @@ mod tests {
         };
         use alloc::{boxed::Box, sync::Arc};
 
-        let dict_struct_vals = ColumnVector::new(
-            LogicalType::Struct(Arc::from([(Box::from("n"), LogicalType::Int64)])),
-            ColumnData::Struct {
-                fields: vec![(Box::from("n"), tu::col_i64(vec![10, 20]))],
-                len: 2,
-            },
-        );
-        let dict_list_vals = ColumnVector::new(
-            LogicalType::List(Box::new(LogicalType::Int64)),
-            ColumnData::List {
-                offsets: vec![0, 2, 3],
-                values: Box::new(tu::col_i64(vec![1, 2, 3])),
-            },
-        );
         let mk_dict = |vals: ColumnVector<'static>| {
             ColumnVector::new(
                 LogicalType::Dict {
@@ -3046,6 +3001,20 @@ mod tests {
                 },
             )
         };
+        let dict_struct = mk_dict(ColumnVector::new(
+            LogicalType::Struct(Arc::from([(Box::from("n"), LogicalType::Int64)])),
+            ColumnData::Struct {
+                fields: vec![(Box::from("n"), tu::col_i64(vec![10, 20]))],
+                len: 2,
+            },
+        ));
+        let dict_list = mk_dict(ColumnVector::new(
+            LogicalType::List(Box::new(LogicalType::Int64)),
+            ColumnData::List {
+                offsets: vec![0, 2, 3],
+                values: Box::new(tu::col_i64(vec![1, 2, 3])),
+            },
+        ));
         let meta = encode_variant_metadata(&[b"k"]);
         let (mut vviews, mut vbufs) = (Vec::new(), BufferBackingList::Empty);
         for v in [1i64, 2, 3] {
@@ -3093,8 +3062,8 @@ mod tests {
                         buffers: BufferBackingList::Empty,
                     },
                 ),
-                mk_dict(dict_struct_vals),
-                mk_dict(dict_list_vals),
+                dict_struct,
+                dict_list,
                 ColumnVector::new(
                     LogicalType::Variant,
                     ColumnData::Variant(Box::new(VariantColumn::from_parts(meta, vviews, vbufs))),
@@ -3117,9 +3086,7 @@ mod tests {
         );
 
         let doc = inf.finish().unwrap();
-        let Constraint::Object(obj) = doc.constraint(doc.root) else {
-            panic!();
-        };
+        let obj = root_obj(&doc);
         assert!(
             matches!(doc.constraint(prop(&doc, obj, "day")), Constraint::String(sp) if sp.format == Some(StringFormat::Date as u16))
         );
@@ -3153,9 +3120,7 @@ mod tests {
             InferOptions::default(),
         )
         .unwrap();
-        let Constraint::Object(obj) = doc.constraint(doc.root) else {
-            panic!();
-        };
+        let obj = root_obj(&doc);
         assert!(obj.props.len() == 20 && obj.additional_props.is_none());
     }
 

@@ -9,10 +9,10 @@ use stury::engine::{BudgetPool, EngineError, JoinBuildArtifact, JoinTableKind, h
 use stury::host::{InlineExecutor, MemSpillIo, NeverCancel, SpillIo};
 use stury::ir::{DynamicFilterPushdown, JoinKind, JoinSpec};
 use stury::model::columnar::{
-    BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, OwnedBatch,
-    ScalarValue, StringView, TimeUnit, VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn,
-    VariantRef, VectorBatch, variant_enc,
+    ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, StringView, TimeUnit,
+    VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantRef, VectorBatch,
 };
+use stury_fuzz::{backing_from_vec, encode_variant_scalar, flatten_rows, push_string_view};
 
 fn decode_variant_framed(framed: &[u8]) -> Option<(&[u8], &[u8])> {
     if framed.len() < 4 {
@@ -69,16 +69,6 @@ fn key_logical_type(kt: FuzzKeyType) -> LogicalType {
     }
 }
 
-fn encode_variant_scalar(sc: &ScalarValue) -> ScalarValue {
-    let mut raw = Vec::new();
-    variant_enc::encode_scalar(&mut raw, sc);
-    let mut framed = Vec::with_capacity(4 + VARIANT_EMPTY_METADATA.len() + raw.len());
-    framed.extend_from_slice(&(VARIANT_EMPTY_METADATA.len() as u32).to_le_bytes());
-    framed.extend_from_slice(&VARIANT_EMPTY_METADATA);
-    framed.extend_from_slice(&raw);
-    ScalarValue::Variant(framed)
-}
-
 fn decode_key(b: u8, domain: i64, kt: FuzzKeyType) -> ScalarValue {
     if b.is_multiple_of(7) {
         return ScalarValue::Null;
@@ -126,87 +116,71 @@ fn build_col_from_scalars(ty: &LogicalType, vals: &[ScalarValue]) -> ColumnVecto
     let data = match ty {
         LogicalType::Int64 => ColumnData::FlatI64(
             vals.iter()
-                .map(|v| match v {
-                    ScalarValue::Int64(x) => *x,
-                    _ => 0,
-                })
+                .map(|v| if let ScalarValue::Int64(x) = v { *x } else { 0 })
                 .collect(),
         ),
         LogicalType::Float64 => ColumnData::FlatF64(
             vals.iter()
-                .map(|v| match v {
-                    ScalarValue::Float64(x) => *x,
-                    _ => 0.0,
+                .map(|v| {
+                    if let ScalarValue::Float64(x) = v {
+                        *x
+                    } else {
+                        0.0
+                    }
                 })
                 .collect(),
         ),
         LogicalType::Decimal { .. } => ColumnData::FlatI128(
             vals.iter()
-                .map(|v| match v {
-                    ScalarValue::Decimal128 { value, .. } => *value,
-                    _ => 0,
+                .map(|v| {
+                    if let ScalarValue::Decimal128 { value, .. } = v {
+                        *value
+                    } else {
+                        0
+                    }
                 })
                 .collect(),
         ),
         LogicalType::Timestamp64 { .. } => ColumnData::FlatI64(
             vals.iter()
-                .map(|v| match v {
-                    ScalarValue::Timestamp64 { ticks, .. } => *ticks,
-                    _ => 0,
+                .map(|v| {
+                    if let ScalarValue::Timestamp64 { ticks, .. } = v {
+                        *ticks
+                    } else {
+                        0
+                    }
                 })
                 .collect(),
         ),
         LogicalType::Utf8 => {
-            let mut views = Vec::with_capacity(n);
-            let mut arena = Vec::new();
+            let (mut views, mut arena) = (Vec::with_capacity(n), Vec::new());
             for v in vals {
                 if let ScalarValue::Utf8(s) = v {
-                    let b = s.as_bytes();
-                    if let Some(sv) = StringView::try_new_inline(b) {
-                        views.push(sv);
-                    } else {
-                        let off = arena.len() as u32;
-                        arena.extend_from_slice(b);
-                        views.push(StringView::new_outline(b, 0, off));
-                    }
+                    push_string_view(&mut views, &mut arena, s.as_bytes());
                 } else {
                     views.push(StringView::EMPTY);
                 }
             }
-            let buffers = if arena.is_empty() {
-                BufferBackingList::Empty
-            } else {
-                BufferBackingList::One(BufferBacking::from_vec(arena))
-            };
-            ColumnData::StringView { views, buffers }
+            ColumnData::StringView {
+                views,
+                buffers: backing_from_vec(arena),
+            }
         }
         LogicalType::Variant => {
-            let mut views = Vec::with_capacity(n);
-            let mut arena = Vec::new();
+            let (mut views, mut arena) = (Vec::with_capacity(n), Vec::new());
             for v in vals {
                 if let ScalarValue::Variant(framed) = v
                     && let Some((_, raw)) = decode_variant_framed(framed)
                 {
-                    if let Some(sv) = StringView::try_new_inline(raw) {
-                        views.push(sv);
-                    } else {
-                        let off = arena.len() as u32;
-                        arena.extend_from_slice(raw);
-                        views.push(StringView::new_outline(raw, 0, off));
-                    }
+                    push_string_view(&mut views, &mut arena, raw);
                 } else {
                     views.push(VariantColumn::null_view());
                 }
             }
-            let buffers = if arena.is_empty() {
-                BufferBackingList::Empty
-            } else {
-                BufferBackingList::One(BufferBacking::from_vec(arena))
-            };
             ColumnData::Variant(Box::new(VariantColumn::from_parts(
                 VARIANT_EMPTY_METADATA.to_vec(),
                 views,
-                buffers,
+                backing_from_vec(arena),
             )))
         }
         _ => unreachable!(),
@@ -304,19 +278,56 @@ fn canonicalize_scalar(s: &ScalarValue, variant_delim: bool) -> String {
     }
 }
 
-fn collect_sorted_rows(batches: &[OwnedBatch], kind: JoinKind, n_keys: usize) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    for b in batches {
-        for r in 0..b.len() {
-            rows.push(
-                b.columns
-                    .iter()
-                    .map(|c| c.slice_row_typed_scalar(r))
-                    .collect::<Vec<_>>(),
+fn collect_sorted_rows(
+    batches: &[VectorBatch<'_>],
+    kind: JoinKind,
+    n_keys: usize,
+) -> Vec<Vec<String>> {
+    let mut rows = flatten_rows(batches, true);
+    normalize_and_sort_rows(&mut rows, kind, n_keys)
+}
+
+fn decode_rows(
+    raw: &[(u8, u8)],
+    limit: usize,
+    id_base: i64,
+    domain: i64,
+    kt: FuzzKeyType,
+) -> Vec<(ScalarValue, ScalarValue, i64)> {
+    raw.iter()
+        .take(limit)
+        .enumerate()
+        .map(|(i, &(a, b))| {
+            (
+                decode_key(a, domain, kt),
+                decode_key(b, domain, kt),
+                id_base + i as i64,
+            )
+        })
+        .collect()
+}
+
+fn assert_join_parity<S: std::fmt::Debug>(
+    expected: Result<&Vec<Vec<String>>, &()>,
+    actual: Result<(Vec<VectorBatch<'_>>, S), EngineError>,
+    kind: JoinKind,
+    kt: FuzzKeyType,
+    n_keys: usize,
+    allow_oom: bool,
+    label: &str,
+) {
+    match (expected, actual) {
+        (Err(()), Err(EngineError::CardinalityViolation(_))) => {}
+        (Ok(exp), Ok((batches, _))) => {
+            assert_eq!(
+                collect_sorted_rows(&batches, kind, n_keys),
+                *exp,
+                "{label} mismatch for {kind:?} {kt:?}"
             );
         }
+        (_, Err(EngineError::OutOfMemory)) if allow_oom => {}
+        (exp, act) => panic!("unexpected {label} parity: exp={exp:?}, act={act:?}"),
     }
-    normalize_and_sort_rows(&mut rows, kind, n_keys)
 }
 
 fn normalize_and_sort_rows(
@@ -374,6 +385,10 @@ fn reference_nested_loop(
     let mut right_matched = vec![false; eff_right.len()];
     let mut seen_left: Vec<(ScalarValue, ScalarValue)> = Vec::new();
 
+    let row_cols =
+        |r: &(ScalarValue, ScalarValue, i64)| [r.0.clone(), r.1.clone(), ScalarValue::Int64(r.2)];
+    let null3 = [ScalarValue::Null, ScalarValue::Null, ScalarValue::Null];
+
     for l in left {
         if kind == JoinKind::LeftDelim {
             let k = (
@@ -402,18 +417,11 @@ fn reference_nested_loop(
                 Some(false) => {}
             }
         }
-        let l_cols = vec![l.0.clone(), l.1.clone(), ScalarValue::Int64(l.2)];
+        let l_cols = row_cols(l).to_vec();
         match kind {
-            JoinKind::Semi => {
-                if !matches.is_empty() {
-                    out.push(l_cols);
-                }
-            }
-            JoinKind::Anti => {
-                if matches.is_empty() {
-                    out.push(l_cols);
-                }
-            }
+            JoinKind::Semi if !matches.is_empty() => out.push(l_cols),
+            JoinKind::Anti if matches.is_empty() => out.push(l_cols),
+            JoinKind::Semi | JoinKind::Anti => {}
             JoinKind::Mark => {
                 let mut row = l_cols;
                 row.push(if !matches.is_empty() {
@@ -430,12 +438,11 @@ fn reference_nested_loop(
                     return Err(());
                 }
                 let mut row = l_cols;
-                if let Some(&ri) = matches.first() {
-                    let r = &eff_right[ri];
-                    row.extend([r.0.clone(), r.1.clone(), ScalarValue::Int64(r.2)]);
-                } else {
-                    row.extend([ScalarValue::Null, ScalarValue::Null, ScalarValue::Null]);
-                }
+                row.extend(
+                    matches
+                        .first()
+                        .map_or_else(|| null3.clone(), |&ri| row_cols(&eff_right[ri])),
+                );
                 out.push(row);
             }
             JoinKind::Inner
@@ -447,15 +454,14 @@ fn reference_nested_loop(
                 if matches.is_empty() {
                     if matches!(kind, JoinKind::Left | JoinKind::Full) {
                         let mut row = l_cols;
-                        row.extend([ScalarValue::Null, ScalarValue::Null, ScalarValue::Null]);
+                        row.extend(null3.clone());
                         out.push(row);
                     }
                 } else {
                     for &ri in &matches {
                         right_matched[ri] = true;
-                        let r = &eff_right[ri];
                         let mut row = l_cols.clone();
-                        row.extend([r.0.clone(), r.1.clone(), ScalarValue::Int64(r.2)]);
+                        row.extend(row_cols(&eff_right[ri]));
                         out.push(row);
                     }
                 }
@@ -467,15 +473,9 @@ fn reference_nested_loop(
     if matches!(kind, JoinKind::Right | JoinKind::Full) {
         for (ri, &matched) in right_matched.iter().enumerate() {
             if !matched {
-                let r = &eff_right[ri];
-                out.push(vec![
-                    ScalarValue::Null,
-                    ScalarValue::Null,
-                    ScalarValue::Null,
-                    r.0.clone(),
-                    r.1.clone(),
-                    ScalarValue::Int64(r.2),
-                ]);
+                let mut row = null3.to_vec();
+                row.extend(row_cols(&eff_right[ri]));
+                out.push(row);
             }
         }
     }
@@ -488,18 +488,19 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
 
-    let kind = match inp.kind_idx % 10 {
-        0 => JoinKind::Inner,
-        1 => JoinKind::Left,
-        2 => JoinKind::Right,
-        3 => JoinKind::Full,
-        4 => JoinKind::Semi,
-        5 => JoinKind::Anti,
-        6 => JoinKind::Mark,
-        7 => JoinKind::Single,
-        8 => JoinKind::LeftDelim,
-        _ => JoinKind::RightDelim,
-    };
+    const KINDS: [JoinKind; 10] = [
+        JoinKind::Inner,
+        JoinKind::Left,
+        JoinKind::Right,
+        JoinKind::Full,
+        JoinKind::Semi,
+        JoinKind::Anti,
+        JoinKind::Mark,
+        JoinKind::Single,
+        JoinKind::LeftDelim,
+        JoinKind::RightDelim,
+    ];
+    let kind = KINDS[usize::from(inp.kind_idx % 10)];
     let n_keys = if inp.two_keys { 2 } else { 1 };
     let default_neq = matches!(kind, JoinKind::LeftDelim | JoinKind::RightDelim);
     let null_eq = if default_neq {
@@ -512,32 +513,8 @@ fuzz_target!(|data: &[u8]| {
     let domain = ((inp.domain % 12) + 2) as i64;
     let kt = inp.key_type;
 
-    let mut left_rows: Vec<(ScalarValue, ScalarValue, i64)> = inp
-        .left_raw
-        .iter()
-        .take(36)
-        .enumerate()
-        .map(|(i, &(a, b))| {
-            (
-                decode_key(a, domain, kt),
-                decode_key(b, domain, kt),
-                i as i64,
-            )
-        })
-        .collect();
-    let mut right_rows: Vec<(ScalarValue, ScalarValue, i64)> = inp
-        .right_raw
-        .iter()
-        .take(40)
-        .enumerate()
-        .map(|(i, &(a, b))| {
-            (
-                decode_key(a, domain, kt),
-                decode_key(b, domain, kt),
-                1000 + i as i64,
-            )
-        })
-        .collect();
+    let mut left_rows = decode_rows(&inp.left_raw, 36, 0, domain, kt);
+    let mut right_rows = decode_rows(&inp.right_raw, 40, 1000, domain, kt);
 
     // Heavy skew mode (`>= 85%` duplicate hot key) to trigger horizontal chunk-sliced spill.
     if inp.heavy_skew && !matches!(kind, JoinKind::Single) {
@@ -578,17 +555,15 @@ fuzz_target!(|data: &[u8]| {
         &InlineExecutor,
         &NeverCancel,
     );
-    match (expected.as_ref(), actual) {
-        (Err(()), Err(EngineError::CardinalityViolation(_))) => {}
-        (Ok(exp), Ok((batches, _))) => {
-            assert_eq!(
-                collect_sorted_rows(&batches, kind, n_keys),
-                *exp,
-                "hash_join mismatch for {kind:?} {kt:?}"
-            );
-        }
-        (exp, act) => panic!("unexpected result parity: exp={exp:?}, act={act:?}"),
-    }
+    assert_join_parity(
+        expected.as_ref(),
+        actual,
+        kind,
+        kt,
+        n_keys,
+        false,
+        "hash_join",
+    );
 
     // 2. DynamicFilter zero-false-negative check + PerfectArray vs Unchained parity.
     if let Ok(art) = JoinBuildArtifact::build_from_batches(
@@ -685,18 +660,15 @@ fuzz_target!(|data: &[u8]| {
             &InlineExecutor,
             &NeverCancel,
         );
-        match (expected.as_ref(), spilled) {
-            (Err(()), Err(EngineError::CardinalityViolation(_))) => {}
-            (Ok(exp), Ok((batches, _))) => {
-                assert_eq!(
-                    collect_sorted_rows(&batches, kind, n_keys),
-                    *exp,
-                    "grace_spill mismatch for {kind:?} {kt:?}"
-                );
-            }
-            (_, Err(EngineError::OutOfMemory)) => {}
-            (exp, act) => panic!("unexpected spill parity: exp={exp:?}, act={act:?}"),
-        }
+        assert_join_parity(
+            expected.as_ref(),
+            spilled,
+            kind,
+            kt,
+            n_keys,
+            true,
+            "grace_spill",
+        );
         assert_eq!(spill_io.spill_bytes(), 0, "spill handle leaked");
     }
 });

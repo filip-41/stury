@@ -1,12 +1,11 @@
 //! Lossless CST edit (JSON, JSONC, YAML, TOML, XML, HTML5) and semantic diff/patch benchmarks.
 
-use std::fs;
 use std::path::Path;
 
 use stury::formats::html::edit::HtmlEditor;
 use stury::{DiffOptions, EditOptions, EditStep, EditTarget, FormatId, ValueSpec};
 
-use super::push_case;
+use super::{push_case, read_fixture};
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
@@ -54,7 +53,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     ];
 
     for (case_id, file, fmt, path_keys, desc) in edit_specs {
-        let data = fs::read(fixtures_dir.join(file)).map_err(|e| format!("read {file}: {e}"))?;
+        let data = read_fixture(fixtures_dir, file)?;
         let len = data.len() as u64;
 
         let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
@@ -86,10 +85,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 2. Semantic Diff (500-item JSON pair) & RFC 6902 Patch apply
     {
-        let a = fs::read(fixtures_dir.join("edit_a.json"))
-            .map_err(|e| format!("read edit_a.json: {e}"))?;
-        let b = fs::read(fixtures_dir.join("edit_b.json"))
-            .map_err(|e| format!("read edit_b.json: {e}"))?;
+        let a = read_fixture(fixtures_dir, "edit_a.json")?;
+        let b = read_fixture(fixtures_dir, "edit_b.json")?;
         let len = (a.len() + b.len()) as u64;
 
         let diff_res = stury::diff(&a, &b, FormatId::Json, &DiffOptions::default())
@@ -136,8 +133,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 3. Lossless HTML5 Edit over 500-section page with unclosed <li>, comments, and <script>
     {
-        let html = fs::read(fixtures_dir.join("page_edit_500.html"))
-            .map_err(|e| format!("read page_edit_500.html: {e}"))?;
+        let html = read_fixture(fixtures_dir, "page_edit_500.html")?;
         let len = html.len() as u64;
         let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
             let mut ed = HtmlEditor::parse(&html).expect("html editor parse");

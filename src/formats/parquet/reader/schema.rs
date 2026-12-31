@@ -303,35 +303,15 @@ pub(super) fn build_schema_tree(schema: &[SchemaElement]) -> Result<SchemaTree, 
             let kind = nodes[frame.node_idx].kind;
             let logical_type = match kind {
                 SchemaNodeKind::Struct => {
-                    let fields: Vec<(Box<str>, LogicalType)> = nodes[frame.node_idx]
-                        .children
-                        .iter()
-                        .map(|&c| {
-                            (
-                                Box::from(nodes[c].name.as_str()),
-                                nodes[c].logical_type.clone(),
-                            )
-                        })
-                        .collect();
-                    LogicalType::Struct(Arc::from(fields))
+                    LogicalType::Struct(collect_struct_fields(&nodes, frame.node_idx))
                 }
                 SchemaNodeKind::List | SchemaNodeKind::Repeated => {
                     let elem_idx = nodes[frame.node_idx].children[0];
                     LogicalType::List(Box::new(nodes[elem_idx].logical_type.clone()))
                 }
-                SchemaNodeKind::Map => {
-                    let fields: Vec<(Box<str>, LogicalType)> = nodes[frame.node_idx]
-                        .children
-                        .iter()
-                        .map(|&c| {
-                            (
-                                Box::from(nodes[c].name.as_str()),
-                                nodes[c].logical_type.clone(),
-                            )
-                        })
-                        .collect();
-                    LogicalType::List(Box::new(LogicalType::Struct(Arc::from(fields))))
-                }
+                SchemaNodeKind::Map => LogicalType::List(Box::new(LogicalType::Struct(
+                    collect_struct_fields(&nodes, frame.node_idx),
+                ))),
                 SchemaNodeKind::Leaf => unreachable!(),
             };
             let leaf_lo = nodes[frame.node_idx].leaf_lo;
@@ -635,4 +615,18 @@ pub(super) fn build_schema_tree(schema: &[SchemaElement]) -> Result<SchemaTree, 
         top_schema,
         root: 0,
     })
+}
+
+fn collect_struct_fields(nodes: &[SchemaNode], node_idx: usize) -> Arc<[(Box<str>, LogicalType)]> {
+    let fields: Vec<(Box<str>, LogicalType)> = nodes[node_idx]
+        .children
+        .iter()
+        .map(|&c| {
+            (
+                Box::from(nodes[c].name.as_str()),
+                nodes[c].logical_type.clone(),
+            )
+        })
+        .collect();
+    Arc::from(fields)
 }

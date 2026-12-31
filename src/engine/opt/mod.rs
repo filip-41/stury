@@ -30,11 +30,7 @@ use crate::model::write::format_scalar_json;
 
 use super::EngineError;
 
-#[allow(unused_imports)]
-pub(crate) use aegraph::optimize_exprs_aegraph;
 pub use decorrelate::decorrelate_plan;
-#[allow(unused_imports)]
-pub(crate) use passes::run_relational_passes;
 
 /// Configuration knobs for the 3-stage optimizer.
 #[derive(Debug, Clone)]

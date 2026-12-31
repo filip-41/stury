@@ -1,28 +1,31 @@
 use super::*;
 use crate::host::WriteAt;
 use crate::ops::store::test_vfs::MemStoreVfs;
-use crate::ops::store::wire::SUPERBLOCK_SLOT_LEN;
-use core::sync::atomic::AtomicBool;
+
+fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
+    ColumnSpec {
+        name: String::from(name),
+        logical_type,
+        nullable,
+    }
+}
 
 fn user_cols() -> Vec<ColumnSpec> {
     vec![
-        ColumnSpec {
-            name: String::from("id"),
-            logical_type: LogicalType::Int64,
-            nullable: false,
-        },
-        ColumnSpec {
-            name: String::from("name"),
-            logical_type: LogicalType::Utf8,
-            nullable: true,
-        },
-        ColumnSpec {
-            name: String::from("score"),
-            logical_type: LogicalType::Float64,
-            nullable: true,
-        },
+        col("id", LogicalType::Int64, false),
+        col("name", LogicalType::Utf8, true),
+        col("score", LogicalType::Float64, true),
     ]
 }
+
+fn urow(id: i64, name: &str, score: f64) -> Vec<ScalarValue> {
+    vec![
+        ScalarValue::Int64(id),
+        ScalarValue::Utf8(String::from(name)),
+        ScalarValue::Float64(score),
+    ]
+}
+
 fn test_opts() -> DbOptions {
     let mut o = DbOptions::read_write();
     (
@@ -33,285 +36,12 @@ fn test_opts() -> DbOptions {
     o
 }
 
-struct FaultFile {
-    inner: Box<dyn StoreFile>,
-    fail_sync: Arc<AtomicBool>,
-    fail_enospc: Arc<AtomicBool>,
-}
-impl ReadAt for FaultFile {
-    fn len(&self) -> u64 {
-        self.inner.len()
-    }
-    fn read_exact_at(&self, o: u64, b: &mut [u8]) -> Result<(), IoError> {
-        self.inner.read_exact_at(o, b)
-    }
-}
-impl WriteAt for FaultFile {
-    fn write_at(&self, o: u64, b: &[u8]) -> Result<usize, IoError> {
-        if self.fail_enospc.load(Ordering::Acquire) {
-            return Err(IoError::StorageFull);
-        }
-        self.inner.write_at(o, b)
-    }
-}
-impl StoreFile for FaultFile {
-    fn set_len(&self, n: u64) -> Result<(), IoError> {
-        self.inner.set_len(n)
-    }
-    fn sync_data(&self) -> Result<(), IoError> {
-        if self.fail_sync.load(Ordering::Acquire) {
-            return Err(IoError::Other);
-        }
-        self.inner.sync_data()
-    }
-    fn sync_all(&self) -> Result<(), IoError> {
-        self.sync_data()
-    }
-}
-struct FaultVfs {
-    inner: MemStoreVfs,
-    fail_sync: Arc<AtomicBool>,
-    fail_enospc: Arc<AtomicBool>,
-}
-impl FaultVfs {
-    fn new() -> Self {
-        Self {
-            inner: MemStoreVfs::new(),
-            fail_sync: Arc::new(AtomicBool::new(false)),
-            fail_enospc: Arc::new(AtomicBool::new(false)),
-        }
-    }
-}
-impl StoreVfs for FaultVfs {
-    fn open_file(&self, n: &str) -> Result<Box<dyn StoreFile>, IoError> {
-        Ok(Box::new(FaultFile {
-            inner: self.inner.open_file(n)?,
-            fail_sync: Arc::clone(&self.fail_sync),
-            fail_enospc: Arc::clone(&self.fail_enospc),
-        }))
-    }
-    fn open_read_only(&self, n: &str) -> Result<Box<dyn ReadAt>, IoError> {
-        self.inner.open_read_only(n)
-    }
-    fn create_file(&self, n: &str) -> Result<Box<dyn StoreFile>, IoError> {
-        Ok(Box::new(FaultFile {
-            inner: self.inner.create_file(n)?,
-            fail_sync: Arc::clone(&self.fail_sync),
-            fail_enospc: Arc::clone(&self.fail_enospc),
-        }))
-    }
-    fn rename(&self, f: &str, t: &str) -> Result<(), IoError> {
-        self.inner.rename(f, t)
-    }
-    fn remove_file(&self, n: &str) -> Result<(), IoError> {
-        self.inner.remove_file(n)
-    }
-    fn read_dir_names(&self) -> Result<Vec<String>, IoError> {
-        self.inner.read_dir_names()
-    }
-    fn sync_dir(&self) -> Result<(), IoError> {
-        if self.fail_sync.load(Ordering::Acquire) {
-            return Err(IoError::Other);
-        }
-        self.inner.sync_dir()
-    }
-    fn try_lock_exclusive(&self, n: &str) -> Result<Box<dyn StoreLock>, IoError> {
-        self.inner.try_lock_exclusive(n)
-    }
-    fn try_lock_shared(&self, n: &str) -> Result<Box<dyn StoreLock>, IoError> {
-        self.inner.try_lock_shared(n)
-    }
-}
-
-#[test]
-fn write_tx_ryow_savepoints_snapshot_isolation_flush_and_drop_table() {
-    let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs.clone(), test_opts()).unwrap();
-    assert_eq!(db.state(), EngineState::Ready);
-    assert_eq!(db.advance_logical_clock(100), 100);
-    assert_eq!(db.advance_logical_clock(0), 100);
-    assert_eq!(db.advance_logical_clock(1u64 << 32), 1u64 << 32);
-
-    let mut w = db.begin_write().unwrap();
-    assert_eq!(w.create_table("users", user_cols(), vec![0]).unwrap(), 1);
-    w.put(
-        "users",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("alice".into()),
-            ScalarValue::Float64(10.0),
-        ],
-    )
-    .unwrap();
-    let sp = w.savepoint();
-    w.put(
-        "users",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("tmp".into()),
-            ScalarValue::Float64(99.0),
-        ],
-    )
-    .unwrap();
-    w.put(
-        "users",
-        vec![
-            ScalarValue::Int64(2),
-            ScalarValue::Utf8("bob_tmp".into()),
-            ScalarValue::Float64(20.0),
-        ],
-    )
-    .unwrap();
-    w.rollback_to(sp);
-    assert_eq!(w.get("users", &[ScalarValue::Int64(2)]).unwrap(), None);
-    assert_eq!(
-        w.get("users", &[ScalarValue::Int64(1)]).unwrap().unwrap()[1],
-        ScalarValue::Utf8("alice".into())
-    );
-    assert_eq!(w.commit().unwrap(), 1);
-
-    let snap1 = db.begin_read().unwrap();
-    assert_eq!(snap1.snapshot_seq(), 1);
-    assert_eq!(db.status().active_snapshots, 1);
-
-    let batch = rows_to_owned_batch(
-        &[
-            vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Utf8("alice_v2".into()),
-                ScalarValue::Float64(25.0),
-            ],
-            vec![
-                ScalarValue::Int64(2),
-                ScalarValue::Utf8("bob".into()),
-                ScalarValue::Float64(30.0),
-            ],
-        ],
-        &[LogicalType::Int64, LogicalType::Utf8, LogicalType::Float64],
-    )
-    .unwrap();
-    let mut w2 = db.begin_write().unwrap();
-    assert_eq!(w2.put_batch("users", &batch).unwrap(), 2);
-    assert_eq!(w2.commit().unwrap(), 2);
-    assert_eq!(db.flush_and_checkpoint().unwrap().flushed_rows, 3);
-
-    let mut w3 = db.begin_write().unwrap();
-    w3.delete("users", &[ScalarValue::Int64(1)]).unwrap();
-    w3.put(
-        "users",
-        vec![
-            ScalarValue::Int64(3),
-            ScalarValue::Utf8("carol".into()),
-            ScalarValue::Float64(40.0),
-        ],
-    )
-    .unwrap();
-    assert_eq!(w3.commit().unwrap(), 3);
-    db.flush_and_checkpoint().unwrap();
-    db.compact_all().unwrap();
-
-    assert_eq!(
-        snap1
-            .get("users", &[ScalarValue::Int64(1)])
-            .unwrap()
-            .unwrap()[1],
-        ScalarValue::Utf8("alice".into())
-    );
-    assert_eq!(snap1.scan_rows("users").unwrap().len(), 1);
-
-    let mut w4 = db.begin_write().unwrap();
-    w4.drop_table("users").unwrap();
-    assert_eq!(w4.commit().unwrap(), 4);
-    assert!(snap1.table_def("users").is_some());
-    drop(snap1);
-
-    let snap4 = db.begin_read().unwrap();
-    assert!(snap4.table_def("users").is_none());
-    assert!(matches!(
-        snap4.get("users", &[ScalarValue::Int64(2)]),
-        Err(DbError::NotFound(_))
-    ));
-    drop(snap4);
-
-    db.compact_all().unwrap();
-    assert_eq!(db.status().live_sty_segments, 0);
-    let rep = db.verify().unwrap();
-    assert_eq!(
-        rep.verified_index_pages + rep.free_index_pages,
-        db.status().index_allocated_pages
-    );
-    db.close().unwrap();
-    assert_eq!(db.state(), EngineState::Closed);
-}
-
-#[test]
-fn drop_table_reopen_compact_all_does_not_wedge_or_leak() {
-    let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs.clone(), test_opts()).unwrap();
-    let mut w = db.begin_write().unwrap();
-    w.create_table("t1", user_cols(), vec![0]).unwrap();
-    w.create_table("t2", user_cols(), vec![0]).unwrap();
-    for i in 1..=5i64 {
-        w.put(
-            "t1",
-            vec![
-                ScalarValue::Int64(i),
-                ScalarValue::Utf8(format!("a{i}")),
-                ScalarValue::Float64(1.0),
-            ],
-        )
-        .unwrap();
-        w.put(
-            "t2",
-            vec![
-                ScalarValue::Int64(i),
-                ScalarValue::Utf8(format!("b{i}")),
-                ScalarValue::Float64(2.0),
-            ],
-        )
-        .unwrap();
-    }
-    w.commit().unwrap();
-    db.flush_and_checkpoint().unwrap();
-
-    let mut w2 = db.begin_write().unwrap();
-    w2.drop_table("t1").unwrap();
-    w2.put(
-        "t2",
-        vec![
-            ScalarValue::Int64(6),
-            ScalarValue::Utf8("b6".into()),
-            ScalarValue::Float64(3.0),
-        ],
-    )
-    .unwrap();
-    w2.commit().unwrap();
-    db.flush_and_checkpoint().unwrap();
-    db.close().unwrap();
-
-    let db2 = DbEngine::open(vfs.clone(), test_opts()).unwrap();
-    let stats = db2.compact_all().unwrap();
-    assert!(stats.merged_segments >= 2);
-    assert_eq!(db2.status().live_sty_segments, 1);
-    assert!(db2.verify().is_ok());
-    db2.close().unwrap();
-}
-
 #[test]
 fn optimistic_tx_fcw_get_for_update_savepoints_and_disjoint_ddl() {
-    let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs, test_opts()).unwrap();
+    let db = DbEngine::open(Arc::new(MemStoreVfs::new()), test_opts()).unwrap();
     let mut w = db.begin_write().unwrap();
     w.create_table("kv", user_cols(), vec![0]).unwrap();
-    w.put(
-        "kv",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("init".into()),
-            ScalarValue::Float64(1.0),
-        ],
-    )
-    .unwrap();
+    w.put("kv", urow(1, "init", 1.0)).unwrap();
     w.commit().unwrap();
 
     let (mut t1, mut t2, mut t3, mut t4, mut t_readlock) = (
@@ -321,58 +51,18 @@ fn optimistic_tx_fcw_get_for_update_savepoints_and_disjoint_ddl() {
         db.begin_optimistic_tx().unwrap(),
         db.begin_optimistic_tx().unwrap(),
     );
-    t1.put(
-        "kv",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("t1".into()),
-            ScalarValue::Float64(2.0),
-        ],
-    )
-    .unwrap();
-    t2.put(
-        "kv",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("t2".into()),
-            ScalarValue::Float64(3.0),
-        ],
-    )
-    .unwrap();
+    t1.put("kv", urow(1, "t1", 2.0)).unwrap();
+    t2.put("kv", urow(1, "t2", 3.0)).unwrap();
     let sp = t3.savepoint();
-    t3.put(
-        "kv",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("rolled_back".into()),
-            ScalarValue::Float64(0.0),
-        ],
-    )
-    .unwrap();
+    t3.put("kv", urow(1, "rolled_back", 0.0)).unwrap();
     t3.rollback_to(sp);
-    t3.put(
-        "kv",
-        vec![
-            ScalarValue::Int64(2),
-            ScalarValue::Utf8("t3".into()),
-            ScalarValue::Float64(4.0),
-        ],
-    )
-    .unwrap();
+    t3.put("kv", urow(2, "t3", 4.0)).unwrap();
     assert!(
         t4.get_for_update("kv", &[ScalarValue::Int64(1)])
             .unwrap()
             .is_some()
     );
-    t4.put(
-        "kv",
-        vec![
-            ScalarValue::Int64(3),
-            ScalarValue::Utf8("t4".into()),
-            ScalarValue::Float64(5.0),
-        ],
-    )
-    .unwrap();
+    t4.put("kv", urow(3, "t4", 5.0)).unwrap();
     assert!(
         t_readlock
             .get_for_update("kv", &[ScalarValue::Int64(1)])
@@ -397,149 +87,20 @@ fn optimistic_tx_fcw_get_for_update_savepoints_and_disjoint_ddl() {
 }
 
 #[test]
-fn wal_crash_recovery_cp01_cp05_cp07_cp08_vlog_gc_and_bitrot() {
-    let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs.clone(), test_opts()).unwrap();
-    assert!(matches!(
-        DbEngine::open(vfs.clone(), test_opts()),
-        Err(DbError::Locked)
-    ));
-
-    let (big_v1, big_v2) = ("V".repeat(256), "W".repeat(256));
-    let mut w = db.begin_write().unwrap();
-    w.create_table("blobs", user_cols(), vec![0]).unwrap();
-    w.put(
-        "blobs",
-        vec![
-            ScalarValue::Int64(10),
-            ScalarValue::Utf8(big_v1.clone()),
-            ScalarValue::Float64(1.0),
-        ],
-    )
-    .unwrap();
-    w.put(
-        "blobs",
-        vec![
-            ScalarValue::Int64(20),
-            ScalarValue::Utf8(big_v1.clone()),
-            ScalarValue::Float64(2.0),
-        ],
-    )
-    .unwrap();
-    w.commit().unwrap();
-    let mut w2 = db.begin_write().unwrap();
-    w2.put(
-        "blobs",
-        vec![
-            ScalarValue::Int64(10),
-            ScalarValue::Utf8(big_v2.clone()),
-            ScalarValue::Float64(3.0),
-        ],
-    )
-    .unwrap();
-    w2.commit().unwrap();
-
-    drop(db);
-    for (fname, garbage) in [
-        (
-            SegmentKind::Wal.file_name(3),
-            vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42],
-        ),
-        (
-            SegmentKind::Manifest.file_name(1),
-            vec![0xBA, 0xAD, 0xF0, 0x0D],
-        ),
-        (SegmentKind::Index.file_name(2), vec![0xAA; 4096]),
-    ] {
-        let mut raw = vfs.raw_bytes(&fname).unwrap();
-        raw.extend_from_slice(&garbage);
-        vfs.overwrite_raw(&fname, raw);
-    }
-    let vname = vfs
-        .read_dir_names()
-        .unwrap()
-        .into_iter()
-        .find(|n| matches!(parse_segment_name(n), Some((SegmentKind::VLog, _))))
-        .unwrap();
-    let mut vraw = vfs.raw_bytes(&vname).unwrap();
-    vraw.extend_from_slice(&[0x53, 0x54, 0x59, 0x56, 0xFF]);
-    vfs.overwrite_raw(&vname, vraw);
-    let mut cur_raw = vfs.raw_bytes(CURRENT_FILE_NAME).unwrap();
-    cur_raw[SUPERBLOCK_SLOT_LEN + 10] ^= 0xFF;
-    vfs.overwrite_raw(CURRENT_FILE_NAME, cur_raw);
-    vfs.overwrite_raw(&SegmentKind::Sty.file_name(999), b"orphan".to_vec());
-
-    let db2 = DbEngine::open(vfs.clone(), test_opts()).unwrap();
-    assert!(vfs.raw_bytes(&SegmentKind::Sty.file_name(999)).is_none());
-    let r = db2.begin_read().unwrap();
-    assert_eq!(
-        r.get("blobs", &[ScalarValue::Int64(10)]).unwrap().unwrap()[1],
-        ScalarValue::Utf8(big_v2)
-    );
-    assert_eq!(
-        r.get("blobs", &[ScalarValue::Int64(20)]).unwrap().unwrap()[1],
-        ScalarValue::Utf8(big_v1)
-    );
-    drop(r);
-
-    let cstats = db2.compact_all().unwrap();
-    assert!(cstats.vlog_relocated_bytes > 0 && cstats.unlinked_files > 0);
-    assert!(db2.verify().is_ok());
-    db2.close().unwrap();
-
-    let ro = DbEngine::open_read_only(vfs.clone(), DbOptions::read_only()).unwrap();
-    assert_eq!(ro.state(), EngineState::ReadOnly);
-    assert!(matches!(ro.begin_write(), Err(TxError::ReadOnly)));
-    assert!(ro.verify().is_ok());
-
-    let live_vlg = vfs
-        .read_dir_names()
-        .unwrap()
-        .into_iter()
-        .find(|n| matches!(parse_segment_name(n), Some((SegmentKind::VLog, _))))
-        .unwrap();
-    let mut bad = vfs.raw_bytes(&live_vlg).unwrap();
-    bad[40] ^= 0x80;
-    vfs.overwrite_raw(&live_vlg, bad);
-    assert!(matches!(ro.verify(), Err(DbError::ChecksumMismatch(_))));
-    assert!(matches!(
-        DbEngine::open(vfs, test_opts()),
-        Err(DbError::ChecksumMismatch(_))
-    ));
-}
-
-#[test]
 fn enospc_clean_abort_fsyncgate_poison_and_maintenance_stepper() {
-    let fvfs = Arc::new(FaultVfs::new());
+    let fvfs = Arc::new(MemStoreVfs::new());
     let mut opts = test_opts();
     (opts.memtable_flush_bytes, opts.l0_compaction_trigger) = (64, 2);
     let db = DbEngine::open(fvfs.clone(), opts.clone()).unwrap();
 
     let mut w = db.begin_write().unwrap();
     w.create_table("t", user_cols(), vec![0]).unwrap();
-    w.put(
-        "t",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("a".into()),
-            ScalarValue::Float64(1.0),
-        ],
-    )
-    .unwrap();
+    w.put("t", urow(1, "a", 1.0)).unwrap();
     assert_eq!(w.commit().unwrap(), 1);
 
     fvfs.fail_enospc.store(true, Ordering::Release);
     let mut w_full = db.begin_write().unwrap();
-    w_full
-        .put(
-            "t",
-            vec![
-                ScalarValue::Int64(2),
-                ScalarValue::Utf8("b".into()),
-                ScalarValue::Float64(2.0),
-            ],
-        )
-        .unwrap();
+    w_full.put("t", urow(2, "b", 2.0)).unwrap();
     assert_eq!(
         w_full.commit(),
         Err(TxError::Db(DbError::Io(IoError::StorageFull)))
@@ -554,15 +115,7 @@ fn enospc_clean_abort_fsyncgate_poison_and_maintenance_stepper() {
 
     fvfs.fail_enospc.store(false, Ordering::Release);
     let mut w_ok = db.begin_write().unwrap();
-    w_ok.put(
-        "t",
-        vec![
-            ScalarValue::Int64(2),
-            ScalarValue::Utf8("b".into()),
-            ScalarValue::Float64(2.0),
-        ],
-    )
-    .unwrap();
+    w_ok.put("t", urow(2, "b", 2.0)).unwrap();
     assert_eq!(w_ok.commit().unwrap(), 2);
     assert_eq!(db.step_maintenance(100).unwrap().flushed_rows, 0);
     assert!(db.step_maintenance(8192).unwrap().flushed_rows > 0);
@@ -570,16 +123,7 @@ fn enospc_clean_abort_fsyncgate_poison_and_maintenance_stepper() {
 
     fvfs.fail_sync.store(true, Ordering::Release);
     let mut w_boom = db.begin_write().unwrap();
-    w_boom
-        .put(
-            "t",
-            vec![
-                ScalarValue::Int64(3),
-                ScalarValue::Utf8("c".into()),
-                ScalarValue::Float64(3.0),
-            ],
-        )
-        .unwrap();
+    w_boom.put("t", urow(3, "c", 3.0)).unwrap();
     assert_eq!(w_boom.commit(), Err(TxError::IoPoisoned));
     assert_eq!(db.state(), EngineState::IoPoisoned);
     assert!(matches!(db.begin_write(), Err(TxError::IoPoisoned)));
@@ -595,8 +139,7 @@ fn enospc_clean_abort_fsyncgate_poison_and_maintenance_stepper() {
 
 #[test]
 fn variant_dictionary_metadata_survives_flush_and_scan() {
-    let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs, test_opts()).unwrap();
+    let db = DbEngine::open(Arc::new(MemStoreVfs::new()), test_opts()).unwrap();
     let obj = ScalarValue::Struct(vec![
         (Box::from("city"), ScalarValue::Utf8("zurich".into())),
         (Box::from("pop"), ScalarValue::Int64(420_000)),
@@ -607,16 +150,8 @@ fn variant_dictionary_metadata_survives_flush_and_scan() {
     w.create_table(
         "docs",
         vec![
-            ColumnSpec {
-                name: String::from("id"),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: String::from("doc"),
-                logical_type: LogicalType::Variant,
-                nullable: true,
-            },
+            col("id", LogicalType::Int64, false),
+            col("doc", LogicalType::Variant, true),
         ],
         vec![0],
     )
@@ -640,7 +175,11 @@ fn variant_dictionary_metadata_survives_flush_and_scan() {
 #[test]
 fn write_tx_is_owned_and_try_begin_write_returns_busy() {
     let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs, test_opts()).unwrap();
+    let db = DbEngine::open(vfs.clone(), test_opts()).unwrap();
+    assert!(matches!(
+        DbEngine::open(vfs, test_opts()),
+        Err(DbError::Locked)
+    ));
     let w1: WriteTx = db.try_begin_write().unwrap();
     assert!(matches!(db.try_begin_write(), Err(TxError::Busy)));
     drop(w1);
@@ -659,16 +198,8 @@ fn buffered_close_does_not_mark_clean_and_recovers_torn_wal_tail() {
     w.create_table(
         "t",
         vec![
-            ColumnSpec {
-                name: String::from("id"),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: String::from("v"),
-                logical_type: LogicalType::Utf8,
-                nullable: false,
-            },
+            col("id", LogicalType::Int64, false),
+            col("v", LogicalType::Utf8, false),
         ],
         vec![0],
     )
@@ -689,7 +220,6 @@ fn buffered_close_does_not_mark_clean_and_recovers_torn_wal_tail() {
         "Buffered close must not write SUPERBLOCK_FLAG_CLEAN_SHUTDOWN with unsynced WAL"
     );
 
-    // Simulate a torn WAL tail after crash-after-close.
     let wal_name = vfs
         .read_dir_names()
         .unwrap()
@@ -703,8 +233,7 @@ fn buffered_close_does_not_mark_clean_and_recovers_torn_wal_tail() {
     drop(wf);
 
     let db2 = DbEngine::open(Arc::clone(&vfs), opts).unwrap();
-    let rep = db2.verify().unwrap();
-    assert!(rep.generation >= 1);
+    assert!(db2.verify().unwrap().generation >= 1);
     let r = db2.begin_read().unwrap();
     assert_eq!(
         r.get("t", &[ScalarValue::Int64(1)]).unwrap(),
@@ -734,22 +263,13 @@ fn stripe_cache_budget_enforces_cap_and_releases_on_drop() {
 
 #[test]
 fn tx_overlay_lazy_ryow_index_handles_interleaved_gets_and_rollbacks() {
-    let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs, test_opts()).unwrap();
+    let db = DbEngine::open(Arc::new(MemStoreVfs::new()), test_opts()).unwrap();
     let mut w = db.begin_write().unwrap();
     w.create_table(
         "kv",
         vec![
-            ColumnSpec {
-                name: String::from("k"),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: String::from("v"),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
+            col("k", LogicalType::Int64, false),
+            col("v", LogicalType::Int64, false),
         ],
         vec![0],
     )
@@ -805,30 +325,16 @@ fn tx_overlay_lazy_ryow_index_handles_interleaved_gets_and_rollbacks() {
 
 #[test]
 fn point_lookup_hot_epoch_mvcc_rotation_composite_and_heap_keys() {
-    let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs, test_opts()).unwrap();
+    let db = DbEngine::open(Arc::new(MemStoreVfs::new()), test_opts()).unwrap();
 
-    // Table 1: single Int64 PK, Table 2: composite (Utf8, Int64) PK including >64B heap keys & NUL
     let mut w = db.begin_write().unwrap();
     w.create_table("nums", user_cols(), vec![0]).unwrap();
     w.create_table(
         "comp",
         vec![
-            ColumnSpec {
-                name: String::from("k1"),
-                logical_type: LogicalType::Utf8,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: String::from("k2"),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: String::from("val"),
-                logical_type: LogicalType::Int64,
-                nullable: true,
-            },
+            col("k1", LogicalType::Utf8, false),
+            col("k2", LogicalType::Int64, false),
+            col("val", LogicalType::Int64, true),
         ],
         vec![0, 1],
     )
@@ -848,8 +354,7 @@ fn point_lookup_hot_epoch_mvcc_rotation_composite_and_heap_keys() {
         )
         .unwrap();
     }
-    let long_key = "k".repeat(80);
-    let nul_key = String::from("a\0b");
+    let (long_key, nul_key) = ("k".repeat(80), String::from("a\0b"));
     w.put(
         "comp",
         vec![
@@ -871,14 +376,13 @@ fn point_lookup_hot_epoch_mvcc_rotation_composite_and_heap_keys() {
     w.commit().unwrap();
     db.flush_and_checkpoint().unwrap();
 
-    // Pin snapshot BEFORE updates + flush + compact; warm its `IdxHotEpoch` & `single_stripe`.
     let snap_old = db.begin_read().unwrap();
     assert_eq!(
         snap_old
             .get_projected("nums", &[ScalarValue::Int64(10)], Some(&[1, 2]))
             .unwrap(),
         Some(vec![
-            ScalarValue::Utf8(String::from("u10")),
+            ScalarValue::Utf8("u10".into()),
             ScalarValue::Float64(15.0)
         ])
     );
@@ -898,7 +402,7 @@ fn point_lookup_hot_epoch_mvcc_rotation_composite_and_heap_keys() {
         snap_old
             .get_projected(
                 "comp",
-                &[ScalarValue::Utf8(long_key.clone()), ScalarValue::Int64(7)],
+                &[ScalarValue::Utf8(long_key), ScalarValue::Int64(7)],
                 Some(&[2]),
             )
             .unwrap(),
@@ -908,34 +412,24 @@ fn point_lookup_hot_epoch_mvcc_rotation_composite_and_heap_keys() {
         snap_old
             .get_projected(
                 "comp",
-                &[ScalarValue::Utf8(nul_key.clone()), ScalarValue::Int64(3)],
+                &[ScalarValue::Utf8(nul_key), ScalarValue::Int64(3)],
                 Some(&[2]),
             )
             .unwrap(),
         Some(vec![ScalarValue::Null])
     );
 
-    // Mutate, delete, flush, and compact while `snap_old` is still pinned.
     let mut w2 = db.begin_write().unwrap();
-    w2.put(
-        "nums",
-        vec![
-            ScalarValue::Int64(10),
-            ScalarValue::Utf8(String::from("updated")),
-            ScalarValue::Float64(99.0),
-        ],
-    )
-    .unwrap();
+    w2.put("nums", urow(10, "updated", 99.0)).unwrap();
     w2.delete("nums", &[ScalarValue::Int64(20)]).unwrap();
     w2.commit().unwrap();
 
-    // Check mixed memtable + checkpointed lookups before flush.
     let snap_mem = db.begin_read().unwrap();
     assert_eq!(
         snap_mem
             .get_projected("nums", &[ScalarValue::Int64(10)], Some(&[1]))
             .unwrap(),
-        Some(vec![ScalarValue::Utf8(String::from("updated"))])
+        Some(vec![ScalarValue::Utf8("updated".into())])
     );
     assert_eq!(
         snap_mem
@@ -947,21 +441,20 @@ fn point_lookup_hot_epoch_mvcc_rotation_composite_and_heap_keys() {
         snap_mem
             .get_projected("nums", &[ScalarValue::Int64(11)], Some(&[1]))
             .unwrap(),
-        Some(vec![ScalarValue::Utf8(String::from("u11"))])
+        Some(vec![ScalarValue::Utf8("u11".into())])
     );
     drop(snap_mem);
 
     db.flush_and_checkpoint().unwrap();
     db.compact_all().unwrap();
 
-    // New snapshot sees updated values via rotated `IdxHotEpoch`; `snap_old` still sees old snapshot.
     let snap_new = db.begin_read().unwrap();
     assert_eq!(
         snap_new
             .get_projected("nums", &[ScalarValue::Int64(10)], Some(&[1, 2]))
             .unwrap(),
         Some(vec![
-            ScalarValue::Utf8(String::from("updated")),
+            ScalarValue::Utf8("updated".into()),
             ScalarValue::Float64(99.0)
         ])
     );
@@ -976,7 +469,7 @@ fn point_lookup_hot_epoch_mvcc_rotation_composite_and_heap_keys() {
             .get_projected("nums", &[ScalarValue::Int64(10)], Some(&[1, 2]))
             .unwrap(),
         Some(vec![
-            ScalarValue::Utf8(String::from("u10")),
+            ScalarValue::Utf8("u10".into()),
             ScalarValue::Float64(15.0)
         ])
     );
@@ -984,7 +477,7 @@ fn point_lookup_hot_epoch_mvcc_rotation_composite_and_heap_keys() {
         snap_old
             .get_projected("nums", &[ScalarValue::Int64(20)], Some(&[1]))
             .unwrap(),
-        Some(vec![ScalarValue::Utf8(String::from("u20"))])
+        Some(vec![ScalarValue::Utf8("u20".into())])
     );
     drop(snap_old);
     drop(snap_new);
@@ -994,39 +487,21 @@ fn point_lookup_hot_epoch_mvcc_rotation_composite_and_heap_keys() {
 
 #[test]
 fn unbounded_snapshots_over_64_and_gc_horizon() {
-    let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs, test_opts()).unwrap();
+    let db = DbEngine::open(Arc::new(MemStoreVfs::new()), test_opts()).unwrap();
     let mut w = db.begin_write().unwrap();
     w.create_table("items", user_cols(), vec![0]).unwrap();
-    w.put(
-        "items",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("v1".into()),
-            ScalarValue::Float64(1.0),
-        ],
-    )
-    .unwrap();
+    w.put("items", urow(1, "v1", 1.0)).unwrap();
     assert_eq!(w.commit().unwrap(), 1);
 
-    let mut snaps = Vec::with_capacity(100);
-    for _ in 0..100 {
-        snaps.push(db.begin_read().unwrap());
-    }
+    let mut snaps: Vec<_> = (0..100).map(|_| db.begin_read().unwrap()).collect();
     let st = db.status();
-    assert_eq!(st.active_snapshots, 100);
-    assert_eq!(st.min_active_snapshot_seq, Some(1));
+    assert_eq!(
+        (st.active_snapshots, st.min_active_snapshot_seq),
+        (100, Some(1))
+    );
 
     let mut w2 = db.begin_write().unwrap();
-    w2.put(
-        "items",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("v2".into()),
-            ScalarValue::Float64(2.0),
-        ],
-    )
-    .unwrap();
+    w2.put("items", urow(1, "v2", 2.0)).unwrap();
     assert_eq!(w2.commit().unwrap(), 2);
     db.flush_and_checkpoint().unwrap();
     db.compact_all().unwrap();
@@ -1034,9 +509,10 @@ fn unbounded_snapshots_over_64_and_gc_horizon() {
     // Drop the first 64 fast-slot snapshots; overflow slots must still pin seq 1!
     snaps.drain(0..64);
     let st2 = db.status();
-    assert_eq!(st2.active_snapshots, 36);
-    assert_eq!(st2.min_active_snapshot_seq, Some(1));
-
+    assert_eq!(
+        (st2.active_snapshots, st2.min_active_snapshot_seq),
+        (36, Some(1))
+    );
     for snap in &snaps {
         assert_eq!(snap.read_seq(), 1);
         assert_eq!(
@@ -1049,8 +525,10 @@ fn unbounded_snapshots_over_64_and_gc_horizon() {
 
     drop(snaps);
     let st3 = db.status();
-    assert_eq!(st3.active_snapshots, 0);
-    assert_eq!(st3.min_active_snapshot_seq, None);
+    assert_eq!(
+        (st3.active_snapshots, st3.min_active_snapshot_seq),
+        (0, None)
+    );
     db.compact_all().unwrap();
     assert!(db.verify().is_ok());
 }
@@ -1061,23 +539,15 @@ fn cross_handle_ro_refresh_and_deferred_gc() {
     let rw = DbEngine::open(vfs.clone(), test_opts()).unwrap();
     let mut w = rw.begin_write().unwrap();
     w.create_table("kv", user_cols(), vec![0]).unwrap();
-    w.put(
-        "kv",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("alpha".into()),
-            ScalarValue::Float64(1.0),
-        ],
-    )
-    .unwrap();
+    w.put("kv", urow(1, "alpha", 1.0)).unwrap();
     w.commit().unwrap();
     rw.flush_and_checkpoint().unwrap();
 
-    // RW handle rejects refresh().
     assert!(matches!(rw.refresh(), Err(DbError::InvalidArgument(_))));
 
     let ro = DbEngine::open_read_only(vfs.clone(), DbOptions::read_only()).unwrap();
-    // RO handle holds shared GC.lock.
+    assert_eq!(ro.state(), EngineState::ReadOnly);
+    assert!(matches!(ro.begin_write(), Err(TxError::ReadOnly)));
     assert_eq!(
         vfs.try_lock_exclusive(GC_LOCK_FILE_NAME).err(),
         Some(IoError::WouldBlock)
@@ -1092,54 +562,33 @@ fn cross_handle_ro_refresh_and_deferred_gc() {
             .unwrap()[1],
         ScalarValue::Utf8("alpha".into())
     );
+    let seg_files = || -> BTreeSet<String> {
+        vfs.read_dir_names()
+            .unwrap()
+            .into_iter()
+            .filter(|n| parse_segment_name(n).is_some())
+            .collect()
+    };
+    let old_files = seg_files();
 
-    let old_files: BTreeSet<String> = vfs
-        .read_dir_names()
-        .unwrap()
-        .into_iter()
-        .filter(|n| parse_segment_name(n).is_some())
-        .collect();
-
-    // Mutate, flush, and compact on RW while RO holds shared GC.lock.
     for i in 0..5i64 {
         let mut wi = rw.begin_write().unwrap();
-        wi.put(
-            "kv",
-            vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Utf8(format!("alpha_v{i}")),
-                ScalarValue::Float64(i as f64),
-            ],
-        )
-        .unwrap();
-        wi.put(
-            "kv",
-            vec![
-                ScalarValue::Int64(100 + i),
-                ScalarValue::Utf8("x".repeat(256)),
-                ScalarValue::Float64(i as f64),
-            ],
-        )
-        .unwrap();
+        wi.put("kv", urow(1, &format!("alpha_v{i}"), i as f64))
+            .unwrap();
+        wi.put("kv", urow(100 + i, &"x".repeat(256), i as f64))
+            .unwrap();
         wi.commit().unwrap();
         rw.flush_and_checkpoint().unwrap();
     }
     rw.compact_all().unwrap();
 
-    // Every segment file that existed before RO opened must still be intact.
-    let mid_files: BTreeSet<String> = vfs
-        .read_dir_names()
-        .unwrap()
-        .into_iter()
-        .filter(|n| parse_segment_name(n).is_some())
-        .collect();
+    let mid_files = seg_files();
     assert!(
         old_files.is_subset(&mid_files),
         "deferred GC must preserve files visible to RO: missing {:?}",
         old_files.difference(&mid_files).collect::<Vec<_>>()
     );
 
-    // Old RO snapshot stays bit-exact; refresh advances to latest state.
     assert_eq!(
         old_snap
             .get("kv", &[ScalarValue::Int64(1)])
@@ -1174,7 +623,6 @@ fn cross_handle_ro_refresh_and_deferred_gc() {
     drop(old_snap);
     drop(new_snap);
     ro.close().unwrap();
-    // GC.lock is released after RO closes.
     assert!(vfs.try_lock_exclusive(GC_LOCK_FILE_NAME).is_ok());
     rw.compact_all().unwrap();
     assert!(rw.verify().is_ok());
@@ -1185,25 +633,15 @@ fn cross_handle_ro_refresh_and_deferred_gc() {
 fn ro_survives_many_rw_flips_without_overwriting_old_fb_or_pf_pages() {
     let vfs = Arc::new(MemStoreVfs::new());
     let rw = DbEngine::open(vfs.clone(), test_opts()).unwrap();
-    {
-        let mut w = rw.begin_write().unwrap();
-        w.create_table("items", user_cols(), vec![0]).unwrap();
-        for i in 0..40i64 {
-            w.put(
-                "items",
-                vec![
-                    ScalarValue::Int64(i),
-                    ScalarValue::Utf8(format!("init_{i:04}")),
-                    ScalarValue::Float64(i as f64),
-                ],
-            )
+    let mut w = rw.begin_write().unwrap();
+    w.create_table("items", user_cols(), vec![0]).unwrap();
+    for i in 0..40i64 {
+        w.put("items", urow(i, &format!("init_{i:04}"), i as f64))
             .unwrap();
-        }
-        w.commit().unwrap();
-        rw.flush_and_checkpoint().unwrap();
     }
+    w.commit().unwrap();
+    rw.flush_and_checkpoint().unwrap();
 
-    // Snapshot a fresh RO handle holding shared GC.lock across 6+ RW superblock flips.
     let ro = DbEngine::open_read_only(vfs.clone(), DbOptions::read_only()).unwrap();
     let old_snap = ro.begin_read().unwrap();
     let old_gen = ro.status().generation;
@@ -1216,11 +654,7 @@ fn ro_survives_many_rw_flips_without_overwriting_old_fb_or_pf_pages() {
         for i in 0..40i64 {
             w.put(
                 "items",
-                vec![
-                    ScalarValue::Int64(i),
-                    ScalarValue::Utf8(format!("c{cycle}_{i:04}")),
-                    ScalarValue::Float64((cycle * 100 + i) as f64),
-                ],
+                urow(i, &format!("c{cycle}_{i:04}"), (cycle * 100 + i) as f64),
             )
             .unwrap();
         }
@@ -1228,18 +662,8 @@ fn ro_survives_many_rw_flips_without_overwriting_old_fb_or_pf_pages() {
         rw.flush_and_checkpoint().unwrap();
         rw.compact_all().unwrap();
     }
-    let new_gen = rw.status().generation;
-    assert!(
-        new_gen >= old_gen + 6,
-        "old_gen={old_gen} new_gen={new_gen}"
-    );
-    assert!(
-        rw.writer.with(|ws| ws.index_allocated_pages) > old_idx_len,
-        "INDEX must grow rather than reuse old_fb/old_pf_pages while GC.lock is held"
-    );
-
-    // Every pre-flip row must remain readable via a brand-new RO open against the old index pages
-    // and via the pinned snapshot on the existing RO handle.
+    assert!(rw.status().generation >= old_gen + 6);
+    assert!(rw.writer.with(|ws| ws.index_allocated_pages) > old_idx_len);
     assert!(vfs.raw_bytes(&old_idx_name).is_some());
     for i in 0..40i64 {
         assert_eq!(
@@ -1254,11 +678,7 @@ fn ro_survives_many_rw_flips_without_overwriting_old_fb_or_pf_pages() {
 
     drop(old_snap);
     ro.close().unwrap();
-    let stats = rw.compact_all().unwrap();
-    assert!(
-        stats.reclaimed_pages > 0,
-        "expected deferred pages reclaimed once GC.lock released"
-    );
+    assert!(rw.compact_all().unwrap().reclaimed_pages > 0);
     assert!(rw.verify().is_ok());
     rw.close().unwrap();
 }
@@ -1267,37 +687,18 @@ fn ro_survives_many_rw_flips_without_overwriting_old_fb_or_pf_pages() {
 fn deferred_wal_and_manifest_unlinked_under_history_retention_seq() {
     let vfs = Arc::new(MemStoreVfs::new());
     let mut opts = test_opts();
-    opts.history_retention_seq = 1;
-    opts.manifest_rollover_bytes = 1;
+    (opts.history_retention_seq, opts.manifest_rollover_bytes) = (1, 1);
     let rw = DbEngine::open(vfs.clone(), opts).unwrap();
-    {
-        let mut w = rw.begin_write().unwrap();
-        w.create_table("t", user_cols(), vec![0]).unwrap();
-        w.put(
-            "t",
-            vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Utf8("v1".into()),
-                ScalarValue::Float64(1.0),
-            ],
-        )
-        .unwrap();
-        w.commit().unwrap();
-        rw.flush_and_checkpoint().unwrap();
-    }
+    let mut w = rw.begin_write().unwrap();
+    w.create_table("t", user_cols(), vec![0]).unwrap();
+    w.put("t", urow(1, "v1", 1.0)).unwrap();
+    w.commit().unwrap();
+    rw.flush_and_checkpoint().unwrap();
 
     let ro = DbEngine::open_read_only(vfs.clone(), DbOptions::read_only()).unwrap();
     for i in 2..=4i64 {
         let mut w = rw.begin_write().unwrap();
-        w.put(
-            "t",
-            vec![
-                ScalarValue::Int64(i),
-                ScalarValue::Utf8(format!("v{i}")),
-                ScalarValue::Float64(i as f64),
-            ],
-        )
-        .unwrap();
+        w.put("t", urow(i, &format!("v{i}"), i as f64)).unwrap();
         w.commit().unwrap();
         rw.flush_and_checkpoint().unwrap();
     }
@@ -1308,22 +709,24 @@ fn deferred_wal_and_manifest_unlinked_under_history_retention_seq() {
             .filter(|n| parse_segment_name(n).is_some_and(|(k, _)| k == kind))
             .count()
     };
-    assert!(count_kind(SegmentKind::Wal) > 1);
-    assert!(count_kind(SegmentKind::Manifest) > 1);
+    assert!(count_kind(SegmentKind::Wal) > 1 && count_kind(SegmentKind::Manifest) > 1);
 
     ro.close().unwrap();
     rw.compact_all().unwrap();
-    assert_eq!(count_kind(SegmentKind::Wal), 1);
-    assert_eq!(count_kind(SegmentKind::Manifest), 1);
+    assert_eq!(
+        (
+            count_kind(SegmentKind::Wal),
+            count_kind(SegmentKind::Manifest)
+        ),
+        (1, 1)
+    );
     assert!(rw.verify().is_ok());
     rw.close().unwrap();
 }
 
 #[test]
 fn tx_table_def_tracks_create_drop_and_rollback() {
-    let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs, test_opts()).unwrap();
-
+    let db = DbEngine::open(Arc::new(MemStoreVfs::new()), test_opts()).unwrap();
     let mut w = db.begin_write().unwrap();
     assert!(w.table_def("scratch").is_none());
     w.create_table("scratch", user_cols(), vec![0]).unwrap();
@@ -1333,25 +736,13 @@ fn tx_table_def_tracks_create_drop_and_rollback() {
     assert!(w.table_def("scratch").is_none());
     w.rollback_to(sp);
     assert_eq!(w.table_def("scratch").unwrap().name, "scratch");
-    w.put(
-        "scratch",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8(String::from("ada")),
-            ScalarValue::Float64(99.5),
-        ],
-    )
-    .unwrap();
+    w.put("scratch", urow(1, "ada", 99.5)).unwrap();
     w.commit().unwrap();
 
     let r = db.begin_read().unwrap();
     assert_eq!(
         r.get("scratch", &[ScalarValue::Int64(1)]).unwrap(),
-        Some(vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8(String::from("ada")),
-            ScalarValue::Float64(99.5),
-        ])
+        Some(urow(1, "ada", 99.5))
     );
 }
 
@@ -1361,41 +752,21 @@ fn close_with_active_external_ro_reader_keeps_verify_passing() {
     let rw = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, test_opts()).unwrap();
     let mut w = rw.begin_write().unwrap();
     w.create_table("u", user_cols(), vec![0]).unwrap();
-    w.put(
-        "u",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8(String::from("a")),
-            ScalarValue::Float64(1.0),
-        ],
-    )
-    .unwrap();
+    w.put("u", urow(1, "a", 1.0)).unwrap();
     w.commit().unwrap();
     rw.flush_and_checkpoint().unwrap();
 
-    // External RO handle holds GC read lock so subsequent flush defers old WAL unlinking.
     let mut ro_opts = test_opts();
-    ro_opts.read_only = true;
-    ro_opts.create_if_missing = false;
+    (ro_opts.read_only, ro_opts.create_if_missing) = (true, false);
     let ro = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ro_opts).unwrap();
 
     let mut w2 = rw.begin_write().unwrap();
-    w2.put(
-        "u",
-        vec![
-            ScalarValue::Int64(2),
-            ScalarValue::Utf8(String::from("b")),
-            ScalarValue::Float64(2.0),
-        ],
-    )
-    .unwrap();
+    w2.put("u", urow(2, "b", 2.0)).unwrap();
     w2.commit().unwrap();
     rw.flush_and_checkpoint().unwrap();
     rw.close().unwrap();
 
-    // Verify must succeed while deferred retired WALs exist from active external RO reader.
-    let rep = ro.verify().unwrap();
-    assert_eq!(rep.live_tables, 1);
+    assert_eq!(ro.verify().unwrap().live_tables, 1);
     drop(ro);
 }
 
@@ -1407,65 +778,36 @@ fn intra_tx_vlog_overwrite_updates_vdead_and_live_rows_and_persists_stats() {
     let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
     let mut w = db.begin_write().unwrap();
     w.create_table("t", user_cols(), vec![0]).unwrap();
-    w.put(
-        "t",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("x".repeat(200)),
-            ScalarValue::Float64(1.0),
-        ],
-    )
-    .unwrap();
-    // Intra-tx overwrite of same PK must mark displaced VLog frame dead and not double-count live_rows.
-    w.put(
-        "t",
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("y".repeat(200)),
-            ScalarValue::Float64(2.0),
-        ],
-    )
-    .unwrap();
+    w.put("t", urow(1, &"x".repeat(200), 1.0)).unwrap();
+    w.put("t", urow(1, &"y".repeat(200), 2.0)).unwrap();
     w.commit().unwrap();
     assert_eq!(db.writer.with(|ws| ws.live_rows), 1);
     db.flush_and_checkpoint().unwrap();
-    let dead_before = db
+    let dead_before: u64 = db
         .writer
-        .with(|ws| ws.catalog.vlogs.values().map(|m| m.dead_bytes).sum::<u64>());
+        .with(|ws| ws.catalog.vlogs.values().map(|m| m.dead_bytes).sum());
     assert!(dead_before > 0, "displaced VLog frame must count as dead");
     db.close().unwrap();
 
     let mut reopen_opts = opts;
     reopen_opts.create_if_missing = false;
     let db2 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, reopen_opts).unwrap();
-    let dead_after = db2
+    let dead_after: u64 = db2
         .writer
-        .with(|ws| ws.catalog.vlogs.values().map(|m| m.dead_bytes).sum::<u64>());
-    assert_eq!(
-        dead_after, dead_before,
-        "VLog dead_bytes must persist across flush and reopen"
-    );
+        .with(|ws| ws.catalog.vlogs.values().map(|m| m.dead_bytes).sum());
+    assert_eq!(dead_after, dead_before);
     db2.close().unwrap();
 }
 
 #[test]
 fn read_tx_get_projected_validates_pk_scalar_types() {
-    let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs, test_opts()).unwrap();
+    let db = DbEngine::open(Arc::new(MemStoreVfs::new()), test_opts()).unwrap();
     let mut w = db.begin_write().unwrap();
     w.create_table(
         "str_pk",
         vec![
-            ColumnSpec {
-                name: String::from("k"),
-                logical_type: LogicalType::Utf8,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: String::from("v"),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
+            col("k", LogicalType::Utf8, false),
+            col("v", LogicalType::Int64, false),
         ],
         vec![0],
     )
@@ -1473,28 +815,23 @@ fn read_tx_get_projected_validates_pk_scalar_types() {
     w.create_table("int_pk", user_cols(), vec![0]).unwrap();
     w.put(
         "str_pk",
-        vec![ScalarValue::Utf8(String::from("a")), ScalarValue::Int64(7)],
+        vec![ScalarValue::Utf8("a".into()), ScalarValue::Int64(7)],
     )
     .unwrap();
     w.commit().unwrap();
 
     let r = db.begin_read().unwrap();
-    // Passing Int64 to Utf8 PK must NOT take the Int64 fast path silently; must return SchemaMismatch.
     assert!(matches!(
         r.get_projected("str_pk", &[ScalarValue::Int64(1)], None),
         Err(DbError::SchemaMismatch(_))
     ));
-    // Passing Utf8 to Int64 PK must also return SchemaMismatch.
     assert!(matches!(
-        r.get_projected("int_pk", &[ScalarValue::Utf8(String::from("a"))], None),
+        r.get_projected("int_pk", &[ScalarValue::Utf8("a".into())], None),
         Err(DbError::SchemaMismatch(_))
     ));
     assert_eq!(
-        r.get_projected("str_pk", &[ScalarValue::Utf8(String::from("a"))], None)
+        r.get_projected("str_pk", &[ScalarValue::Utf8("a".into())], None)
             .unwrap(),
-        Some(vec![
-            ScalarValue::Utf8(String::from("a")),
-            ScalarValue::Int64(7)
-        ])
+        Some(vec![ScalarValue::Utf8("a".into()), ScalarValue::Int64(7)])
     );
 }

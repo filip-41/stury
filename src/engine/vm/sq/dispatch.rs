@@ -6,15 +6,14 @@ use alloc::vec::Vec;
 
 use crate::engine::stdlib::{
     base32_decode_str, base32_encode_bytes, base58_decode_str, base58_encode_bytes, bytes_to_hex,
-    crc32_ieee, hmac_sha256_bytes, hmac_sha512_bytes, net, sha1_bytes, sha512_bytes,
-    uuid_v7_string,
+    crc32_ieee, hmac_sha512_bytes, net, sha1_bytes, sha512_bytes, uuid_v7_string,
 };
-use crate::ir::{BuiltinId, EvalDialect, JqBinOp, JqProgram, Op, SqPatternKind};
+use crate::ir::{BuiltinId, EvalDialect, JqBinOp, JqProgram, Op};
 
 use super::super::eval_vm_stdlib_builtin;
 use super::super::jq::{
-    EvalLimits, apply_with_facts, eval_fact_step, eval_jq_binop, jq_equal, promote_container,
-    type_name_of,
+    EvalLimits, apply_with_facts, deep_merge_objects_iter, eval_fact_step, eval_jq_binop, jq_equal,
+    promote_container, type_name_of,
 };
 use super::super::jq_exec::JqRuntimeHooks;
 use super::super::store::VmStore;
@@ -215,7 +214,11 @@ pub(crate) fn eval_sq_builtin_id(
                 one(VH::from_f64(args[0].as_f64().unwrap_or(0.0) / cnt as f64))
             }
         }
-        Op::SQ_BI_PAT_LIT => one(VH::from_pattern(0, c.i(0).unwrap_or(0) as u32)),
+        Op::SQ_BI_PAT_LIT => {
+            let slot = c.i(0).unwrap_or(0) as u32;
+            let kind = prog.patterns.get(slot as usize).map_or(0, |p| p.kind as u8);
+            one(VH::from_pattern(kind, slot))
+        }
         Op::SQ_BI_MATCH_PAT => {
             let spec = prog
                 .patterns
@@ -352,24 +355,8 @@ pub(crate) fn eval_sq_builtin_id(
         Op::SQ_BI_PRESENT => one(VH::from_bool(args[0].tag() != VT::Absent)),
         Op::SQ_BI_TYPE => {
             let u = unwrap_val(args[0], c.st);
-            let t = match u.tag() {
-                VT::Absent => "absent",
-                VT::Closure => "function",
-                VT::Pattern => {
-                    let s = u.as_pattern().map_or(0, |(_, s)| s) as usize;
-                    if prog
-                        .patterns
-                        .get(s)
-                        .is_some_and(|p| p.kind == SqPatternKind::Peg)
-                    {
-                        "grammar"
-                    } else {
-                        "pattern"
-                    }
-                }
-                _ => type_name_of(u, c.st),
-            };
-            c.so(t.as_bytes())
+            let name = type_name_of(u, c.st);
+            c.so(name.as_bytes())
         }
         Op::SQ_BI_IS_EMPTY => {
             let u = unwrap_val(args[0], c.st);
@@ -433,7 +420,19 @@ pub(crate) fn eval_sq_builtin_id(
             }
             one(eval_jq_binop(JqBinOp::Mul, ap, bp, c.st, limits)?)
         }
-        Op::SQ_BI_MERGE_PATCH => one(types::vh_merge_patch(args[0], args[1], c.st, limits)?),
+        Op::SQ_BI_MERGE_PATCH => {
+            let rp = promote_container(c.u(1), c.st)?;
+            if rp.tag() != VT::ArenaObj {
+                return one(args[1]);
+            }
+            let lp = promote_container(c.u(0), c.st)?;
+            let target = if lp.tag() == VT::ArenaObj {
+                lp
+            } else {
+                c.st.alloc_object(Vec::new())
+            };
+            one(deep_merge_objects_iter(target, rp, c.st, limits, true)?)
+        }
         Op::SQ_BI_PRUNE | Op::SQ_BI_PRUNE_NULLS => {
             if args[0].tag() == VT::Absent {
                 return Err(String::from("absent is not allowed for prune()"));
@@ -738,7 +737,7 @@ fn eval_extra_codec_net(
         Op::SQ_BI_HMAC_SHA256 | Op::SQ_BI_HMAC_SHA512 => {
             let (k, d) = (c.b(0)?, c.b(1)?);
             let h = if id == Op::SQ_BI_HMAC_SHA256 {
-                bytes_to_hex(&hmac_sha256_bytes(&k, &d))
+                bytes_to_hex(&crate::io::checksum::hmac_sha256(&k, &d))
             } else {
                 bytes_to_hex(&hmac_sha512_bytes(&k, &d))
             };

@@ -127,23 +127,13 @@ fuzz_target!(|data: &[u8]| {
                 }
             }
         }
-        1 => {
-            if let Ok(plan) = xpath::compile(query) {
-                let sample = if doc_bytes.is_empty() {
-                    DEEP_XML_SAMPLE
-                } else {
-                    doc_bytes
-                };
-                if let Ok(buf) = SourceBuf::from_utf8(sample.to_vec())
-                    && let Ok(tree) = parse_xml_cst(buf)
-                    && let Ok((tape, _, _)) = project_xml_tape(&tree)
-                {
-                    check_fast_vs_naive_parity(&tape, &plan, &opts, query);
-                }
-            }
-        }
         _ => {
-            if let Ok(plan) = css::compile(query) {
+            let plan_res = if flags % 3 == 1 {
+                xpath::compile(query)
+            } else {
+                css::compile(query)
+            };
+            if let Ok(plan) = plan_res {
                 let sample = if doc_bytes.is_empty() {
                     DEEP_XML_SAMPLE
                 } else {

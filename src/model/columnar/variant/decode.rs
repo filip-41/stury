@@ -258,25 +258,6 @@ fn cmp_obj_entries<'a>(
     Ordering::Equal
 }
 
-#[allow(dead_code)]
-fn cmp_numeric_refs(a: VariantRef<'_>, b: VariantRef<'_>) -> Result<Option<Ordering>, ()> {
-    match (a, b) {
-        (VariantRef::Float64(x), VariantRef::Float64(y)) => Ok(x.partial_cmp(&y)),
-        (VariantRef::Float64(x), y) => y
-            .as_decimal()
-            .map(|(v, s)| cmp_decimal_vs_f64(v, s, x).map(Ordering::reverse))
-            .ok_or(()),
-        (x, VariantRef::Float64(y)) => x
-            .as_decimal()
-            .map(|(v, s)| cmp_decimal_vs_f64(v, s, y))
-            .ok_or(()),
-        (x, y) => match (x.as_decimal(), y.as_decimal()) {
-            (Some((va, sa)), Some((vb, sb))) => Ok(Some(cmp_decimal128_exact(va, sa, vb, sb))),
-            _ => Err(()),
-        },
-    }
-}
-
 impl<'a> VariantRef<'a> {
     /// Decodes a Parquet VARIANT v1 value from `(metadata, value)` with zero heap allocations.
     #[inline]
@@ -579,23 +560,16 @@ impl<'a> VariantRef<'a> {
     /// Strict same-family comparison for `Sql3vl` and `Sq` dialects.
     #[allow(dead_code)]
     pub(crate) fn cmp_strict(&self, other: &VariantRef<'_>) -> Result<Option<Ordering>, ()> {
-        match (*self, *other) {
-            (Self::Bool(a), VariantRef::Bool(b)) => Ok(Some(a.cmp(&b))),
-            (Self::Str(a), VariantRef::Str(b)) | (Self::Binary(a), VariantRef::Binary(b)) => {
-                Ok(Some(a.cmp(b)))
-            }
-            (Self::Date32(a), VariantRef::Date32(b)) => Ok(Some(a.cmp(&b))),
-            (
-                Self::Timestamp64 {
-                    ticks: a, unit: ua, ..
-                },
-                VariantRef::Timestamp64 {
-                    ticks: b, unit: ub, ..
-                },
-            ) => Ok(Some(
-                timestamp_to_nanos(a, ua).cmp(&timestamp_to_nanos(b, ub)),
-            )),
-            (a, b) => cmp_numeric_refs(a, b),
+        let (Some(a), Some(b)) = (self.as_value_view(), other.as_value_view()) else {
+            return Err(());
+        };
+        if let Some(ord) = a.cmp_exact(b) {
+            return Ok(Some(ord));
+        }
+        if a.is_numeric() && b.is_numeric() {
+            Ok(None)
+        } else {
+            Err(())
         }
     }
 

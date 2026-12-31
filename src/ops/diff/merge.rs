@@ -50,6 +50,21 @@ pub enum ConflictStrategy {
     Markers,
 }
 
+impl ConflictStrategy {
+    /// Parses a case-insensitive conflict strategy name (`fail`/`strict`, `ours`, `theirs`,
+    /// `markers`/`conflict-markers`).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "fail" | "strict" => Some(Self::Fail),
+            "ours" => Some(Self::Ours),
+            "theirs" => Some(Self::Theirs),
+            "markers" | "conflict-markers" => Some(Self::Markers),
+            _ => None,
+        }
+    }
+}
+
 /// Classification of a structural 3-way merge conflict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConflictKind {

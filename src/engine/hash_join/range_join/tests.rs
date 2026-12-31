@@ -9,34 +9,130 @@ use crate::engine::hash_join::asof_sort::{
     ScatterBufs, lsd_radix_sort_16, lsd_radix_sort_24, lsd_radix_sort_32,
 };
 use crate::engine::pipeline::CollectBatchSink;
-use crate::engine::test_util::{CancelAfterN, CancelAfterSink, FlagCancel, make_outline_utf8_col};
+use crate::engine::test_util::{
+    CancelAfterN, CancelAfterSink, FlagCancel, col_f64, col_i32, col_i64, col_u64,
+    make_outline_utf8_col, total_rows,
+};
 use crate::host::{InlineExecutor, MemSpillIo, NeverCancel};
 use crate::ir::{AsofSpec, AsofTolerance, FrameInterval};
 use crate::model::columnar::TimeUnit;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 fn batch_of(cols: Vec<ColumnVector<'static>>, n: usize) -> OwnedBatch {
     VectorBatch::dense(cols, n, 0)
-}
-
-fn col_i64(v: Vec<i64>) -> ColumnVector<'static> {
-    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))
 }
 
 fn col_i64_val(v: Vec<i64>, val: ValidityBitmap) -> ColumnVector<'static> {
     ColumnVector::with_validity(LogicalType::Int64, ColumnData::FlatI64(v), Some(val))
 }
 
-fn col_i32(v: Vec<i32>) -> ColumnVector<'static> {
-    ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))
+fn col_bool(v: Vec<u8>) -> ColumnVector<'static> {
+    ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(v))
 }
 
-fn col_f64(v: Vec<f64>) -> ColumnVector<'static> {
-    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(v))
+fn col_str_inline(vals: &[&[u8]]) -> ColumnVector<'static> {
+    ColumnVector::new(
+        LogicalType::Utf8,
+        ColumnData::StringView {
+            views: vals
+                .iter()
+                .map(|b| StringView::try_new_inline(b).unwrap())
+                .collect(),
+            buffers: BufferBackingList::new(),
+        },
+    )
 }
 
-fn col_u64(v: Vec<u64>) -> ColumnVector<'static> {
-    ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(v))
+fn chunked_batches(total: usize, mut f: impl FnMut(usize, usize) -> OwnedBatch) -> Vec<OwnedBatch> {
+    (0..total)
+        .step_by(BATCH_SIZE)
+        .map(|s| f(s, (s + BATCH_SIZE).min(total)))
+        .collect()
+}
+
+fn col_scalars(b: &OwnedBatch, c: usize) -> Vec<ScalarValue> {
+    (0..b.len())
+        .map(|r| b.columns[c].slice_row_typed_scalar(r))
+        .collect()
+}
+
+fn spill_pool_mb(limit: usize, mb: usize) -> BudgetPool {
+    BudgetPool::new(limit, Some(Arc::new(MemSpillIo::new((mb as u64) << 20))))
+}
+
+fn gated_variant_batches(invalid_kept: bool) -> Vec<OwnedBatch> {
+    (0..2)
+        .map(|bi| {
+            let mut flags = vec![1u8; BATCH_SIZE];
+            let mut vals: Vec<ScalarValue> = (0..BATCH_SIZE)
+                .map(|i| ScalarValue::Int64((bi * BATCH_SIZE + i) as i64))
+                .collect();
+            if bi == 1 {
+                flags[BATCH_SIZE - 1] = u8::from(invalid_kept);
+                vals[BATCH_SIZE - 1] = ScalarValue::Bool(true);
+            }
+            batch_of(
+                vec![col_bool(flags), variant_col_from_scalars(&vals)],
+                BATCH_SIZE,
+            )
+        })
+        .collect()
+}
+
+fn gated_asof_spec(kind: JoinKind) -> JoinSpec {
+    let mut ra = crate::ir::ExprArena::new();
+    let rid = ra.col(crate::ir::ColId(0));
+    let mut spec = JoinSpec::new(kind, vec![], vec![]).with_residual_arena(ra, rid);
+    spec.asof = Some(AsofSpec {
+        left_col: 1,
+        right_col: 0,
+        cmp: AsofCmp::Ge,
+        tolerance: None,
+    });
+    spec
+}
+
+const fn sv_i(v: i64) -> ScalarValue {
+    ScalarValue::Int64(v)
+}
+const fn sv_u(v: u64) -> ScalarValue {
+    ScalarValue::UInt64(v)
+}
+const fn sv_i128(v: i128) -> ScalarValue {
+    ScalarValue::Int128(v)
+}
+const fn sv_f(v: f64) -> ScalarValue {
+    ScalarValue::Float64(v)
+}
+const fn sv_d(v: i32) -> ScalarValue {
+    ScalarValue::Date32(v)
+}
+const fn tol_i(v: i128) -> AsofTolerance {
+    AsofTolerance::Int(v)
+}
+const fn tol_f(v: f64) -> AsofTolerance {
+    AsofTolerance::Float(v)
+}
+const fn dec10(value: i128, scale: i8) -> ScalarValue {
+    ScalarValue::Decimal128 {
+        value,
+        precision: 10,
+        scale,
+    }
+}
+const fn dec38(value: i128, scale: i8) -> ScalarValue {
+    ScalarValue::Decimal128 {
+        value,
+        precision: 38,
+        scale,
+    }
+}
+const fn ts_sv(ticks: i64, unit: TimeUnit) -> ScalarValue {
+    ScalarValue::Timestamp64 {
+        ticks,
+        tz_id: 0,
+        unit,
+    }
 }
 
 fn asof_spec(
@@ -82,18 +178,6 @@ fn arena_bytes(b: &[OwnedBatch]) -> usize {
 
 fn arena_pair_bytes(lb: &[OwnedBatch], rb: &[OwnedBatch]) -> usize {
     arena_bytes(lb) + arena_bytes(rb)
-}
-
-fn total_rows(batches: &[OwnedBatch]) -> usize {
-    batches.iter().map(VectorBatch::len).sum()
-}
-
-fn dec38(value: i128, scale: i8) -> ScalarValue {
-    ScalarValue::Decimal128 {
-        value,
-        precision: 38,
-        scale,
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -778,16 +862,7 @@ fn pinned_batch_arena_compacts_unsorted_sel() {
 fn tier32_forced_hash_collision_splits_subgroups() {
     let lb = vec![batch_of(
         vec![
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views: vec![
-                        StringView::try_new_inline(b"aaa").unwrap(),
-                        StringView::try_new_inline(b"bbb").unwrap(),
-                    ],
-                    buffers: BufferBackingList::new(),
-                },
-            ),
+            col_str_inline(&[b"aaa", b"bbb"]),
             ColumnVector::new(
                 LogicalType::Decimal {
                     precision: 20,
@@ -800,16 +875,7 @@ fn tier32_forced_hash_collision_splits_subgroups() {
     )];
     let rb = vec![batch_of(
         vec![
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::StringView {
-                    views: vec![
-                        StringView::try_new_inline(b"bbb").unwrap(),
-                        StringView::try_new_inline(b"aaa").unwrap(),
-                    ],
-                    buffers: BufferBackingList::new(),
-                },
-            ),
+            col_str_inline(&[b"bbb", b"aaa"]),
             ColumnVector::new(
                 LogicalType::Decimal {
                     precision: 20,
@@ -961,159 +1027,59 @@ fn spilled_flush_truncates_bitmaps_to_batch_len() {
 // within_scalar_tolerance handles Date32/Timestamp64 and exact numeric precision.
 #[test]
 fn within_scalar_tolerance_temporal_and_exact_numeric() {
-    let ts = |ticks: i64, unit: TimeUnit| ScalarValue::Timestamp64 {
-        ticks,
-        tz_id: 0,
-        unit,
-    };
-    let d10 = |value: i128, scale: i8| ScalarValue::Decimal128 {
-        value,
-        precision: 10,
-        scale,
-    };
-    let two_pow_63 = 9_223_372_036_854_775_808.0_f64;
-    let cases = [
-        // Date32 (days when !date_as_nanos, nanos when date_as_nanos).
+    let two63 = 9_223_372_036_854_775_808.0_f64;
+    let d_ns = ts_sv(10 * NANOS_PER_DAY as i64, TimeUnit::Nanosecond);
+    for (a, b, tol, ns, exp) in [
+        (sv_d(12), sv_d(10), tol_i(2), false, true),
+        (sv_d(13), sv_d(10), tol_i(2), false, false),
+        (sv_d(11), d_ns.clone(), tol_i(NANOS_PER_DAY), true, true),
+        (sv_d(11), d_ns, tol_i(NANOS_PER_DAY - 1), true, false),
         (
-            ScalarValue::Date32(12),
-            ScalarValue::Date32(10),
-            AsofTolerance::Int(2),
+            ts_sv(105, TimeUnit::Millisecond),
+            ts_sv(100, TimeUnit::Millisecond),
+            tol_f(5_000_000.0),
+            true,
+            true,
+        ),
+        (sv_i(i64::MAX), sv_i(i64::MAX - 1), tol_i(0), false, false),
+        (sv_i(i64::MAX), sv_i(i64::MAX - 1), tol_i(1), false, true),
+        (sv_u(u64::MAX), sv_u(u64::MAX - 1), tol_i(0), false, false),
+        (sv_u(u64::MAX), sv_u(u64::MAX - 1), tol_i(1), false, true),
+        (
+            sv_i128(i128::MAX),
+            sv_i128(i128::MAX - 1),
+            tol_i(0),
+            false,
+            false,
+        ),
+        (
+            sv_i128(i128::MAX),
+            sv_i128(i128::MAX - 5),
+            tol_i(5),
             false,
             true,
         ),
         (
-            ScalarValue::Date32(13),
-            ScalarValue::Date32(10),
-            AsofTolerance::Int(2),
+            sv_i128(i128::MAX),
+            sv_i128(i128::MIN),
+            tol_i(i128::MAX),
             false,
             false,
         ),
-        (
-            ScalarValue::Date32(11),
-            ts(10 * NANOS_PER_DAY as i64, TimeUnit::Nanosecond),
-            AsofTolerance::Int(NANOS_PER_DAY),
-            true,
-            true,
-        ),
-        (
-            ScalarValue::Date32(11),
-            ts(10 * NANOS_PER_DAY as i64, TimeUnit::Nanosecond),
-            AsofTolerance::Int(NANOS_PER_DAY - 1),
-            true,
-            false,
-        ),
-        // Timestamp64 with Float tolerance.
-        (
-            ts(105, TimeUnit::Millisecond),
-            ts(100, TimeUnit::Millisecond),
-            AsofTolerance::Float(5_000_000.0),
-            true,
-            true,
-        ),
-        // Exact Int64 / UInt64 / Int128 precision above 2^53.
-        (
-            ScalarValue::Int64(i64::MAX),
-            ScalarValue::Int64(i64::MAX - 1),
-            AsofTolerance::Int(0),
-            false,
-            false,
-        ),
-        (
-            ScalarValue::Int64(i64::MAX),
-            ScalarValue::Int64(i64::MAX - 1),
-            AsofTolerance::Int(1),
-            false,
-            true,
-        ),
-        (
-            ScalarValue::UInt64(u64::MAX),
-            ScalarValue::UInt64(u64::MAX - 1),
-            AsofTolerance::Int(0),
-            false,
-            false,
-        ),
-        (
-            ScalarValue::UInt64(u64::MAX),
-            ScalarValue::UInt64(u64::MAX - 1),
-            AsofTolerance::Int(1),
-            false,
-            true,
-        ),
-        (
-            ScalarValue::Int128(i128::MAX),
-            ScalarValue::Int128(i128::MAX - 1),
-            AsofTolerance::Int(0),
-            false,
-            false,
-        ),
-        (
-            ScalarValue::Int128(i128::MAX),
-            ScalarValue::Int128(i128::MAX - 5),
-            AsofTolerance::Int(5),
-            false,
-            true,
-        ),
-        (
-            ScalarValue::Int128(i128::MAX),
-            ScalarValue::Int128(i128::MIN),
-            AsofTolerance::Int(i128::MAX),
-            false,
-            false,
-        ),
-        // Cross-scale Decimal128 (both fitting and overflowing scale-up).
-        (
-            d10(1500, 2),
-            d10(100, 1),
-            AsofTolerance::Int(5),
-            false,
-            true,
-        ),
-        (
-            d10(1501, 2),
-            d10(100, 1),
-            AsofTolerance::Int(5),
-            false,
-            false,
-        ),
+        (dec10(1500, 2), dec10(100, 1), tol_i(5), false, true),
+        (dec10(1501, 2), dec10(100, 1), tol_i(5), false, false),
         (
             dec38(10_000_000_000_000_000_000_000_000_000_000_000_001, 1),
             dec38(1_000_000_000_000_000_000_000_000_000_000_000_000, 0),
-            AsofTolerance::Int(0),
+            tol_i(0),
             false,
             false,
         ),
-        // Decimal128 vs Int64.
-        (
-            d10(1001, 2),
-            ScalarValue::Int64(9),
-            AsofTolerance::Int(1),
-            false,
-            false,
-        ),
-        (
-            d10(1000, 2),
-            ScalarValue::Int64(9),
-            AsofTolerance::Int(1),
-            false,
-            true,
-        ),
-        // Float64(2^63) vs Int64(i64::MAX) with Int(0) must be false (not rounded equal).
-        (
-            ScalarValue::Float64(two_pow_63),
-            ScalarValue::Int64(i64::MAX),
-            AsofTolerance::Int(0),
-            false,
-            false,
-        ),
-        (
-            ScalarValue::Float64(two_pow_63),
-            ScalarValue::Int64(i64::MAX),
-            AsofTolerance::Int(1),
-            false,
-            true,
-        ),
-    ];
-    for (a, b, tol, ns, exp) in cases {
+        (dec10(1001, 2), sv_i(9), tol_i(1), false, false),
+        (dec10(1000, 2), sv_i(9), tol_i(1), false, true),
+        (sv_f(two63), sv_i(i64::MAX), tol_i(0), false, false),
+        (sv_f(two63), sv_i(i64::MAX), tol_i(1), false, true),
+    ] {
         assert_eq!(within_scalar_tolerance(&a, &b, tol, ns), exp);
     }
 }
@@ -1121,16 +1087,7 @@ fn within_scalar_tolerance_temporal_and_exact_numeric() {
 // eq_rows_exact distinguishes Utf8("abc") from Binary(b"abc").
 #[test]
 fn eq_rows_exact_checks_logical_type_for_string_view() {
-    let l_b = vec![batch_of(
-        vec![ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views: vec![StringView::try_new_inline(b"abc").unwrap()],
-                buffers: BufferBackingList::new(),
-            },
-        )],
-        1,
-    )];
+    let l_b = vec![batch_of(vec![col_str_inline(&[b"abc"])], 1)];
     let r_bin = vec![batch_of(
         vec![ColumnVector::new(
             LogicalType::Binary,
@@ -1141,16 +1098,7 @@ fn eq_rows_exact_checks_logical_type_for_string_view() {
         )],
         1,
     )];
-    let r_utf8 = vec![batch_of(
-        vec![ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views: vec![StringView::try_new_inline(b"abc").unwrap()],
-                buffers: BufferBackingList::new(),
-            },
-        )],
-        1,
-    )];
+    let r_utf8 = vec![batch_of(vec![col_str_inline(&[b"abc"])], 1)];
     let la = PinnedBatchArena::from_batches(&l_b).unwrap();
     let ra_bin = PinnedBatchArena::from_batches(&r_bin).unwrap();
     let ra_utf8 = PinnedBatchArena::from_batches(&r_utf8).unwrap();
@@ -1806,255 +1754,139 @@ fn parallel_range_and_asof_tiers_execute_and_cancel() {
 #[test]
 fn exact_float_tolerance_mixed_int_float_and_int_tol_on_float_above_2p53() {
     let two53 = 1i64 << 53;
-    let two53_f = two53 as f64;
-    let two54_f = (1i64 << 54) as f64;
+    let (two53_f, two54_f) = (two53 as f64, (1i64 << 54) as f64);
     let two127_f = f64::from_bits(0x47E0_0000_0000_0000);
     let two128_f = f64::from_bits(0x47F0_0000_0000_0000);
 
     for (a, b, tol, exp) in [
-        // Mixed (Float64, Int64) and (Int64, Float64) above 2^53 with Float tolerance.
+        (sv_f(two53_f + 2.0), sv_i(two53 + 1), tol_f(0.5), false),
+        (sv_f(two53_f + 2.0), sv_i(two53 + 1), tol_f(1.0), true),
+        (sv_i(two53 + 1), sv_f(two53_f), tol_f(1.5), true),
+        (sv_i(two53 + 1), sv_f(two53_f), tol_f(0.5), false),
+        (sv_f(-0.3), sv_i(-1), tol_f(0.7), false),
+        (sv_f(-1e-20), sv_i(-1), tol_f(1.0), true),
         (
-            ScalarValue::Float64(two53_f + 2.0),
-            ScalarValue::Int64(two53 + 1),
-            AsofTolerance::Float(0.5),
+            sv_f(-1e-20),
+            sv_i(-1),
+            tol_f(1.0 - f64::EPSILON / 2.0),
             false,
         ),
+        (sv_f(two127_f), sv_i128(i128::MAX), tol_f(0.5), false),
+        (sv_f(two127_f), sv_i128(i128::MAX), tol_f(1.0), true),
+        (sv_i128(i128::MAX), sv_f(-0.5), tol_f(two127_f), true),
+        (sv_i128(i128::MAX), sv_f(-1.5), tol_f(two127_f), false),
         (
-            ScalarValue::Float64(two53_f + 2.0),
-            ScalarValue::Int64(two53 + 1),
-            AsofTolerance::Float(1.0),
-            true,
-        ),
-        (
-            ScalarValue::Int64(two53 + 1),
-            ScalarValue::Float64(two53_f),
-            AsofTolerance::Float(1.5),
-            true,
-        ),
-        (
-            ScalarValue::Int64(two53 + 1),
-            ScalarValue::Float64(two53_f),
-            AsofTolerance::Float(0.5),
-            false,
-        ),
-        // Fractional |h| < 2^52 and large |h| >= 2^127 edge cases.
-        (
-            ScalarValue::Float64(-0.3),
-            ScalarValue::Int64(-1),
-            AsofTolerance::Float(0.7),
-            false,
-        ),
-        (
-            ScalarValue::Float64(-1e-20),
-            ScalarValue::Int64(-1),
-            AsofTolerance::Float(1.0),
-            true,
-        ),
-        (
-            ScalarValue::Float64(-1e-20),
-            ScalarValue::Int64(-1),
-            AsofTolerance::Float(1.0 - f64::EPSILON / 2.0),
-            false,
-        ),
-        (
-            ScalarValue::Float64(two127_f),
-            ScalarValue::Int128(i128::MAX),
-            AsofTolerance::Float(0.5),
-            false,
-        ),
-        (
-            ScalarValue::Float64(two127_f),
-            ScalarValue::Int128(i128::MAX),
-            AsofTolerance::Float(1.0),
-            true,
-        ),
-        (
-            ScalarValue::Int128(i128::MAX),
-            ScalarValue::Float64(-0.5),
-            AsofTolerance::Float(two127_f),
-            true,
-        ),
-        (
-            ScalarValue::Int128(i128::MAX),
-            ScalarValue::Float64(-1.5),
-            AsofTolerance::Float(two127_f),
-            false,
-        ),
-        (
-            ScalarValue::Float64(two128_f),
-            ScalarValue::Int128(i128::MIN),
-            AsofTolerance::Float(two128_f + two127_f),
+            sv_f(two128_f),
+            sv_i128(i128::MIN),
+            tol_f(two128_f + two127_f),
             true,
         ),
     ] {
         assert_eq!(within_scalar_tolerance(&a, &b, tol, false), exp);
     }
 
-    // End-to-end ASOF join: Float64(2^53 + 2.0) vs Int64(2^53 + 1) with Float(0.5) -> no match.
     let budget = BudgetPool::new(usize::MAX, None);
+    let run_one = |lb: &[OwnedBatch],
+                   lt: LogicalType,
+                   rb: &[OwnedBatch],
+                   rt: LogicalType,
+                   tol: AsofTolerance,
+                   seed: u64| {
+        let spec = asof_spec(JoinKind::AsofLeft, false, 0, 0, AsofCmp::Ge, Some(tol));
+        let (out, _) = run_asof_collect(lb, &[lt], rb, &[rt], &spec, &budget, seed).unwrap();
+        out[0].columns[1].slice_row_typed_scalar(0)
+    };
     let lb_fi = vec![batch_of(vec![col_f64(vec![two53_f + 2.0])], 1)];
     let rb_fi = vec![batch_of(vec![col_i64(vec![two53 + 1])], 1)];
-    let spec_fi = asof_spec(
-        JoinKind::AsofLeft,
-        false,
-        0,
-        0,
-        AsofCmp::Ge,
-        Some(AsofTolerance::Float(0.5)),
-    );
-    let (out_fi, _) = run_asof_collect(
-        &lb_fi,
-        &[LogicalType::Float64],
-        &rb_fi,
-        &[LogicalType::Int64],
-        &spec_fi,
-        &budget,
-        1,
-    )
-    .unwrap();
     assert_eq!(
-        out_fi[0].columns[1].slice_row_typed_scalar(0),
+        run_one(
+            &lb_fi,
+            LogicalType::Float64,
+            &rb_fi,
+            LogicalType::Int64,
+            tol_f(0.5),
+            1
+        ),
         ScalarValue::Null
     );
 
-    // End-to-end ASOF join: Int64(2^53 + 1) vs Float64(2^53) with Float(1.5) -> match, Float(0.5) -> no match.
     let lb_if = vec![batch_of(vec![col_i64(vec![two53 + 1])], 1)];
     let rb_if = vec![batch_of(vec![col_f64(vec![two53_f])], 1)];
-    let mut spec_if = asof_spec(
-        JoinKind::AsofLeft,
-        false,
-        0,
-        0,
-        AsofCmp::Ge,
-        Some(AsofTolerance::Float(1.5)),
-    );
-    let (out_if_match, _) = run_asof_collect(
-        &lb_if,
-        &[LogicalType::Int64],
-        &rb_if,
-        &[LogicalType::Float64],
-        &spec_if,
-        &budget,
-        2,
-    )
-    .unwrap();
     assert_eq!(
-        out_if_match[0].columns[1].slice_row_typed_scalar(0),
-        ScalarValue::Float64(two53_f)
+        run_one(
+            &lb_if,
+            LogicalType::Int64,
+            &rb_if,
+            LogicalType::Float64,
+            tol_f(1.5),
+            2
+        ),
+        sv_f(two53_f)
     );
-    spec_if.asof.as_mut().unwrap().tolerance = Some(AsofTolerance::Float(0.5));
-    let (out_if_miss, _) = run_asof_collect(
-        &lb_if,
-        &[LogicalType::Int64],
-        &rb_if,
-        &[LogicalType::Float64],
-        &spec_if,
-        &budget,
-        2,
-    )
-    .unwrap();
     assert_eq!(
-        out_if_miss[0].columns[1].slice_row_typed_scalar(0),
+        run_one(
+            &lb_if,
+            LogicalType::Int64,
+            &rb_if,
+            LogicalType::Float64,
+            tol_f(0.5),
+            2
+        ),
         ScalarValue::Null
     );
 
-    // (Float64, Float64) with AsofTolerance::Int(> 2^53) stays exact on both fast & scalar paths.
     let tol_int = (1i128 << 54) + 3;
     let (dom_ff, stol_ff) = resolve_asof_key_domain(
         &LogicalType::Float64,
         &LogicalType::Float64,
-        Some(AsofTolerance::Int(tol_int)),
+        Some(tol_i(tol_int)),
     );
-    assert_eq!(dom_ff, PhysicalKeyDomain::Float64);
-    assert_eq!(stol_ff, ScaledTolerance::Int(tol_int));
+    assert_eq!(
+        (dom_ff, stol_ff),
+        (PhysicalKeyDomain::Float64, ScaledTolerance::Int(tol_int))
+    );
     assert!(!within_tol_u64::<false>(
         encode_f64_non_nan(two54_f + 4.0).unwrap(),
         encode_f64_non_nan(0.0).unwrap(),
         stol_ff,
-        dom_ff,
+        dom_ff
     ));
     assert!(within_tol_u64::<false>(
         encode_f64_non_nan(two54_f + 4.0).unwrap(),
         encode_f64_non_nan(1.0).unwrap(),
         stol_ff,
-        dom_ff,
+        dom_ff
     ));
-    let base_f = (5u64 << 54) as f64; // 10 * 2^53, exact in binary64 (ULP = 16.0).
-    let dec_plus10 = ScalarValue::Decimal128 {
-        value: (1i128 << 53) + 1, // 10 * 2^53 + 10
+
+    let base_f = (5u64 << 54) as f64;
+    let dec_p10 = ScalarValue::Decimal128 {
+        value: (1i128 << 53) + 1,
         precision: 20,
         scale: -1,
     };
     for (a, b, tol, exp) in [
-        (
-            ScalarValue::Float64(two54_f + 4.0),
-            ScalarValue::Float64(0.0),
-            AsofTolerance::Int(tol_int),
-            false,
-        ),
-        (
-            ScalarValue::Float64(two54_f + 4.0),
-            ScalarValue::Float64(1.0),
-            AsofTolerance::Int(tol_int),
-            true,
-        ),
-        (
-            ScalarValue::Float64(two53_f + 2.0),
-            ScalarValue::Float64(1.0),
-            AsofTolerance::Int(1i128 << 53),
-            false,
-        ),
-        // Negative-scale Decimal vs Float64 scales into the exact s == 0 branch.
-        (
-            ScalarValue::Float64(base_f + 16.0),
-            dec_plus10.clone(),
-            AsofTolerance::Int(5),
-            false,
-        ),
-        (
-            ScalarValue::Float64(base_f + 16.0),
-            dec_plus10.clone(),
-            AsofTolerance::Int(6),
-            true,
-        ),
-        (
-            dec_plus10.clone(),
-            ScalarValue::Float64(base_f),
-            AsofTolerance::Int(9),
-            false,
-        ),
-        (
-            dec_plus10,
-            ScalarValue::Float64(base_f),
-            AsofTolerance::Int(10),
-            true,
-        ),
+        (sv_f(two54_f + 4.0), sv_f(0.0), tol_i(tol_int), false),
+        (sv_f(two54_f + 4.0), sv_f(1.0), tol_i(tol_int), true),
+        (sv_f(two53_f + 2.0), sv_f(1.0), tol_i(1i128 << 53), false),
+        (sv_f(base_f + 16.0), dec_p10.clone(), tol_i(5), false),
+        (sv_f(base_f + 16.0), dec_p10.clone(), tol_i(6), true),
+        (dec_p10.clone(), sv_f(base_f), tol_i(9), false),
+        (dec_p10, sv_f(base_f), tol_i(10), true),
     ] {
         assert_eq!(within_scalar_tolerance(&a, &b, tol, false), exp);
     }
 
     let lb_ff = vec![batch_of(vec![col_f64(vec![two54_f + 4.0])], 1)];
     let rb_ff = vec![batch_of(vec![col_f64(vec![0.0])], 1)];
-    let spec_ff = asof_spec(
-        JoinKind::AsofLeft,
-        false,
-        0,
-        0,
-        AsofCmp::Ge,
-        Some(AsofTolerance::Int(tol_int)),
-    );
-    let (out_ff, _) = run_asof_collect(
-        &lb_ff,
-        &[LogicalType::Float64],
-        &rb_ff,
-        &[LogicalType::Float64],
-        &spec_ff,
-        &budget,
-        3,
-    )
-    .unwrap();
     assert_eq!(
-        out_ff[0].columns[1].slice_row_typed_scalar(0),
+        run_one(
+            &lb_ff,
+            LogicalType::Float64,
+            &rb_ff,
+            LogicalType::Float64,
+            tol_i(tol_int),
+            3
+        ),
         ScalarValue::Null
     );
 }
@@ -2377,223 +2209,144 @@ fn range_join_bnl_fallbacks_null_eq_rle_splat_and_invalid_kinds() {
 
 #[test]
 fn asof_spilled_tolerances_and_cross_scale_decimal64() {
-    let spill_budget = || BudgetPool::new(16, Some(Arc::new(MemSpillIo::new(4 << 20))));
+    let i1 = [LogicalType::Int64];
+    let f1 = [LogicalType::Float64];
+    let run_sp = |lb: &[OwnedBatch],
+                  ls: &[LogicalType],
+                  rb: &[OwnedBatch],
+                  rs: &[LogicalType],
+                  tol: AsofTolerance,
+                  seed: u64| {
+        let spec = asof_spec(JoinKind::AsofLeft, false, 0, 0, AsofCmp::Ge, Some(tol));
+        let (out, sp) =
+            run_asof_collect(lb, ls, rb, rs, &spec, &spill_pool_mb(16, 4), seed).unwrap();
+        assert!(sp > 0);
+        col_scalars(&out[0], 1)
+    };
 
     // 1. Spilled Int64 with AsofTolerance::Int and AsofTolerance::Float.
     let lb_i = vec![batch_of(vec![col_i64(vec![10, 20, 30])], 3)];
     let rb_i = vec![batch_of(vec![col_i64(vec![4, 17, 29])], 3)];
-    let mut spec_i = asof_spec(
-        JoinKind::AsofLeft,
-        false,
-        0,
-        0,
-        AsofCmp::Ge,
-        Some(AsofTolerance::Int(5)),
-    );
-    let (out_int, spilled_int) = run_asof_collect(
-        &lb_i,
-        &[LogicalType::Int64],
-        &rb_i,
-        &[LogicalType::Int64],
-        &spec_i,
-        &spill_budget(),
-        3,
-    )
-    .unwrap();
-    assert!(spilled_int > 0);
-    // 10-4=6 (>5 -> Null), 20-17=3 (<=5 -> 17), 30-29=1 (<=5 -> 29).
-    let got_int: Vec<ScalarValue> = (0..out_int[0].len())
-        .map(|r| out_int[0].columns[1].slice_row_typed_scalar(r))
-        .collect();
     assert_eq!(
-        got_int,
-        vec![
-            ScalarValue::Null,
-            ScalarValue::Int64(17),
-            ScalarValue::Int64(29)
-        ]
+        run_sp(&lb_i, &i1, &rb_i, &i1, tol_i(5), 3),
+        vec![ScalarValue::Null, sv_i(17), sv_i(29)]
     );
-
-    spec_i.asof.as_mut().unwrap().tolerance = Some(AsofTolerance::Float(2.5));
-    let (out_flt, spilled_flt) = run_asof_collect(
-        &lb_i,
-        &[LogicalType::Int64],
-        &rb_i,
-        &[LogicalType::Int64],
-        &spec_i,
-        &spill_budget(),
-        3,
-    )
-    .unwrap();
-    assert!(spilled_flt > 0);
-    // 10-4=6 (Null), 20-17=3 (>2.5 -> Null), 30-29=1 (<=2.5 -> 29).
-    let got_flt: Vec<ScalarValue> = (0..out_flt[0].len())
-        .map(|r| out_flt[0].columns[1].slice_row_typed_scalar(r))
-        .collect();
     assert_eq!(
-        got_flt,
-        vec![ScalarValue::Null, ScalarValue::Null, ScalarValue::Int64(29)]
+        run_sp(&lb_i, &i1, &rb_i, &i1, tol_f(2.5), 3),
+        vec![ScalarValue::Null, ScalarValue::Null, sv_i(29)]
     );
 
     // 2. Spilled Float64 with AsofTolerance::Int(> 2^53).
     let two54_f = (1i64 << 54) as f64;
     let lb_f = vec![batch_of(vec![col_f64(vec![two54_f + 4.0])], 1)];
-    let rb_f = vec![batch_of(vec![col_f64(vec![0.0])], 1)];
-    let spec_f = asof_spec(
-        JoinKind::AsofLeft,
-        false,
-        0,
-        0,
-        AsofCmp::Ge,
-        Some(AsofTolerance::Int((1i128 << 54) + 3)),
-    );
-    let (out_ff, spilled_ff) = run_asof_collect(
-        &lb_f,
-        &[LogicalType::Float64],
-        &rb_f,
-        &[LogicalType::Float64],
-        &spec_f,
-        &spill_budget(),
-        5,
-    )
-    .unwrap();
-    assert!(spilled_ff > 0);
-    assert_eq!(
-        out_ff[0].columns[1].slice_row_typed_scalar(0),
-        ScalarValue::Null
-    );
+    let rb_f0 = vec![batch_of(vec![col_f64(vec![0.0])], 1)];
     let rb_f1 = vec![batch_of(vec![col_f64(vec![1.0])], 1)];
-    let (out_ff1, spilled_ff1) = run_asof_collect(
-        &lb_f,
-        &[LogicalType::Float64],
-        &rb_f1,
-        &[LogicalType::Float64],
-        &spec_f,
-        &spill_budget(),
-        5,
-    )
-    .unwrap();
-    assert!(spilled_ff1 > 0);
+    let big_tol = tol_i((1i128 << 54) + 3);
     assert_eq!(
-        out_ff1[0].columns[1].slice_row_typed_scalar(0),
-        ScalarValue::Float64(1.0)
+        run_sp(&lb_f, &f1, &rb_f0, &f1, big_tol, 5),
+        vec![ScalarValue::Null]
     );
+    assert_eq!(run_sp(&lb_f, &f1, &rb_f1, &f1, big_tol, 5), vec![sv_f(1.0)]);
 
     // 3. Spilled cross-scale Decimal64 (scale 2 left vs scale 4 right) with Int & Float tol.
-    let l_dec_ty = LogicalType::Decimal {
+    let l_ty = LogicalType::Decimal {
         precision: 10,
         scale: 2,
     };
-    let r_dec_ty = LogicalType::Decimal {
+    let r_ty = LogicalType::Decimal {
         precision: 10,
         scale: 4,
     };
     let lb_d = vec![batch_of(
         vec![ColumnVector::new(
-            l_dec_ty.clone(),
+            l_ty.clone(),
             ColumnData::FlatI64(vec![100, 500, 1000]),
         )],
         3,
     )];
     let rb_d = vec![batch_of(
         vec![ColumnVector::new(
-            r_dec_ty.clone(),
+            r_ty.clone(),
             ColumnData::FlatI64(vec![8_000, 42_000, 80_000]),
         )],
         3,
     )];
-    let mut spec_d = asof_spec(
-        JoinKind::AsofLeft,
-        false,
-        0,
-        0,
-        AsofCmp::Ge,
-        Some(AsofTolerance::Int(1)),
-    );
-    let extract_dec = |out: &[OwnedBatch]| -> Vec<Option<i128>> {
-        (0..out[0].len())
-            .map(|r| match out[0].columns[1].slice_row_typed_scalar(r) {
+    let extract = |svs: Vec<ScalarValue>| -> Vec<Option<i128>> {
+        svs.into_iter()
+            .map(|s| match s {
                 ScalarValue::Decimal128 { value, .. } => Some(value),
                 ScalarValue::Null => None,
                 other => panic!("unexpected {other:?}"),
             })
             .collect()
     };
-    let (out_di, spilled_di) = run_asof_collect(
-        &lb_d,
-        core::slice::from_ref(&l_dec_ty),
-        &rb_d,
-        core::slice::from_ref(&r_dec_ty),
-        &spec_d,
-        &spill_budget(),
-        7,
-    )
-    .unwrap();
-    assert!(spilled_di > 0);
-    // 1.00-0.8000=0.20 (match), 5.00-4.2000=0.80 (match), 10.00-8.0000=2.00 (>1 -> Null).
-    assert_eq!(extract_dec(&out_di), vec![Some(8_000), Some(42_000), None]);
-
-    spec_d.asof.as_mut().unwrap().tolerance = Some(AsofTolerance::Float(0.5));
-    let (out_df, spilled_df) = run_asof_collect(
-        &lb_d,
-        core::slice::from_ref(&l_dec_ty),
-        &rb_d,
-        core::slice::from_ref(&r_dec_ty),
-        &spec_d,
-        &spill_budget(),
-        7,
-    )
-    .unwrap();
-    assert!(spilled_df > 0);
-    // 1.00-0.8000=0.20 (<=0.5 -> match), 5.00-4.2000=0.80 (>0.5 -> Null), 10.00-8.0000=2.00 (Null).
-    assert_eq!(extract_dec(&out_df), vec![Some(8_000), None, None]);
+    assert_eq!(
+        extract(run_sp(
+            &lb_d,
+            core::slice::from_ref(&l_ty),
+            &rb_d,
+            core::slice::from_ref(&r_ty),
+            tol_i(1),
+            7
+        )),
+        vec![Some(8_000), Some(42_000), None]
+    );
+    assert_eq!(
+        extract(run_sp(
+            &lb_d,
+            core::slice::from_ref(&l_ty),
+            &rb_d,
+            core::slice::from_ref(&r_ty),
+            tol_f(0.5),
+            7
+        )),
+        vec![Some(8_000), None, None]
+    );
 }
 
 #[test]
 fn arena_gather_cache_heterogeneous_encodings_and_validities() {
     use crate::model::columnar::DictKeys;
+    let gather_svs =
+        |batches: &[OwnedBatch], schema: &[LogicalType], col: usize, refs: &[PackedRowRef]| {
+            let arena = PinnedBatchArena::from_batches(batches).unwrap();
+            let cache = ArenaGatherCache::new(&arena, schema);
+            let g = gather_packed_column(&cache, col, &schema[col], refs, None).unwrap();
+            (0..refs.len())
+                .map(|i| g.slice_row_typed_scalar(i))
+                .collect::<Vec<_>>()
+        };
 
     // 1. Heterogeneous encodings across batches: FlatI64 + Constant + Dictionary.
-    let mut dict_val_bm = ValidityBitmap::all_valid(2);
-    dict_val_bm.set_null(1);
-    let dict_vals = Arc::new(ColumnVector::with_validity(
-        LogicalType::Int64,
-        ColumnData::FlatI64(vec![777, 0]),
-        Some(dict_val_bm),
-    ));
-    let b0 = batch_of(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![10, 20, 30]),
-        )],
-        3,
-    );
-    let b1 = batch_of(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::Constant {
-                value: ScalarValue::Int64(99),
-                len: 2,
-            },
-        )],
-        2,
-    );
-    let b2 = batch_of(
-        vec![ColumnVector::new(
-            LogicalType::Dict {
-                key_bits: 16,
-                value_type: Box::new(LogicalType::Int64),
-            },
-            ColumnData::Dictionary {
-                keys: DictKeys::U16(vec![0, 1]),
-                values: dict_vals,
-            },
-        )],
-        2,
-    );
-    let het_batches = vec![b0, b1, b2];
-    let het_arena = PinnedBatchArena::from_batches(&het_batches).unwrap();
-    let het_cache = ArenaGatherCache::new(&het_arena, &[LogicalType::Int64]);
+    let mut dict_bm = ValidityBitmap::all_valid(2);
+    dict_bm.set_null(1);
+    let dict_vals = Arc::new(col_i64_val(vec![777, 0], dict_bm));
+    let het = vec![
+        batch_of(vec![col_i64(vec![10, 20, 30])], 3),
+        batch_of(
+            vec![ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::Constant {
+                    value: sv_i(99),
+                    len: 2,
+                },
+            )],
+            2,
+        ),
+        batch_of(
+            vec![ColumnVector::new(
+                LogicalType::Dict {
+                    key_bits: 16,
+                    value_type: Box::new(LogicalType::Int64),
+                },
+                ColumnData::Dictionary {
+                    keys: DictKeys::U16(vec![0, 1]),
+                    values: dict_vals,
+                },
+            )],
+            2,
+        ),
+    ];
     let het_refs = [
         PackedRowRef::UNMATCHED,
         PackedRowRef::pack(0, 1),
@@ -2602,63 +2355,44 @@ fn arena_gather_cache_heterogeneous_encodings_and_validities() {
         PackedRowRef::pack(2, 1),
         PackedRowRef::pack(0, 2),
     ];
-    let gathered_het =
-        gather_packed_column(&het_cache, 0, &LogicalType::Int64, &het_refs, None).unwrap();
-    let got_het: Vec<ScalarValue> = (0..het_refs.len())
-        .map(|i| gathered_het.slice_row_typed_scalar(i))
-        .collect();
     assert_eq!(
-        got_het,
+        gather_svs(&het, &[LogicalType::Int64], 0, &het_refs),
         vec![
             ScalarValue::Null,
-            ScalarValue::Int64(20),
-            ScalarValue::Int64(99),
-            ScalarValue::Int64(777),
+            sv_i(20),
+            sv_i(99),
+            sv_i(777),
             ScalarValue::Null,
-            ScalarValue::Int64(30),
+            sv_i(30)
         ]
     );
 
     // 2. Mismatched `logical_type` across FlatI64 batches falls back cleanly to General.
-    let m0 = batch_of(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![11, 22]),
-        )],
-        2,
-    );
-    let m1 = batch_of(
-        vec![ColumnVector::new(
-            LogicalType::Timestamp64 {
-                unit: TimeUnit::Second,
-                tz_id: 0,
-            },
-            ColumnData::FlatI64(vec![33, 44]),
-        )],
-        2,
-    );
-    let mis_batches = vec![m0, m1];
-    let mis_arena = PinnedBatchArena::from_batches(&mis_batches).unwrap();
-    let mis_cache = ArenaGatherCache::new(&mis_arena, &[LogicalType::Variant]);
+    let mis = vec![
+        batch_of(vec![col_i64(vec![11, 22])], 2),
+        batch_of(
+            vec![ColumnVector::new(
+                LogicalType::Timestamp64 {
+                    unit: TimeUnit::Second,
+                    tz_id: 0,
+                },
+                ColumnData::FlatI64(vec![33, 44]),
+            )],
+            2,
+        ),
+    ];
     let mis_refs = [
         PackedRowRef::pack(0, 0),
         PackedRowRef::UNMATCHED,
         PackedRowRef::pack(1, 1),
     ];
-    let gathered_mis =
-        gather_packed_column(&mis_cache, 0, &LogicalType::Variant, &mis_refs, None).unwrap();
     assert_eq!(
-        gathered_mis.slice_row_typed_scalar(0),
-        ScalarValue::Int64(11)
-    );
-    assert_eq!(gathered_mis.slice_row_typed_scalar(1), ScalarValue::Null);
-    assert_eq!(
-        gathered_mis.slice_row_typed_scalar(2),
-        ScalarValue::Timestamp64 {
-            ticks: 44_000_000,
-            unit: TimeUnit::Microsecond,
-            tz_id: 0,
-        }
+        gather_svs(&mis, &[LogicalType::Variant], 0, &mis_refs),
+        vec![
+            sv_i(11),
+            ScalarValue::Null,
+            ts_sv(44_000_000, TimeUnit::Microsecond)
+        ]
     );
 
     // 2b. `FlatI64` with `has_absent()` falls back to General and preserves Absent vs Null.
@@ -2666,123 +2400,87 @@ fn arena_gather_cache_heterogeneous_encodings_and_validities() {
     abs_val.set_null(1);
     let mut abs_bm = ValidityBitmap::all_null(2);
     abs_bm.set_valid(1);
-    let a0 = batch_of(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![5, 6]),
-        )],
-        2,
-    );
-    let a1 = batch_of(
-        vec![ColumnVector::with_validity_and_absent(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![7, 0]),
-            Some(abs_val),
-            Some(Box::new(abs_bm)),
-        )],
-        2,
-    );
-    let abs_batches = vec![a0, a1];
-    let abs_arena = PinnedBatchArena::from_batches(&abs_batches).unwrap();
-    let abs_cache = ArenaGatherCache::new(&abs_arena, &[LogicalType::Int64]);
-    let gathered_abs = gather_packed_column(
-        &abs_cache,
-        0,
-        &LogicalType::Int64,
-        &[
-            PackedRowRef::pack(0, 1),
-            PackedRowRef::pack(1, 1),
-            PackedRowRef::UNMATCHED,
-        ],
-        None,
-    )
-    .unwrap();
+    let abs = vec![
+        batch_of(vec![col_i64(vec![5, 6])], 2),
+        batch_of(
+            vec![ColumnVector::with_validity_and_absent(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vec![7, 0]),
+                Some(abs_val),
+                Some(Box::new(abs_bm)),
+            )],
+            2,
+        ),
+    ];
+    let abs_refs = [
+        PackedRowRef::pack(0, 1),
+        PackedRowRef::pack(1, 1),
+        PackedRowRef::UNMATCHED,
+    ];
     assert_eq!(
-        gathered_abs.slice_row_typed_scalar(0),
-        ScalarValue::Int64(6)
+        gather_svs(&abs, &[LogicalType::Int64], 0, &abs_refs),
+        vec![sv_i(6), ScalarValue::Absent, ScalarValue::Null]
     );
-    assert_eq!(gathered_abs.slice_row_typed_scalar(1), ScalarValue::Absent);
-    assert_eq!(gathered_abs.slice_row_typed_scalar(2), ScalarValue::Null);
 
-    // 3. Homogeneous FlatI64 & FlatF64 with `validities: Some(...)` and interleaved
-    //    UNMATCHED, valid, and null rows across batches (None + Some validity bitmaps).
+    // 3. Homogeneous FlatI64 & FlatF64 with `validities: Some(...)` and interleaved UNMATCHED/valid/null.
     let mut bm_i = ValidityBitmap::all_valid(4);
     bm_i.set_null(1);
     bm_i.set_null(3);
     let mut bm_f = ValidityBitmap::all_valid(4);
     bm_f.set_null(0);
     bm_f.set_null(2);
-    let vb0 = batch_of(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![100, 200, 300])),
-            ColumnVector::new(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vec![1.5, 2.5, 3.5]),
-            ),
-        ],
-        3,
-    );
-    let vb1 = batch_of(
-        vec![
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![400, -1, 600, -2]),
-                Some(bm_i),
-            ),
-            ColumnVector::with_validity(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vec![-9.0, 5.5, -8.0, 7.5]),
-                Some(bm_f),
-            ),
-        ],
-        4,
-    );
-    let val_batches = vec![vb0, vb1];
-    let val_arena = PinnedBatchArena::from_batches(&val_batches).unwrap();
-    let val_schema = [LogicalType::Int64, LogicalType::Float64];
-    let val_cache = ArenaGatherCache::new(&val_arena, &val_schema);
+    let val_b = vec![
+        batch_of(
+            vec![col_i64(vec![100, 200, 300]), col_f64(vec![1.5, 2.5, 3.5])],
+            3,
+        ),
+        batch_of(
+            vec![
+                col_i64_val(vec![400, -1, 600, -2], bm_i),
+                ColumnVector::with_validity(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(vec![-9.0, 5.5, -8.0, 7.5]),
+                    Some(bm_f),
+                ),
+            ],
+            4,
+        ),
+    ];
     let refs = [
         PackedRowRef::UNMATCHED,
         PackedRowRef::pack(0, 0),
-        PackedRowRef::pack(1, 1), // i64 null, f64 valid (5.5)
-        PackedRowRef::pack(1, 0), // i64 valid (400), f64 null
+        PackedRowRef::pack(1, 1),
+        PackedRowRef::pack(1, 0),
         PackedRowRef::UNMATCHED,
-        PackedRowRef::pack(1, 2), // i64 valid (600), f64 null
-        PackedRowRef::pack(1, 3), // i64 null, f64 valid (7.5)
-        PackedRowRef::pack(0, 2), // i64 valid (300), f64 valid (3.5)
+        PackedRowRef::pack(1, 2),
+        PackedRowRef::pack(1, 3),
+        PackedRowRef::pack(0, 2),
     ];
-    let gi = gather_packed_column(&val_cache, 0, &LogicalType::Int64, &refs, None).unwrap();
-    let gf = gather_packed_column(&val_cache, 1, &LogicalType::Float64, &refs, None).unwrap();
-    let got_i: Vec<ScalarValue> = (0..refs.len())
-        .map(|i| gi.slice_row_typed_scalar(i))
-        .collect();
-    let got_f: Vec<ScalarValue> = (0..refs.len())
-        .map(|i| gf.slice_row_typed_scalar(i))
-        .collect();
+    let vs = [LogicalType::Int64, LogicalType::Float64];
     assert_eq!(
-        got_i,
+        gather_svs(&val_b, &vs, 0, &refs),
         vec![
             ScalarValue::Null,
-            ScalarValue::Int64(100),
+            sv_i(100),
             ScalarValue::Null,
-            ScalarValue::Int64(400),
+            sv_i(400),
             ScalarValue::Null,
-            ScalarValue::Int64(600),
+            sv_i(600),
             ScalarValue::Null,
-            ScalarValue::Int64(300),
+            sv_i(300)
         ]
     );
     assert_eq!(
-        got_f,
+        gather_svs(&val_b, &vs, 1, &refs),
         vec![
             ScalarValue::Null,
-            ScalarValue::Float64(1.5),
-            ScalarValue::Float64(5.5),
+            sv_f(1.5),
+            sv_f(5.5),
             ScalarValue::Null,
             ScalarValue::Null,
             ScalarValue::Null,
-            ScalarValue::Float64(7.5),
-            ScalarValue::Float64(3.5),
+            sv_f(7.5),
+            sv_f(3.5)
         ]
     );
 }
@@ -3114,247 +2812,90 @@ fn parallel_asof_drain_pairs_per_chunk_cancellation() {
 fn within_scalar_tolerance_decimal_f64_overflow_and_zero_float() {
     let p38 = 10i128.pow(38);
     let half38 = 5 * 10i128.pow(37);
-    let lo_half = dec38(half38, 38);
-    let lo_almost_one = dec38(p38 - 1, 38);
-    let hi_over_one = dec38(p38 + 1, 38);
+    let (lo_half, lo_almost_one, hi_over_one) =
+        (dec38(half38, 38), dec38(p38 - 1, 38), dec38(p38 + 1, 38));
     let two127 = f64::from_bits(0x47E0_0000_0000_0000);
     let two128 = f64::from_bits(0x47F0_0000_0000_0000);
-    let neg_2m60 = -libm::ldexp(1.0, -60);
-    let neg_2m150 = -libm::ldexp(1.0, -150);
+    let (neg_2m60, neg_2m150) = (-libm::ldexp(1.0, -60), -libm::ldexp(1.0, -150));
     let q_under = -(1i128 << 76) - 1;
     let neg_mag_f = -(((1u128 << 127) + (1u128 << 76)) as f64);
 
-    let cases = [
-        // 1. Float64 - Decimal128 <= Int when max_diff * 10^s overflows i128.
+    for (a, b, tol, exp) in [
+        (sv_f(10.5), lo_half.clone(), tol_i(10), true),
         (
-            ScalarValue::Float64(10.5),
+            sv_f(10.5 + f64::EPSILON * 16.0),
             lo_half.clone(),
-            AsofTolerance::Int(10),
-            true,
-        ),
-        (
-            ScalarValue::Float64(10.5 + f64::EPSILON * 16.0),
-            lo_half.clone(),
-            AsofTolerance::Int(10),
+            tol_i(10),
             false,
         ),
+        (sv_f(10.0), lo_half.clone(), tol_i(10), true),
+        (sv_f(11.0), lo_half, tol_i(10), false),
+        (sv_f(3.0), lo_almost_one.clone(), tol_i(2), false),
         (
-            ScalarValue::Float64(10.0),
-            lo_half.clone(),
-            AsofTolerance::Int(10),
-            true,
-        ),
-        (
-            ScalarValue::Float64(11.0),
-            lo_half,
-            AsofTolerance::Int(10),
-            false,
-        ),
-        (
-            ScalarValue::Float64(3.0),
-            lo_almost_one.clone(),
-            AsofTolerance::Int(2),
-            false,
-        ),
-        (
-            ScalarValue::Float64(3.0 - f64::EPSILON * 2.0),
+            sv_f(3.0 - f64::EPSILON * 2.0),
             lo_almost_one,
-            AsofTolerance::Int(2),
+            tol_i(2),
             true,
         ),
-        (
-            ScalarValue::Float64(two127),
-            dec38(p38 + 5, 38),
-            AsofTolerance::Int(i128::MAX),
-            true,
-        ),
-        (
-            ScalarValue::Float64(two128),
-            dec38(p38 + 5, 38),
-            AsofTolerance::Int(i128::MAX),
-            false,
-        ),
-        // 2. Decimal128 - Float64 <= Int when max_diff * 10^s overflows i128.
-        (
-            hi_over_one.clone(),
-            ScalarValue::Float64(-1.0),
-            AsofTolerance::Int(2),
-            false,
-        ),
-        (
-            hi_over_one,
-            ScalarValue::Float64(-1.0 + f64::EPSILON),
-            AsofTolerance::Int(2),
-            true,
-        ),
+        (sv_f(two127), dec38(p38 + 5, 38), tol_i(i128::MAX), true),
+        (sv_f(two128), dec38(p38 + 5, 38), tol_i(i128::MAX), false),
+        (hi_over_one.clone(), sv_f(-1.0), tol_i(2), false),
+        (hi_over_one, sv_f(-1.0 + f64::EPSILON), tol_i(2), true),
+        (dec38(p38 - 1, 38), sv_f(-1.0), tol_i(2), true),
         (
             dec38(p38 - 1, 38),
-            ScalarValue::Float64(-1.0),
-            AsofTolerance::Int(2),
-            true,
-        ),
-        (
-            dec38(p38 - 1, 38),
-            ScalarValue::Float64(-1.0 - f64::EPSILON),
-            AsofTolerance::Int(2),
+            sv_f(-1.0 - f64::EPSILON),
+            tol_i(2),
             false,
         ),
-        (
-            dec38(i128::MAX, 38),
-            ScalarValue::Float64(-0.25),
-            AsofTolerance::Int(2),
-            true,
-        ),
-        (
-            dec38(i128::MAX, 38),
-            ScalarValue::Float64(-0.30),
-            AsofTolerance::Int(2),
-            false,
-        ),
+        (dec38(i128::MAX, 38), sv_f(-0.25), tol_i(2), true),
+        (dec38(i128::MAX, 38), sv_f(-0.30), tol_i(2), false),
+        (dec38(p38 + half38, 38), sv_f(-0.5), tol_i(2), true),
         (
             dec38(p38 + half38, 38),
-            ScalarValue::Float64(-0.5),
-            AsofTolerance::Int(2),
-            true,
-        ),
-        (
-            dec38(p38 + half38, 38),
-            ScalarValue::Float64(-0.5 - f64::EPSILON),
-            AsofTolerance::Int(2),
+            sv_f(-0.5 - f64::EPSILON),
+            tol_i(2),
             false,
         ),
-        (
-            ScalarValue::Float64(1.0 - f64::EPSILON),
-            dec38(-1, 39),
-            AsofTolerance::Int(1),
-            true,
-        ),
-        (
-            ScalarValue::Float64(1.0),
-            dec38(-1, 39),
-            AsofTolerance::Int(1),
-            false,
-        ),
-        (
-            dec38(1, 39),
-            ScalarValue::Float64(-1.0 + f64::EPSILON),
-            AsofTolerance::Int(1),
-            true,
-        ),
-        (
-            dec38(1, 39),
-            ScalarValue::Float64(-1.0),
-            AsofTolerance::Int(1),
-            false,
-        ),
-        (
-            dec38(-1, 39),
-            ScalarValue::Float64(-1.0),
-            AsofTolerance::Int(1),
-            true,
-        ),
-        (
-            dec38(-1, 39),
-            ScalarValue::Float64(-1.0 - f64::EPSILON),
-            AsofTolerance::Int(1),
-            false,
-        ),
-        (
-            ScalarValue::Float64(neg_2m60),
-            dec38(-1, 38),
-            AsofTolerance::Int(0),
-            true,
-        ),
-        (
-            ScalarValue::Float64(neg_2m150),
-            dec38(-1, 38),
-            AsofTolerance::Int(0),
-            false,
-        ),
+        (sv_f(1.0 - f64::EPSILON), dec38(-1, 39), tol_i(1), true),
+        (sv_f(1.0), dec38(-1, 39), tol_i(1), false),
+        (dec38(1, 39), sv_f(-1.0 + f64::EPSILON), tol_i(1), true),
+        (dec38(1, 39), sv_f(-1.0), tol_i(1), false),
+        (dec38(-1, 39), sv_f(-1.0), tol_i(1), true),
+        (dec38(-1, 39), sv_f(-1.0 - f64::EPSILON), tol_i(1), false),
+        (sv_f(neg_2m60), dec38(-1, 38), tol_i(0), true),
+        (sv_f(neg_2m150), dec38(-1, 38), tol_i(0), false),
         (
             dec38(q_under * 10, 1),
-            ScalarValue::Float64(neg_mag_f),
-            AsofTolerance::Int(i128::MAX),
+            sv_f(neg_mag_f),
+            tol_i(i128::MAX),
             true,
         ),
         (
             dec38(q_under * 10 + 1, 1),
-            ScalarValue::Float64(neg_mag_f),
-            AsofTolerance::Int(i128::MAX),
+            sv_f(neg_mag_f),
+            tol_i(i128::MAX),
             false,
         ),
-        // 3. AsofTolerance::Float(0.0) exact comparison.
-        (
-            ScalarValue::Float64(1.0),
-            dec38(p38 - 1, 38),
-            AsofTolerance::Float(0.0),
-            false,
-        ),
-        (
-            dec38(p38 - 1, 38),
-            ScalarValue::Float64(1.0),
-            AsofTolerance::Float(0.0),
-            true,
-        ),
-        (
-            dec38(p38 + 1, 38),
-            ScalarValue::Float64(1.0),
-            AsofTolerance::Float(0.0),
-            false,
-        ),
-        (
-            ScalarValue::Float64(1.0),
-            dec38(p38, 38),
-            AsofTolerance::Float(0.0),
-            true,
-        ),
-        (
-            ScalarValue::Float64(f64::NAN),
-            dec38(0, 0),
-            AsofTolerance::Float(0.0),
-            false,
-        ),
-        // 4. Decimal128 scale-up overflow under AsofTolerance::Float (exact integer & fractional).
+        (sv_f(1.0), dec38(p38 - 1, 38), tol_f(0.0), false),
+        (dec38(p38 - 1, 38), sv_f(1.0), tol_f(0.0), true),
+        (dec38(p38 + 1, 38), sv_f(1.0), tol_f(0.0), false),
+        (sv_f(1.0), dec38(p38, 38), tol_f(0.0), true),
+        (sv_f(f64::NAN), dec38(0, 0), tol_f(0.0), false),
+        (dec38(1, 38), dec38(-1, -1), tol_f(10.0), false),
+        (dec38(0, 38), dec38(-1, -1), tol_f(10.0), true),
         (
             dec38(1, 38),
             dec38(-1, -1),
-            AsofTolerance::Float(10.0),
-            false,
-        ),
-        (
-            dec38(0, 38),
-            dec38(-1, -1),
-            AsofTolerance::Float(10.0),
+            tol_f(10.0 + f64::EPSILON * 16.0),
             true,
         ),
-        (
-            dec38(1, 38),
-            dec38(-1, -1),
-            AsofTolerance::Float(10.0 + f64::EPSILON * 16.0),
-            true,
-        ),
-        (
-            dec38(half38, 38),
-            dec38(-1, -1),
-            AsofTolerance::Float(10.5),
-            true,
-        ),
-        (
-            dec38(half38 + 1, 38),
-            dec38(-1, -1),
-            AsofTolerance::Float(10.5),
-            false,
-        ),
-        (
-            dec38(1, -1),
-            dec38(-1, 38),
-            AsofTolerance::Float(10.0),
-            false,
-        ),
-        (dec38(1, -1), dec38(1, 38), AsofTolerance::Float(10.0), true),
-        (dec38(1, -1), dec38(1, 38), AsofTolerance::Float(9.5), false),
-    ];
-    for (a, b, tol, exp) in cases {
+        (dec38(half38, 38), dec38(-1, -1), tol_f(10.5), true),
+        (dec38(half38 + 1, 38), dec38(-1, -1), tol_f(10.5), false),
+        (dec38(1, -1), dec38(-1, 38), tol_f(10.0), false),
+        (dec38(1, -1), dec38(1, 38), tol_f(10.0), true),
+        (dec38(1, -1), dec38(1, 38), tol_f(9.5), false),
+    ] {
         assert_eq!(within_scalar_tolerance(&a, &b, tol, false), exp);
     }
 }
@@ -3391,149 +2932,66 @@ fn within_scalar_tolerance_exact_decimal_f64_and_twodiff_boundaries() {
     let two127_f: f64 = f64::from_bits(0x47E0_0000_0000_0000);
     let two128_f: f64 = f64::from_bits(0x47F0_0000_0000_0000);
     let hi_neg1 = ((1u128 << 127) as f64) * 10.0;
-    let p38 = 10i128.pow(38);
-    let p36 = 10i128.pow(36);
-    let min_sub = f64::from_bits(1);
+    let (p38, p36, min_sub) = (10i128.pow(38), 10i128.pow(36), f64::from_bits(1));
 
     for (a, b, tol, exp) in [
-        // 1. Float64(2^54) vs Decimal128(2^54 +/- 1, 0).
-        (
-            ScalarValue::Float64(two54_f),
-            dec38(two54_i - 1, 0),
-            AsofTolerance::Float(0.5),
-            false,
-        ),
-        (
-            ScalarValue::Float64(two54_f),
-            dec38(two54_i - 1, 0),
-            AsofTolerance::Float(1.0),
-            true,
-        ),
-        (
-            dec38(two54_i + 1, 0),
-            ScalarValue::Float64(two54_f),
-            AsofTolerance::Float(0.5),
-            false,
-        ),
-        (
-            dec38(two54_i + 1, 0),
-            ScalarValue::Float64(two54_f),
-            AsofTolerance::Float(1.0),
-            true,
-        ),
-        // 2-3. Float64(2^128) & negative scale overflow.
-        (
-            ScalarValue::Float64(two128_f),
-            dec38(i128::MAX, 0),
-            AsofTolerance::Float(two127_f),
-            false,
-        ),
-        (
-            ScalarValue::Float64(hi_neg1),
-            dec38(i128::MAX, -1),
-            AsofTolerance::Int(5),
-            false,
-        ),
-        (
-            ScalarValue::Float64(hi_neg1),
-            dec38(i128::MAX, -1),
-            AsofTolerance::Int(9),
-            false,
-        ),
-        (
-            ScalarValue::Float64(hi_neg1),
-            dec38(i128::MAX, -1),
-            AsofTolerance::Int(10),
-            true,
-        ),
-        // 4-6. Decimal128 overflow & scale >= 39.
-        (
-            dec38(p38, -1),
-            ScalarValue::Float64((p38 as f64) * 10.0),
-            AsofTolerance::Int(1),
-            false,
-        ),
-        (
-            dec38(i128::MAX, 0),
-            dec38(-11, 1),
-            AsofTolerance::Float(two127_f),
-            false,
-        ),
+        (sv_f(two54_f), dec38(two54_i - 1, 0), tol_f(0.5), false),
+        (sv_f(two54_f), dec38(two54_i - 1, 0), tol_f(1.0), true),
+        (dec38(two54_i + 1, 0), sv_f(two54_f), tol_f(0.5), false),
+        (dec38(two54_i + 1, 0), sv_f(two54_f), tol_f(1.0), true),
+        (sv_f(two128_f), dec38(i128::MAX, 0), tol_f(two127_f), false),
+        (sv_f(hi_neg1), dec38(i128::MAX, -1), tol_i(5), false),
+        (sv_f(hi_neg1), dec38(i128::MAX, -1), tol_i(9), false),
+        (sv_f(hi_neg1), dec38(i128::MAX, -1), tol_i(10), true),
+        (dec38(p38, -1), sv_f((p38 as f64) * 10.0), tol_i(1), false),
+        (dec38(i128::MAX, 0), dec38(-11, 1), tol_f(two127_f), false),
         (
             dec38(125 * p36 + 1, 39),
             dec38(-p38, 38),
-            AsofTolerance::Float(1.125),
+            tol_f(1.125),
             false,
         ),
         (
             dec38(125 * p36 - 1, 39),
             dec38(-p38, 38),
-            AsofTolerance::Float(1.125),
+            tol_f(1.125),
             true,
         ),
-        // 7. diff_u128_le_f64 with diff > i128::MAX && scale != 0.
         (
             dec38(i128::MAX, 1),
             dec38(-(1i128 << 74), 1),
-            AsofTolerance::Float(((1u128 << 127) as f64) / 10.0),
+            tol_f(((1u128 << 127) as f64) / 10.0),
             false,
         ),
         (
             dec38(i128::MAX, -1),
             dec38(-(1i128 << 74), -1),
-            AsofTolerance::Float(((1u128 << 127) as f64) * 10.0),
+            tol_f(((1u128 << 127) as f64) * 10.0),
             false,
         ),
-        // Extreme exponent spans (f64::MAX, min_sub, scale = -128 / 127).
+        (sv_f(f64::MAX), dec38(1, 127), tol_f(min_sub), false),
+        (sv_f(f64::MAX), dec38(1, 127), tol_f(f64::MAX), true),
+        (sv_f(f64::MAX), dec38(-1, 127), tol_f(f64::MAX), false),
         (
-            ScalarValue::Float64(f64::MAX),
-            dec38(1, 127),
-            AsofTolerance::Float(min_sub),
-            false,
-        ),
-        (
-            ScalarValue::Float64(f64::MAX),
-            dec38(1, 127),
-            AsofTolerance::Float(f64::MAX),
-            true,
-        ),
-        (
-            ScalarValue::Float64(f64::MAX),
-            dec38(-1, 127),
-            AsofTolerance::Float(f64::MAX),
+            dec38(i128::MAX, -128),
+            dec38(i128::MIN, 127),
+            tol_f(min_sub),
             false,
         ),
         (
             dec38(i128::MAX, -128),
             dec38(i128::MIN, 127),
-            AsofTolerance::Float(min_sub),
-            false,
-        ),
-        (
-            dec38(i128::MAX, -128),
-            dec38(i128::MIN, 127),
-            AsofTolerance::Float(f64::MAX),
+            tol_f(f64::MAX),
             true,
         ),
-        (
-            ScalarValue::Float64(min_sub),
-            dec38(-1, 127),
-            AsofTolerance::Float(min_sub),
-            false,
-        ),
-        (
-            ScalarValue::Float64(min_sub),
-            dec38(1, 127),
-            AsofTolerance::Float(min_sub),
-            true,
-        ),
+        (sv_f(min_sub), dec38(-1, 127), tol_f(min_sub), false),
+        (sv_f(min_sub), dec38(1, 127), tol_f(min_sub), true),
     ] {
         assert_eq!(within_scalar_tolerance(&a, &b, tol, false), exp);
     }
 
-    // 8. Float64 TwoDiff boundaries in both `within_scalar_tolerance` and `within_tol_u64`.
     let two53_f = (1i64 << 53) as f64;
-    for (h, l, tol, expected) in [
+    for (h, l, tol, exp) in [
         (two53_f + 2.0, 1.0, two53_f, false),
         (two53_f + 2.0, 2.0, two53_f, true),
         (1.0 + f64::EPSILON, f64::EPSILON / 2.0, 1.0, false),
@@ -3543,33 +3001,30 @@ fn within_scalar_tolerance_exact_decimal_f64_and_twodiff_boundaries() {
         (f64::MAX, -f64::MAX, f64::MAX, false),
     ] {
         assert_eq!(
-            within_scalar_tolerance(
-                &ScalarValue::Float64(h),
-                &ScalarValue::Float64(l),
-                AsofTolerance::Float(tol),
-                false
-            ),
-            expected
+            within_scalar_tolerance(&sv_f(h), &sv_f(l), tol_f(tol), false),
+            exp
         );
-        let h_enc = encode_f64_non_nan(h).unwrap();
-        let l_enc = encode_f64_non_nan(l).unwrap();
+        let (he, le) = (
+            encode_f64_non_nan(h).unwrap(),
+            encode_f64_non_nan(l).unwrap(),
+        );
         assert_eq!(
             within_tol_u64::<false>(
-                h_enc,
-                l_enc,
+                he,
+                le,
                 ScaledTolerance::Float(tol),
                 PhysicalKeyDomain::Float64
             ),
-            expected
+            exp
         );
         assert_eq!(
             within_tol_u64::<true>(
-                !l_enc,
-                !h_enc,
+                !le,
+                !he,
                 ScaledTolerance::Float(tol),
                 PhysicalKeyDomain::Float64
             ),
-            expected
+            exp
         );
     }
 }
@@ -3652,6 +3107,43 @@ fn zero_match_inner_sweep_cancellation() {
     let n = 3_000usize;
     let inner = JoinSpec::new(JoinKind::Inner, vec![], vec![]);
     let ineq = ineq_spec(0, 0, AsofCmp::Ge);
+    let check_range =
+        |lb: &[OwnedBatch], ls: &[LogicalType], rb: &[OwnedBatch], rs: &[LogicalType]| {
+            let probe = CancelAfterN::new(usize::MAX);
+            assert!(
+                run_range_with(
+                    lb,
+                    ls,
+                    rb,
+                    rs,
+                    &inner,
+                    ineq,
+                    &budget,
+                    1,
+                    &InlineExecutor,
+                    &probe
+                )
+                .unwrap()
+                .is_empty()
+            );
+            let polls = probe.calls.load(AtomicOrdering::Relaxed);
+            assert!(polls >= 6);
+            assert!(matches!(
+                run_range_with(
+                    lb,
+                    ls,
+                    rb,
+                    rs,
+                    &inner,
+                    ineq,
+                    &budget,
+                    1,
+                    &InlineExecutor,
+                    &CancelAfterN::new(polls - 2)
+                ),
+                Err(EngineError::Cancelled)
+            ));
+        };
 
     // 1. `sweep_range_u64_group`: 3,000 left rows < all right intervals -> 0 matches.
     let lb_u64 = vec![batch_of(vec![col_i64((0..n as i64).collect())], n)];
@@ -3662,113 +3154,52 @@ fn zero_match_inner_sweep_cancellation() {
         ],
         n,
     )];
-    let i1 = [LogicalType::Int64];
-    let i2 = [LogicalType::Int64, LogicalType::Int64];
-    let probe_u64 = CancelAfterN::new(usize::MAX);
-    assert!(
-        run_range_with(
-            &lb_u64,
-            &i1,
-            &rb_u64,
-            &i2,
-            &inner,
-            ineq,
-            &budget,
-            1,
-            &InlineExecutor,
-            &probe_u64
-        )
-        .unwrap()
-        .is_empty()
+    check_range(
+        &lb_u64,
+        &[LogicalType::Int64],
+        &rb_u64,
+        &[LogicalType::Int64, LogicalType::Int64],
     );
-    let total_u64_polls = probe_u64.calls.load(AtomicOrdering::Relaxed);
-    assert!(total_u64_polls >= 6);
-    assert!(matches!(
-        run_range_with(
-            &lb_u64,
-            &i1,
-            &rb_u64,
-            &i2,
-            &inner,
-            ineq,
-            &budget,
-            1,
-            &InlineExecutor,
-            &CancelAfterN::new(total_u64_polls - 2)
-        ),
-        Err(EngineError::Cancelled)
-    ));
 
-    // 2. `execute_range_generic`: 3,000 Utf8 rows with zero matches.
-    let l_strs: Vec<alloc::string::String> = (0..n).map(|i| alloc::format!("a_{i:05}")).collect();
-    let r_strs: Vec<alloc::string::String> = (0..n).map(|i| alloc::format!("z_{i:05}")).collect();
-    let lb_utf8 = vec![batch_of(vec![utf8_col_from_strings(&l_strs)], n)];
-    let rb_utf8 = vec![batch_of(vec![utf8_col_from_strings(&r_strs)], n)];
+    // 2. `execute_range_generic` & 3. `execute_asof_generic`: 3,000 Utf8 rows with zero matches.
+    let l_strs: Vec<_> = (0..n).map(|i| alloc::format!("a_{i:05}")).collect();
+    let r_strs: Vec<_> = (0..n).map(|i| alloc::format!("z_{i:05}")).collect();
+    let lb_u = vec![batch_of(vec![utf8_col_from_strings(&l_strs)], n)];
+    let rb_u = vec![batch_of(vec![utf8_col_from_strings(&r_strs)], n)];
     let u1 = [LogicalType::Utf8];
-    let probe_gen = CancelAfterN::new(usize::MAX);
-    assert!(
-        run_range_with(
-            &lb_utf8,
-            &u1,
-            &rb_utf8,
-            &u1,
-            &inner,
-            ineq,
-            &budget,
-            1,
-            &InlineExecutor,
-            &probe_gen
-        )
-        .unwrap()
-        .is_empty()
-    );
-    let total_gen_polls = probe_gen.calls.load(AtomicOrdering::Relaxed);
-    assert!(total_gen_polls >= 6);
-    assert!(matches!(
-        run_range_with(
-            &lb_utf8,
-            &u1,
-            &rb_utf8,
-            &u1,
-            &inner,
-            ineq,
-            &budget,
-            1,
-            &InlineExecutor,
-            &CancelAfterN::new(total_gen_polls - 2)
-        ),
-        Err(EngineError::Cancelled)
-    ));
+    check_range(&lb_u, &u1, &rb_u, &u1);
 
-    // 3. `execute_asof_generic`: 3,000 Utf8 rows with zero matches (`AsofInner`).
     let asof_sp = asof_spec(JoinKind::AsofInner, false, 0, 0, AsofCmp::Ge, None);
-    let probe_asof = CancelAfterN::new(usize::MAX);
-    let (out_a, _) = run_asof_with(
-        &lb_utf8,
-        &u1,
-        &rb_utf8,
-        &u1,
-        &asof_sp,
-        &budget,
-        1,
-        &InlineExecutor,
-        &probe_asof,
-    )
-    .unwrap();
-    assert!(out_a.is_empty());
-    let total_asof_polls = probe_asof.calls.load(AtomicOrdering::Relaxed);
-    assert!(total_asof_polls >= 6);
-    assert!(matches!(
+    let probe = CancelAfterN::new(usize::MAX);
+    assert!(
         run_asof_with(
-            &lb_utf8,
+            &lb_u,
             &u1,
-            &rb_utf8,
+            &rb_u,
             &u1,
             &asof_sp,
             &budget,
             1,
             &InlineExecutor,
-            &CancelAfterN::new(total_asof_polls - 2)
+            &probe
+        )
+        .unwrap()
+        .0
+        .is_empty()
+    );
+    let polls = probe.calls.load(AtomicOrdering::Relaxed);
+    assert!(polls >= 6);
+    assert!(matches!(
+        run_asof_with(
+            &lb_u,
+            &u1,
+            &rb_u,
+            &u1,
+            &asof_sp,
+            &budget,
+            1,
+            &InlineExecutor,
+            &CancelAfterN::new(polls - 2)
         ),
         Err(EngineError::Cancelled)
     ));
@@ -4114,140 +3545,55 @@ fn asof_tiny_probe_succeeds_in_memory_under_tight_budget() {
 fn asof_empty_left_validates_non_empty_right_variant_keys() {
     let budget = BudgetPool::new(usize::MAX, None);
     let empty: Vec<OwnedBatch> = Vec::new();
-    let var_schema = [LogicalType::Variant];
-    let plain_spec = asof_spec(JoinKind::AsofInner, false, 0, 0, AsofCmp::Ge, None);
-    let tol_spec = asof_spec(
+    let var_s = [LogicalType::Variant];
+    let plain = asof_spec(JoinKind::AsofInner, false, 0, 0, AsofCmp::Ge, None);
+    let with_tol = asof_spec(
         JoinKind::AsofInner,
         false,
         0,
         0,
         AsofCmp::Ge,
-        Some(AsofTolerance::Int(5)),
+        Some(tol_i(5)),
     );
+    let var_b =
+        |vals: &[ScalarValue]| vec![batch_of(vec![variant_col_from_scalars(vals)], vals.len())];
 
-    // 1. Unorderable Bool on non-empty right with empty left (both Inner and Left).
-    let bad_bool = vec![batch_of(
-        vec![variant_col_from_scalars(&[ScalarValue::Bool(true)])],
-        1,
-    )];
-    for kind in [JoinKind::AsofInner, JoinKind::AsofLeft] {
-        let spec = asof_spec(kind, false, 0, 0, AsofCmp::Ge, None);
+    let bad_bool = var_b(&[ScalarValue::Bool(true)]);
+    let utf8_r = var_b(&[ScalarValue::Utf8("alpha".into())]);
+    let mixed_cat = var_b(&[sv_i(1), ScalarValue::Utf8("a".into())]);
+    let mixed_tz = var_b(&[
+        ScalarValue::Timestamp64 {
+            ticks: 10,
+            tz_id: 0,
+            unit: TimeUnit::Nanosecond,
+        },
+        ScalarValue::Timestamp64 {
+            ticks: 20,
+            tz_id: 1,
+            unit: TimeUnit::Nanosecond,
+        },
+    ]);
+    for (ls, rb, spec) in [
+        (&var_s[..], &bad_bool, &plain),
+        (
+            &var_s[..],
+            &bad_bool,
+            &asof_spec(JoinKind::AsofLeft, false, 0, 0, AsofCmp::Ge, None),
+        ),
+        (&var_s[..], &utf8_r, &with_tol),
+        (&var_s[..], &mixed_cat, &plain),
+        (&var_s[..], &mixed_tz, &plain),
+        (&[LogicalType::Int64][..], &utf8_r, &plain),
+    ] {
         assert!(matches!(
-            run_asof_collect(
-                &empty,
-                &var_schema,
-                &bad_bool,
-                &var_schema,
-                &spec,
-                &budget,
-                1
-            ),
+            run_asof_collect(&empty, ls, rb, &var_s, spec, &budget, 1),
             Err(EngineError::InvalidPlan(_))
         ));
     }
 
-    // 2. Tolerance-incompatible Utf8 + AsofTolerance::Int(5) on right with empty left.
-    let utf8_right = vec![batch_of(
-        vec![variant_col_from_scalars(&[ScalarValue::Utf8(
-            alloc::string::String::from("alpha"),
-        )])],
-        1,
-    )];
-    assert!(matches!(
-        run_asof_collect(
-            &empty,
-            &var_schema,
-            &utf8_right,
-            &var_schema,
-            &tol_spec,
-            &budget,
-            1
-        ),
-        Err(EngineError::InvalidPlan(_))
-    ));
-
-    // 3. Incompatible runtime categories within right Variant column (Int64 + Utf8).
-    let mixed_cat = vec![batch_of(
-        vec![variant_col_from_scalars(&[
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8(alloc::string::String::from("a")),
-        ])],
-        2,
-    )];
-    assert!(matches!(
-        run_asof_collect(
-            &empty,
-            &var_schema,
-            &mixed_cat,
-            &var_schema,
-            &plain_spec,
-            &budget,
-            1
-        ),
-        Err(EngineError::InvalidPlan(_))
-    ));
-
-    // 4. Timestamp timezone mismatch within right Variant column (NTZ vs UTC).
-    let mixed_tz = vec![batch_of(
-        vec![variant_col_from_scalars(&[
-            ScalarValue::Timestamp64 {
-                ticks: 10,
-                tz_id: 0,
-                unit: TimeUnit::Nanosecond,
-            },
-            ScalarValue::Timestamp64 {
-                ticks: 20,
-                tz_id: 1,
-                unit: TimeUnit::Nanosecond,
-            },
-        ])],
-        2,
-    )];
-    assert!(matches!(
-        run_asof_collect(
-            &empty,
-            &var_schema,
-            &mixed_tz,
-            &var_schema,
-            &plain_spec,
-            &budget,
-            1
-        ),
-        Err(EngineError::InvalidPlan(_))
-    ));
-
-    // 5. Typed empty Int64 left vs Variant(Utf8) right -> category mismatch.
-    assert!(matches!(
-        run_asof_collect(
-            &empty,
-            &[LogicalType::Int64],
-            &utf8_right,
-            &var_schema,
-            &plain_spec,
-            &budget,
-            1
-        ),
-        Err(EngineError::InvalidPlan(_))
-    ));
-
-    // 6. Valid numeric Variant on right with Int tolerance succeeds cleanly with 0 rows.
-    let good_num = vec![batch_of(
-        vec![variant_col_from_scalars(&[
-            ScalarValue::Int64(10),
-            ScalarValue::Int64(20),
-        ])],
-        2,
-    )];
-    let (out_ok, spilled_ok) = run_asof_collect(
-        &empty,
-        &var_schema,
-        &good_num,
-        &var_schema,
-        &tol_spec,
-        &budget,
-        1,
-    )
-    .unwrap();
+    let good = var_b(&[sv_i(10), sv_i(20)]);
+    let (out_ok, spilled_ok) =
+        run_asof_collect(&empty, &var_s, &good, &var_s, &with_tol, &budget, 1).unwrap();
     assert_eq!(spilled_ok, 0);
     assert!(out_ok.is_empty());
 }
@@ -4585,174 +3931,114 @@ fn spilled_asof_left_unmatched_multi_chunk_drain_and_cancellation() {
 #[test]
 fn asof_empty_right_inner_validates_variant_in_o1_memory_and_respects_gate() {
     let empty_r: Vec<OwnedBatch> = Vec::new();
-    let make_inner_spec = |left_col: usize, tol: Option<AsofTolerance>| {
-        asof_spec(JoinKind::AsofInner, false, left_col, 0, AsofCmp::Ge, tol)
+    let inner_spec = |lc: usize, tol: Option<AsofTolerance>| {
+        asof_spec(JoinKind::AsofInner, false, lc, 0, AsofCmp::Ge, tol)
     };
+    let tight_of = |lb: &[OwnedBatch]| BudgetPool::new(arena_bytes(lb) + 4_096, None);
 
     // 1. Large Utf8 left (4,096 rows), empty right -> O(1) early exit without OOM.
-    let lb_utf8: Vec<OwnedBatch> = (0..2)
-        .map(|bi| {
-            let vals: Vec<alloc::string::String> = (0..BATCH_SIZE)
-                .map(|i| alloc::format!("k_{bi}_{i:04}"))
-                .collect();
-            batch_of(vec![utf8_col_from_strings(&vals)], BATCH_SIZE)
-        })
-        .collect();
-    let (out_utf8, spilled_utf8) = run_asof_collect(
+    let lb_utf8 = chunked_batches(2 * BATCH_SIZE, |s, e| {
+        let bi = s / BATCH_SIZE;
+        let vals: Vec<_> = (0..e - s)
+            .map(|i| alloc::format!("k_{bi}_{i:04}"))
+            .collect();
+        batch_of(vec![utf8_col_from_strings(&vals)], e - s)
+    });
+    let (out_u, sp_u) = run_asof_collect(
         &lb_utf8,
         &[LogicalType::Utf8],
         &empty_r,
         &[LogicalType::Utf8],
-        &make_inner_spec(0, None),
-        &BudgetPool::new(arena_bytes(&lb_utf8) + 4_096, None),
+        &inner_spec(0, None),
+        &tight_of(&lb_utf8),
         1,
     )
     .unwrap();
-    assert_eq!(spilled_utf8, 0);
-    assert!(out_utf8.is_empty());
+    assert_eq!((sp_u, out_u.is_empty()), (0, true));
 
-    // 2. Large valid Variant left (4,096 Int64 rows), empty right -> O(1) validate & Ok(0).
-    let lb_var_ok: Vec<OwnedBatch> = (0..2)
-        .map(|bi| {
-            let vals: Vec<ScalarValue> = (0..BATCH_SIZE)
-                .map(|i| ScalarValue::Int64((bi * BATCH_SIZE + i) as i64))
-                .collect();
-            batch_of(vec![variant_col_from_scalars(&vals)], BATCH_SIZE)
-        })
-        .collect();
-    let (out_var, spilled_var) = run_asof_collect(
-        &lb_var_ok,
-        &[LogicalType::Variant],
-        &empty_r,
-        &[LogicalType::Variant],
-        &make_inner_spec(0, Some(AsofTolerance::Int(5))),
-        &BudgetPool::new(arena_bytes(&lb_var_ok) + 4_096, None),
-        1,
-    )
-    .unwrap();
-    assert_eq!(spilled_var, 0);
-    assert!(out_var.is_empty());
-
-    // 3. Unorderable Variant (`Bool`) on left with empty right -> Err(InvalidPlan) in O(1).
-    let lb_var_bad: Vec<OwnedBatch> = (0..2)
-        .map(|bi| {
-            let vals: Vec<ScalarValue> = (0..BATCH_SIZE)
-                .map(|i| {
-                    if bi == 1 && i == BATCH_SIZE - 1 {
+    // 2. Large valid Variant left vs 3. Unorderable Variant (`Bool`) vs 4. Tolerance-incompatible Utf8.
+    let var_s = [LogicalType::Variant];
+    let mk_var = |bad_last: bool| {
+        chunked_batches(2 * BATCH_SIZE, |s, e| {
+            let vals: Vec<_> = (s..e)
+                .map(|g| {
+                    if bad_last && g + 1 == 2 * BATCH_SIZE {
                         ScalarValue::Bool(true)
                     } else {
-                        ScalarValue::Int64((bi * BATCH_SIZE + i) as i64)
+                        sv_i(g as i64)
                     }
                 })
                 .collect();
-            batch_of(vec![variant_col_from_scalars(&vals)], BATCH_SIZE)
+            batch_of(vec![variant_col_from_scalars(&vals)], e - s)
         })
-        .collect();
-    assert!(matches!(
-        run_asof_collect(
-            &lb_var_bad,
-            &[LogicalType::Variant],
-            &empty_r,
-            &[LogicalType::Variant],
-            &make_inner_spec(0, None),
-            &BudgetPool::new(arena_bytes(&lb_var_bad) + 4_096, None),
-            1,
-        ),
-        Err(EngineError::InvalidPlan(_))
-    ));
-
-    // 4. Tolerance-incompatible Variant (`Utf8` with `AsofTolerance::Int`) on left, empty right.
-    let lb_var_str = vec![batch_of(
-        vec![variant_col_from_scalars(&[ScalarValue::Utf8(
-            alloc::string::String::from("alpha"),
-        )])],
-        1,
-    )];
-    assert!(matches!(
-        run_asof_collect(
-            &lb_var_str,
-            &[LogicalType::Variant],
-            &empty_r,
-            &[LogicalType::Variant],
-            &make_inner_spec(0, Some(AsofTolerance::Int(5))),
-            &BudgetPool::new(arena_bytes(&lb_var_str) + 4_096, None),
-            1,
-        ),
-        Err(EngineError::InvalidPlan(_))
-    ));
-
-    // 5. `l_gate` filtering out unorderable Variant rows allows validation to succeed.
-    let build_gated_batches = |invalid_kept: bool| -> Vec<OwnedBatch> {
-        (0..2)
-            .map(|bi| {
-                let mut flags = vec![1u8; BATCH_SIZE];
-                let mut vals: Vec<ScalarValue> = (0..BATCH_SIZE)
-                    .map(|i| ScalarValue::Int64((bi * BATCH_SIZE + i) as i64))
-                    .collect();
-                if bi == 1 {
-                    flags[BATCH_SIZE - 1] = u8::from(invalid_kept);
-                    vals[BATCH_SIZE - 1] = ScalarValue::Bool(true);
-                }
-                batch_of(
-                    vec![
-                        ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(flags)),
-                        variant_col_from_scalars(&vals),
-                    ],
-                    BATCH_SIZE,
-                )
-            })
-            .collect()
     };
-    let l_gated_schema = [LogicalType::Bool, LogicalType::Variant];
-    let r_var_schema = [LogicalType::Variant];
-
-    let lb_filtered_out = build_gated_batches(false);
-    let gated_bytes = arena_bytes(&lb_filtered_out);
-    assert!(matches!(
-        run_asof_collect(
-            &lb_filtered_out,
-            &l_gated_schema,
-            &empty_r,
-            &r_var_schema,
-            &make_inner_spec(1, None),
-            &BudgetPool::new(gated_bytes + 4_096, None),
-            1,
-        ),
-        Err(EngineError::InvalidPlan(_))
-    ));
-    let mut ra_keep = crate::ir::ExprArena::new();
-    let rid_keep = ra_keep.col(crate::ir::ColId(0));
-    let mut gated_spec =
-        JoinSpec::new(JoinKind::AsofInner, vec![], vec![]).with_residual_arena(ra_keep, rid_keep);
-    gated_spec.asof = Some(AsofSpec {
-        left_col: 1,
-        right_col: 0,
-        cmp: AsofCmp::Ge,
-        tolerance: None,
-    });
-    let (out_gated, spilled_gated) = run_asof_collect(
-        &lb_filtered_out,
-        &l_gated_schema,
+    let lb_ok = mk_var(false);
+    let (out_v, sp_v) = run_asof_collect(
+        &lb_ok,
+        &var_s,
         &empty_r,
-        &r_var_schema,
-        &gated_spec,
-        &BudgetPool::new(gated_bytes + 4_096, None),
+        &var_s,
+        &inner_spec(0, Some(tol_i(5))),
+        &tight_of(&lb_ok),
         1,
     )
     .unwrap();
-    assert_eq!(spilled_gated, 0);
-    assert!(out_gated.is_empty());
+    assert_eq!((sp_v, out_v.is_empty()), (0, true));
 
-    let lb_kept_bad = build_gated_batches(true);
+    let lb_bad = mk_var(true);
+    let lb_str = vec![batch_of(
+        vec![variant_col_from_scalars(&[ScalarValue::Utf8(
+            "alpha".into(),
+        )])],
+        1,
+    )];
+    for (lb, sp) in [
+        (&lb_bad, inner_spec(0, None)),
+        (&lb_str, inner_spec(0, Some(tol_i(5)))),
+    ] {
+        assert!(matches!(
+            run_asof_collect(lb, &var_s, &empty_r, &var_s, &sp, &tight_of(lb), 1),
+            Err(EngineError::InvalidPlan(_))
+        ));
+    }
+
+    // 5. `l_gate` filtering out unorderable Variant rows allows validation to succeed.
+    let l_gs = [LogicalType::Bool, LogicalType::Variant];
+    let lb_out = gated_variant_batches(false);
     assert!(matches!(
         run_asof_collect(
-            &lb_kept_bad,
-            &l_gated_schema,
+            &lb_out,
+            &l_gs,
             &empty_r,
-            &r_var_schema,
-            &gated_spec,
-            &BudgetPool::new(arena_bytes(&lb_kept_bad) + 4_096, None),
-            1,
+            &var_s,
+            &inner_spec(1, None),
+            &tight_of(&lb_out),
+            1
+        ),
+        Err(EngineError::InvalidPlan(_))
+    ));
+    let gspec = gated_asof_spec(JoinKind::AsofInner);
+    let (out_g, sp_g) = run_asof_collect(
+        &lb_out,
+        &l_gs,
+        &empty_r,
+        &var_s,
+        &gspec,
+        &tight_of(&lb_out),
+        1,
+    )
+    .unwrap();
+    assert_eq!((sp_g, out_g.is_empty()), (0, true));
+    let lb_kept = gated_variant_batches(true);
+    assert!(matches!(
+        run_asof_collect(
+            &lb_kept,
+            &l_gs,
+            &empty_r,
+            &var_s,
+            &gspec,
+            &tight_of(&lb_kept),
+            1
         ),
         Err(EngineError::InvalidPlan(_))
     ));
@@ -4761,158 +4047,137 @@ fn asof_empty_right_inner_validates_variant_in_o1_memory_and_respects_gate() {
 #[test]
 fn asof_single_threaded_tiers_release_entries_before_string_emission() {
     let n = BATCH_SIZE;
-    let payloads: Vec<alloc::string::String> = (0..n)
+    let payloads: Vec<_> = (0..n)
         .map(|i| alloc::format!("payload_string_row_idx_{i:09}"))
         .collect();
-    let expected_str_bytes: usize = payloads.iter().map(alloc::string::String::len).sum();
-    assert_eq!(expected_str_bytes, n * 32);
-    let rev_ord: Vec<i64> = (0..n as i64).rev().collect();
-    let spec_no_eq = asof_spec(JoinKind::AsofInner, false, 0, 0, AsofCmp::Ge, None);
-    let spec_eq = asof_spec(JoinKind::AsofInner, true, 1, 1, AsofCmp::Ge, None);
+    let str_bytes: usize = payloads.iter().map(alloc::string::String::len).sum();
+    assert_eq!(str_bytes, n * 32);
+    let rev: Vec<i64> = (0..n as i64).rev().collect();
+    let no_eq = asof_spec(JoinKind::AsofInner, false, 0, 0, AsofCmp::Ge, None);
+    let with_eq = asof_spec(JoinKind::AsofInner, true, 1, 1, AsofCmp::Ge, None);
 
-    // Tier 1 (`AsOfEntry16`, `num_parts == 1`, no eq key).
-    let lb1 = vec![batch_of(
-        vec![col_i64(rev_ord.clone()), utf8_col_from_strings(&payloads)],
-        n,
-    )];
-    let rb1 = vec![batch_of(vec![col_i64(rev_ord.clone())], n)];
+    // Tier 1 (`AsOfEntry16`), Tier 2 Exact64, Tier 2 Hashed Utf8, Tier 3 WideI128 (Date32 vs Ts).
     assert_tight_asof_tier(
-        &lb1,
+        &[batch_of(
+            vec![col_i64(rev.clone()), utf8_col_from_strings(&payloads)],
+            n,
+        )],
         &[LogicalType::Int64, LogicalType::Utf8],
-        &rb1,
+        &[batch_of(vec![col_i64(rev.clone())], n)],
         &[LogicalType::Int64],
-        &spec_no_eq,
+        &no_eq,
         16,
         3 * n,
-        expected_str_bytes,
+        str_bytes,
         n,
     );
-
-    // Tier 2 (`AsOfEntry24`, `Exact64` eq key, `num_parts == 1`).
     let eq64: Vec<i64> = (0..n as i64).map(|i| i % 8).collect();
-    let lb2 = vec![batch_of(
-        vec![
-            col_i64(eq64.clone()),
-            col_i64(rev_ord.clone()),
-            utf8_col_from_strings(&payloads),
-        ],
-        n,
-    )];
-    let rb2 = vec![batch_of(vec![col_i64(eq64), col_i64(rev_ord.clone())], n)];
     assert_tight_asof_tier(
-        &lb2,
+        &[batch_of(
+            vec![
+                col_i64(eq64.clone()),
+                col_i64(rev.clone()),
+                utf8_col_from_strings(&payloads),
+            ],
+            n,
+        )],
         &[LogicalType::Int64, LogicalType::Int64, LogicalType::Utf8],
-        &rb2,
+        &[batch_of(vec![col_i64(eq64), col_i64(rev.clone())], n)],
         &[LogicalType::Int64, LogicalType::Int64],
-        &spec_eq,
+        &with_eq,
         24,
         3 * n,
-        expected_str_bytes,
+        str_bytes,
         n,
     );
-
-    // Tier 2 (`AsOfEntry24`, `Hashed` Utf8 eq key, `num_parts == 1`).
-    let eq_strs: Vec<alloc::string::String> =
-        (0..n).map(|i| alloc::format!("g{}", i % 8)).collect();
-    let lb2h = vec![batch_of(
-        vec![
-            utf8_col_from_strings(&eq_strs),
-            col_i64(rev_ord.clone()),
-            utf8_col_from_strings(&payloads),
-        ],
-        n,
-    )];
-    let rb2h = vec![batch_of(
-        vec![utf8_col_from_strings(&eq_strs), col_i64(rev_ord)],
-        n,
-    )];
+    let eq_strs: Vec<_> = (0..n).map(|i| alloc::format!("g{}", i % 8)).collect();
     assert_tight_asof_tier(
-        &lb2h,
+        &[batch_of(
+            vec![
+                utf8_col_from_strings(&eq_strs),
+                col_i64(rev.clone()),
+                utf8_col_from_strings(&payloads),
+            ],
+            n,
+        )],
         &[LogicalType::Utf8, LogicalType::Int64, LogicalType::Utf8],
-        &rb2h,
+        &[batch_of(
+            vec![utf8_col_from_strings(&eq_strs), col_i64(rev)],
+            n,
+        )],
         &[LogicalType::Utf8, LogicalType::Int64],
-        &spec_eq,
+        &with_eq,
         24,
         3 * n,
-        expected_str_bytes,
+        str_bytes,
         n,
     );
-
-    // Tier 3 (`AsOfEntry32`, `WideI128` via Date32 vs Timestamp64, `num_parts == 1`).
-    let l_days: Vec<i32> = (0..n as i32).rev().collect();
-    let r_ts: Vec<i64> = (0..n as i64)
-        .rev()
-        .map(|d| d * 86_400_000_000_000)
-        .collect();
     let ts_ty = LogicalType::Timestamp64 {
         tz_id: 0,
         unit: TimeUnit::Nanosecond,
     };
-    let lb3 = vec![batch_of(
-        vec![
-            ColumnVector::new(LogicalType::Date32, ColumnData::FlatI32(l_days)),
-            utf8_col_from_strings(&payloads),
-        ],
-        n,
-    )];
-    let rb3 = vec![batch_of(
-        vec![ColumnVector::new(ts_ty.clone(), ColumnData::FlatI64(r_ts))],
-        n,
-    )];
     assert_tight_asof_tier(
-        &lb3,
+        &[batch_of(
+            vec![
+                ColumnVector::new(
+                    LogicalType::Date32,
+                    ColumnData::FlatI32((0..n as i32).rev().collect()),
+                ),
+                utf8_col_from_strings(&payloads),
+            ],
+            n,
+        )],
         &[LogicalType::Date32, LogicalType::Utf8],
-        &rb3,
+        &[batch_of(
+            vec![ColumnVector::new(
+                ts_ty.clone(),
+                ColumnData::FlatI64(
+                    (0..n as i64)
+                        .rev()
+                        .map(|d| d * 86_400_000_000_000)
+                        .collect(),
+                ),
+            )],
+            n,
+        )],
         &[ts_ty],
-        &spec_no_eq,
+        &no_eq,
         32,
         3 * n,
-        expected_str_bytes,
+        str_bytes,
         n,
     );
 
     // Multi-partition single-threaded Tier 1 (`m = 4,200`, `num_parts = 16`, `InlineExecutor`).
     let m = 4_200usize;
     let m_entries = m + m + m.div_ceil(16);
+    let s32_l = [LogicalType::Int32, LogicalType::Int64, LogicalType::Utf8];
+    let s32_r = [LogicalType::Int32, LogicalType::Int64];
     {
-        let eq_i32: Vec<i32> = (0..m as i32).map(|i| i % 64).collect();
+        let eq: Vec<i32> = (0..m as i32).map(|i| i % 64).collect();
         let ord: Vec<i64> = (0..m as i64).rev().collect();
-        let small_payloads: Vec<alloc::string::String> = (0..m)
+        let pay: Vec<_> = (0..m)
             .map(|i| alloc::format!("part_payload_row_{i:07}"))
             .collect();
-        let total_str_bytes: usize = small_payloads.iter().map(alloc::string::String::len).sum();
-        assert_eq!(total_str_bytes, m * 24);
-        let (mut lb, mut rb) = (Vec::new(), Vec::new());
-        for start in (0..m).step_by(BATCH_SIZE) {
-            let end = (start + BATCH_SIZE).min(m);
-            let len = end - start;
-            lb.push(batch_of(
+        let sb: usize = pay.iter().map(alloc::string::String::len).sum();
+        assert_eq!(sb, m * 24);
+        let lb = chunked_batches(m, |s, e| {
+            batch_of(
                 vec![
-                    col_i32(eq_i32[start..end].to_vec()),
-                    col_i64(ord[start..end].to_vec()),
-                    utf8_col_from_strings(&small_payloads[start..end]),
+                    col_i32(eq[s..e].to_vec()),
+                    col_i64(ord[s..e].to_vec()),
+                    utf8_col_from_strings(&pay[s..e]),
                 ],
-                len,
-            ));
-            rb.push(batch_of(
-                vec![
-                    col_i32(eq_i32[start..end].to_vec()),
-                    col_i64(ord[start..end].to_vec()),
-                ],
-                len,
-            ));
-        }
-        assert_tight_asof_tier(
-            &lb,
-            &[LogicalType::Int32, LogicalType::Int64, LogicalType::Utf8],
-            &rb,
-            &[LogicalType::Int32, LogicalType::Int64],
-            &spec_eq,
-            16,
-            m_entries,
-            total_str_bytes,
-            m,
-        );
+                e - s,
+            )
+        });
+        let rb = chunked_batches(m, |s, e| {
+            batch_of(
+                vec![col_i32(eq[s..e].to_vec()), col_i64(ord[s..e].to_vec())],
+                e - s,
+            )
+        });
+        assert_tight_asof_tier(&lb, &s32_l, &rb, &s32_r, &with_eq, 16, m_entries, sb, m);
     }
 
     // Multi-partition single-threaded `AsofLeft` Tier 1 with `rp.is_empty()` and disqualified rows.
@@ -4920,24 +4185,24 @@ fn asof_single_threaded_tiers_release_entries_before_string_emission() {
         let l_eq: Vec<i32> = (0..m as i32).map(|i| i % 64).collect();
         let r_eq: Vec<i32> = (0..m as i32).map(|i| i % 8).collect();
         let ord: Vec<i64> = (0..m as i64).collect();
-        let left_payloads: Vec<alloc::string::String> = (0..m)
+        let pay: Vec<_> = (0..m)
             .map(|i| alloc::format!("asof_left_row_id_{i:07}"))
             .collect();
-        let total_str_bytes: usize = left_payloads.iter().map(alloc::string::String::len).sum();
-        assert_eq!(total_str_bytes, m * 24);
+        let sb: usize = pay.iter().map(alloc::string::String::len).sum();
+        assert_eq!(sb, m * 24);
         let (mut lb, mut rb, mut expected_matched) = (Vec::new(), Vec::new(), 0usize);
         for start in (0..m).step_by(BATCH_SIZE) {
             let end = (start + BATCH_SIZE).min(m);
             let len = end - start;
-            let (mut l_val, mut r_val) = (
+            let (mut lv, mut rv) = (
                 ValidityBitmap::all_valid(len),
                 ValidityBitmap::all_valid(len),
             );
             for local in 0..len {
                 let g = start + local;
                 if g % 10 == 9 {
-                    l_val.set_null(local);
-                    r_val.set_null(local);
+                    lv.set_null(local);
+                    rv.set_null(local);
                 } else if (g % 64) < 8 {
                     expected_matched += 1;
                 }
@@ -4945,54 +4210,47 @@ fn asof_single_threaded_tiers_release_entries_before_string_emission() {
             lb.push(batch_of(
                 vec![
                     col_i32(l_eq[start..end].to_vec()),
-                    col_i64_val(ord[start..end].to_vec(), l_val),
-                    utf8_col_from_strings(&left_payloads[start..end]),
+                    col_i64_val(ord[start..end].to_vec(), lv),
+                    utf8_col_from_strings(&pay[start..end]),
                 ],
                 len,
             ));
             rb.push(batch_of(
                 vec![
                     col_i32(r_eq[start..end].to_vec()),
-                    col_i64_val(ord[start..end].to_vec(), r_val),
+                    col_i64_val(ord[start..end].to_vec(), rv),
                 ],
                 len,
             ));
         }
         let spec_left = asof_spec(JoinKind::AsofLeft, true, 1, 1, AsofCmp::Ge, None);
-        let (out, pool) = assert_tight_asof_tier(
-            &lb,
-            &[LogicalType::Int32, LogicalType::Int64, LogicalType::Utf8],
-            &rb,
-            &[LogicalType::Int32, LogicalType::Int64],
-            &spec_left,
-            16,
-            m_entries,
-            total_str_bytes,
-            m,
-        );
-        let (mut actual_matched, mut actual_unmatched) = (0usize, 0usize);
+        let (out, pool) =
+            assert_tight_asof_tier(&lb, &s32_l, &rb, &s32_r, &spec_left, 16, m_entries, sb, m);
+        let (mut matched, mut unmatched) = (0usize, 0usize);
         for b in &out {
             for r in 0..b.len() {
-                let l_eq_v = b.columns[0].slice_row_typed_scalar(r);
-                let l_ord_v = b.columns[1].slice_row_typed_scalar(r);
-                let r_eq_v = b.columns[3].slice_row_typed_scalar(r);
-                let r_ord_v = b.columns[4].slice_row_typed_scalar(r);
-                if matches!(l_eq_v, ScalarValue::Int32(k) if k < 8) && l_ord_v != ScalarValue::Null
-                {
-                    assert_eq!(r_eq_v, l_eq_v);
+                let (leq, lo, req, ro) = (
+                    b.columns[0].slice_row_typed_scalar(r),
+                    b.columns[1].slice_row_typed_scalar(r),
+                    b.columns[3].slice_row_typed_scalar(r),
+                    b.columns[4].slice_row_typed_scalar(r),
+                );
+                if matches!(leq, ScalarValue::Int32(k) if k < 8) && lo != ScalarValue::Null {
+                    assert_eq!(req, leq);
                     assert!(
-                        matches!((l_ord_v, r_ord_v), (ScalarValue::Int64(l), ScalarValue::Int64(rv)) if rv <= l)
+                        matches!((lo, ro), (ScalarValue::Int64(l), ScalarValue::Int64(rv)) if rv <= l)
                     );
-                    actual_matched += 1;
+                    matched += 1;
                 } else {
-                    assert_eq!(r_eq_v, ScalarValue::Null);
-                    assert_eq!(r_ord_v, ScalarValue::Null);
-                    actual_unmatched += 1;
+                    assert_eq!((req, ro), (ScalarValue::Null, ScalarValue::Null));
+                    unmatched += 1;
                 }
             }
         }
-        assert_eq!(actual_matched, expected_matched);
-        assert_eq!(actual_unmatched, m - expected_matched);
+        assert_eq!(
+            (matched, unmatched),
+            (expected_matched, m - expected_matched)
+        );
         drop(out);
         assert_eq!(pool.used(), 0);
     }
@@ -5001,41 +4259,39 @@ fn asof_single_threaded_tiers_release_entries_before_string_emission() {
 #[test]
 fn asof_empty_right_left_streams_o1_memory_with_null_padding() {
     let empty_r: Vec<OwnedBatch> = Vec::new();
-    let make_left_spec =
-        |left_col: usize| asof_spec(JoinKind::AsofLeft, false, left_col, 0, AsofCmp::Ge, None);
+    let left_spec = |lc: usize| asof_spec(JoinKind::AsofLeft, false, lc, 0, AsofCmp::Ge, None);
 
     // 1. 4,096 Utf8 rows under `l_arena + 4_096` streams in O(BATCH_SIZE) with NULL right columns.
-    let lb_utf8: Vec<OwnedBatch> = (0..2)
-        .map(|bi| {
-            let vals: Vec<alloc::string::String> = (0..BATCH_SIZE)
-                .map(|i| alloc::format!("left_utf8_key_{bi}_{i:08}"))
-                .collect();
-            let ids: Vec<i64> = (0..BATCH_SIZE)
-                .map(|i| (bi * BATCH_SIZE + i) as i64)
-                .collect();
-            batch_of(vec![utf8_col_from_strings(&vals), col_i64(ids)], BATCH_SIZE)
-        })
-        .collect();
-    let l_schema = [LogicalType::Utf8, LogicalType::Int64];
-    let r_schema = [LogicalType::Utf8, LogicalType::Int64];
+    let lb_utf8 = chunked_batches(2 * BATCH_SIZE, |s, e| {
+        let bi = s / BATCH_SIZE;
+        let vals: Vec<_> = (0..e - s)
+            .map(|i| alloc::format!("left_utf8_key_{bi}_{i:08}"))
+            .collect();
+        batch_of(
+            vec![
+                utf8_col_from_strings(&vals),
+                col_i64((s as i64..e as i64).collect()),
+            ],
+            e - s,
+        )
+    });
+    let schema = [LogicalType::Utf8, LogicalType::Int64];
     let l_bytes = arena_bytes(&lb_utf8);
     let tight = BudgetPool::new(l_bytes + 4_096, None);
     let (out, spilled) = run_asof_collect(
         &lb_utf8,
-        &l_schema,
+        &schema,
         &empty_r,
-        &r_schema,
-        &make_left_spec(0),
+        &schema,
+        &left_spec(0),
         &tight,
         1,
     )
     .unwrap();
-    assert_eq!(spilled, 0);
-    assert_eq!(out.len(), 2);
+    assert_eq!((spilled, out.len()), (0, 2));
     let mut expected_row = 0usize;
     for (bi, b) in out.iter().enumerate() {
-        assert_eq!(b.seq().0, bi as u64);
-        assert_eq!(b.len(), BATCH_SIZE);
+        assert_eq!((b.seq().0, b.len()), (bi as u64, BATCH_SIZE));
         for r in 0..b.len() {
             assert_eq!(
                 b.columns[0].slice_row_typed_scalar(r),
@@ -5043,7 +4299,7 @@ fn asof_empty_right_left_streams_o1_memory_with_null_padding() {
             );
             assert_eq!(
                 b.columns[1].slice_row_typed_scalar(r),
-                ScalarValue::Int64(expected_row as i64)
+                sv_i(expected_row as i64)
             );
             assert_eq!(b.columns[2].slice_row_typed_scalar(r), ScalarValue::Null);
             assert_eq!(b.columns[3].slice_row_typed_scalar(r), ScalarValue::Null);
@@ -5055,68 +4311,39 @@ fn asof_empty_right_left_streams_o1_memory_with_null_padding() {
     assert_eq!(tight.used(), 0);
 
     // 2. Unorderable Variant rejects, while gating it out via `l_gate` streams all rows NULL-padded.
-    let lb_gated: Vec<OwnedBatch> = (0..2)
-        .map(|bi| {
-            let mut flags = vec![1u8; BATCH_SIZE];
-            let mut vals: Vec<ScalarValue> = (0..BATCH_SIZE)
-                .map(|i| ScalarValue::Int64((bi * BATCH_SIZE + i) as i64))
-                .collect();
-            if bi == 1 {
-                flags[BATCH_SIZE - 1] = 0;
-                vals[BATCH_SIZE - 1] = ScalarValue::Bool(true);
-            }
-            batch_of(
-                vec![
-                    ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(flags)),
-                    variant_col_from_scalars(&vals),
-                ],
-                BATCH_SIZE,
-            )
-        })
-        .collect();
-    let l_gated_schema = [LogicalType::Bool, LogicalType::Variant];
-    let r_var_schema = [LogicalType::Variant];
-    let gated_bytes = arena_bytes(&lb_gated);
+    let lb_gated = gated_variant_batches(false);
+    let l_gs = [LogicalType::Bool, LogicalType::Variant];
+    let r_vs = [LogicalType::Variant];
+    let g_bytes = arena_bytes(&lb_gated);
     assert!(matches!(
         run_asof_collect(
             &lb_gated,
-            &l_gated_schema,
+            &l_gs,
             &empty_r,
-            &r_var_schema,
-            &make_left_spec(1),
-            &BudgetPool::new(gated_bytes + 4_096, None),
+            &r_vs,
+            &left_spec(1),
+            &BudgetPool::new(g_bytes + 4_096, None),
             1
         ),
         Err(EngineError::InvalidPlan(_))
     ));
-    let mut ra = crate::ir::ExprArena::new();
-    let rid = ra.col(crate::ir::ColId(0));
-    let mut gated_spec =
-        JoinSpec::new(JoinKind::AsofLeft, vec![], vec![]).with_residual_arena(ra, rid);
-    gated_spec.asof = Some(AsofSpec {
-        left_col: 1,
-        right_col: 0,
-        cmp: AsofCmp::Ge,
-        tolerance: None,
-    });
-    let (out_gated, spilled_gated) = run_asof_collect(
+    let (out_g, sp_g) = run_asof_collect(
         &lb_gated,
-        &l_gated_schema,
+        &l_gs,
         &empty_r,
-        &r_var_schema,
-        &gated_spec,
-        &BudgetPool::new(gated_bytes + 4_096, None),
+        &r_vs,
+        &gated_asof_spec(JoinKind::AsofLeft),
+        &BudgetPool::new(g_bytes + 4_096, None),
         1,
     )
     .unwrap();
-    assert_eq!(spilled_gated, 0);
-    assert_eq!(total_rows(&out_gated), 2 * BATCH_SIZE);
+    assert_eq!((sp_g, total_rows(&out_g)), (0, 2 * BATCH_SIZE));
     assert_eq!(
-        out_gated[1].columns[1].slice_row_typed_scalar(BATCH_SIZE - 1),
+        out_g[1].columns[1].slice_row_typed_scalar(BATCH_SIZE - 1),
         ScalarValue::Bool(true)
     );
     assert_eq!(
-        out_gated[1].columns[2].slice_row_typed_scalar(BATCH_SIZE - 1),
+        out_g[1].columns[2].slice_row_typed_scalar(BATCH_SIZE - 1),
         ScalarValue::Null
     );
 
@@ -5124,14 +4351,14 @@ fn asof_empty_right_left_streams_o1_memory_with_null_padding() {
     assert!(matches!(
         run_asof_with(
             &lb_utf8,
-            &l_schema,
+            &schema,
             &empty_r,
-            &r_schema,
-            &make_left_spec(0),
+            &schema,
+            &left_spec(0),
             &BudgetPool::new(l_bytes + 4_096, None),
             1,
             &InlineExecutor,
-            &CancelAfterN::new(3),
+            &CancelAfterN::new(3)
         ),
         Err(EngineError::Cancelled)
     ));
@@ -6066,41 +5293,37 @@ fn range_skewed_equality_key_reserves_scratch_conserves_budget_and_falls_back_to
 
 #[test]
 fn asof_skewed_equality_key_reserves_scratch_falls_back_to_spill_and_conserves_budget() {
-    let m = 4_800usize;
-    let num_parts = 16usize;
-
+    let (m, num_parts) = (4_800usize, 16usize);
     let build_batches = |eq_kind: u8| -> (Vec<OwnedBatch>, Vec<LogicalType>, usize) {
-        let mut batches = Vec::new();
-        for start in (0..m).step_by(BATCH_SIZE) {
-            let end = (start + BATCH_SIZE).min(m);
-            let len = end - start;
-            let ord_i64: Vec<i64> = (start..end).map(|i| (m - 1 - i) as i64).collect();
-            let (eq_col, ord_col) = match eq_kind {
-                0 => (col_i32(vec![0i32; len]), col_i64(ord_i64)),
-                1 => (col_i64(vec![0i64; len]), col_i64(ord_i64)),
+        let batches = chunked_batches(m, |s, e| {
+            let len = e - s;
+            let ord: Vec<i64> = (s..e).map(|i| (m - 1 - i) as i64).collect();
+            let (ec, oc) = match eq_kind {
+                0 => (col_i32(vec![0; len]), col_i64(ord)),
+                1 => (col_i64(vec![0; len]), col_i64(ord)),
                 2 => (
                     make_outline_utf8_col(core::iter::repeat_n("skew_key", len)),
-                    col_i64(ord_i64),
+                    col_i64(ord),
                 ),
-                _ => {
-                    let dec_ty = LogicalType::Decimal {
-                        precision: 24,
-                        scale: 2,
-                    };
-                    let dec_vals: Vec<i128> =
-                        ord_i64.into_iter().map(|v| i128::from(v) * 100).collect();
-                    (
-                        col_i64(vec![0i64; len]),
-                        ColumnVector::new(dec_ty, ColumnData::FlatI128(dec_vals)),
-                    )
-                }
+                _ => (
+                    col_i64(vec![0; len]),
+                    ColumnVector::new(
+                        LogicalType::Decimal {
+                            precision: 24,
+                            scale: 2,
+                        },
+                        ColumnData::FlatI128(
+                            ord.into_iter().map(|v| i128::from(v) * 100).collect(),
+                        ),
+                    ),
+                ),
             };
-            batches.push(batch_of(vec![eq_col, ord_col], len));
-        }
-        let (schema, entry_sz) = match eq_kind {
-            0 => (vec![LogicalType::Int32, LogicalType::Int64], 16usize),
-            1 => (vec![LogicalType::Int64, LogicalType::Int64], 24usize),
-            2 => (vec![LogicalType::Utf8, LogicalType::Int64], 24usize),
+            batch_of(vec![ec, oc], len)
+        });
+        let (schema, sz) = match eq_kind {
+            0 => (vec![LogicalType::Int32, LogicalType::Int64], 16),
+            1 => (vec![LogicalType::Int64, LogicalType::Int64], 24),
+            2 => (vec![LogicalType::Utf8, LogicalType::Int64], 24),
             _ => (
                 vec![
                     LogicalType::Int64,
@@ -6109,107 +5332,82 @@ fn asof_skewed_equality_key_reserves_scratch_falls_back_to_spill_and_conserves_b
                         scale: 2,
                     },
                 ],
-                32usize,
+                32,
             ),
         };
-        (batches, schema, entry_sz)
+        (batches, schema, sz)
     };
-
     let spec = asof_spec(JoinKind::AsofLeft, true, 1, 1, AsofCmp::Ge, None);
 
     for eq_kind in 0..4u8 {
-        let can_spill_tier = eq_kind <= 1;
-        let (lb, schema, entry_sz) = build_batches(eq_kind);
+        let can_spill = eq_kind <= 1;
+        let (lb, schema, sz) = build_batches(eq_kind);
         let rb = lb.clone();
-        let base = arena_pair_bytes(&lb, &rb);
-        let entries_bytes = (m + m) * entry_sz;
-        let full_skew_scratch = m * entry_sz;
-        let init_st_scratch = m.div_ceil(num_parts) * entry_sz;
-        assert!(init_st_scratch + 1_024 < full_skew_scratch);
+        let (base, entries_b, full_sc) = (arena_pair_bytes(&lb, &rb), 2 * m * sz, m * sz);
+        let check_mode = |workers: usize, exec: &dyn Executor, check_no_spill: bool| {
+            let init_sc = workers * m.div_ceil(num_parts) * sz;
+            assert!(init_sc + 1_024 < full_sc);
 
-        // Single-threaded: fits skewed scratch delta -> stays in-memory with exact balance.
-        let pool = BudgetPool::new(base + entries_bytes + full_skew_scratch + 1_024, None);
-        let (out, spilled) = run_asof_collect(&lb, &schema, &rb, &schema, &spec, &pool, 9).unwrap();
-        assert_eq!(spilled, 0);
-        assert!(pool.peak() >= base + entries_bytes + full_skew_scratch);
-        assert_eq!(total_rows(&out), m);
-        drop(out);
-        assert_eq!(pool.used(), 0);
-
-        // Single-threaded: fits initial estimate only -> OOM without SpillIo, spills with SpillIo.
-        let tight_no_spill = BudgetPool::new(base + entries_bytes + init_st_scratch + 1_024, None);
-        assert!(matches!(
-            run_asof_collect(&lb, &schema, &rb, &schema, &spec, &tight_no_spill, 9),
-            Err(EngineError::OutOfMemory)
-        ));
-        assert_eq!(tight_no_spill.used(), 0);
-
-        let tight_with_spill = BudgetPool::new(
-            base + entries_bytes + init_st_scratch + 1_024,
-            Some(Arc::new(MemSpillIo::new(16 << 20))),
-        );
-        let res = run_asof_collect(&lb, &schema, &rb, &schema, &spec, &tight_with_spill, 9);
-        if can_spill_tier {
-            let (out, spilled) = res.unwrap();
-            assert!(spilled > 0);
-            assert_eq!(total_rows(&out), m);
-            drop(out);
-        } else {
-            assert!(matches!(res, Err(EngineError::OutOfMemory)));
-        }
-        assert_eq!(tight_with_spill.used(), 0);
-
-        // Parallel (4 workers): skewed delta reservation + spill fallback + exact conservation.
-        #[cfg(all(feature = "std", not(target_family = "wasm")))]
-        {
-            let workers = 4usize;
-            let exec = crate::host::ThreadPoolExecutor::new(workers);
-            let init_par_scratch = workers * m.div_ceil(num_parts) * entry_sz;
-            assert!(init_par_scratch + 1_024 < full_skew_scratch);
-
-            let pool_ok = BudgetPool::new(base + entries_bytes + full_skew_scratch + 1_024, None);
-            let (out_ok, spilled_ok) = run_asof_with(
+            let ok_pool = BudgetPool::new(base + entries_b + full_sc + 1_024, None);
+            let (out, sp) = run_asof_with(
                 &lb,
                 &schema,
                 &rb,
                 &schema,
                 &spec,
-                &pool_ok,
+                &ok_pool,
                 9,
-                &exec,
+                exec,
                 &NeverCancel,
             )
             .unwrap();
-            assert_eq!(spilled_ok, 0);
-            assert!(pool_ok.peak() >= base + entries_bytes + full_skew_scratch);
-            assert_eq!(total_rows(&out_ok), m);
-            drop(out_ok);
-            assert_eq!(pool_ok.used(), 0);
+            assert_eq!((sp, total_rows(&out)), (0, m));
+            assert!(ok_pool.peak() >= base + entries_b + full_sc);
+            drop(out);
+            assert_eq!(ok_pool.used(), 0);
 
-            let tight_par_spill = BudgetPool::new(
-                base + entries_bytes + init_par_scratch + 1_024,
-                Some(Arc::new(MemSpillIo::new(16 << 20))),
-            );
-            let res_sp = run_asof_with(
+            if check_no_spill {
+                let no_sp = BudgetPool::new(base + entries_b + init_sc + 1_024, None);
+                assert!(matches!(
+                    run_asof_with(
+                        &lb,
+                        &schema,
+                        &rb,
+                        &schema,
+                        &spec,
+                        &no_sp,
+                        9,
+                        exec,
+                        &NeverCancel
+                    ),
+                    Err(EngineError::OutOfMemory)
+                ));
+                assert_eq!(no_sp.used(), 0);
+            }
+
+            let sp_pool = spill_pool_mb(base + entries_b + init_sc + 1_024, 16);
+            let res = run_asof_with(
                 &lb,
                 &schema,
                 &rb,
                 &schema,
                 &spec,
-                &tight_par_spill,
+                &sp_pool,
                 9,
-                &exec,
+                exec,
                 &NeverCancel,
             );
-            if can_spill_tier {
-                let (out_sp, spilled) = res_sp.unwrap();
-                assert!(spilled > 0);
-                assert_eq!(total_rows(&out_sp), m);
-                drop(out_sp);
+            if can_spill {
+                let (out, sp) = res.unwrap();
+                assert!(sp > 0 && total_rows(&out) == m);
+                drop(out);
             } else {
-                assert!(matches!(res_sp, Err(EngineError::OutOfMemory)));
+                assert!(matches!(res, Err(EngineError::OutOfMemory)));
             }
-            assert_eq!(tight_par_spill.used(), 0);
-        }
+            assert_eq!(sp_pool.used(), 0);
+        };
+        check_mode(1, &InlineExecutor, true);
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        check_mode(4, &crate::host::ThreadPoolExecutor::new(4), false);
     }
 }

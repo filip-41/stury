@@ -14,7 +14,7 @@ use crate::model::columnar::{
 use crate::model::{SourceError, SourceErrorKind};
 
 use super::super::EngineError;
-use super::super::budget::{BudgetPool, MemoryReservation, SeenDictPtrs};
+use super::super::budget::{BatchSpillTracker, BudgetPool, MemoryReservation, SeenDictPtrs};
 use super::super::row_store::MultiplexedSpillAppender;
 use super::super::spill::{SpillBatchReader, SpillSegment};
 use super::StageId;
@@ -172,13 +172,10 @@ impl BudgetAccount for SpillableBudgetAccount {
 pub struct BatchSpool {
     pub(super) schema: Vec<LogicalType>,
     pub(super) in_memory: Vec<OwnedBatch>,
-    in_memory_bytes: usize,
-    in_memory_tracked_bytes: usize,
-    seen_dicts: SeenDictPtrs,
     next_seq: u64,
     spilled: Vec<SpillSegment>,
     appender: MultiplexedSpillAppender,
-    reservation: MemoryReservation,
+    tracker: BatchSpillTracker,
 }
 
 fn merge_null_schema<'a>(
@@ -204,13 +201,10 @@ impl BatchSpool {
         Self {
             schema,
             in_memory: Vec::new(),
-            in_memory_bytes: 0,
-            in_memory_tracked_bytes: 0,
-            seen_dicts: SeenDictPtrs::default(),
             next_seq: 0,
             spilled: Vec::new(),
             appender: MultiplexedSpillAppender::new(),
-            reservation,
+            tracker: BatchSpillTracker::new(reservation),
         }
     }
 
@@ -239,35 +233,23 @@ impl BatchSpool {
         batch.batch_seq = self.next_seq;
         batch.batch_sub_seq = 0;
         self.next_seq += 1;
-        let (add_u, add_t) = self.seen_dicts.estimate_batch_bytes(&batch);
-        self.in_memory_bytes = self.in_memory_bytes.saturating_add(add_u);
-        self.in_memory_tracked_bytes = self.in_memory_tracked_bytes.saturating_add(add_t);
+        let should_spill = self.tracker.track_batch(&batch)?;
         self.in_memory.push(batch);
-        let over = self.reservation.set_usage(self.in_memory_bytes).is_err();
-        let total_held = self
-            .in_memory_bytes
-            .saturating_add(self.in_memory_tracked_bytes);
-        let should_flush = over
-            || ((self.reservation.should_spill()
-                || (self.reservation.pool().is_under_pressure()
-                    && total_held >= self.reservation.floor()))
-                && total_held > 0);
-        if should_flush {
-            if let Some(spill_io) = self.reservation.pool().spill_io().cloned() {
-                let seg =
-                    self.appender
-                        .append_batches(&self.in_memory, &spill_io, spilled_counter)?;
-                if seg.len > 0 {
-                    self.spilled.push(seg);
-                }
-                self.in_memory.clear();
-                self.in_memory_bytes = 0;
-                self.in_memory_tracked_bytes = 0;
-                self.seen_dicts.clear();
-                self.reservation.set_usage(0)?;
-            } else if over {
-                return Err(EngineError::OutOfMemory);
+        if should_spill {
+            let spill_io = self
+                .tracker
+                .pool()
+                .spill_io()
+                .cloned()
+                .ok_or(EngineError::OutOfMemory)?;
+            let seg = self
+                .appender
+                .append_batches(&self.in_memory, &spill_io, spilled_counter)?;
+            if seg.len > 0 {
+                self.spilled.push(seg);
             }
+            self.in_memory.clear();
+            self.tracker.reset_after_spill()?;
         }
         Ok(())
     }
@@ -294,7 +276,7 @@ impl BatchSpool {
             return Ok(());
         }
         let acct: Arc<dyn BudgetAccount> =
-            Arc::new(SpillableBudgetAccount(self.reservation.pool().clone()));
+            Arc::new(SpillableBudgetAccount(self.tracker.pool().clone()));
         self.for_each_spilled_with(Some(&acct), f)
     }
 
@@ -320,9 +302,7 @@ impl BatchSpool {
     pub fn drain_into_sink(mut self, sink: &mut dyn BatchSink) -> Result<(), EngineError> {
         self.for_each_spilled(|b| sink.push_batch(b))?;
         push_all_batches(sink, self.in_memory.drain(..))?;
-        self.in_memory_bytes = 0;
-        self.in_memory_tracked_bytes = 0;
-        self.reservation.release_all();
+        self.tracker.release_all();
         Ok(())
     }
 

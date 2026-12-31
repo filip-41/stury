@@ -73,7 +73,7 @@ use super::wire::{
     derive_db_uuid, encode_i64_pk_probe, encode_pk_key, encode_pk_key_from_row,
     encode_pk_key_inline, encode_pk_probe_inline, encode_row_payload, encode_sec_put_val,
     encode_sec_user_key, key_prefix_u32, mvcc_key, mvcc_key_inline, split_mvcc_key,
-    try_reserve_exact_checked, write_lock_frame, write_lock_frame_opt_sync,
+    try_reserve_exact_checked, write_lock_frame,
 };
 use super::{
     CURRENT_FILE_NAME, ColumnSpec, CommitSeq, CompactStats, DbError, DbOptions, DbStatus,
@@ -391,18 +391,14 @@ impl StyEntry {
         if ords.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(cached) = self.0.single_stripe.get() {
-            let rc = self.0.single_stripe_row_count;
-            let mut out = Vec::with_capacity(ords.len());
-            for &ord in ords {
-                ensure!(ord < rc, DbError::CorruptIndex("RowLocator ordinal OOB"));
-                out.push(row_from_batch(&cached.batch, ord as usize));
-            }
-            return Ok(out);
-        }
-        if self.0.can_cache_single
-            && let Some(batch) = self.populate_single_stripe(num_table_cols)?
-        {
+        let cached_batch = if let Some(cached) = self.0.single_stripe.get() {
+            Some(cached.batch.as_ref())
+        } else if self.0.can_cache_single {
+            self.populate_single_stripe(num_table_cols)?
+        } else {
+            None
+        };
+        if let Some(batch) = cached_batch {
             let rc = self.0.single_stripe_row_count;
             let mut out = Vec::with_capacity(ords.len());
             for &ord in ords {

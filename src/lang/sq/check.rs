@@ -185,11 +185,7 @@ pub(crate) fn check_and_link(
                 shapes.push(sd.clone());
             }
             Decl::Def(dd) => {
-                let mut mask = 0u64;
-                for (i, p) in dd.params.iter().enumerate() {
-                    mask |= u64::from(i < 63 && p.ty == Some(TypeExpr::Seq)) << i;
-                }
-                let sig = mk!(DefSig, arity: dd.params.len(); seq_mask: mask; ret_ty: dd.ret_ty.clone(); returns_seq: false);
+                let sig = mk!(DefSig, arity: dd.params.len(); seq_mask: def_seq_mask(dd); ret_ty: dd.ret_ty.clone(); returns_seq: false);
                 let dup = ck.defs.insert(dd.name.clone(), sig).is_some();
                 let n = &dd.name;
                 let m = format!("duplicate def '{n}' (single namespace per def name)");
@@ -1508,13 +1504,79 @@ fn qualify_pat_binds(pat: &mut Pattern, ns: &str) {
 }
 
 #[inline]
-fn builtin_seq_mask(s: BuiltinSig) -> u64 {
+pub(super) fn def_seq_mask(dd: &DefDecl) -> u64 {
+    let mut mask = 0u64;
+    for (i, p) in dd.params.iter().enumerate() {
+        mask |= u64::from(i < 63 && p.ty == Some(TypeExpr::Seq)) << i;
+    }
+    mask
+}
+
+#[inline]
+pub(super) fn builtin_seq_mask(s: BuiltinSig) -> u64 {
     u64::from(s.seq_mask & !ALL_SEQ) | (u64::from((s.seq_mask & ALL_SEQ) != 0) << 63)
 }
 
 #[inline]
-fn arg_accepts_seq(mask: u64, idx: usize) -> bool {
+pub(super) fn arg_accepts_seq(mask: u64, idx: usize) -> bool {
     (mask & (1u64 << 63)) != 0 || (idx < 63 && ((mask >> idx) & 1) != 0)
+}
+
+pub(super) fn resolve_static_callee(
+    callee: &Expr,
+    std_aliases: &BTreeMap<String, String>,
+    is_local: impl Fn(&str) -> bool,
+    has_def: impl Fn(&str) -> bool,
+) -> Option<String> {
+    match &callee.kind {
+        ExprKind::Ident(n) if !is_local(n) => Some(n.clone()),
+        ExprKind::Field {
+            base,
+            name,
+            optional: false,
+        } => {
+            let ExprKind::Ident(alias) = &base.kind else {
+                return None;
+            };
+            if let Some(sm) = std_aliases.get(alias) {
+                return std_module_contains(sm, name).then(|| name.clone());
+            }
+            let qn = format!("{alias}.{name}");
+            has_def(&qn).then_some(qn)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn expr_is_seq(
+    expr: &Expr,
+    is_seq_var: &impl Fn(&str) -> bool,
+    callee_seq: &impl Fn(&Expr) -> (u64, bool),
+) -> bool {
+    use ExprKind as EK;
+    match &expr.kind {
+        EK::Ident(n) => n == "inputs" || is_seq_var(n),
+        EK::ProjectAll(_) | EK::For(_) | EK::Group(_) => true,
+        EK::Field { base, name, .. } => {
+            if let EK::Ident(al) = &base.kind
+                && is_seq_var(&format!("{al}.{name}"))
+            {
+                return true;
+            }
+            expr_is_seq(base, is_seq_var, callee_seq)
+        }
+        EK::Index { base, .. } | EK::Slice { base, .. } | EK::FactStep { base, .. } => {
+            expr_is_seq(base, is_seq_var, callee_seq)
+        }
+        EK::Call { callee, args } => {
+            let (mask, rseq) = callee_seq(callee);
+            rseq || args
+                .iter()
+                .enumerate()
+                .any(|(i, a)| !arg_accepts_seq(mask, i) && expr_is_seq(a, is_seq_var, callee_seq))
+        }
+        _ => false,
+    }
 }
 
 fn resolve_callee_seq_info(
@@ -1522,67 +1584,20 @@ fn resolve_callee_seq_info(
     defs: &BTreeMap<String, DefSig>,
     std_aliases: &BTreeMap<String, String>,
 ) -> (u64, bool) {
-    match &callee.kind {
-        ExprKind::Field {
-            base,
-            name: mn,
-            optional: false,
-        } => {
-            if let ExprKind::Ident(al) = &base.kind {
-                if let Some(sm) = std_aliases.get(al) {
-                    if std_module_contains(sm, mn)
-                        && let Some(s) = lookup_builtin_sig(mn)
-                    {
-                        return (builtin_seq_mask(s), s.returns_seq);
-                    }
-                } else if let Some(sig) = defs.get(&format!("{al}.{mn}")) {
-                    return (sig.seq_mask, sig.returns_seq);
-                }
-            }
-            (0, false)
-        }
-        ExprKind::Ident(n) => {
-            if let Some(sig) = defs.get(n) {
-                (sig.seq_mask, sig.returns_seq)
-            } else if let Some(s) = lookup_builtin_sig(n) {
-                (builtin_seq_mask(s), s.returns_seq)
-            } else {
-                (0, false)
-            }
-        }
-        _ => (0, false),
+    let Some(name) =
+        resolve_static_callee(callee, std_aliases, |_| false, |q| defs.contains_key(q))
+    else {
+        return (0, false);
+    };
+    let is_std = matches!(
+        &callee.kind,
+        ExprKind::Field { base, .. }
+            if matches!(&base.kind, ExprKind::Ident(al) if std_aliases.contains_key(al))
+    );
+    if !is_std && let Some(sig) = defs.get(&name) {
+        return (sig.seq_mask, sig.returns_seq);
     }
-}
-
-fn expr_may_return_seq(
-    expr: &Expr,
-    seq_vars: &BTreeSet<String>,
-    defs: &BTreeMap<String, DefSig>,
-    std_aliases: &BTreeMap<String, String>,
-) -> bool {
-    use ExprKind as EK;
-    match &expr.kind {
-        EK::Ident(n) => n == "inputs" || seq_vars.contains(n),
-        EK::ProjectAll(_) | EK::For(_) | EK::Group(_) => true,
-        EK::Field { base, name, .. } => {
-            if let EK::Ident(al) = &base.kind
-                && seq_vars.contains(&format!("{al}.{name}"))
-            {
-                return true;
-            }
-            expr_may_return_seq(base, seq_vars, defs, std_aliases)
-        }
-        EK::Index { base, .. } | EK::Slice { base, .. } | EK::FactStep { base, .. } => {
-            expr_may_return_seq(base, seq_vars, defs, std_aliases)
-        }
-        EK::Call { callee, args } => {
-            let (mask, rseq) = resolve_callee_seq_info(callee, defs, std_aliases);
-            rseq || args.iter().enumerate().any(|(i, a)| {
-                !arg_accepts_seq(mask, i) && expr_may_return_seq(a, seq_vars, defs, std_aliases)
-            })
-        }
-        _ => false,
-    }
+    lookup_builtin_sig(&name).map_or((0, false), |s| (builtin_seq_mask(s), s.returns_seq))
 }
 
 fn infer_defs_returns_seq(
@@ -1599,7 +1614,9 @@ fn infer_defs_returns_seq(
                 Decl::Let { pat, value, .. } => {
                     if let PatternKind::Bind(n) = &pat.kind
                         && !seq_lets.contains(n)
-                        && expr_may_return_seq(value, &seq_lets, defs, std_aliases)
+                        && expr_is_seq(value, &|v| seq_lets.contains(v), &|c| {
+                            resolve_callee_seq_info(c, defs, std_aliases)
+                        })
                     {
                         seq_lets.insert(n.clone());
                         changed = true;
@@ -1617,8 +1634,9 @@ fn infer_defs_returns_seq(
                             sv.remove(&p.name);
                         }
                     }
-                    if expr_may_return_seq(&dd.body, &sv, defs, std_aliases)
-                        && let Some(sig) = defs.get_mut(&dd.name)
+                    if expr_is_seq(&dd.body, &|v| sv.contains(v), &|c| {
+                        resolve_callee_seq_info(c, defs, std_aliases)
+                    }) && let Some(sig) = defs.get_mut(&dd.name)
                     {
                         sig.returns_seq = true;
                         changed = true;

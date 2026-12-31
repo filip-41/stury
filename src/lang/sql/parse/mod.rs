@@ -119,26 +119,21 @@ impl<'a> Parser<'a> {
         reject_empty: bool,
         parse_fn: impl FnOnce(&[Token], usize, usize, usize) -> Result<T, SqlError>,
     ) -> Result<Option<alloc::boxed::Box<T>>, SqlError> {
-        target
-            .map(|(src, toff)| {
-                if reject_empty && src.is_empty() {
-                    return Err(SqlError::new(
-                        toff,
-                        CompileErrorKind::Syntax,
-                        "empty embed target expression",
-                    ));
-                }
-                let shift = |mut e: SqlError| {
-                    e.offset = e.offset.saturating_add(toff);
-                    e
-                };
+        crate::lang::parse_embed_target_with(
+            target,
+            reject_empty,
+            |src| {
                 let rem = self.max_depth.saturating_sub(self.depth);
-                let toks = super::lex::tokenize_with_depth(&src, rem).map_err(shift)?;
-                parse_fn(&toks, self.depth, self.stmt_depth, self.max_depth)
-                    .map(alloc::boxed::Box::new)
-                    .map_err(shift)
-            })
-            .transpose()
+                let toks = super::lex::tokenize_with_depth(src, rem)?;
+                let val = parse_fn(&toks, self.depth, self.stmt_depth, self.max_depth)?;
+                Ok((alloc::boxed::Box::new(val), None))
+            },
+            |off, msg| SqlError::new(off, CompileErrorKind::Syntax, msg),
+            |mut e, toff| {
+                e.offset = e.offset.saturating_add(toff);
+                e
+            },
+        )
     }
     pub(super) fn with_depth<T>(
         &mut self,

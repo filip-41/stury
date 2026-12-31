@@ -37,12 +37,8 @@ use stury::ops::edit::{EditStep, FactEdit, FactSelector, InsertSpec, Position, V
 use stury::model::columnar::ScalarValue;
 
 fn render_tape_json(tape: &TreeTape<'_>) -> String {
-    let mut w = make_tree_writer(FormatId::Json, {
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .expect("json writer");
+    let mut w =
+        make_tree_writer(FormatId::Json, crate::common::compact_write_opts()).expect("json writer");
     let mut out = Vec::new();
     w.write_tree(tape, None, &mut out).expect("write json");
     w.finish(&mut out).expect("finish json");
@@ -248,12 +244,7 @@ fn ini_writer_roundtrip_and_scalar() {
             "g = 7\n\n[sec]\n  flag = true\n"
         );
 
-        let mut wt = IniWriter::new({
-            let mut __o = WriteOptions::default();
-            __o.tab = true;
-            __o
-        })
-        .unwrap();
+        let mut wt = IniWriter::new(crate::common::tab_write_opts()).unwrap();
         let mut tbuf = Vec::new();
         wt.write_scalar(&sv, &mut tbuf).unwrap();
         wt.finish(&mut tbuf).unwrap();
@@ -262,12 +253,7 @@ fn ini_writer_roundtrip_and_scalar() {
             "g = 7\n\n[sec]\n\tflag = true\n"
         );
 
-        let mut wc = IniWriter::new({
-            let mut __o = WriteOptions::default();
-            __o.compact = true;
-            __o
-        })
-        .unwrap();
+        let mut wc = IniWriter::new(crate::common::compact_write_opts()).unwrap();
         let mut cbuf = Vec::new();
         wc.write_scalar(&sv, &mut cbuf).unwrap();
         wc.finish(&mut cbuf).unwrap();
@@ -768,12 +754,7 @@ fn properties_duplicates_writer_and_lossless_edits() {
     #[cfg(feature = "__columnar")]
     {
         let sv = ScalarValue::Struct(vec![("a=b".into(), ScalarValue::Utf8(" café".into()))]);
-        let mut w = PropertiesWriter::new({
-            let mut __o = WriteOptions::default();
-            __o.ascii = true;
-            __o
-        })
-        .unwrap();
+        let mut w = PropertiesWriter::new(crate::common::ascii_write_opts()).unwrap();
         let mut buf = Vec::new();
         w.write_scalar(&sv, &mut buf).unwrap();
         w.finish(&mut buf).unwrap();
@@ -1005,12 +986,7 @@ fn lua_duplicates_writer_and_lossless_edits() {
             "items".into(),
             ScalarValue::List(vec![ScalarValue::Int64(1), ScalarValue::Bool(false)]),
         )]);
-        let mut w = LuaWriter::new({
-            let mut __o = WriteOptions::default();
-            __o.compact = true;
-            __o
-        })
-        .unwrap();
+        let mut w = LuaWriter::new(crate::common::compact_write_opts()).unwrap();
         let mut buf = Vec::new();
         w.write_scalar(&sv, &mut buf).unwrap();
         w.finish(&mut buf).unwrap();

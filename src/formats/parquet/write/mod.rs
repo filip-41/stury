@@ -17,8 +17,8 @@ use core::cmp::Ordering;
 
 use crate::host::ByteWrite;
 use crate::model::columnar::encoding::{
-    MAX_BOUND_PREFIX, bit_width_u32, encode_rle_hybrid, encode_rle_hybrid_u8, truncate_max_stack,
-    truncate_min, write_uleb128,
+    MAX_BOUND_PREFIX, bit_width_u32, encode_delta_binary_packed, encode_rle_hybrid,
+    encode_rle_hybrid_u8, truncate_max_stack, truncate_min, write_uleb128,
 };
 use crate::model::columnar::hash::hash_bytes;
 use crate::model::columnar::{
@@ -32,9 +32,7 @@ use crate::model::write::{
     WriteOptions, WriteReport,
 };
 
-use super::encoding::{
-    encode_byte_stream_split, encode_delta_binary_packed_i32, encode_delta_binary_packed_i64,
-};
+use super::encoding::encode_byte_stream_split;
 use super::thrift::{
     CT_BINARY as CT_BIN, CT_BOOL_FALSE as CT_FALSE, CT_BOOL_TRUE as CT_TRUE, CT_BYTE, CT_I16,
     CT_I32, CT_I64, CT_STRUCT, CompressionCodec, Cw, Encoding, PageType, PhysicalType,
@@ -3413,7 +3411,7 @@ fn encode_delta_values(
                 .iter()
                 .map(|&c| i32::from_le_bytes(c))
                 .collect();
-            encode_delta_binary_packed_i32(&vals, out);
+            encode_delta_binary_packed(&vals, out);
         }
         PhysicalType::Int64 => {
             let vals: Vec<i64> = slice
@@ -3422,7 +3420,7 @@ fn encode_delta_values(
                 .iter()
                 .map(|&c| i64::from_le_bytes(c))
                 .collect();
-            encode_delta_binary_packed_i64(&vals, out);
+            encode_delta_binary_packed(&vals, out);
         }
         _ => {}
     }

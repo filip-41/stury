@@ -33,13 +33,13 @@ use stury::formats::parquet::{
 use stury::host::{InlineExecutor, NeverCancel, NoopClock, OwnedReadAt, ThreadPoolExecutor};
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{
-    ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, ValidityBitmap, VectorBatch,
+    ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, VectorBatch,
 };
 use stury::model::write::FormatBatchWriter;
 use stury::ops::query::{BatchTableSource, CsvTableSource, ParquetTableSource, QueryEngine};
 
-use super::{push_case, push_case_note};
-use crate::r#gen::{REGIONS, Rng, SERVICES, build_nested_stury_batch, make_utf8_col};
+use super::{push_case, push_case_note, read_fixture, shared_read_at};
+use crate::r#gen::{NestedRows, Rng, make_utf8_col};
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
@@ -62,155 +62,84 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     let stury_ver = stury::VERSION;
     let pool = ThreadPoolExecutor::available();
 
-    // 1. CSV scan & sum (1t and parallel) vs `csv` crate
-    let csv_bytes =
-        fs::read(fixtures_dir.join("table.csv")).map_err(|e| format!("read table.csv: {e}"))?;
-    let csv_len = csv_bytes.len() as u64;
-    {
-        let mut entries = Vec::new();
-        entries.push(measure_lib(
-            "stury-1t",
-            Some(stury_ver),
-            csv_len,
-            cfg,
-            || {
-                let (_, batches) = read_csv_batches(
-                    &csv_bytes,
-                    CsvOptions::default(),
-                    Some(&[3]),
-                    Vec::new(),
-                    &InlineExecutor,
-                    &NeverCancel,
-                )
-                .expect("stury csv 1t");
-                let (rows, sum) = sum_i64_col(&batches, 0);
-                ProbeOutcome::checksum(rows ^ (sum as u64))
-            },
-        ));
-        entries.push(measure_lib("stury", Some(stury_ver), csv_len, cfg, || {
-            let (_, batches) = read_csv_batches(
-                &csv_bytes,
-                CsvOptions::default(),
-                Some(&[3]),
-                Vec::new(),
-                &pool,
-                &NeverCancel,
-            )
-            .expect("stury csv mt");
-            let (rows, sum) = sum_i64_col(&batches, 0);
-            ProbeOutcome::checksum(rows ^ (sum as u64))
-        }));
-        entries.push(measure_lib("csv", Some("1"), csv_len, cfg, || {
-            let mut rdr = csv::ReaderBuilder::new().from_reader(csv_bytes.as_slice());
-            let mut rows = 0u64;
-            let mut sum = 0i64;
-            let mut rec = csv::ByteRecord::new();
-            while rdr.read_byte_record(&mut rec).expect("csv record") {
-                rows += 1;
-                if let Some(f) = rec.get(3) {
-                    let s = std::str::from_utf8(f).expect("utf8");
-                    sum = sum.wrapping_add(s.parse::<i64>().expect("i64"));
-                }
-            }
-            ProbeOutcome::checksum(rows ^ (sum as u64))
-        }));
-        push_case(
-            &mut cases,
-            "tabular",
+    // 1 & 2. CSV and TSV scan & sum (1t and parallel) vs `csv` crate
+    for (case_id, file, delim, desc) in [
+        (
             "csv_scan_50k",
+            "table.csv",
+            None,
             "Typed CSV scan + score sum over 50,000 rows (stury 1t/mt vs csv crate)",
-            csv_len,
-            entries,
-        );
-    }
-
-    // 2. TSV scan & sum vs `csv` crate
-    {
-        let tsv_bytes =
-            fs::read(fixtures_dir.join("table.tsv")).map_err(|e| format!("read table.tsv: {e}"))?;
-        let tsv_len = tsv_bytes.len() as u64;
-        let mut entries = Vec::new();
-        entries.push(measure_lib(
-            "stury-1t",
-            Some(stury_ver),
-            tsv_len,
-            cfg,
-            || {
-                let opts = CsvOptions {
-                    delimiter: Some(b'\t'),
-                    ..CsvOptions::default()
-                };
+        ),
+        (
+            "tsv_scan_50k",
+            "table.tsv",
+            Some(b'\t'),
+            "Typed TSV scan + score sum over 50,000 rows",
+        ),
+    ] {
+        let bytes = read_fixture(fixtures_dir, file)?;
+        let len = bytes.len() as u64;
+        let opts = CsvOptions {
+            delimiter: delim,
+            ..CsvOptions::default()
+        };
+        let entries = vec![
+            measure_lib("stury-1t", Some(stury_ver), len, cfg, || {
                 let (_, batches) = read_csv_batches(
-                    &tsv_bytes,
-                    opts,
+                    &bytes,
+                    opts.clone(),
                     Some(&[3]),
                     Vec::new(),
                     &InlineExecutor,
                     &NeverCancel,
                 )
-                .expect("stury tsv 1t");
+                .expect("stury delimited 1t");
                 let (rows, sum) = sum_i64_col(&batches, 0);
                 ProbeOutcome::checksum(rows ^ (sum as u64))
-            },
-        ));
-        entries.push(measure_lib("stury", Some(stury_ver), tsv_len, cfg, || {
-            let opts = CsvOptions {
-                delimiter: Some(b'\t'),
-                ..CsvOptions::default()
-            };
-            let (_, batches) = read_csv_batches(
-                &tsv_bytes,
-                opts,
-                Some(&[3]),
-                Vec::new(),
-                &pool,
-                &NeverCancel,
-            )
-            .expect("stury tsv");
-            let (rows, sum) = sum_i64_col(&batches, 0);
-            ProbeOutcome::checksum(rows ^ (sum as u64))
-        }));
-        entries.push(measure_lib("csv", Some("1"), tsv_len, cfg, || {
-            let mut rdr = csv::ReaderBuilder::new()
-                .delimiter(b'\t')
-                .from_reader(tsv_bytes.as_slice());
-            let mut rows = 0u64;
-            let mut sum = 0i64;
-            let mut rec = csv::ByteRecord::new();
-            while rdr.read_byte_record(&mut rec).expect("tsv record") {
-                rows += 1;
-                if let Some(f) = rec.get(3) {
-                    let s = std::str::from_utf8(f).expect("utf8");
-                    sum = sum.wrapping_add(s.parse::<i64>().expect("i64"));
+            }),
+            measure_lib("stury", Some(stury_ver), len, cfg, || {
+                let (_, batches) = read_csv_batches(
+                    &bytes,
+                    opts.clone(),
+                    Some(&[3]),
+                    Vec::new(),
+                    &pool,
+                    &NeverCancel,
+                )
+                .expect("stury delimited mt");
+                let (rows, sum) = sum_i64_col(&batches, 0);
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            }),
+            measure_lib("csv", Some("1"), len, cfg, || {
+                let mut rb = csv::ReaderBuilder::new();
+                if let Some(d) = delim {
+                    rb.delimiter(d);
                 }
-            }
-            ProbeOutcome::checksum(rows ^ (sum as u64))
-        }));
-        push_case(
-            &mut cases,
-            "tabular",
-            "tsv_scan_50k",
-            "Typed TSV scan + score sum over 50,000 rows",
-            tsv_len,
-            entries,
-        );
+                let mut rdr = rb.from_reader(bytes.as_slice());
+                let mut rows = 0u64;
+                let mut sum = 0i64;
+                let mut rec = csv::ByteRecord::new();
+                while rdr.read_byte_record(&mut rec).expect("csv record") {
+                    rows += 1;
+                    if let Some(f) = rec.get(3) {
+                        let s = std::str::from_utf8(f).expect("utf8");
+                        sum = sum.wrapping_add(s.parse::<i64>().expect("i64"));
+                    }
+                }
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            }),
+        ];
+        push_case(&mut cases, "tabular", case_id, desc, len, entries);
     }
 
     // 3. Parquet read & sum (1t & mt) vs Apache `parquet` crate
-    let pq_bytes = fs::read(fixtures_dir.join("table.parquet"))
-        .map_err(|e| format!("read table.parquet: {e}"))?;
+    let pq_bytes = read_fixture(fixtures_dir, "table.parquet")?;
     let pq_len = pq_bytes.len() as u64;
     {
         let pq_shared = Bytes::from(pq_bytes.clone());
-        let pq_read_at: Arc<dyn stury::host::ReadAt> =
-            Arc::new(OwnedReadAt::new(Arc::from(pq_bytes.as_slice())));
-        let mut entries = Vec::new();
-        entries.push(measure_lib(
-            "stury-1t",
-            Some(stury_ver),
-            pq_len,
-            cfg,
-            || {
+        let pq_read_at = shared_read_at(&pq_bytes);
+        let entries = vec![
+            measure_lib("stury-1t", Some(stury_ver), pq_len, cfg, || {
                 let batches = read_parquet_batches(
                     Arc::clone(&pq_read_at),
                     None,
@@ -221,37 +150,37 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 .expect("stury parquet 1t");
                 let (rows, sum) = sum_i64_col(&batches, 3);
                 ProbeOutcome::checksum(rows ^ (sum as u64))
-            },
-        ));
-        entries.push(measure_lib("stury", Some(stury_ver), pq_len, cfg, || {
-            let batches = read_parquet_batches(
-                Arc::clone(&pq_read_at),
-                None,
-                Vec::new(),
-                &pool,
-                &NeverCancel,
-            )
-            .expect("stury parquet mt");
-            let (rows, sum) = sum_i64_col(&batches, 3);
-            ProbeOutcome::checksum(rows ^ (sum as u64))
-        }));
-        entries.push(measure_lib("parquet-rs", Some("60"), pq_len, cfg, || {
-            let reader = ParquetRecordBatchReaderBuilder::try_new(pq_shared.clone())
-                .expect("pq builder")
-                .build()
-                .expect("pq build");
-            let mut rows = 0u64;
-            let mut sum = 0i64;
-            for batch in reader {
-                let batch = batch.expect("pq batch");
-                rows += batch.num_rows() as u64;
-                let col = batch.column(3).as_primitive::<Int64Type>();
-                for v in col.values() {
-                    sum = sum.wrapping_add(*v);
+            }),
+            measure_lib("stury", Some(stury_ver), pq_len, cfg, || {
+                let batches = read_parquet_batches(
+                    Arc::clone(&pq_read_at),
+                    None,
+                    Vec::new(),
+                    &pool,
+                    &NeverCancel,
+                )
+                .expect("stury parquet mt");
+                let (rows, sum) = sum_i64_col(&batches, 3);
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            }),
+            measure_lib("parquet-rs", Some("60"), pq_len, cfg, || {
+                let reader = ParquetRecordBatchReaderBuilder::try_new(pq_shared.clone())
+                    .expect("pq builder")
+                    .build()
+                    .expect("pq build");
+                let mut rows = 0u64;
+                let mut sum = 0i64;
+                for batch in reader {
+                    let batch = batch.expect("pq batch");
+                    rows += batch.num_rows() as u64;
+                    let col = batch.column(3).as_primitive::<Int64Type>();
+                    for v in col.values() {
+                        sum = sum.wrapping_add(*v);
+                    }
                 }
-            }
-            ProbeOutcome::checksum(rows ^ (sum as u64))
-        }));
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            }),
+        ];
         push_case(
             &mut cases,
             "tabular",
@@ -264,18 +193,11 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 4. Arrow IPC read & sum vs `arrow-ipc` crate
     {
-        let arrow_bytes = fs::read(fixtures_dir.join("table.arrow"))
-            .map_err(|e| format!("read table.arrow: {e}"))?;
+        let arrow_bytes = read_fixture(fixtures_dir, "table.arrow")?;
         let arrow_len = arrow_bytes.len() as u64;
-        let arrow_read_at: Arc<dyn stury::host::ReadAt> =
-            Arc::new(OwnedReadAt::new(Arc::from(arrow_bytes.as_slice())));
-        let mut entries = Vec::new();
-        entries.push(measure_lib(
-            "stury",
-            Some(stury_ver),
-            arrow_len,
-            cfg,
-            || {
+        let arrow_read_at = shared_read_at(&arrow_bytes);
+        let entries = vec![
+            measure_lib("stury", Some(stury_ver), arrow_len, cfg, || {
                 let src =
                     ArrowFileSource::new(Arc::clone(&arrow_read_at), ArrowReadOptions::default())
                         .expect("stury arrow source");
@@ -293,23 +215,23 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 .expect("stury arrow stream")
                 .expect("infallible");
                 ProbeOutcome::checksum(rows ^ (sum as u64))
-            },
-        ));
-        entries.push(measure_lib("arrow-ipc", Some("60"), arrow_len, cfg, || {
-            let reader = ArrowIpcFileReader::try_new(Cursor::new(arrow_bytes.as_slice()), None)
-                .expect("arrow-ipc reader");
-            let mut rows = 0u64;
-            let mut sum = 0i64;
-            for batch in reader {
-                let batch = batch.expect("arrow batch");
-                rows += batch.num_rows() as u64;
-                let col = batch.column(3).as_primitive::<Int64Type>();
-                for v in col.values() {
-                    sum = sum.wrapping_add(*v);
+            }),
+            measure_lib("arrow-ipc", Some("60"), arrow_len, cfg, || {
+                let reader = ArrowIpcFileReader::try_new(Cursor::new(arrow_bytes.as_slice()), None)
+                    .expect("arrow-ipc reader");
+                let mut rows = 0u64;
+                let mut sum = 0i64;
+                for batch in reader {
+                    let batch = batch.expect("arrow batch");
+                    rows += batch.num_rows() as u64;
+                    let col = batch.column(3).as_primitive::<Int64Type>();
+                    for v in col.values() {
+                        sum = sum.wrapping_add(*v);
+                    }
                 }
-            }
-            ProbeOutcome::checksum(rows ^ (sum as u64))
-        }));
+                ProbeOutcome::checksum(rows ^ (sum as u64))
+            }),
+        ];
         push_case(
             &mut cases,
             "tabular",
@@ -322,13 +244,9 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 5. SQL Group-By, Hash Join, and Window Functions (1t & parallel)
     {
-        let dim_bytes = fs::read(fixtures_dir.join("dim_dept.csv"))
-            .map_err(|e| format!("read dim_dept.csv: {e}"))?;
+        let dim_bytes = read_fixture(fixtures_dir, "dim_dept.csv")?;
         let pq_src: Arc<dyn stury::ops::query::TableSource> = Arc::new(
-            ParquetTableSource::from_read_at(Arc::new(OwnedReadAt::new(Arc::from(
-                pq_bytes.as_slice(),
-            ))))
-            .expect("pq table source"),
+            ParquetTableSource::from_read_at(shared_read_at(&pq_bytes)).expect("pq table source"),
         );
         let dim_src: Arc<dyn stury::ops::query::TableSource> =
             Arc::new(CsvTableSource::from_bytes(dim_bytes).expect("dim source"));
@@ -381,11 +299,9 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 6. Nested Parquet (Struct + List + Map) read & write (10,000 rows) vs `parquet-rs`
     {
-        let nested_pq = fs::read(fixtures_dir.join("nested_10k.parquet"))
-            .map_err(|e| format!("read nested_10k.parquet: {e}"))?;
+        let nested_pq = read_fixture(fixtures_dir, "nested_10k.parquet")?;
         let nested_len = nested_pq.len() as u64;
-        let nested_ra: Arc<dyn stury::host::ReadAt> =
-            Arc::new(OwnedReadAt::new(Arc::from(nested_pq.as_slice())));
+        let nested_ra = shared_read_at(&nested_pq);
         let nested_shared = Bytes::from(nested_pq.clone());
 
         // 6a. Read
@@ -625,11 +541,9 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             score: Option<i64>,
         }
 
-        let avro_bytes = fs::read(fixtures_dir.join("table.avro"))
-            .map_err(|e| format!("read table.avro: {e}"))?;
+        let avro_bytes = read_fixture(fixtures_dir, "table.avro")?;
         let avro_len = avro_bytes.len() as u64;
-        let avro_reader: Arc<dyn stury::host::ReadAt> =
-            Arc::new(OwnedReadAt::new(Arc::from(avro_bytes.as_slice())));
+        let avro_reader = shared_read_at(&avro_bytes);
 
         let mut entries = Vec::new();
         entries.push(measure_lib("stury", Some(stury_ver), avro_len, cfg, || {
@@ -680,8 +594,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 9. Apache ORC v0.12 scan & score sum (1t & multi-thread, 50k rows): stury vs orc-rust
     {
-        let orc_bytes =
-            fs::read(fixtures_dir.join("table.orc")).map_err(|e| format!("read table.orc: {e}"))?;
+        let orc_bytes = read_fixture(fixtures_dir, "table.orc")?;
         let orc_len = orc_bytes.len() as u64;
         let orc_shared = Bytes::from(orc_bytes.clone());
         let orc_reader: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::from_vec(orc_bytes));
@@ -846,22 +759,15 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             #[inline]
             fn on_scalar(
                 &mut self,
-                mut regs: Self::Regs,
+                regs: Self::Regs,
                 lo: u64,
                 len: u32,
-                _kind: stury::model::NodeKind,
+                kind: stury::model::NodeKind,
                 role: stury::model::NodeRole,
-                _flags: u16,
+                flags: u16,
             ) -> (Self::Regs, stury::model::SinkAction) {
                 let slice = &self.src[lo as usize..lo as usize + len as usize];
-                if role == stury::model::NodeRole::Key {
-                    regs.2 = slice == b"status";
-                } else if regs.2 {
-                    let s = std::str::from_utf8(slice).expect("status utf8");
-                    regs.1 = regs.1.wrapping_add(s.parse::<i64>().expect("status i64"));
-                    regs.2 = false;
-                }
-                (regs, stury::model::SinkAction::Continue)
+                self.on_scalar_bytes(regs, slice, kind, role, flags)
             }
             #[inline]
             fn on_scalar_bytes(
@@ -883,8 +789,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             }
         }
 
-        let lf_bytes = fs::read(fixtures_dir.join("app.logfmt"))
-            .map_err(|e| format!("read app.logfmt: {e}"))?;
+        let lf_bytes = read_fixture(fixtures_dir, "app.logfmt")?;
         let lf_len = lf_bytes.len() as u64;
         let mut entries = Vec::new();
         entries.push(measure_lib("stury", Some(stury_ver), lf_len, cfg, || {
@@ -980,10 +885,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 12. Analytical SQL: multi-ref shared CTE, ASOF join, and stats/quantile aggs (50k rows)
     {
-        let trades_bytes = fs::read(fixtures_dir.join("trades_50k.arrow"))
-            .map_err(|e| format!("read trades_50k.arrow: {e}"))?;
-        let quotes_bytes = fs::read(fixtures_dir.join("quotes_50k.arrow"))
-            .map_err(|e| format!("read quotes_50k.arrow: {e}"))?;
+        let trades_bytes = read_fixture(fixtures_dir, "trades_50k.arrow")?;
+        let quotes_bytes = read_fixture(fixtures_dir, "quotes_50k.arrow")?;
         let trades_len = trades_bytes.len() as u64;
         let quotes_len = quotes_bytes.len() as u64;
 
@@ -1150,70 +1053,12 @@ fn checksum_stury_nested(batches: &[VectorBatch<'static>]) -> u64 {
 }
 
 fn build_nested_10k_inputs() -> (Vec<VectorBatch<'static>>, RecordBatch) {
-    let n = 10_000usize;
     let mut rng = Rng::new(0x7301);
-    let mut ids = Vec::with_capacity(n);
-    let mut svcs = Vec::with_capacity(n);
-    let mut regs = Vec::with_capacity(n);
-    let mut scores = Vec::with_capacity(n);
-    let mut meta_valid = Vec::with_capacity(n);
-    let mut tag_offs_u32 = Vec::with_capacity(n + 1);
-    let mut tag_offs_i32 = Vec::with_capacity(n + 1);
-    let mut tag_vals = Vec::with_capacity(n * 2);
-    let mut map_offs_u32 = Vec::with_capacity(n + 1);
-    let mut map_offs_i32 = Vec::with_capacity(n + 1);
-    let mut map_keys = Vec::with_capacity(n * 2);
-    let mut map_vals = Vec::with_capacity(n * 2);
-    tag_offs_u32.push(0u32);
-    tag_offs_i32.push(0i32);
-    map_offs_u32.push(0u32);
-    map_offs_i32.push(0i32);
+    let rows = NestedRows::generate(&mut rng, 0, 10_000);
+    let stury_batch = rows.to_stury_batch();
 
-    for i in 0..n {
-        let row_id = i as i64;
-        ids.push(row_id);
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let score = 10 + rng.range(990) as i64;
-        meta_valid.push(row_id % 17 != 0);
-        svcs.push(svc);
-        regs.push(reg);
-        scores.push(score);
-        tag_vals.push(svc);
-        if row_id % 3 != 0 {
-            tag_vals.push(reg);
-        }
-        tag_offs_u32.push(tag_vals.len() as u32);
-        tag_offs_i32.push(tag_vals.len() as i32);
-        map_keys.push("p");
-        map_vals.push(score);
-        if row_id % 2 == 0 {
-            map_keys.push("r");
-            map_vals.push(row_id % 100);
-        }
-        map_offs_u32.push(map_keys.len() as u32);
-        map_offs_i32.push(map_keys.len() as i32);
-    }
-
-    // Build stury batch
-    let mut meta_bm = ValidityBitmap::all_valid(n);
-    for (i, &v) in meta_valid.iter().enumerate() {
-        if !v {
-            meta_bm.set_null(i);
-        }
-    }
-    let stury_batch = build_nested_stury_batch(
-        ids.clone(),
-        &svcs,
-        &regs,
-        scores.clone(),
-        Some(meta_bm),
-        tag_offs_u32,
-        &tag_vals,
-        map_offs_u32,
-        &map_keys,
-        map_vals.clone(),
-    );
+    let tag_offs_i32: Vec<i32> = rows.tag_offs.iter().map(|&x| x as i32).collect();
+    let map_offs_i32: Vec<i32> = rows.map_offs.iter().map(|&x| x as i32).collect();
 
     // Build arrow-array RecordBatch with identical schema/data for parquet-rs ArrowWriter
     let meta_fields = ArrowFields::from(vec![
@@ -1224,17 +1069,17 @@ fn build_nested_10k_inputs() -> (Vec<VectorBatch<'static>>, RecordBatch) {
     let meta_arr = StructArray::new(
         meta_fields.clone(),
         vec![
-            Arc::new(StringArray::from(svcs)) as ArrayRef,
-            Arc::new(StringArray::from(regs)) as ArrayRef,
-            Arc::new(Int64Array::from(scores)) as ArrayRef,
+            Arc::new(StringArray::from(rows.svcs)) as ArrayRef,
+            Arc::new(StringArray::from(rows.regs)) as ArrayRef,
+            Arc::new(Int64Array::from(rows.scores)) as ArrayRef,
         ],
-        Some(arrow_buffer::NullBuffer::from(meta_valid)),
+        Some(arrow_buffer::NullBuffer::from(rows.meta_valid)),
     );
     let tags_item_field = Arc::new(ArrowFieldExt::new("item", ArrowDt::Utf8, true));
     let tags_arr = ListArray::new(
         Arc::clone(&tags_item_field),
         arrow_buffer::OffsetBuffer::new(tag_offs_i32.into()),
-        Arc::new(StringArray::from(tag_vals)),
+        Arc::new(StringArray::from(rows.tag_vals)),
         None,
     );
     let kv_fields = ArrowFields::from(vec![
@@ -1249,8 +1094,8 @@ fn build_nested_10k_inputs() -> (Vec<VectorBatch<'static>>, RecordBatch) {
     let kv_struct = StructArray::new(
         kv_fields,
         vec![
-            Arc::new(StringArray::from(map_keys)) as ArrayRef,
-            Arc::new(Int64Array::from(map_vals)) as ArrayRef,
+            Arc::new(StringArray::from(rows.map_keys)) as ArrayRef,
+            Arc::new(Int64Array::from(rows.map_vals)) as ArrayRef,
         ],
         None,
     );
@@ -1270,7 +1115,7 @@ fn build_nested_10k_inputs() -> (Vec<VectorBatch<'static>>, RecordBatch) {
     let arrow_batch = RecordBatch::try_new(
         arrow_schema,
         vec![
-            Arc::new(Int64Array::from(ids)) as ArrayRef,
+            Arc::new(Int64Array::from(rows.ids)) as ArrayRef,
             Arc::new(meta_arr) as ArrayRef,
             Arc::new(tags_arr) as ArrayRef,
             Arc::new(attrs_arr) as ArrayRef,

@@ -100,19 +100,27 @@ impl PublishedView {
                 .any(|(mk, _)| split_mvcc_key(mk).is_ok_and(|(_, s)| s <= read_seq))
         })
     }
-    fn single_clean_sty(&self, tid: TableId, read_seq: CommitSeq) -> Option<&StySegmentMeta> {
-        if self.mem_search_seq != read_seq
-            || self.table_may_have_vlogs(tid)
-            || self.table_has_mem_entries(tid, read_seq)
-        {
-            return None;
-        }
+    fn table_is_clean(&self, tid: TableId, read_seq: CommitSeq) -> bool {
+        self.mem_search_seq == read_seq
+            && !self.table_may_have_vlogs(tid)
+            && !self.table_has_mem_entries(tid, read_seq)
+    }
+    fn single_clean_sty_if_clean(
+        &self,
+        tid: TableId,
+        read_seq: CommitSeq,
+    ) -> Option<&StySegmentMeta> {
         let mut it = self.segments.values().filter(|s| s.table_id == tid);
         let seg = it.next()?;
         (it.next().is_none()
             && seg.max_seq <= read_seq
             && seg.deleted_bitmap.iter().all(|&b| b == 0))
         .then_some(seg)
+    }
+    fn single_clean_sty(&self, tid: TableId, read_seq: CommitSeq) -> Option<&StySegmentMeta> {
+        self.table_is_clean(tid, read_seq)
+            .then(|| self.single_clean_sty_if_clean(tid, read_seq))
+            .flatten()
     }
     fn can_stream_sty_delta(&self, tid: TableId, read_seq: CommitSeq) -> bool {
         if self.mem_search_seq != read_seq || self.table_may_have_vlogs(tid) {
@@ -447,9 +455,7 @@ impl ReadTx {
             let probe = encode_i64_pk_probe(def.table_id, v, self.read_seq);
             return self.get_by_encoded_pk(def, &probe[..13], &probe, proj);
         }
-        for (&ci, val) in def.pk_cols.iter().zip(pk) {
-            validate_scalar_against_col(val, &def.columns[ci], false)?;
-        }
+        validate_key_cols(def, &def.pk_cols, pk)?;
         self.get_projected_general(def, pk, proj)
     }
 
@@ -657,7 +663,6 @@ impl ReadTx {
         proj: Option<&[usize]>,
         cancel: &dyn CancelToken,
     ) -> Result<Vec<OwnedBatch>, DbError> {
-        let def = self.table_req(table)?;
         if let Some(&[]) = proj {
             let mut rem = self.count_visible_rows(table, cancel)? as usize;
             let (mut out, mut seq) = (Vec::new(), 0u64);
@@ -668,16 +673,14 @@ impl ReadTx {
             }
             return Ok(out);
         }
-        let proj_vec = resolve_proj(def, proj)?;
-        let vfs = self.engine.vfs.as_ref();
-        let surviving: Vec<_> = self
-            .view
-            .visible_sources(vfs, def.table_id, self.read_seq, cancel)?
-            .into_iter()
-            .filter_map(|(uk, (_, src))| (!matches!(src, RowSrc::Delete)).then_some((uk, src)))
-            .collect();
-        self.view
-            .materialize_batches(vfs, def, surviving, &proj_vec, cancel)
+        self.scan_pk_range(
+            table,
+            Bound::Unbounded,
+            Bound::Unbounded,
+            proj,
+            None,
+            cancel,
+        )
     }
 }
 
@@ -1046,9 +1049,7 @@ impl ReadTx {
                 idx.cols.len()
             ))
         );
-        for (&ci, val) in idx.cols.iter().zip(key_vals) {
-            validate_scalar_against_col(val, &def.columns[ci], false)?;
-        }
+        validate_key_cols(def, &idx.cols, key_vals)?;
         if idx.kind == IndexKind::Unique && key_vals.iter().any(ScalarValue::is_null_or_absent) {
             return Ok(Vec::new());
         }
@@ -1192,10 +1193,7 @@ impl ReadTx {
             vals.len() <= cols.len(),
             DbError::SchemaMismatch(format!("range key len {} > {}", vals.len(), cols.len()))
         );
-        for (&ci, val) in cols.iter().zip(vals) {
-            validate_scalar_against_col(val, &def.columns[ci], false)?;
-        }
-        Ok(())
+        validate_key_cols(def, cols, vals)
     }
 
     #[cfg_attr(not(feature = "query-core"), allow(dead_code))]
@@ -1215,9 +1213,7 @@ impl ReadTx {
             if pk.len() != def.pk_cols.len() {
                 return Err(pk_len_mismatch(pk.len(), def.pk_cols.len()));
             }
-            for (&ci, val) in def.pk_cols.iter().zip(pk) {
-                validate_scalar_against_col(val, &def.columns[ci], false)?;
-            }
+            validate_key_cols(def, &def.pk_cols, pk)?;
             pk_uk.clear();
             encode_pk_key(def.table_id, pk, &mut pk_uk)?;
             self.collect_surviving_pks(
@@ -1631,10 +1627,6 @@ impl ReadTx {
     pub(crate) fn can_stream_sty_delta(&self, tid: TableId) -> bool {
         self.view.can_stream_sty_delta(tid, self.read_seq)
     }
-    #[cfg(all(test, feature = "query-core"))]
-    pub(crate) fn can_stream_sty_delta_at_seq(&self, tid: TableId, seq: CommitSeq) -> bool {
-        self.view.can_stream_sty_delta(tid, seq)
-    }
     #[cfg(feature = "query-core")]
     pub(crate) fn collect_sty_delta(
         &self,
@@ -1742,13 +1734,14 @@ impl ReadTx {
     }
 
     #[cfg(feature = "query-core")]
-    pub(crate) fn table_clean_info(&self, tid: TableId) -> (bool, bool, bool, u64) {
-        (
-            self.view.table_has_mem_entries(tid, self.read_seq),
-            self.view.table_may_have_vlogs(tid),
-            self.view.mem_search_seq == self.read_seq,
-            self.view.live_rows,
-        )
+    pub(crate) fn table_clean_info(&self, tid: TableId) -> (bool, bool, u64) {
+        let clean = self.view.table_is_clean(tid, self.read_seq);
+        let single_clean = clean
+            && self
+                .view
+                .single_clean_sty_if_clean(tid, self.read_seq)
+                .is_some();
+        (clean, single_clean, self.view.live_rows)
     }
 }
 
@@ -1781,80 +1774,31 @@ pub(crate) struct MvccMergedMorselSource {
 #[cfg(feature = "query-core")]
 struct MvccStreamCursor<'a> {
     src: &'a MvccMergedMorselSource,
-    sel: Vec<u32>,
-    dyn_gen: u64,
-    dyn_filters: Option<Arc<[Arc<crate::model::columnar::DynamicFilter>]>>,
-    dyn_pred: Option<Arc<crate::model::columnar::ColumnPredicate>>,
-    dyn_gates: Vec<crate::model::columnar::SelectivityGate>,
-    always_false: bool,
+    post: super::super::query::BatchPostFilter,
 }
 
 #[cfg(feature = "query-core")]
 impl MvccStreamCursor<'_> {
     #[inline(always)]
     fn apply_post_filters_and_limit(&mut self, batch: &mut OwnedBatch) -> bool {
-        if !self.src.predicates.is_empty() {
-            crate::model::columnar::apply_scan_predicates(
-                &self.src.predicates,
-                batch,
-                &mut self.sel,
-            );
-            if batch.is_empty() {
-                return false;
-            }
-        }
-        if let Some(slot) = self.src.dynamic_filter.as_deref() {
-            if slot.refresh_all(
-                &mut self.dyn_gen,
-                &mut self.dyn_pred,
-                &mut self.dyn_filters,
-                &mut self.always_false,
-            ) {
-                self.dyn_gates.clear();
-            }
-            if self.always_false {
-                return false;
-            }
-            if let Some(ref filters) = self.dyn_filters {
-                crate::model::columnar::apply_dynamic_filters_to_batch(
-                    filters,
-                    batch,
-                    &mut self.sel,
-                    &mut self.dyn_gates,
-                );
-            } else if let Some(ref pred) = self.dyn_pred {
-                crate::model::columnar::apply_scan_predicates(
-                    pred.predicates(),
-                    batch,
-                    &mut self.sel,
-                );
-            }
-            if batch.is_empty() {
-                return false;
-            }
+        if !self.post.apply(
+            batch,
+            &self.src.predicates,
+            self.src.dynamic_filter.as_deref(),
+        ) {
+            return false;
         }
         if let Some(limit) = self.src.limit {
             let keep_opt = self.src.state.with(|st| {
+                let rem = limit.saturating_sub(st.emitted);
+                let blen = batch.len();
+                let take = blen.min(rem);
+                st.emitted += take;
                 if st.emitted >= limit {
                     st.done = true;
                     st.overflow.clear();
-                    return Some(0usize);
                 }
-                let rem = limit - st.emitted;
-                let blen = batch.len();
-                if blen > rem {
-                    st.emitted = limit;
-                    st.done = true;
-                    st.overflow.clear();
-                    Some(rem)
-                } else {
-                    st.emitted += blen;
-                    if st.emitted >= limit {
-                        st.done = true;
-                        st.overflow.clear();
-                    }
-                    None
-                }
+                (take < blen).then_some(take)
             });
             if let Some(keep) = keep_opt {
                 if keep == 0 {
@@ -1983,7 +1927,7 @@ impl crate::model::columnar::DynMorselCursor<'static> for MvccStreamCursor<'_> {
                 *out = batch;
                 return Ok(true);
             }
-            if self.always_false {
+            if self.post.always_false {
                 return Ok(false);
             }
         }
@@ -2004,12 +1948,7 @@ impl crate::engine::DynMorselSource<'static> for MvccMergedMorselSource {
     {
         Box::new(MvccStreamCursor {
             src: self,
-            sel: Vec::new(),
-            dyn_gen: 0,
-            dyn_filters: None,
-            dyn_pred: None,
-            dyn_gates: Vec::new(),
-            always_false: false,
+            post: super::super::query::BatchPostFilter::default(),
         })
     }
 }
@@ -2017,6 +1956,13 @@ impl Drop for ReadTx {
     fn drop(&mut self) {
         self.engine.snapshots.unpin(self.slot_idx);
     }
+}
+
+fn validate_key_cols(def: &TableDef, cols: &[usize], vals: &[ScalarValue]) -> Result<(), DbError> {
+    for (&ci, val) in cols.iter().zip(vals) {
+        validate_scalar_against_col(val, &def.columns[ci], false)?;
+    }
+    Ok(())
 }
 
 #[cold]

@@ -358,27 +358,12 @@ impl<'a, 'b> XmlSink<'a, 'b> {
                     i += 1;
                 } else if b == b']' {
                     (in_sub, after_sub, i) = (false, true, i + 1);
-                } else if let Some(after) = rest[i..].strip_prefix(b"<!--") {
-                    let end = after.windows(3).position(|w| w == b"-->").ok_or_else(bad)?;
-                    if after[..end].windows(2).any(|w| w == b"--") || after[..end].ends_with(b"-") {
-                        return Err(bad());
-                    }
-                    i += 7 + end;
-                } else if let Some(after) = rest[i..].strip_prefix(b"<?") {
-                    let end = after
-                        .windows(2)
-                        .position(|w| w == b"?>")
-                        .filter(|&e| e > 0)
-                        .ok_or_else(bad)?;
-                    let t_end = after[..end]
-                        .iter()
-                        .position(u8::is_ascii_whitespace)
-                        .unwrap_or(end);
-                    let target = core::str::from_utf8(&after[..t_end]).map_err(|_| bad())?;
-                    if !is_valid_ncname(target) || target.eq_ignore_ascii_case("xml") {
-                        return Err(bad());
-                    }
-                    i += 4 + end;
+                } else if rest[i..].starts_with(b"<!--") {
+                    i = super::cst::parse::scan_comment_end(rest, i).map_err(|_| bad())?;
+                } else if rest[i..].starts_with(b"<?") {
+                    i = super::cst::parse::scan_pi_span(rest, i)
+                        .map_err(|_| bad())?
+                        .1;
                 } else {
                     return Err(bad());
                 }
@@ -422,20 +407,13 @@ fn is_pi_at(nodes: &[Node], cur: usize, end: usize) -> bool {
         && nodes[cur + 1].kind() == Some(NodeKind::Pi)
 }
 
+#[derive(Default)]
 struct SmallSeen<'a> {
     small: Vec<&'a [u8]>,
     large: Option<BTreeSet<&'a [u8]>>,
 }
 
 impl<'a> SmallSeen<'a> {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            small: Vec::new(),
-            large: None,
-        }
-    }
-
     #[inline]
     fn insert(&mut self, key: &'a [u8]) -> bool {
         if let Some(set) = self.large.as_mut() {
@@ -476,7 +454,7 @@ impl<'a, 'b, 'c, 'd> XmlTapeEmitter<'a, 'b, 'c, 'd> {
     }
 
     fn emit_ns_decls(&mut self, elem_idx: u32) -> Result<(), WriteError> {
-        let (mut seen_def, mut seen_pfx) = (false, SmallSeen::new());
+        let (mut seen_def, mut seen_pfx) = (false, SmallSeen::default());
         for_each_ns_decl(
             self.tape,
             self.facts,
@@ -561,6 +539,32 @@ impl<'a, 'b, 'c, 'd> XmlTapeEmitter<'a, 'b, 'c, 'd> {
         }
     }
 
+    fn scan_markup_content(
+        &self,
+        start: usize,
+        end: usize,
+        count_ws_text: bool,
+    ) -> (bool, bool, bool) {
+        let nodes = self.tape.nodes();
+        let (mut cur, mut has_markup, mut has_text, mut has_any) = (start, false, false, false);
+        while cur < end {
+            let n = nodes[cur];
+            if is_pi_at(nodes, cur, end) {
+                (has_markup, has_any, cur) = (true, true, cur + 2);
+            } else if matches!(n.kind(), Some(NodeKind::Element | NodeKind::Comment)) {
+                (has_markup, has_any, cur) = (true, true, self.tape.next_sibling(cur));
+            } else if n.kind() == Some(NodeKind::Text) {
+                let non_ws = !n.is_ws_only();
+                has_text |= non_ws;
+                has_any |= count_ws_text || non_ws;
+                cur += 1;
+            } else {
+                cur = self.tape.next_sibling(cur);
+            }
+        }
+        (has_markup, has_text, has_any)
+    }
+
     fn emit_document(
         &mut self,
         doc_idx: usize,
@@ -571,7 +575,12 @@ impl<'a, 'b, 'c, 'd> XmlTapeEmitter<'a, 'b, 'c, 'd> {
         let end = doc_idx
             .saturating_add(nodes[doc_idx].n() as usize)
             .min(nodes.len());
-        if !wrap_multi_root {
+        let single_root = if wrap_multi_root {
+            matches!(
+                self.tape.doc_element_roots(doc_idx),
+                DocElemRoots::Single(_)
+            )
+        } else {
             let (mut scan, mut elem_count) = (doc_idx + 1, 0usize);
             while scan < end {
                 if nodes[scan].kind() == Some(NodeKind::Element) {
@@ -588,17 +597,9 @@ impl<'a, 'b, 'c, 'd> XmlTapeEmitter<'a, 'b, 'c, 'd> {
                     "XML document must have exactly one root element",
                 ));
             }
-            let (mut cur, mut emitted) = (doc_idx + 1, false);
-            while cur < end {
-                cur = self.emit_markup_child((cur, end), 0, (false, false, true), &mut emitted)?;
-            }
-            return Ok(());
-        }
-
-        if matches!(
-            self.tape.doc_element_roots(doc_idx),
-            DocElemRoots::Single(_)
-        ) {
+            true
+        };
+        if single_root {
             let (mut cur, mut emitted) = (doc_idx + 1, false);
             while cur < end {
                 cur = self.emit_markup_child((cur, end), 0, (false, false, true), &mut emitted)?;
@@ -623,20 +624,7 @@ impl<'a, 'b, 'c, 'd> XmlTapeEmitter<'a, 'b, 'c, 'd> {
             self.sink.push_byte(b'\n')?;
         }
 
-        let mut scan = cur;
-        let (mut has_markup, mut has_text, mut has_any) = (false, false, false);
-        while scan < end {
-            let n = nodes[scan];
-            if is_pi_at(nodes, scan, end) {
-                (has_markup, has_any, scan) = (true, true, scan + 2);
-            } else if matches!(n.kind(), Some(NodeKind::Element | NodeKind::Comment)) {
-                (has_markup, has_any, scan) = (true, true, self.tape.next_sibling(scan));
-            } else if n.kind() == Some(NodeKind::Text) && !n.is_ws_only() {
-                (has_text, has_any, scan) = (true, true, scan + 1);
-            } else {
-                scan = self.tape.next_sibling(scan);
-            }
-        }
+        let (has_markup, has_text, has_any) = self.scan_markup_content(cur, end, false);
         let tag = root_tag.as_bytes();
         if !has_any {
             return self.sink.push_tag(b"<", tag, b"/>");
@@ -675,36 +663,6 @@ impl<'a, 'b, 'c, 'd> XmlTapeEmitter<'a, 'b, 'c, 'd> {
         Ok(())
     }
 
-    #[inline]
-    fn emit_element_attr(
-        &mut self,
-        elem_idx: u32,
-        k_idx: usize,
-        v_idx: usize,
-        seen_attrs: &mut SmallSeen<'a>,
-        elem_preserve: &mut bool,
-    ) -> Result<(), WriteError> {
-        let nodes = self.tape.nodes();
-        let an = self.tape.raw_bytes(nodes[k_idx]).unwrap_or(&[]);
-        check_xml_name(an, true)?;
-        if an == b"xmlns" || an.starts_with(b"xmlns:") || !seen_attrs.insert(an) {
-            return Err(WriteError::UnsupportedValue(
-                "invalid or duplicate XML attribute",
-            ));
-        }
-        self.check_qname_prefix(elem_idx, an)?;
-        let av = self.tape.raw_bytes(nodes[v_idx]).unwrap_or(&[]);
-        if an == b"xml:space" {
-            match av {
-                b"preserve" => *elem_preserve = true,
-                b"default" => *elem_preserve = false,
-                _ => {}
-            }
-        }
-        self.sink.push_tag(b" ", an, b"=")?;
-        self.sink.push_escaped(av, true)
-    }
-
     fn emit_element(
         &mut self,
         idx: usize,
@@ -737,39 +695,43 @@ impl<'a, 'b, 'c, 'd> XmlTapeEmitter<'a, 'b, 'c, 'd> {
         {
             attr_end += 2;
         }
-        let (mut elem_preserve, mut seen_attrs) = (preserve_space, SmallSeen::new());
-        if !self.sink.sort_keys {
-            for k in (idx + 2..attr_end).step_by(2) {
-                self.emit_element_attr(idx as u32, k, k + 1, &mut seen_attrs, &mut elem_preserve)?;
-            }
-        } else {
+        let (tape, mut elem_preserve, mut seen_attrs) =
+            (self.tape, preserve_space, SmallSeen::default());
+        let sorted = (self.sink.sort_keys && attr_end - (idx + 2) > 2).then(|| {
             let mut attrs: Vec<usize> = (idx + 2..attr_end).step_by(2).collect();
             crate::model::sort_by_cold(&mut attrs, &mut |&ka, &kb| {
-                self.tape
-                    .raw_bytes(nodes[ka])
-                    .cmp(&self.tape.raw_bytes(nodes[kb]))
+                tape.raw_bytes(nodes[ka])
+                    .cmp(&tape.raw_bytes(nodes[kb]))
                     .then_with(|| ka.cmp(&kb))
             });
-            for k in attrs {
-                self.emit_element_attr(idx as u32, k, k + 1, &mut seen_attrs, &mut elem_preserve)?;
+            attrs
+        });
+        let emit_attr = |k: usize| -> Result<(), WriteError> {
+            let an = tape.raw_bytes(nodes[k]).unwrap_or(&[]);
+            check_xml_name(an, true)?;
+            if an == b"xmlns" || an.starts_with(b"xmlns:") || !seen_attrs.insert(an) {
+                return Err(WriteError::UnsupportedValue(
+                    "invalid or duplicate XML attribute",
+                ));
             }
+            self.check_qname_prefix(idx as u32, an)?;
+            let av = tape.raw_bytes(nodes[k + 1]).unwrap_or(&[]);
+            if an == b"xml:space" {
+                match av {
+                    b"preserve" => elem_preserve = true,
+                    b"default" => elem_preserve = false,
+                    _ => {}
+                }
+            }
+            self.sink.push_tag(b" ", an, b"=")?;
+            self.sink.push_escaped(av, true)
+        };
+        match sorted {
+            None => (idx + 2..attr_end).step_by(2).try_for_each(emit_attr)?,
+            Some(attrs) => attrs.into_iter().try_for_each(emit_attr)?,
         }
         let mut cur = attr_end;
-
-        let mut nodes_cur = cur;
-        let (mut has_markup, mut has_text, mut has_any) = (false, false, false);
-        while nodes_cur < end {
-            let n = nodes[nodes_cur];
-            if is_pi_at(nodes, nodes_cur, end) {
-                (has_markup, has_any, nodes_cur) = (true, true, nodes_cur + 2);
-            } else if matches!(n.kind(), Some(NodeKind::Element | NodeKind::Comment)) {
-                (has_markup, has_any, nodes_cur) = (true, true, self.tape.next_sibling(nodes_cur));
-            } else if n.kind() == Some(NodeKind::Text) {
-                (has_text, has_any, nodes_cur) = (has_text || !n.is_ws_only(), true, nodes_cur + 1);
-            } else {
-                nodes_cur = self.tape.next_sibling(nodes_cur);
-            }
-        }
+        let (has_markup, has_text, has_any) = self.scan_markup_content(cur, end, true);
         if !has_any {
             return self.sink.push_bytes(b"/>");
         }

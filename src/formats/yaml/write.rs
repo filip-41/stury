@@ -12,14 +12,14 @@ use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
     BufferedWriteSink, FormatWriter, WriteError, WriteOptions, WriteReport, check_facts_policy,
-    collect_markup_children, collect_obj_pairs_sorted, decode_tape_str_bytes as decode_tape_str,
-    emit_writer_doc, encode_base64_std_sink, finish_report, impl_buf_sink_deref, present_facts,
-    validate_indent, write_tape_num_bool, write_tape_temporal,
+    collect_obj_pairs_sorted, decode_tape_str_bytes as decode_tape_str, emit_writer_doc,
+    encode_base64_std_sink, finish_report, impl_buf_sink_deref, present_facts, validate_indent,
+    write_tape_num_bool, write_tape_temporal,
 };
-use crate::model::{DocElemRoots, Node, NodeKind, NodeRole, TreeTape, node_flags};
+use crate::model::{DocElemRoots, MarkupField, Node, NodeKind, NodeRole, TreeTape, node_flags};
 
 use super::cst::{
-    QuotingPolicy, YamlScalarStyle, format_double_quoted, format_yaml_string_bytes,
+    QuotingPolicy, ScalarFmtCtx, YamlScalarStyle, format_double_quoted, format_yaml_string_ctx,
     is_valid_yaml_anchor_str, is_valid_yaml_comment_str, is_valid_yaml_tag,
     needs_quoting_for_schema, write_yaml_f64_bytes,
 };
@@ -255,19 +255,20 @@ impl<'a, 'b> YamlSink<'a, 'b> {
         {
             return self.push_bytes(bytes);
         }
-        let mut fmt = format_yaml_string_bytes(
+        let fmt = format_yaml_string_ctx(
             s,
             eff,
-            flow,
             is_key,
-            self.cfg.quoting,
-            content_indent,
-            b"\n",
-        );
+            ScalarFmtCtx {
+                flow,
+                policy: self.cfg.quoting,
+                block_indent: content_indent,
+                indent_step: self.cfg.indent_step,
+                nl: b"\n",
+            },
+        )
+        .2;
         if fmt.starts_with(b"|") {
-            if fmt.starts_with(b"|2") && self.cfg.indent_step != 2 {
-                fmt[1] = b'0' + self.cfg.indent_step as u8;
-            }
             return self.push_bytes(fmt.strip_suffix(b"\n").unwrap_or(&fmt));
         }
         self.push_bytes(&fmt)
@@ -839,69 +840,82 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
                 "YAML nesting depth limit exceeded",
             ));
         }
-        let (_, mut children, text, has_comment) = collect_markup_children(
-            self.tape,
+        let (res, has_comment) = self.tape.collect_markup_fields(
             idx,
             is_doc,
-            false,
             Some(b"item"),
-            &mut Vec::new(),
+            true,
+            self.sink.cfg.sort_keys,
         );
         if has_comment {
             self.dropped_extra.insert(FactMask::COMMENT);
         }
-        if children.is_empty() {
+        let fields = match res {
+            Err(text) => return self.sink.emit_string(&text, flow, false, indent, None),
+            Ok(f) => f,
+        };
+        if !fields
+            .iter()
+            .any(|f| matches!(f, MarkupField::Child(..) | MarkupField::Children(..)))
+        {
+            let text = fields
+                .into_iter()
+                .find_map(|f| match f {
+                    MarkupField::Text(t) => Some(t),
+                    _ => None,
+                })
+                .unwrap_or_default();
             return self.sink.emit_string(&text, flow, false, indent, None);
-        }
-        if self.sink.cfg.sort_keys {
-            crate::model::sort_by_cold(&mut children, &mut |a, b| a.0.cmp(b.0));
         }
         let step = self.sink.cfg.indent_step;
         let child_ind = indent + step;
         if flow {
             self.sink.push_byte(b'{')?;
         }
-        let mut emitted_fields = 0usize;
-        if is_doc && !text.is_empty() {
-            self.sink.emit_key_str(b"#text", flow, indent)?;
-            self.sink.push_bytes(b": ")?;
-            self.sink.emit_string(
-                &text,
-                flow,
-                false,
-                if flow { indent } else { child_ind },
-                None,
-            )?;
-            emitted_fields += 1;
-        }
-        for (tag, list) in &children {
-            if emitted_fields > 0 {
+        let mut emitted = false;
+        for field in fields {
+            let key: &[u8] = match &field {
+                MarkupField::Attr { .. } => continue,
+                MarkupField::Text(t) if !is_doc || t.is_empty() => continue,
+                MarkupField::Text(_) => b"#text",
+                MarkupField::Child(tag, _) | MarkupField::Children(tag, _) => tag,
+            };
+            if emitted {
                 self.sink.push_sep(!flow, b"\n", b", ", indent)?;
             }
-            emitted_fields += 1;
-            self.sink.emit_key_str(tag, flow, indent)?;
-            if list.len() == 1 {
-                let ci = if flow { indent } else { child_ind };
-                let blk = !flow && self.element_has_child_elements(list[0]);
-                self.sink.push_sep(blk, b":\n", b": ", child_ind)?;
-                self.emit_element(list[0], ci, flow, depth + 1)?;
-            } else {
-                self.sink.push_bytes(if flow { b": [" } else { b":\n" })?;
-                let ci = if flow { indent } else { child_ind + step };
-                for (j, &c) in list.iter().enumerate() {
-                    if j > 0 {
-                        self.sink.push_bytes(if flow { b", " } else { b"\n" })?;
-                    }
-                    if !flow {
-                        self.sink.push_spaces(child_ind)?;
-                        let blk = self.element_has_child_elements(c);
-                        self.sink.push_sep(blk, b"-\n", b"- ", ci)?;
-                    }
+            emitted = true;
+            self.sink.emit_key_str(key, flow, indent)?;
+            match field {
+                MarkupField::Text(text) => {
+                    self.sink.push_bytes(b": ")?;
+                    let ti = if flow { indent } else { child_ind };
+                    self.sink.emit_string(&text, flow, false, ti, None)?;
+                }
+                MarkupField::Child(_, c) => {
+                    let ci = if flow { indent } else { child_ind };
+                    let blk = !flow && self.element_has_child_elements(c);
+                    self.sink.push_sep(blk, b":\n", b": ", child_ind)?;
                     self.emit_element(c, ci, flow, depth + 1)?;
                 }
-                if flow {
-                    self.sink.push_byte(b']')?;
+                MarkupField::Children(_, list) => {
+                    self.sink.push_bytes(if flow { b": [" } else { b":\n" })?;
+                    let ci = if flow { indent } else { child_ind + step };
+                    for (j, c) in list.into_iter().enumerate() {
+                        if j > 0 {
+                            self.sink.push_bytes(if flow { b", " } else { b"\n" })?;
+                        }
+                        if !flow {
+                            self.sink.push_spaces(child_ind)?;
+                            let blk = self.element_has_child_elements(c);
+                            self.sink.push_sep(blk, b"-\n", b"- ", ci)?;
+                        }
+                        self.emit_element(c, ci, flow, depth + 1)?;
+                    }
+                    if flow {
+                        self.sink.push_byte(b']')?;
+                    }
                 }
+                MarkupField::Attr { .. } => unreachable!(),
             }
         }
         if flow {

@@ -100,19 +100,12 @@ impl JsonWriter {
             .scratch
             .get_or_insert_with(|| Box::new(JsonWriterScratch::default()));
         let buf = core::mem::take(&mut sc.buf);
-        let mut sink = JsonSink::with_buffers(
-            out,
-            &self.opts,
-            self.palette.as_ref(),
-            false,
-            buf,
-            alloc::string::String::new(),
-        );
+        let mut sink = JsonSink::with_buffers(out, &self.opts, self.palette.as_ref(), false, buf);
         let res = sink.write_framed_record(self.format == FormatId::Rfc7464, &self.opts, |s| {
             body(&self.opts, s, &mut sc.scratch)
         });
         let written = sink.written;
-        sc.buf = sink.into_buffers().0;
+        sc.buf = sink.into_buffers();
         res?;
         self.bytes_written += written;
         Ok(WriteReport {

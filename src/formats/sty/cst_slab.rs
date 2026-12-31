@@ -127,38 +127,6 @@ mod cst_impl {
         | token_flags::BLOCK_SCALAR
         | token_flags::HAS_COMMENT;
 
-    const ALL_FORMATS: [FormatId; 30] = [
-        FormatId::Json,
-        FormatId::Jsonc,
-        FormatId::Json5,
-        FormatId::Yaml,
-        FormatId::Xml,
-        FormatId::Ndjson,
-        FormatId::Rfc7464,
-        FormatId::Csv,
-        FormatId::Tsv,
-        FormatId::Parquet,
-        FormatId::Toml,
-        FormatId::Html,
-        FormatId::Cbor,
-        FormatId::MsgPack,
-        FormatId::Ini,
-        FormatId::Dotenv,
-        FormatId::Hcl,
-        FormatId::Properties,
-        FormatId::Lua,
-        FormatId::Xlsx,
-        FormatId::Ods,
-        FormatId::ArrowIpc,
-        FormatId::Sty,
-        FormatId::Logfmt,
-        FormatId::Protobuf,
-        FormatId::Textproto,
-        FormatId::Sqlite,
-        FormatId::Markdown,
-        FormatId::Avro,
-        FormatId::Orc,
-    ];
     const ALL_ENCODINGS: [SourceEncoding; 6] = [
         SourceEncoding::Utf8 { has_bom: false },
         SourceEncoding::Utf8 { has_bom: true },
@@ -193,8 +161,8 @@ mod cst_impl {
 
     const fn unpack_tree_flags(flags: u32) -> Option<(FormatId, SourceEncoding)> {
         let (f, e) = ((flags & 0xFF) as usize, ((flags >> 8) & 0x07) as usize);
-        if (flags >> 11) == 0 && f < ALL_FORMATS.len() && e < ALL_ENCODINGS.len() {
-            Some((ALL_FORMATS[f], ALL_ENCODINGS[e]))
+        if (flags >> 11) == 0 && f < FormatId::ALL.len() && e < ALL_ENCODINGS.len() {
+            Some((FormatId::ALL[f], ALL_ENCODINGS[e]))
         } else {
             None
         }

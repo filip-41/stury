@@ -2,9 +2,8 @@
 //! security rejections, and `--partition-by` Parquet/Arrow round-trips.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::sync::Arc;
 
 use stury::formats::arrow::{ArrowBatchWriter, ArrowWriteOptions};
@@ -13,13 +12,10 @@ use stury::model::columnar::{ColumnData, ColumnVector, LogicalType, ScalarValue,
 use stury::model::write::FormatBatchWriter;
 use stury::ops::query::{BatchTableSource, QueryEngine, TableSource, UnionTableSource};
 
-use crate::common::cli::stury_bin;
+use crate::common::cli::{cli_ok, cli_ok_contains, cli_ok_in, run_cli, run_cli_in};
 
 fn run_stury(args: &[&str]) -> Output {
-    Command::new(stury_bin())
-        .args(args)
-        .output()
-        .expect("failed to execute stury")
+    run_cli(args, None)
 }
 
 fn mk_tmp(tag: &str) -> PathBuf {
@@ -624,17 +620,7 @@ fn serve_and_mcp_sql_globs_work_and_enforce_jail_and_sensitive_dir_blocks() {
     fs::write(outside.join("escape.csv"), "id,v\n8,88\n").unwrap();
 
     let run_in_ws = |args: &[&str], stdin_bytes: &[u8]| -> Output {
-        let mut child = Command::new(stury_bin())
-            .args(args)
-            .current_dir(&ws)
-            .env_remove("STURY_CONFIG")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn stury");
-        child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
-        child.wait_with_output().unwrap()
+        run_cli_in(Some(&ws), args, Some(stdin_bytes))
     };
 
     // 1. `stury serve --stdio`: valid SQL glob returns rows; `.git`, `.g?t`, and `../` are rejected.
@@ -723,44 +709,39 @@ fn glob_supports_sty_format_and_literal_dash_filename() {
     fs::write(&src_csv, "id,v\n1,100\n2,200\n").unwrap();
     let sty_path = root.join("sty/part=7/data.sty");
     fs::create_dir_all(sty_path.parent().unwrap()).unwrap();
-    let mk_sty = run_stury(&[
-        "fmt",
-        "--to",
-        "sty",
-        "-o",
-        &sty_path.to_string_lossy(),
-        &src_csv.to_string_lossy(),
-    ]);
-    assert!(
-        mk_sty.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&mk_sty.stderr)
+    cli_ok(
+        &[
+            "fmt",
+            "--to",
+            "sty",
+            "-o",
+            &sty_path.to_string_lossy(),
+            &src_csv.to_string_lossy(),
+        ],
+        None,
     );
-    let sty_q = run_stury(&[
-        "--sql",
-        &format!(
-            "SELECT SUM(v) AS s, part FROM '{}/sty/**/*.sty' GROUP BY part",
-            root.display()
-        ),
-        "--to",
-        "json",
-        "-c",
-    ]);
-    assert!(
-        sty_q.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&sty_q.stderr)
+    cli_ok_contains(
+        &[
+            "--sql",
+            &format!(
+                "SELECT SUM(v) AS s, part FROM '{}/sty/**/*.sty' GROUP BY part",
+                root.display()
+            ),
+            "--to",
+            "json",
+            "-c",
+        ],
+        None,
+        &["\"s\":300", "\"part\":7"],
     );
-    let sty_s = String::from_utf8(sty_q.stdout).unwrap();
-    assert!(sty_s.contains("\"s\":300"), "got: {sty_s}");
-    assert!(sty_s.contains("\"part\":7"), "got: {sty_s}");
 
     // Literal file named `-` must be read as `./-`, never stdin.
     let dash_dir = root.join("dash");
     fs::create_dir_all(&dash_dir).unwrap();
     fs::write(dash_dir.join("-"), "id,v\n5,55\n").unwrap();
-    let dash_out = Command::new(stury_bin())
-        .args([
+    let dash_s = cli_ok_in(
+        &dash_dir,
+        &[
             "--from",
             "csv",
             "--sql",
@@ -768,19 +749,13 @@ fn glob_supports_sty_format_and_literal_dash_filename() {
             "--to",
             "json",
             "-c",
-        ])
-        .current_dir(&dash_dir)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run stury on literal '-'");
-    assert!(
-        dash_out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&dash_out.stderr)
+        ],
+        None,
     );
-    let dash_s = String::from_utf8(dash_out.stdout).unwrap();
-    assert!(dash_s.contains("\"id\":5"), "got: {dash_s}");
-    assert!(dash_s.contains("\"v\":55"), "got: {dash_s}");
+    assert!(
+        dash_s.contains("\"id\":5") && dash_s.contains("\"v\":55"),
+        "got: {dash_s}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

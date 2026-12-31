@@ -170,29 +170,6 @@ fn pred_of(a: &ExprArena, id: ExprId, nul: bool) -> Option<(usize, Path, Predica
     }
 }
 
-fn compat(ty: &LogicalType, op: &PredicateOp) -> bool {
-    use {LogicalType as L, ScalarValue as S};
-    let t = ty.unwrap_dict();
-    let sc = |v: &S| match (t, v) {
-        (L::Bool, S::Bool(_)) | (L::Utf8, S::Utf8(_)) | (L::Date32, S::Date32(_)) => true,
-        (L::Int32 | L::Int64 | L::UInt64, S::Int32(_) | S::Int64(_) | S::UInt64(_)) => true,
-        (L::Float64, S::Float64(_) | S::Int32(_) | S::Int64(_) | S::UInt64(_)) => true,
-        _ => matches!(
-            (t, v),
-            (L::Binary, S::Binary(_)) | (L::Timestamp64 { .. }, S::Timestamp64 { .. })
-        ),
-    };
-    match op {
-        PredicateOp::IsNotNull | PredicateOp::IsNull => {
-            !matches!(t, L::Variant | L::Struct(_) | L::List(_))
-        }
-        PredicateOp::Cmp(_, v) => sc(v),
-        PredicateOp::Between { lo, hi, .. } => sc(lo) && sc(hi),
-        PredicateOp::Prefix(_) => matches!(t, L::Utf8),
-        _ => false,
-    }
-}
-
 fn optimize_embed(
     plan: &mut PlanArena,
     eid: PlanId,
@@ -323,7 +300,13 @@ fn optimize_embed(
         } else {
             continue;
         };
-        if rem.is_empty() && compat(&sn.output_schema[sc], &op) {
+        if rem.is_empty()
+            && !matches!(
+                sn.output_schema[sc].unwrap_dict(),
+                LogicalType::Variant | LogicalType::Struct(_) | LogicalType::List(_)
+            )
+            && crate::ir::expr::predicate_op_compatible(&sn.output_schema[sc], &op, false)
+        {
             let PlanOp::Scan {
                 pushed_predicates: pp,
                 ..
@@ -365,40 +348,7 @@ fn optimize_embed(
     } else {
         return None;
     }
-    if let PlanOp::Scan {
-        pushed_predicates: pp,
-        ..
-    } = &plan.node(*sid)?.op
-    {
-        need.extend(pp.iter().map(|sp| sp.col));
-    }
-    (!need.is_empty() && need.len() < orig).then_some(())?;
-    let kept: Vec<usize> = need.into_iter().collect();
-    let mut remap = vec![0usize; orig];
-    for (ni, &oi) in kept.iter().enumerate() {
-        remap[oi] = ni;
-    }
-    let n = plan.node_mut(*sid)?;
-    let PlanOp::Scan {
-        projection: pr,
-        pushed_predicates: pp,
-        ..
-    } = &mut n.op
-    else {
-        return None;
-    };
-    *pr = Some(match pr.take() {
-        Some(old) => kept.iter().map(|&k| old[k]).collect(),
-        None => kept.clone(),
-    });
-    for sp in pp {
-        sp.col = remap[sp.col];
-    }
-    n.output_schema = kept.iter().map(|&k| n.output_schema[k].clone()).collect();
-    n.output_names = kept
-        .iter()
-        .filter_map(|&k| n.output_names.get(k).cloned())
-        .collect();
+    plan.prune_scan_columns(*sid, need, true, false)?;
     st.embed_scans_pruned += 1;
     Some(())
 }

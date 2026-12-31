@@ -3,6 +3,10 @@
 
 use std::sync::Arc;
 
+use crate::common::sql::{
+    assert_compile_err_all, assert_exec_err_all, assert_rows, assert_sql_cases, bval, dec38, fval,
+    i32v, int, mk_table, nil, txt,
+};
 use stury::engine::opt::aegraph::ScopedAegraph;
 use stury::engine::opt::{OptimizerConfig, optimize_plan};
 use stury::ir::{BinaryOp, BuiltinId, ColId, EvalDialect, ExprArena, ExprNode, PlanOp, UnaryOp};
@@ -16,44 +20,6 @@ use stury::ops::query::CsvTableSource;
 use stury::ops::query::NdjsonTableSource;
 #[cfg(feature = "fmt-parquet")]
 use stury::ops::query::ParquetTableSource;
-
-#[inline]
-const fn int(v: i64) -> ScalarValue {
-    ScalarValue::Int64(v)
-}
-#[inline]
-const fn i32v(v: i32) -> ScalarValue {
-    ScalarValue::Int32(v)
-}
-#[inline]
-const fn fval(v: f64) -> ScalarValue {
-    ScalarValue::Float64(v)
-}
-#[inline]
-const fn bval(v: bool) -> ScalarValue {
-    ScalarValue::Bool(v)
-}
-#[inline]
-fn txt(v: impl Into<String>) -> ScalarValue {
-    ScalarValue::Utf8(v.into())
-}
-#[inline]
-const fn nil() -> ScalarValue {
-    ScalarValue::Null
-}
-#[allow(dead_code)]
-pub(crate) fn mk_table<I, S>(cols: I, rows: &[Vec<ScalarValue>]) -> BatchTableSource
-where
-    I: IntoIterator<Item = (S, LogicalType)>,
-    S: Into<String>,
-{
-    BatchTableSource::from_rows(TableSchema::from_pairs(cols), rows).unwrap()
-}
-#[track_caller]
-fn assert_rows(eng: &QueryEngine, sql: &str, expected: &[Vec<ScalarValue>]) {
-    let res = eng.query_sql_serial(sql).unwrap();
-    assert_eq!(res.rows(), expected, "SQL: {sql}");
-}
 
 fn sample_sales_engine() -> QueryEngine {
     let sales_schema = TableSchema::from_pairs([
@@ -184,62 +150,38 @@ fn correlated_subqueries_decorrelate_with_zero_nested_loop_and_empty_count_zero(
             .all(|n| !matches!(n, ExprNode::Subquery(_) | ExprNode::OuterCol(..))),
         "all Subquery/OuterCol nodes must be decorrelated"
     );
-    assert_rows(
+    assert_sql_cases(
         &eng,
-        sql_count,
         &[
-            vec![txt("eng"), int(2)],
-            vec![txt("hr"), int(0)],
-            vec![txt("sales"), int(2)],
+            (
+                sql_count,
+                vec![
+                    vec![txt("eng"), int(2)],
+                    vec![txt("hr"), int(0)],
+                    vec![txt("sales"), int(2)],
+                ],
+            ),
+            (
+                "SELECT d.dept FROM depts d WHERE EXISTS (SELECT 1 FROM sales s WHERE s.dept = d.dept AND s.amount >= 200) ORDER BY d.dept",
+                vec![vec![txt("eng")]],
+            ),
+            (
+                "SELECT d.dept FROM depts d WHERE NOT EXISTS (SELECT 1 FROM sales s WHERE s.dept = d.dept) ORDER BY d.dept",
+                vec![vec![txt("hr")]],
+            ),
+            (
+                "SELECT id FROM sales WHERE dept IN (SELECT dept FROM depts) ORDER BY id",
+                vec![vec![int(1)], vec![int(2)], vec![int(3)], vec![int(4)]],
+            ),
+            (
+                "SELECT id FROM sales WHERE dept NOT IN (SELECT dept FROM depts) ORDER BY id",
+                vec![vec![int(5)]],
+            ),
+            (
+                "SELECT d.dept, sub.total FROM depts d JOIN LATERAL (SELECT SUM(s.amount) AS total FROM sales s WHERE s.dept = d.dept) sub ON TRUE WHERE sub.total IS NOT NULL ORDER BY d.dept",
+                vec![vec![txt("eng"), dec38(300)], vec![txt("sales"), dec38(200)]],
+            ),
         ],
-    );
-
-    // 2. Correlated EXISTS and NOT EXISTS
-    assert_rows(
-        &eng,
-        "SELECT d.dept FROM depts d \
-             WHERE EXISTS (SELECT 1 FROM sales s WHERE s.dept = d.dept AND s.amount >= 200) \
-             ORDER BY d.dept",
-        &[vec![txt("eng")]],
-    );
-
-    assert_rows(
-        &eng,
-        "SELECT d.dept FROM depts d \
-             WHERE NOT EXISTS (SELECT 1 FROM sales s WHERE s.dept = d.dept) \
-             ORDER BY d.dept",
-        &[vec![txt("hr")]],
-    );
-
-    // 3. IN and NOT IN subqueries
-    assert_rows(
-        &eng,
-        "SELECT id FROM sales WHERE dept IN (SELECT dept FROM depts) ORDER BY id",
-        &[vec![int(1)], vec![int(2)], vec![int(3)], vec![int(4)]],
-    );
-
-    assert_rows(
-        &eng,
-        "SELECT id FROM sales WHERE dept NOT IN (SELECT dept FROM depts) ORDER BY id",
-        &[vec![int(5)]],
-    );
-
-    // 4. LATERAL join
-    let res_lat = eng
-        .query_sql_serial(
-            "SELECT d.dept, sub.total FROM depts d \
-             JOIN LATERAL (SELECT SUM(s.amount) AS total FROM sales s WHERE s.dept = d.dept) sub ON TRUE \
-             WHERE sub.total IS NOT NULL ORDER BY d.dept",
-        )
-        .unwrap();
-    let dec = |v: i128| ScalarValue::Decimal128 {
-        value: v,
-        precision: 38,
-        scale: 0,
-    };
-    assert_eq!(
-        res_lat.rows(),
-        vec![vec![txt("eng"), dec(300)], vec![txt("sales"), dec(200)],]
     );
 }
 
@@ -1083,95 +1025,62 @@ fn decorrelation_correlated_in_wrapped_agg_limit_window_values_and_joins() {
         &[vec![int(20)]],
     );
 
-    // Correlated scalar subquery with wrapped ungrouped aggregates (`COUNT(*) + 1`, `COALESCE(SUM(x), 0)`).
-    assert_rows(
+    assert_sql_cases(
         &eng,
-        "SELECT d.dept, (SELECT COUNT(*) + 1 FROM sales s WHERE s.dept = d.dept) AS n \
-             FROM depts d ORDER BY d.dept",
         &[
-            vec![txt("eng"), int(3)],
-            vec![txt("hr"), int(1)],
-            vec![txt("sales"), int(3)],
+            (
+                "SELECT d.dept, (SELECT COUNT(*) + 1 FROM sales s WHERE s.dept = d.dept) AS n FROM depts d ORDER BY d.dept",
+                vec![
+                    vec![txt("eng"), int(3)],
+                    vec![txt("hr"), int(1)],
+                    vec![txt("sales"), int(3)],
+                ],
+            ),
+            (
+                "SELECT d.dept, (SELECT COALESCE(SUM(s.amount), 0) FROM sales s WHERE s.dept = d.dept) AS tot FROM depts d ORDER BY d.dept",
+                vec![
+                    vec![txt("eng"), dec38(300)],
+                    vec![txt("hr"), dec38(0)],
+                    vec![txt("sales"), dec38(200)],
+                ],
+            ),
+            (
+                "SELECT d.dept, (SELECT s.amount FROM sales s WHERE s.dept = d.dept ORDER BY s.amount DESC LIMIT 1) AS top1 FROM depts d ORDER BY d.dept",
+                vec![
+                    vec![txt("eng"), int(200)],
+                    vec![txt("hr"), nil()],
+                    vec![txt("sales"), int(150)],
+                ],
+            ),
+            (
+                "SELECT d.dept, (SELECT s.amount FROM sales s WHERE s.dept = d.dept ORDER BY s.amount DESC LIMIT 1 OFFSET 1) AS top2 FROM depts d ORDER BY d.dept",
+                vec![
+                    vec![txt("eng"), int(100)],
+                    vec![txt("hr"), nil()],
+                    vec![txt("sales"), int(50)],
+                ],
+            ),
+            (
+                "SELECT d.dept, (SELECT MAX(t.rn) FROM (SELECT ROW_NUMBER() OVER (ORDER BY s.amount) AS rn FROM sales s WHERE s.dept = d.dept) t) AS max_rn FROM depts d ORDER BY d.dept",
+                vec![
+                    vec![txt("eng"), int(2)],
+                    vec![txt("hr"), nil()],
+                    vec![txt("sales"), int(2)],
+                ],
+            ),
+            (
+                "SELECT d.dept, (SELECT v FROM (VALUES (d.budget + 1)) t(v)) AS b1 FROM depts d ORDER BY d.dept",
+                vec![
+                    vec![txt("eng"), int(501)],
+                    vec![txt("hr"), int(101)],
+                    vec![txt("sales"), int(251)],
+                ],
+            ),
+            (
+                "SELECT d.dept FROM depts d WHERE EXISTS (SELECT 1 FROM sales s WHERE s.dept = d.dept AND EXISTS (SELECT 1 FROM depts d2 WHERE d2.dept = d.dept AND d2.budget > s.amount)) ORDER BY d.dept",
+                vec![vec![txt("eng")], vec![txt("sales")]],
+            ),
         ],
-    );
-    let wrapped_sum = eng
-        .query_sql_serial(
-            "SELECT d.dept, (SELECT COALESCE(SUM(s.amount), 0) FROM sales s WHERE s.dept = d.dept) AS tot \
-             FROM depts d ORDER BY d.dept",
-        )
-        .unwrap();
-    let dec = |v: i128| ScalarValue::Decimal128 {
-        value: v,
-        precision: 38,
-        scale: 0,
-    };
-    assert_eq!(
-        wrapped_sum.rows(),
-        vec![
-            vec![txt("eng"), dec(300)],
-            vec![txt("hr"), dec(0)],
-            vec![txt("sales"), dec(200)],
-        ]
-    );
-
-    // Correlated ORDER BY ... LIMIT 1 (TopK) and LIMIT 1 OFFSET 1 (Limit over Sort).
-    assert_rows(
-        &eng,
-        "SELECT d.dept, \
-             (SELECT s.amount FROM sales s WHERE s.dept = d.dept ORDER BY s.amount DESC LIMIT 1) AS top1 \
-             FROM depts d ORDER BY d.dept",
-        &[
-            vec![txt("eng"), int(200)],
-            vec![txt("hr"), nil()],
-            vec![txt("sales"), int(150)],
-        ],
-    );
-    assert_rows(
-        &eng,
-        "SELECT d.dept, \
-             (SELECT s.amount FROM sales s WHERE s.dept = d.dept ORDER BY s.amount DESC LIMIT 1 OFFSET 1) AS top2 \
-             FROM depts d ORDER BY d.dept",
-        &[
-            vec![txt("eng"), int(100)],
-            vec![txt("hr"), nil()],
-            vec![txt("sales"), int(50)],
-        ],
-    );
-
-    // Correlated Window inside subquery.
-    assert_rows(
-        &eng,
-        "SELECT d.dept, \
-             (SELECT MAX(t.rn) FROM (SELECT ROW_NUMBER() OVER (ORDER BY s.amount) AS rn FROM sales s WHERE s.dept = d.dept) t) AS max_rn \
-             FROM depts d ORDER BY d.dept",
-        &[
-            vec![txt("eng"), int(2)],
-            vec![txt("hr"), nil()],
-            vec![txt("sales"), int(2)],
-        ],
-    );
-
-    // Correlated VALUES inside subquery.
-    assert_rows(
-        &eng,
-        "SELECT d.dept, (SELECT v FROM (VALUES (d.budget + 1)) t(v)) AS b1 \
-             FROM depts d ORDER BY d.dept",
-        &[
-            vec![txt("eng"), int(501)],
-            vec![txt("hr"), int(101)],
-            vec![txt("sales"), int(251)],
-        ],
-    );
-
-    // Nested correlated subquery referencing outer scope two levels up.
-    assert_rows(
-        &eng,
-        "SELECT d.dept FROM depts d \
-             WHERE EXISTS ( \
-               SELECT 1 FROM sales s WHERE s.dept = d.dept \
-               AND EXISTS (SELECT 1 FROM depts d2 WHERE d2.dept = d.dept AND d2.budget > s.amount) \
-             ) ORDER BY d.dept",
-        &[vec![txt("eng")], vec![txt("sales")]],
     );
 
     // HashJoin inside correlated subquery preserves NULL != NULL semantics on original equi-keys.
@@ -1222,72 +1131,37 @@ fn decorrelation_correlated_in_wrapped_agg_limit_window_values_and_joins() {
 #[test]
 fn aggregation_having_structural_keys_and_distinct_aggregates() {
     let eng = sample_sales_engine();
-
-    // HAVING with aggregate call AND HAVING with SELECT alias.
-    let hav1 = eng
-        .query_sql_serial(
-            "SELECT dept, COUNT(*) FROM sales GROUP BY dept HAVING COUNT(*) > 1 ORDER BY dept",
-        )
-        .unwrap();
-    assert_eq!(
-        hav1.rows(),
-        vec![vec![txt("eng"), int(2)], vec![txt("sales"), int(2)],]
-    );
-    let hav2 = eng
-        .query_sql_serial(
-            "SELECT dept, COUNT(*) AS cnt FROM sales GROUP BY dept HAVING cnt > 1 ORDER BY dept",
-        )
-        .unwrap();
-    assert_eq!(hav2.rows(), hav1.rows());
-
-    // Structural GROUP BY expressions (`a + 1, b + 2`) and structural agg deduplication (`FILTER`, qualifiers).
-    let struct_gb = eng
-        .query_sql_serial(
-            "SELECT id + 1 AS g1, amount + 2 AS g2, \
-             SUM(id + 1) AS s1, SUM(amount + 2) AS s2 \
-             FROM sales WHERE id <= 2 GROUP BY id + 1, amount + 2 ORDER BY g1",
-        )
-        .unwrap();
-    let dec = |v: i128| ScalarValue::Decimal128 {
-        value: v,
-        precision: 38,
-        scale: 0,
-    };
-    assert_eq!(
-        struct_gb.rows(),
-        vec![
-            vec![int(2), int(102), dec(2), dec(102),],
-            vec![int(3), int(202), dec(3), dec(202),],
-        ]
-    );
-
-    // Distinct FILTER predicates on COUNT(*) must never collide.
-    assert_rows(
+    let expected_hav = vec![vec![txt("eng"), int(2)], vec![txt("sales"), int(2)]];
+    assert_sql_cases(
         &eng,
-        "SELECT COUNT(*) FILTER (WHERE amount > 100) AS hi, \
-                    COUNT(*) FILTER (WHERE amount <= 100) AS lo FROM sales",
-        &[vec![int(3), int(2)]],
+        &[
+            (
+                "SELECT dept, COUNT(*) FROM sales GROUP BY dept HAVING COUNT(*) > 1 ORDER BY dept",
+                expected_hav.clone(),
+            ),
+            (
+                "SELECT dept, COUNT(*) AS cnt FROM sales GROUP BY dept HAVING cnt > 1 ORDER BY dept",
+                expected_hav,
+            ),
+            (
+                "SELECT id + 1 AS g1, amount + 2 AS g2, SUM(id + 1) AS s1, SUM(amount + 2) AS s2 FROM sales WHERE id <= 2 GROUP BY id + 1, amount + 2 ORDER BY g1",
+                vec![
+                    vec![int(2), int(102), dec38(2), dec38(102)],
+                    vec![int(3), int(202), dec38(3), dec38(202)],
+                ],
+            ),
+            (
+                "SELECT COUNT(*) FILTER (WHERE amount > 100) AS hi, COUNT(*) FILTER (WHERE amount <= 100) AS lo FROM sales",
+                vec![vec![int(3), int(2)]],
+            ),
+            (
+                "SELECT SUM(s.amount), SUM(d.budget) FROM sales s JOIN depts d ON s.dept = d.dept",
+                vec![vec![dec38(500), dec38(1500)]],
+            ),
+            ("SELECT COUNT(DISTINCT dept) FROM sales", vec![vec![int(3)]]),
+        ],
     );
-
-    // Qualified aggregates on same column name across joined tables must never collide.
-    assert_rows(
-        &eng,
-        "SELECT SUM(s.amount), SUM(d.budget) FROM sales s JOIN depts d ON s.dept = d.dept",
-        &[vec![dec(500), dec(1500)]],
-    );
-
-    // Ungrouped expression `id + 100` must not collide with `GROUP BY id + 1`.
-    assert!(
-        eng.compile_sql("SELECT id + 100 FROM sales GROUP BY id + 1")
-            .is_err()
-    );
-
-    // COUNT(DISTINCT), SUM(DISTINCT), AVG(DISTINCT) both ungrouped and grouped.
-    assert_rows(
-        &eng,
-        "SELECT COUNT(DISTINCT dept) FROM sales",
-        &[vec![int(3)]],
-    );
+    assert_compile_err_all(&eng, &["SELECT id + 100 FROM sales GROUP BY id + 1"]);
 
     let dup_tbl = mk_table(
         [("g", LogicalType::Utf8), ("v", LogicalType::Int64)],
@@ -1303,11 +1177,10 @@ fn aggregation_having_structural_keys_and_distinct_aggregates() {
     let dup_eng = QueryEngine::new().with_table("t", Arc::new(dup_tbl));
     assert_rows(
         &dup_eng,
-        "SELECT g, COUNT(DISTINCT v), SUM(DISTINCT v), AVG(DISTINCT v) \
-             FROM t GROUP BY g ORDER BY g",
+        "SELECT g, COUNT(DISTINCT v), SUM(DISTINCT v), AVG(DISTINCT v) FROM t GROUP BY g ORDER BY g",
         &[
-            vec![txt("a"), int(2), dec(30), fval(15.0)],
-            vec![txt("b"), int(1), dec(5), fval(5.0)],
+            vec![txt("a"), int(2), dec38(30), fval(15.0)],
+            vec![txt("b"), int(1), dec38(5), fval(5.0)],
         ],
     );
 }
@@ -1315,77 +1188,62 @@ fn aggregation_having_structural_keys_and_distinct_aggregates() {
 #[test]
 fn set_ops_coercion_precedence_paren_limit_and_typed_scalars() {
     let eng = sample_sales_engine();
-
-    // UNION ALL NULL + Int64 and Int64 + Float64 coercion.
-    assert_rows(
+    assert_compile_err_all(&eng, &["SELECT 'abc' UNION ALL SELECT 1"]);
+    assert_sql_cases(
         &eng,
-        "SELECT NULL UNION ALL SELECT 1",
-        &[vec![nil()], vec![int(1)]],
-    );
-    assert_rows(
-        &eng,
-        "SELECT 1 UNION ALL SELECT 1.5",
-        &[vec![fval(1.0)], vec![fval(1.5)]],
-    );
-    assert!(eng.compile_sql("SELECT 'abc' UNION ALL SELECT 1").is_err());
-
-    // INTERSECT has higher precedence than UNION.
-    assert_rows(
-        &eng,
-        "SELECT 1 UNION SELECT 2 INTERSECT SELECT 3",
-        &[vec![int(1)]],
-    );
-
-    // Parenthesized right-side ORDER BY / LIMIT is not stolen by enclosing UNION.
-    assert_rows(
-        &eng,
-        "(SELECT id FROM sales ORDER BY id DESC LIMIT 1) \
-             UNION ALL \
-             (SELECT id FROM sales ORDER BY id ASC LIMIT 1)",
-        &[vec![int(5)], vec![int(1)]],
-    );
-
-    // Decimal rescaling and Date32 -> Timestamp64 conversion in VALUES / CASE / IS DISTINCT FROM.
-    assert_rows(
-        &eng,
-        "SELECT * FROM (VALUES (CAST(1.25 AS DECIMAL(10, 2))), (2)) t(v)",
         &[
-            vec![ScalarValue::Decimal128 {
-                value: 125,
-                precision: 38,
-                scale: 2,
-            }],
-            vec![ScalarValue::Decimal128 {
-                value: 200,
-                precision: 38,
-                scale: 2,
-            }],
+            (
+                "SELECT NULL UNION ALL SELECT 1",
+                vec![vec![nil()], vec![int(1)]],
+            ),
+            (
+                "SELECT 1 UNION ALL SELECT 1.5",
+                vec![vec![fval(1.0)], vec![fval(1.5)]],
+            ),
+            (
+                "SELECT 1 UNION SELECT 2 INTERSECT SELECT 3",
+                vec![vec![int(1)]],
+            ),
+            (
+                "(SELECT id FROM sales ORDER BY id DESC LIMIT 1) UNION ALL (SELECT id FROM sales ORDER BY id ASC LIMIT 1)",
+                vec![vec![int(5)], vec![int(1)]],
+            ),
+            (
+                "SELECT * FROM (VALUES (CAST(1.25 AS DECIMAL(10, 2))), (2)) t(v)",
+                vec![
+                    vec![ScalarValue::Decimal128 {
+                        value: 125,
+                        precision: 38,
+                        scale: 2,
+                    }],
+                    vec![ScalarValue::Decimal128 {
+                        value: 200,
+                        precision: 38,
+                        scale: 2,
+                    }],
+                ],
+            ),
+            (
+                "SELECT STRFTIME(v, '%Y-%m-%d %H:%M:%S') FROM (VALUES (DATE '2025-01-02'), (TIMESTAMP '2025-01-03 12:30:00')) t(v)",
+                vec![
+                    vec![txt("2025-01-02 00:00:00")],
+                    vec![txt("2025-01-03 12:30:00")],
+                ],
+            ),
+            (
+                "SELECT CASE WHEN TRUE THEN CAST(12.34 AS DECIMAL(10, 2)) ELSE CAST(0.00 AS DECIMAL(10, 2)) END, CAST(1.50 AS DECIMAL(10, 2)) IS NOT DISTINCT FROM CAST(1.5 AS DECIMAL(10, 1))",
+                vec![vec![
+                    ScalarValue::Decimal128 {
+                        value: 1234,
+                        precision: 10,
+                        scale: 2,
+                    },
+                    bval(true),
+                ]],
+            ),
         ],
     );
-    assert_rows(
-        &eng,
-        "SELECT STRFTIME(v, '%Y-%m-%d %H:%M:%S') FROM \
-             (VALUES (DATE '2025-01-02'), (TIMESTAMP '2025-01-03 12:30:00')) t(v)",
-        &[
-            vec![txt("2025-01-02 00:00:00")],
-            vec![txt("2025-01-03 12:30:00")],
-        ],
-    );
-    assert_rows(
-        &eng,
-        "SELECT CASE WHEN TRUE THEN CAST(12.34 AS DECIMAL(10, 2)) ELSE CAST(0.00 AS DECIMAL(10, 2)) END, \
-             CAST(1.50 AS DECIMAL(10, 2)) IS NOT DISTINCT FROM CAST(1.5 AS DECIMAL(10, 1))",
-        &[vec![
-            ScalarValue::Decimal128 {
-                value: 1234,
-                precision: 10,
-                scale: 2,
-            },
-            bval(true),
-        ]],
-    );
 
-    // UNPIVOT uses unified value type across Int64 + Float64 columns.
     let mix = mk_table(
         [
             ("k", LogicalType::Utf8),
@@ -1394,9 +1252,8 @@ fn set_ops_coercion_precedence_paren_limit_and_typed_scalars() {
         ],
         &[vec![txt("r1"), int(1), fval(2.5)]],
     );
-    let mix_eng = QueryEngine::new().with_table("m", Arc::new(mix));
     assert_rows(
-        &mix_eng,
+        &QueryEngine::new().with_table("m", Arc::new(mix)),
         "UNPIVOT m ON a, b INTO NAME col VALUE val",
         &[
             vec![txt("r1"), txt("a"), fval(1.0)],
@@ -1849,46 +1706,41 @@ fn left_join_unnest_uncorrelated_and_correlated_with_on_predicate() {
     );
     let eng = QueryEngine::new().with_table("t", Arc::new(tbl));
 
-    // Uncorrelated constant UNNEST preserves unmatched left rows.
-    assert_rows(
+    assert_sql_cases(
         &eng,
-        "SELECT t.id, u.x FROM t LEFT JOIN UNNEST([1, 2]) AS u(x) ON u.x = t.id ORDER BY t.id",
         &[
-            vec![int(1), int(1)],
-            vec![int(2), int(2)],
-            vec![int(3), nil()],
-            vec![int(4), nil()],
-            vec![int(5), nil()],
-        ],
-    );
-
-    // Correlated LEFT JOIN UNNEST with ON predicate preserves unmatched left rows with NULLs.
-    assert_rows(
-        &eng,
-        "SELECT t.id, u.x FROM t LEFT JOIN UNNEST(t.arr) AS u(x) ON u.x > 5 ORDER BY t.id, u.x",
-        &[
-            vec![int(1), nil()],
-            vec![int(2), int(10)],
-            vec![int(3), nil()],
-            vec![int(4), nil()],
-            vec![int(5), int(6)],
-            vec![int(5), int(8)],
-        ],
-    );
-
-    // Correlated LEFT JOIN UNNEST WITH ORDINALITY preserves original ordinality and NULL-pads misses.
-    assert_rows(
-        &eng,
-        "SELECT t.id, u.x, u.ord FROM t \
-             LEFT JOIN UNNEST(t.arr) WITH ORDINALITY AS u(x, ord) ON u.x > 5 \
-             ORDER BY t.id, u.ord",
-        &[
-            vec![int(1), nil(), nil()],
-            vec![int(2), int(10), int(2)],
-            vec![int(3), nil(), nil()],
-            vec![int(4), nil(), nil()],
-            vec![int(5), int(6), int(1)],
-            vec![int(5), int(8), int(2)],
+            (
+                "SELECT t.id, u.x FROM t LEFT JOIN UNNEST([1, 2]) AS u(x) ON u.x = t.id ORDER BY t.id",
+                vec![
+                    vec![int(1), int(1)],
+                    vec![int(2), int(2)],
+                    vec![int(3), nil()],
+                    vec![int(4), nil()],
+                    vec![int(5), nil()],
+                ],
+            ),
+            (
+                "SELECT t.id, u.x FROM t LEFT JOIN UNNEST(t.arr) AS u(x) ON u.x > 5 ORDER BY t.id, u.x",
+                vec![
+                    vec![int(1), nil()],
+                    vec![int(2), int(10)],
+                    vec![int(3), nil()],
+                    vec![int(4), nil()],
+                    vec![int(5), int(6)],
+                    vec![int(5), int(8)],
+                ],
+            ),
+            (
+                "SELECT t.id, u.x, u.ord FROM t LEFT JOIN UNNEST(t.arr) WITH ORDINALITY AS u(x, ord) ON u.x > 5 ORDER BY t.id, u.ord",
+                vec![
+                    vec![int(1), nil(), nil()],
+                    vec![int(2), int(10), int(2)],
+                    vec![int(3), nil(), nil()],
+                    vec![int(4), nil(), nil()],
+                    vec![int(5), int(6), int(1)],
+                    vec![int(5), int(8), int(2)],
+                ],
+            ),
         ],
     );
 }
@@ -1961,28 +1813,34 @@ fn set_op_union_intersect_order_limit_and_temporal_dedup() {
     );
 
     // Date32 vs Timestamp64 set-op deduplication and matching.
-    let u1 = eng
-        .query_sql_serial("SELECT DATE '2024-01-01' UNION SELECT TIMESTAMP '2024-01-01 00:00:00'")
-        .unwrap();
-    assert_eq!(u1.row_count(), 1);
-    let u2 = eng
-        .query_sql_serial("SELECT TIMESTAMP '2024-01-01 00:00:00' UNION SELECT DATE '2024-01-01'")
-        .unwrap();
-    assert_eq!(u2.row_count(), 1);
-    let u3 = eng
-        .query_sql_serial("SELECT DATE '2024-01-01' UNION SELECT TIMESTAMP '2024-01-01 00:00:01'")
-        .unwrap();
-    assert_eq!(u3.row_count(), 2);
-    let inter = eng
-        .query_sql_serial(
+    for (sql, want_cnt) in [
+        (
+            "SELECT DATE '2024-01-01' UNION SELECT TIMESTAMP '2024-01-01 00:00:00'",
+            1,
+        ),
+        (
+            "SELECT TIMESTAMP '2024-01-01 00:00:00' UNION SELECT DATE '2024-01-01'",
+            1,
+        ),
+        (
+            "SELECT DATE '2024-01-01' UNION SELECT TIMESTAMP '2024-01-01 00:00:01'",
+            2,
+        ),
+        (
             "SELECT DATE '2024-01-01' INTERSECT SELECT TIMESTAMP '2024-01-01 00:00:00'",
-        )
-        .unwrap();
-    assert_eq!(inter.row_count(), 1);
-    let exc = eng
-        .query_sql_serial("SELECT DATE '2024-01-01' EXCEPT SELECT TIMESTAMP '2024-01-01 00:00:00'")
-        .unwrap();
-    assert_eq!(exc.row_count(), 0);
+            1,
+        ),
+        (
+            "SELECT DATE '2024-01-01' EXCEPT SELECT TIMESTAMP '2024-01-01 00:00:00'",
+            0,
+        ),
+    ] {
+        assert_eq!(
+            eng.query_sql_serial(sql).unwrap().row_count(),
+            want_cnt,
+            "SQL: {sql}"
+        );
+    }
 }
 
 #[test]
@@ -2931,30 +2789,34 @@ fn sql_decorrelation_scoping_aliases_pivot_budget_and_xml_embed() {
     );
 
     // 3. Identity project folding preserves aliases on TopK, Sort, Distinct, Filter, RecursiveCte.
-    let r_topk = eng
-        .query_sql_serial("SELECT a AS renamed_a FROM (SELECT a FROM t ORDER BY a LIMIT 2)")
-        .unwrap();
-    assert_eq!(r_topk.column_names, vec!["renamed_a"]);
-    let r_flt = eng
-        .query_sql_serial("SELECT a AS renamed_a FROM (SELECT a FROM t WHERE a + 0 > 0)")
-        .unwrap();
-    assert_eq!(r_flt.column_names, vec!["renamed_a"]);
-    let r_dist = eng
-        .query_sql_serial("SELECT a AS renamed_a FROM (SELECT DISTINCT a FROM t)")
-        .unwrap();
-    assert_eq!(r_dist.column_names, vec!["renamed_a"]);
-    let r_sort = eng
-        .query_sql_serial("SELECT a AS renamed_a FROM (SELECT a FROM t ORDER BY a)")
-        .unwrap();
-    assert_eq!(r_sort.column_names, vec!["renamed_a"]);
-    let r_rec = eng
-        .query_sql_serial(
-            "WITH RECURSIVE r(n, v) AS (\
-                SELECT 1, 2 UNION ALL SELECT n + 1, v + 1 FROM r WHERE n < 3\
-             ) SELECT n AS my_n, v AS my_v FROM r",
-        )
-        .unwrap();
-    assert_eq!(r_rec.column_names, vec!["my_n", "my_v"]);
+    for (sql, want_cols) in [
+        (
+            "SELECT a AS renamed_a FROM (SELECT a FROM t ORDER BY a LIMIT 2)",
+            vec!["renamed_a"],
+        ),
+        (
+            "SELECT a AS renamed_a FROM (SELECT a FROM t WHERE a + 0 > 0)",
+            vec!["renamed_a"],
+        ),
+        (
+            "SELECT a AS renamed_a FROM (SELECT DISTINCT a FROM t)",
+            vec!["renamed_a"],
+        ),
+        (
+            "SELECT a AS renamed_a FROM (SELECT a FROM t ORDER BY a)",
+            vec!["renamed_a"],
+        ),
+        (
+            "WITH RECURSIVE r(n, v) AS (SELECT 1, 2 UNION ALL SELECT n + 1, v + 1 FROM r WHERE n < 3) SELECT n AS my_n, v AS my_v FROM r",
+            vec!["my_n", "my_v"],
+        ),
+    ] {
+        assert_eq!(
+            eng.query_sql_serial(sql).unwrap().column_names,
+            want_cols,
+            "SQL: {sql}"
+        );
+    }
 
     // 4. JOIN ... ON subquery, nested IN/ANY LHS subquery, and short-circuited / guarded CASE subquery.
     let join_on_sub = eng
@@ -3788,58 +3650,47 @@ fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
         &[vec![int(1)], vec![int(1)], vec![int(2)]],
     ));
     let eng = QueryEngine::new().with_table("t", t).with_table("u", u);
-    let dec = |v: i128| ScalarValue::Decimal128 {
-        value: v,
-        precision: 38,
-        scale: 0,
-    };
+    assert_sql_cases(
+        &eng,
+        &[
+            (
+                "SELECT id, sum(x) OVER () w FROM t ORDER BY id LIMIT 2",
+                vec![vec![int(1), dec38(111)], vec![int(2), dec38(111)]],
+            ),
+            (
+                "SELECT max(w) FROM (SELECT sum(x) OVER (PARTITION BY g) w FROM t)",
+                vec![vec![dec38(81)]],
+            ),
+            (
+                "SELECT sum(x) FILTER (WHERE x > 20) OVER () FROM t",
+                vec![vec![dec38(81)]; 4],
+            ),
+            (
+                "SELECT id, lag(x, -1) OVER (ORDER BY id), lead(x, -1) OVER (ORDER BY id), nth_value(x, 0) OVER (ORDER BY id), nth_value(x, -1) OVER (ORDER BY id) FROM t ORDER BY id",
+                vec![
+                    vec![int(1), int(20), nil(), nil(), nil()],
+                    vec![int(2), int(30), int(10), nil(), nil()],
+                    vec![int(3), int(51), int(20), nil(), nil()],
+                    vec![int(4), nil(), int(30), nil(), nil()],
+                ],
+            ),
+            (
+                "SELECT g, (SELECT count(*) FROM u WHERE u.k = t.g) AS cnt FROM t GROUP BY g ORDER BY g",
+                vec![vec![int(1), int(2)], vec![int(2), int(1)]],
+            ),
+            (
+                "SELECT g FROM t GROUP BY g HAVING sum(x) > (SELECT count(*) FROM u WHERE u.k = t.g) * 20 ORDER BY g",
+                vec![vec![int(2)]],
+            ),
+        ],
+    );
 
-    // Window SUM() uses Decimal(38, 0) matching window engine — no TopK panic, no NULL.
-    assert_rows(
-        &eng,
-        "SELECT id, sum(x) OVER () w FROM t ORDER BY id LIMIT 2",
-        &[vec![int(1), dec(111)], vec![int(2), dec(111)]],
-    );
-    assert_rows(
-        &eng,
-        "SELECT max(w) FROM (SELECT sum(x) OVER (PARTITION BY g) w FROM t)",
-        &[vec![dec(81)]],
-    );
-
-    // FILTER (WHERE ...) and DISTINCT on window calls must error cleanly, never silently drop.
-    // Framed window aggregate FILTER (WHERE ...) succeeds; non-aggregate FILTER and DISTINCT still error.
-    assert_rows(
-        &eng,
-        "SELECT sum(x) FILTER (WHERE x > 20) OVER () FROM t",
-        &vec![vec![dec(81)]; 4],
-    );
     for (sql, needle) in [
         ("SELECT count(DISTINCT x) OVER () FROM t", "DISTINCT"),
         (
             "SELECT row_number() FILTER (WHERE x > 0) OVER (ORDER BY id) FROM t",
             "FILTER",
         ),
-    ] {
-        let err = eng.query_sql_serial(sql).unwrap_err().to_string();
-        assert!(
-            err.contains(needle),
-            "expected '{needle}' error for `{sql}`, got: {err}"
-        );
-    }
-
-    // LAG/LEAD negative offset flips direction (matching DuckDB); non-constant offset/default
-    // and non-constant NTH_VALUE position error cleanly.
-    assert_rows(
-        &eng,
-        "SELECT id, lag(x, -1) OVER (ORDER BY id), lead(x, -1) OVER (ORDER BY id), nth_value(x, 0) OVER (ORDER BY id), nth_value(x, -1) OVER (ORDER BY id) FROM t ORDER BY id",
-        &[
-            vec![int(1), int(20), nil(), nil(), nil()],
-            vec![int(2), int(30), int(10), nil(), nil()],
-            vec![int(3), int(51), int(20), nil(), nil()],
-            vec![int(4), nil(), int(30), nil(), nil()],
-        ],
-    );
-    for (sql, needle) in [
         (
             "SELECT lag(x, g) OVER (ORDER BY id) FROM t",
             "constant integer",
@@ -3852,6 +3703,14 @@ fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
             "SELECT lag(x, 1, id) OVER (ORDER BY id) FROM t",
             "constant expression",
         ),
+        (
+            "SELECT ntile() OVER (ORDER BY id) FROM t",
+            "unsupported window function",
+        ),
+        (
+            "SELECT sum(x) OVER (ORDER BY id RANGE BETWEEN 1.5 PRECEDING AND 0.5 FOLLOWING) FROM t",
+            "fractional float window frame bounds are not supported",
+        ),
     ] {
         let err = eng.query_sql_serial(sql).unwrap_err().to_string();
         assert!(
@@ -3860,48 +3719,13 @@ fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
         );
     }
 
-    // Correlated subqueries in SELECT and HAVING over GROUP BY resolve table-qualified t.g.
-    assert_rows(
-        &eng,
-        "SELECT g, (SELECT count(*) FROM u WHERE u.k = t.g) AS cnt FROM t GROUP BY g ORDER BY g",
-        &[vec![int(1), int(2)], vec![int(2), int(1)]],
-    );
-    assert_rows(
-        &eng,
-        "SELECT g FROM t GROUP BY g HAVING sum(x) > (SELECT count(*) FROM u WHERE u.k = t.g) * 20 ORDER BY g",
-        &[vec![int(2)]],
-    );
-
-    // percent_rank()/cume_dist() work cleanly; unsupported ntile() reports unsupported before
-    // arg-count check; fractional float RANGE bounds produce a crisp diagnostic.
     let pr = eng
-        .query_sql_serial(
-            "SELECT id, percent_rank() OVER (ORDER BY g), cume_dist() OVER (ORDER BY g) FROM t ORDER BY id",
-        )
+        .query_sql_serial("SELECT id, percent_rank() OVER (ORDER BY g), cume_dist() OVER (ORDER BY g) FROM t ORDER BY id")
         .unwrap();
     assert_eq!(pr.rows().len(), 4);
     assert_eq!(pr.rows()[0][1], fval(0.0));
     assert_eq!(pr.rows()[0][2], fval(0.5));
     assert_eq!(pr.rows()[2][2], fval(1.0));
-
-    let ntile_err = eng
-        .query_sql_serial("SELECT ntile() OVER (ORDER BY id) FROM t")
-        .unwrap_err()
-        .to_string();
-    assert!(
-        ntile_err.contains("unsupported window function"),
-        "expected unsupported window function error, got: {ntile_err}"
-    );
-    let float_range_err = eng
-        .query_sql_serial(
-            "SELECT sum(x) OVER (ORDER BY id RANGE BETWEEN 1.5 PRECEDING AND 0.5 FOLLOWING) FROM t",
-        )
-        .unwrap_err()
-        .to_string();
-    assert!(
-        float_range_err.contains("fractional float window frame bounds are not supported"),
-        "expected fractional float frame bound error, got: {float_range_err}"
-    );
 }
 
 #[test]
@@ -4752,20 +4576,21 @@ fn window_filter_accepts_aggregates_and_rejects_ranking() {
     assert_eq!(res.rows()[4][2], int(2));
     assert_eq!(res.rows()[0][3], int(200));
 
-    for bad in [
-        "SELECT ROW_NUMBER() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
-        "SELECT RANK() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
-        "SELECT DENSE_RANK() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
-        "SELECT PERCENT_RANK() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
-        "SELECT CUME_DIST() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
-        "SELECT LAG(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
-        "SELECT LEAD(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
-        "SELECT FIRST_VALUE(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
-        "SELECT LAST_VALUE(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
-        "SELECT NTH_VALUE(amount, 1) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
-    ] {
-        assert!(eng.query_sql_serial(bad).is_err(), "must reject: {bad}");
-    }
+    assert_exec_err_all(
+        &eng,
+        &[
+            "SELECT ROW_NUMBER() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+            "SELECT RANK() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+            "SELECT DENSE_RANK() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+            "SELECT PERCENT_RANK() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+            "SELECT CUME_DIST() FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+            "SELECT LAG(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+            "SELECT LEAD(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+            "SELECT FIRST_VALUE(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+            "SELECT LAST_VALUE(amount) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+            "SELECT NTH_VALUE(amount, 1) FILTER (WHERE amount > 0) OVER (ORDER BY id) FROM sales",
+        ],
+    );
 }
 
 #[test]
@@ -4985,28 +4810,15 @@ fn union_by_name_order_by_all_and_select_rename() {
         &[vec![txt("sales")], vec![txt("ops")], vec![txt("eng")]],
     );
 
-    // Reject ORDER BY ALL, x
-    assert!(
-        eng.query_sql_serial("SELECT id FROM sales ORDER BY ALL, id")
-            .is_err()
-    );
-
-    // Reject RENAME errors: excluded col, missing col, duplicate old, case-insensitive collision
-    assert!(
-        eng.query_sql_serial("SELECT * EXCLUDE (region) RENAME (region AS r) FROM sales")
-            .is_err()
-    );
-    assert!(
-        eng.query_sql_serial("SELECT * RENAME (nope AS x) FROM sales")
-            .is_err()
-    );
-    assert!(
-        eng.query_sql_serial("SELECT * RENAME (dept AS d1, DEPT AS d2) FROM sales")
-            .is_err()
-    );
-    assert!(
-        eng.query_sql_serial("SELECT * RENAME (dept AS REGION) FROM sales")
-            .is_err()
+    assert_exec_err_all(
+        &eng,
+        &[
+            "SELECT id FROM sales ORDER BY ALL, id",
+            "SELECT * EXCLUDE (region) RENAME (region AS r) FROM sales",
+            "SELECT * RENAME (nope AS x) FROM sales",
+            "SELECT * RENAME (dept AS d1, DEPT AS d2) FROM sales",
+            "SELECT * RENAME (dept AS REGION) FROM sales",
+        ],
     );
 }
 

@@ -9,8 +9,8 @@ use stury::formats::yaml::cst::{
     project_yaml_document_tape_with_limits, project_yaml_tape,
 };
 use stury::model::cst::{
-    ChildId, CommentPolicy, CstTree, FormatId, NodeId, ScalarEdit, SourceBuf, SourceEncoding,
-    SyntaxKind, TapeProvenance, apply_edits,
+    ChildId, CstTree, FormatId, NodeId, ScalarEdit, SourceBuf, SourceEncoding, SyntaxKind,
+    TapeProvenance, apply_edits,
 };
 use stury::model::{NodeKind, TreeTape};
 use stury::ops::diff::DiffValue;
@@ -18,7 +18,10 @@ use stury::ops::edit::{
     BatchEditOp, EditError, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector,
     InsertSpec, Position, ValueSpec,
 };
-use stury_fuzz::collect_cst_nodes;
+use stury_fuzz::{
+    assert_encoding_roundtrip, assert_text_edits_reproduce, collect_cst_nodes,
+    comment_policy_for_bit, decode_tape_key, make_value_spec,
+};
 
 const FUZZ_YAML_LIMITS: YamlProjectionLimits = YamlProjectionLimits {
     max_depth: 128,
@@ -47,34 +50,26 @@ fn container_entry_count(tree: &CstTree, nid: NodeId, fmt: FormatId) -> usize {
     let Some(node) = tree.node(nid) else {
         return 0;
     };
-    match fmt {
-        FormatId::Xml => {
-            if node.syntax_kind() != SyntaxKind::XML_ELEMENT {
-                return 0;
-            }
-            tree.children_of(nid)
-                .iter()
-                .filter(|c| {
-                    c.as_node()
-                        .and_then(|cn| tree.node(cn))
-                        .is_some_and(|n| n.syntax_kind() == SyntaxKind::XML_ELEMENT)
-                })
-                .count()
+    let is_xml = fmt == FormatId::Xml;
+    if is_xml {
+        if node.syntax_kind() != SyntaxKind::XML_ELEMENT {
+            return 0;
         }
-        _ => {
-            if !node.syntax_kind().is_collection() {
-                return 0;
-            }
-            tree.children_of(nid)
-                .iter()
-                .filter(|c| {
-                    c.as_node()
-                        .and_then(|cn| tree.node(cn))
-                        .is_some_and(|n| n.syntax_kind().is_entry_or_item())
-                })
-                .count()
-        }
+    } else if !node.syntax_kind().is_collection() {
+        return 0;
     }
+    tree.children_of(nid)
+        .iter()
+        .filter(|c| {
+            c.as_node().and_then(|cn| tree.node(cn)).is_some_and(|n| {
+                if is_xml {
+                    n.syntax_kind() == SyntaxKind::XML_ELEMENT
+                } else {
+                    n.syntax_kind().is_entry_or_item()
+                }
+            })
+        })
+        .count()
 }
 
 /// Derives a deterministic path (up to depth 3) by walking the projected `TreeTape`.
@@ -115,24 +110,7 @@ fn derive_tape_path(tape: &TreeTape<'_>, mut seed: u8) -> Vec<OwnedStep> {
                 let key_node = tape.nodes()[child_idx];
                 let val_idx = child_idx + 1;
                 if i == pick {
-                    let key_str = match key_node.kind() {
-                        Some(NodeKind::String) => {
-                            if matches!(tape.decode_string(key_node, &mut key_buf), Some(Ok(()))) {
-                                core::str::from_utf8(&key_buf).ok().map(String::from)
-                            } else {
-                                None
-                            }
-                        }
-                        Some(NodeKind::Number) => tape
-                            .raw_bytes(key_node)
-                            .and_then(|b| core::str::from_utf8(b).ok())
-                            .map(String::from),
-                        Some(NodeKind::True) => Some(String::from("true")),
-                        Some(NodeKind::False) => Some(String::from("false")),
-                        Some(NodeKind::Null) => Some(String::from("null")),
-                        _ => None,
-                    };
-                    if let Some(k) = key_str {
+                    if let Some(k) = decode_tape_key(tape, key_node, &mut key_buf) {
                         steps.push(OwnedStep::Key(k));
                         cur = val_idx;
                     } else {
@@ -165,72 +143,35 @@ fn next_sibling(tape: &TreeTape<'_>, idx: usize) -> usize {
     }
 }
 
-fn make_value_spec(sel: u8) -> ValueSpec {
-    match sel & 7 {
-        0 => ValueSpec::Null,
-        1 => ValueSpec::Bool((sel & 8) != 0),
-        2 => ValueSpec::Int(if (sel & 8) != 0 { -42 } else { 1337 }),
-        3 => ValueSpec::Float(if (sel & 8) != 0 { 3.5 } else { -0.25 }),
-        4 => ValueSpec::String(String::from("yes")),
-        5 => ValueSpec::String(String::from("hello\nworld & <tag> \"q\" 's'")),
-        6 => ValueSpec::Array(vec![
-            ValueSpec::Int(1),
-            ValueSpec::String(String::from("x")),
-        ]),
-        _ => ValueSpec::Object(vec![
-            (String::from("k1"), ValueSpec::Bool(true)),
-            (String::from("k2"), ValueSpec::String(String::from("v"))),
-        ]),
-    }
-}
-
 fn make_key_name(sel: u8) -> &'static str {
-    match sel & 7 {
-        0 => "newKey",
-        1 => "k_1",
-        2 => "yes",
-        3 => "null",
-        4 => "a:b",
-        5 => "with space",
-        6 => "item",
-        _ => "ns:elem",
-    }
+    const KEYS: [&str; 8] = [
+        "newKey",
+        "k_1",
+        "yes",
+        "null",
+        "a:b",
+        "with space",
+        "item",
+        "ns:elem",
+    ];
+    KEYS[usize::from(sel & 7)]
 }
 
 fn make_raw_fragment(fmt: FormatId, sel: u8) -> &'static str {
-    match fmt {
-        FormatId::Json => match sel & 3 {
-            0 => "123",
-            1 => "\"raw\"",
-            2 => "[1, 2]",
-            _ => "{\"r\": true}",
-        },
-        FormatId::Jsonc => match sel & 3 {
-            0 => "42 /* c */",
-            1 => "[1, 2,]",
-            2 => "{\"a\": 1,}",
-            _ => "\"ok\"",
-        },
-        FormatId::Json5 => match sel & 3 {
-            0 => "0xFF",
-            1 => "'single'",
-            2 => "{k: 1,}",
-            _ => "Infinity",
-        },
-        FormatId::Yaml => match sel & 3 {
-            0 => "42",
-            1 => "'quoted'",
-            2 => "[1, 2]",
-            _ => "{a: 1, b: true}",
-        },
-        FormatId::Xml => match sel & 3 {
-            0 => "<added>ok</added>",
-            1 => "<empty a=\"1\"/>",
-            2 => "plain text",
-            _ => "<nested><c>1</c></nested>",
-        },
+    let table = match fmt {
+        FormatId::Json => ["123", "\"raw\"", "[1, 2]", "{\"r\": true}"],
+        FormatId::Jsonc => ["42 /* c */", "[1, 2,]", "{\"a\": 1,}", "\"ok\""],
+        FormatId::Json5 => ["0xFF", "'single'", "{k: 1,}", "Infinity"],
+        FormatId::Yaml => ["42", "'quoted'", "[1, 2]", "{a: 1, b: true}"],
+        FormatId::Xml => [
+            "<added>ok</added>",
+            "<empty a=\"1\"/>",
+            "plain text",
+            "<nested><c>1</c></nested>",
+        ],
         _ => unreachable!(),
-    }
+    };
+    table[usize::from(sel & 3)]
 }
 
 fn make_position(sel: u8, anchor: Option<ChildId>) -> Position {
@@ -245,75 +186,78 @@ fn make_position(sel: u8, anchor: Option<ChildId>) -> Position {
     }
 }
 
-fn make_fact_edit(fmt: FormatId, sel: u8) -> FactEdit {
-    match fmt {
-        FormatId::Xml => match sel & 7 {
-            0 => FactEdit::HeadComment(String::from(" head note ")),
-            1 => FactEdit::InlineComment(String::from(" inline note ")),
-            2 => FactEdit::FooterComment(String::from(" footer note ")),
-            3 => FactEdit::XmlAttr {
-                name: String::from("id"),
-                value: String::from("v & <1>"),
-            },
-            4 => FactEdit::XmlAttr {
-                name: String::from("lang"),
-                value: String::from("en"),
-            },
-            5 => FactEdit::XmlNs {
-                prefix: String::from("p"),
-                uri: String::from("http://example.com/p"),
-            },
-            6 => FactEdit::XmlNs {
-                prefix: String::new(),
-                uri: String::from("http://example.com/default"),
-            },
-            _ => FactEdit::XmlPi {
-                target: String::from("stury-pi"),
-                data: String::from("k=v"),
-            },
+fn make_insert_spec(fmt: FormatId, kind_sel: u8, b2: u8, b3: u8) -> InsertSpec {
+    match kind_sel {
+        0 => InsertSpec::Member {
+            key: String::from(make_key_name(b2)),
+            value: make_value_spec(b3, true),
         },
-        FormatId::Yaml => match sel & 7 {
-            0 => FactEdit::HeadComment(String::from("head comment")),
-            1 => FactEdit::InlineComment(String::from("inline comment")),
-            2 => FactEdit::FooterComment(String::from("footer comment")),
-            3 => FactEdit::YamlTag(String::from("!!str")),
-            4 => FactEdit::YamlTag(String::from("!custom")),
-            5 => FactEdit::YamlAnchor(String::from("anc1")),
-            _ => FactEdit::HeadComment(String::from("line1\nline2")),
-        },
-        _ => match sel & 3 {
-            0 => FactEdit::HeadComment(String::from("head comment")),
-            1 => FactEdit::InlineComment(String::from("inline comment")),
-            2 => FactEdit::FooterComment(String::from("footer comment")),
-            _ => FactEdit::HeadComment(String::from("multi\nline")),
+        1 => InsertSpec::Item(make_value_spec(b3, true)),
+        2 => InsertSpec::Raw(String::from(make_raw_fragment(fmt, b2))),
+        _ => InsertSpec::Member {
+            key: String::from(make_key_name(b3)),
+            value: ValueSpec::String(String::from("inserted")),
         },
     }
 }
 
+fn make_fact_edit(fmt: FormatId, sel: u8) -> FactEdit {
+    let s = |v: &str| String::from(v);
+    let idx = if matches!(fmt, FormatId::Xml | FormatId::Yaml) {
+        sel & 7
+    } else {
+        sel & 3
+    };
+    let pad = if fmt == FormatId::Xml { " " } else { "" };
+    match idx {
+        0 => FactEdit::HeadComment(format!("{pad}head comment{pad}")),
+        1 => FactEdit::InlineComment(format!("{pad}inline comment{pad}")),
+        2 => FactEdit::FooterComment(format!("{pad}footer comment{pad}")),
+        3 if fmt == FormatId::Xml => FactEdit::XmlAttr {
+            name: s("id"),
+            value: s("v & <1>"),
+        },
+        4 if fmt == FormatId::Xml => FactEdit::XmlAttr {
+            name: s("lang"),
+            value: s("en"),
+        },
+        5 if fmt == FormatId::Xml => FactEdit::XmlNs {
+            prefix: s("p"),
+            uri: s("http://example.com/p"),
+        },
+        6 if fmt == FormatId::Xml => FactEdit::XmlNs {
+            prefix: String::new(),
+            uri: s("http://example.com/default"),
+        },
+        _ if fmt == FormatId::Xml => FactEdit::XmlPi {
+            target: s("stury-pi"),
+            data: s("k=v"),
+        },
+        3 if fmt == FormatId::Yaml => FactEdit::YamlTag(s("!!str")),
+        4 if fmt == FormatId::Yaml => FactEdit::YamlTag(s("!custom")),
+        5 if fmt == FormatId::Yaml => FactEdit::YamlAnchor(s("anc1")),
+        _ => FactEdit::HeadComment(s("line1\nline2")),
+    }
+}
+
 fn make_fact_selector(fmt: FormatId, sel: u8) -> FactSelector {
-    match fmt {
-        FormatId::Xml => match sel & 7 {
-            0 => FactSelector::HeadComment,
-            1 => FactSelector::InlineComment,
-            2 => FactSelector::FooterComment,
-            3 => FactSelector::XmlAttr(String::from("id")),
-            4 => FactSelector::XmlAttr(String::from("scope")),
-            5 => FactSelector::XmlNs(String::from("p")),
-            6 => FactSelector::XmlNs(String::new()),
-            _ => FactSelector::XmlPi(String::from("stury-pi")),
-        },
-        FormatId::Yaml => match sel & 7 {
-            0 => FactSelector::HeadComment,
-            1 => FactSelector::InlineComment,
-            2 => FactSelector::FooterComment,
-            3 | 4 => FactSelector::YamlTag,
-            _ => FactSelector::YamlAnchor,
-        },
-        _ => match sel & 3 {
-            0 => FactSelector::HeadComment,
-            1 => FactSelector::InlineComment,
-            _ => FactSelector::FooterComment,
-        },
+    let idx = if matches!(fmt, FormatId::Xml | FormatId::Yaml) {
+        sel & 7
+    } else {
+        sel & 3
+    };
+    match idx {
+        0 => FactSelector::HeadComment,
+        1 => FactSelector::InlineComment,
+        2 => FactSelector::FooterComment,
+        3 if fmt == FormatId::Xml => FactSelector::XmlAttr(String::from("id")),
+        4 if fmt == FormatId::Xml => FactSelector::XmlAttr(String::from("scope")),
+        5 if fmt == FormatId::Xml => FactSelector::XmlNs(String::from("p")),
+        6 if fmt == FormatId::Xml => FactSelector::XmlNs(String::new()),
+        _ if fmt == FormatId::Xml => FactSelector::XmlPi(String::from("stury-pi")),
+        3 | 4 if fmt == FormatId::Yaml => FactSelector::YamlTag,
+        _ if fmt == FormatId::Yaml => FactSelector::YamlAnchor,
+        _ => FactSelector::FooterComment,
     }
 }
 
@@ -339,33 +283,19 @@ fn apply_single_op(
         anchor_cid,
     } = params;
     match op {
-        0 => session.set(target, make_value_spec(b2)),
-        1 => {
-            let pos = make_position(b3, anchor_cid);
-            let spec = match (b2 >> 4) & 3 {
-                0 => InsertSpec::Member {
-                    key: String::from(make_key_name(b2)),
-                    value: make_value_spec(b3),
-                },
-                1 => InsertSpec::Item(make_value_spec(b3)),
-                2 => InsertSpec::Raw(String::from(make_raw_fragment(fmt, b2))),
-                _ => InsertSpec::Member {
-                    key: String::from(make_key_name(b3)),
-                    value: ValueSpec::String(String::from("inserted")),
-                },
-            };
-            session.insert(target, pos, spec).map(|_| ())
-        }
+        0 => session.set(target, make_value_spec(b2, true)),
+        1 => session
+            .insert(
+                target,
+                make_position(b3, anchor_cid),
+                make_insert_spec(fmt, (b2 >> 4) & 3, b2, b3),
+            )
+            .map(|_| ()),
         2 => {
             if (b3 & 1) == 0 {
                 session.delete(target)
             } else {
-                let pol = if (b3 & 2) == 0 {
-                    CommentPolicy::PreserveDetached
-                } else {
-                    CommentPolicy::DeleteAttached
-                };
-                session.delete_with_policy(target, pol)
+                session.delete_with_policy(target, comment_policy_for_bit((b3 & 2) == 0))
             }
         }
         3 => session.rename(target, make_key_name(b2)),
@@ -425,44 +355,12 @@ fn check_fast_json_commit(input_bytes: &[u8], ops: &[BatchEditOp<'_>], opts: Edi
         }
     };
 
-    let mut prev_end = 0usize;
-    for e in &res.edits {
-        assert!(
-            e.start <= e.end && e.end <= src_utf8.len() && e.start >= prev_end,
-            "fast_json: invalid TextEdit bounds {e:?} for src_len={}",
-            src_utf8.len()
-        );
-        prev_end = e.end;
-    }
-    assert_eq!(
-        apply_edits(src_utf8, &res.edits),
-        res.bytes,
-        "fast_json: apply_edits mismatch"
-    );
+    assert_text_edits_reproduce(src_utf8, &res.edits, &res.bytes, "fast_json");
 
     let fast_tape = json::build(&res.bytes)
         .expect("fast_json: committed bytes must be valid strict RFC 8259 JSON");
-    let reparsed = parse_json_cst(
-        SourceBuf::from_utf8(res.bytes.clone()).expect("fast_json: output must be UTF-8"),
-        JsonDialect::Json,
-    )
-    .expect("fast_json: committed bytes must re-parse as JSON CST");
-    assert_eq!(
-        reparsed.render(),
-        res.bytes,
-        "fast_json: re-parsed JSON CST round-trip mismatch"
-    );
-
-    if !matches!(res.encoding, SourceEncoding::Utf8 { has_bom: false }) {
-        let reencoded = res.render_original_encoding();
-        let decoded = SourceBuf::from_encoded(&reencoded, res.encoding)
-            .expect("fast_json: re-encoded output must decode cleanly");
-        assert_eq!(
-            decoded.as_bytes(),
-            res.bytes.as_slice(),
-            "fast_json: original-encoding round-trip mismatch"
-        );
-    }
+    assert_cst_reparse_roundtrip(&res.bytes, FormatId::Json, "fast_json");
+    assert_encoding_roundtrip(&res, "fast_json");
 
     if !opts.reflow
         && let Ok(mut cst_session) =
@@ -480,6 +378,20 @@ fn check_fast_json_commit(input_bytes: &[u8], ops: &[BatchEditOp<'_>], opts: Edi
     }
 }
 
+fn assert_cst_reparse_roundtrip(bytes: &[u8], fmt: FormatId, ctx: &str) {
+    let reparsed = parse_for_format(
+        SourceBuf::from_utf8(bytes.to_vec())
+            .unwrap_or_else(|e| panic!("{ctx}: output must be UTF-8: {e:?}")),
+        fmt,
+    )
+    .unwrap_or_else(|e| panic!("{ctx}: committed bytes must re-parse cleanly for {fmt:?}: {e:?}"));
+    assert_eq!(
+        reparsed.render(),
+        bytes,
+        "{ctx}: re-parsed CST round-trip mismatch for {fmt:?}"
+    );
+}
+
 fn fuzz_fast_json_commit(
     parse_raw: &[u8],
     utf8_input: &[u8],
@@ -492,7 +404,7 @@ fn fuzz_fast_json_commit(
     let fast_ops: Vec<BatchEditOp<'_>> = match b1 & 3 {
         0 => vec![BatchEditOp::Set {
             path: step_refs,
-            value: make_value_spec(b2),
+            value: make_value_spec(b2, true),
         }],
         1 => vec![BatchEditOp::Rename {
             path: step_refs,
@@ -501,17 +413,17 @@ fn fuzz_fast_json_commit(
         2 => vec![
             BatchEditOp::Set {
                 path: step_refs,
-                value: make_value_spec(b2),
+                value: make_value_spec(b2, true),
             },
             BatchEditOp::Set {
                 path: &second_key,
-                value: make_value_spec(b3),
+                value: make_value_spec(b3, true),
             },
         ],
         _ => vec![
             BatchEditOp::Set {
                 path: step_refs,
-                value: make_value_spec(b2),
+                value: make_value_spec(b2, true),
             },
             BatchEditOp::Rename {
                 path: &second_key,
@@ -553,34 +465,32 @@ fuzz_target!(|data: &[u8]| {
     };
 
     // Exercise native UTF-8 and encoded UTF-8-BOM / UTF-16LE / UTF-16BE decoding + OffsetMap.
-    let enc_mode = (b0 >> 3) & 7;
     let encoded_bytes_owned: Vec<u8>;
-    let (parse_raw, parse_enc): (&[u8], Option<SourceEncoding>) = match enc_mode {
+    let (parse_raw, parse_enc): (&[u8], Option<SourceEncoding>) = match (b0 >> 3) & 7 {
         0..=4 => (raw, None),
-        5 => {
-            let enc = SourceEncoding::Utf8 { has_bom: true };
-            if (b0 & 0x40) != 0 && core::str::from_utf8(raw).is_ok() {
-                encoded_bytes_owned = SourceBuf::encode_from_utf8(raw, enc).unwrap();
-                (&encoded_bytes_owned, Some(enc))
-            } else {
-                (raw, Some(enc))
-            }
-        }
-        6 | 7 => {
-            let has_bom = (b0 & 0x40) != 0;
-            let enc = if enc_mode == 6 {
-                SourceEncoding::Utf16Le { has_bom }
-            } else {
-                SourceEncoding::Utf16Be { has_bom }
+        enc_mode => {
+            let (enc, reencode_flag) = match enc_mode {
+                5 => (SourceEncoding::Utf8 { has_bom: true }, (b0 & 0x40) != 0),
+                6 => (
+                    SourceEncoding::Utf16Le {
+                        has_bom: (b0 & 0x40) != 0,
+                    },
+                    (b0 & 0x80) != 0,
+                ),
+                _ => (
+                    SourceEncoding::Utf16Be {
+                        has_bom: (b0 & 0x40) != 0,
+                    },
+                    (b0 & 0x80) != 0,
+                ),
             };
-            if (b0 & 0x80) != 0 && core::str::from_utf8(raw).is_ok() {
+            if reencode_flag && core::str::from_utf8(raw).is_ok() {
                 encoded_bytes_owned = SourceBuf::encode_from_utf8(raw, enc).unwrap();
                 (&encoded_bytes_owned, Some(enc))
             } else {
                 (raw, Some(enc))
             }
         }
-        _ => unreachable!(),
     };
 
     let source_buf = match parse_enc {
@@ -616,26 +526,33 @@ fuzz_target!(|data: &[u8]| {
     let mut initial_prov: Vec<TapeProvenance> = Vec::new();
     let mut derived_path: Vec<OwnedStep> = Vec::new();
     let initial_proj_ok = match fmt {
-        FormatId::Json | FormatId::Jsonc | FormatId::Json5 => match project_json_tape(&tree) {
-            Ok((tape, _facts, prov)) => {
-                assert_eq!(
-                    tape.nodes().len(),
-                    prov.len(),
-                    "Law 2: JSON tape/provenance length mismatch"
-                );
-                derived_path = derive_tape_path(&tape, b2);
-                initial_prov = prov;
-                true
-            }
-            Err(_) => false,
-        },
-        FormatId::Yaml => {
-            let dup = match b3 & 3 {
-                0 => DuplicateKeyPolicy::Last,
-                1 => DuplicateKeyPolicy::First,
-                2 => DuplicateKeyPolicy::All,
-                _ => DuplicateKeyPolicy::Refuse,
+        FormatId::Json | FormatId::Jsonc | FormatId::Json5 | FormatId::Xml => {
+            let res = if fmt == FormatId::Xml {
+                project_xml_tape(&tree)
+            } else {
+                project_json_tape(&tree)
             };
+            match res {
+                Ok((tape, _facts, prov)) => {
+                    assert_eq!(
+                        tape.nodes().len(),
+                        prov.len(),
+                        "Law 2: {fmt:?} tape/provenance length mismatch"
+                    );
+                    derived_path = derive_tape_path(&tape, b2);
+                    initial_prov = prov;
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+        FormatId::Yaml => {
+            let dup = [
+                DuplicateKeyPolicy::Last,
+                DuplicateKeyPolicy::First,
+                DuplicateKeyPolicy::All,
+                DuplicateKeyPolicy::Refuse,
+            ][usize::from(b3 & 3)];
             let docs = document_nodes(&tree);
             for doc_idx in 0..docs.len().min(4) {
                 if let Ok((t, _f, p)) =
@@ -679,39 +596,18 @@ fuzz_target!(|data: &[u8]| {
                 Err(_) => false,
             }
         }
-        FormatId::Xml => match project_xml_tape(&tree) {
-            Ok((tape, _facts, prov)) => {
-                assert_eq!(
-                    tape.nodes().len(),
-                    prov.len(),
-                    "Law 2: XML tape/provenance length mismatch"
-                );
-                derived_path = derive_tape_path(&tape, b2);
-                initial_prov = prov;
-                true
-            }
-            Err(_) => false,
-        },
         _ => unreachable!(),
     };
 
     // Law 3: EditSession mutations + `verify: true` invariants.
-    let mut session = match parse_enc {
-        None => match EditSession::parse(parse_raw, fmt) {
-            Ok(s) => s,
-            Err(_) => return,
-        },
-        Some(enc) => match EditSession::parse_encoded(parse_raw, Some(enc), fmt) {
-            Ok(s) => s,
-            Err(_) => return,
-        },
-    };
+    let session = match parse_enc {
+        None => EditSession::parse(parse_raw, fmt),
+        Some(enc) => EditSession::parse_encoded(parse_raw, Some(enc), fmt),
+    }
+    .ok();
+    let Some(mut session) = session else { return };
     let allow_anchors = (b1 & 0x10) != 0;
-    let comment_policy = if (b1 & 0x20) == 0 {
-        CommentPolicy::PreserveDetached
-    } else {
-        CommentPolicy::DeleteAttached
-    };
+    let comment_policy = comment_policy_for_bit((b1 & 0x20) == 0);
     session.set_edit_anchors(allow_anchors);
     session.set_comment_policy(comment_policy);
 
@@ -802,19 +698,12 @@ fuzz_target!(|data: &[u8]| {
                 batch_ops.push(BatchEditOp::Insert {
                     container: if (b2 & 2) == 0 { &root_path } else { &p0 },
                     pos: make_position(b3, None),
-                    spec: match (b2 >> 2) & 3 {
-                        0 => InsertSpec::Member {
-                            key: String::from(make_key_name(b2)),
-                            value: make_value_spec(b3),
-                        },
-                        1 => InsertSpec::Item(make_value_spec(b3)),
-                        _ => InsertSpec::Raw(String::from(make_raw_fragment(fmt, b2))),
-                    },
+                    spec: make_insert_spec(fmt, ((b2 >> 2) & 3).min(2), b2, b3),
                 });
             } else {
                 batch_ops.push(BatchEditOp::Set {
                     path: &p0,
-                    value: make_value_spec(b2),
+                    value: make_value_spec(b2, true),
                 });
             }
             // Op 2 & 3: Exercise descending index-delete sorting & duplicate-index dedup.
@@ -919,45 +808,10 @@ fuzz_target!(|data: &[u8]| {
     }
 
     if let Ok(res) = commit_res {
-        // Verify minimal edits reproduce exact output bytes.
-        let mut prev_end = 0usize;
-        for e in &res.edits {
-            assert!(
-                e.start <= e.end && e.end <= utf8_input.len() && e.start >= prev_end,
-                "Law 3: invalid TextEdit bounds {e:?} for src_len={}",
-                utf8_input.len()
-            );
-            prev_end = e.end;
-        }
-        assert_eq!(
-            apply_edits(&utf8_input, &res.edits),
-            res.bytes,
-            "Law 3: apply_edits mismatch for {fmt:?} op={op}"
-        );
-
-        // Verify re-parse + byte-exact lossless round-trip.
-        let reparsed = parse_for_format(
-            SourceBuf::from_utf8(res.bytes.clone()).expect("commit output must be UTF-8"),
-            eff_fmt,
-        )
-        .expect("Law 3: committed bytes must re-parse cleanly");
-        assert_eq!(
-            reparsed.render(),
-            res.bytes,
-            "Law 3: re-parsed committed bytes round-trip mismatch"
-        );
-
-        // Verify original encoding round-trip (UTF-8 BOM / UTF-16LE / UTF-16BE).
+        let ctx = format!("Law 3 ({fmt:?} op={op})");
+        assert_text_edits_reproduce(&utf8_input, &res.edits, &res.bytes, &ctx);
+        assert_cst_reparse_roundtrip(&res.bytes, eff_fmt, &ctx);
         assert_eq!(res.encoding, orig_encoding);
-        if !matches!(res.encoding, SourceEncoding::Utf8 { has_bom: false }) {
-            let reencoded = res.render_original_encoding();
-            let decoded = SourceBuf::from_encoded(&reencoded, res.encoding)
-                .expect("Law 3: re-encoded output must decode cleanly");
-            assert_eq!(
-                decoded.as_bytes(),
-                res.bytes.as_slice(),
-                "Law 3: original-encoding round-trip mismatch"
-            );
-        }
+        assert_encoding_roundtrip(&res, &ctx);
     }
 });

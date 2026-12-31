@@ -14,7 +14,7 @@ use crate::io::compress::{
 };
 use crate::model::MAX_SCALAR_LEN;
 pub(crate) use crate::model::columnar::BudgetLease;
-use crate::model::wire::{write_uleb128, zigzag_decode_64, zigzag_encode_64};
+use crate::model::wire::{read_uleb128, write_uleb128, zigzag_decode_64, zigzag_encode_64};
 
 use super::codec::{MAX_ZERO_BYTE_ELEMS, min_encoded_size};
 use super::schema::AvroSchema;
@@ -42,23 +42,23 @@ pub struct AvroFileMeta {
     pub data_offset: u64,
 }
 
-/// Reads an Avro zigzag `long` from a sequential [`ByteRead`] stream (at most 10 bytes).
-fn read_stream_zigzag_i64(r: &mut dyn ByteRead) -> Result<Option<i64>, AvroError> {
+/// Reads an Avro zigzag `long` from a byte-pulling closure (at most 10 bytes).
+#[inline]
+fn read_pull_zigzag_i64(
+    mut next_byte: impl FnMut() -> Result<Option<u8>, AvroError>,
+) -> Result<Option<i64>, AvroError> {
     let mut raw = 0u64;
     let mut shift = 0u32;
     let mut first = true;
     loop {
-        let mut byte = [0u8; 1];
-        let n = r.read(&mut byte)?;
-        if n == 0 {
+        let Some(b) = next_byte()? else {
             return if first {
                 Ok(None)
             } else {
                 Err(AvroError::Corrupt("truncated Avro varint"))
             };
-        }
+        };
         first = false;
-        let b = byte[0];
         if shift == 63 && (b & 0xFE) != 0 {
             return Err(AvroError::Corrupt("Avro varint64 overflow"));
         }
@@ -71,6 +71,14 @@ fn read_stream_zigzag_i64(r: &mut dyn ByteRead) -> Result<Option<i64>, AvroError
             return Err(AvroError::Corrupt("Avro varint64 too long"));
         }
     }
+}
+
+/// Reads an Avro zigzag `long` from a sequential [`ByteRead`] stream (at most 10 bytes).
+fn read_stream_zigzag_i64(r: &mut dyn ByteRead) -> Result<Option<i64>, AvroError> {
+    read_pull_zigzag_i64(|| {
+        let mut byte = [0u8; 1];
+        Ok((r.read(&mut byte)? != 0).then_some(byte[0]))
+    })
 }
 
 fn read_stream_exact(r: &mut dyn ByteRead, dst: &mut [u8]) -> Result<(), AvroError> {
@@ -164,32 +172,14 @@ impl<'a> ReadAtCursor<'a> {
 
     #[inline]
     pub(crate) fn read_zigzag_i64_fast(&mut self) -> Result<Option<i64>, AvroError> {
-        let mut raw = 0u64;
-        let mut shift = 0u32;
-        let mut first = true;
-        loop {
+        read_pull_zigzag_i64(|| {
             if self.buf_pos >= self.buf_end && self.refill()? == 0 {
-                return if first {
-                    Ok(None)
-                } else {
-                    Err(AvroError::Corrupt("truncated Avro varint"))
-                };
+                return Ok(None);
             }
-            first = false;
             let b = self.buf[self.buf_pos];
             self.buf_pos += 1;
-            if shift == 63 && (b & 0xFE) != 0 {
-                return Err(AvroError::Corrupt("Avro varint64 overflow"));
-            }
-            raw |= u64::from(b & 0x7F) << shift;
-            if (b & 0x80) == 0 {
-                return Ok(Some(zigzag_decode_64(raw)));
-            }
-            shift += 7;
-            if shift >= 70 {
-                return Err(AvroError::Corrupt("Avro varint64 too long"));
-            }
-        }
+            Ok(Some(b))
+        })
     }
 
     /// Reads `len` bytes directly into `dst`, taking buffered bytes first and issuing at most
@@ -555,6 +545,109 @@ impl AvroBlockSrc for ReadAtCursor<'_> {
     }
 }
 
+fn parse_block_header(
+    read_varint: &mut impl FnMut() -> Result<Option<i64>, AvroError>,
+    opts: &AvroReadOptions,
+    cancel: &dyn CancelToken,
+) -> Result<Option<(usize, usize)>, AvroError> {
+    if cancel.is_cancelled() {
+        return Err(AvroError::Cancelled);
+    }
+    let Some(raw_count) = read_varint()? else {
+        return Ok(None);
+    };
+    ensure(raw_count >= 0, "negative Avro block object count")?;
+    let count = usize::try_from(raw_count).map_err(|_| AvroError::OutOfMemory)?;
+    let raw_bytes = read_varint()?.ok_or(AvroError::Corrupt(
+        "unexpected EOF reading block byte length",
+    ))?;
+    ensure(raw_bytes >= 0, "negative Avro block byte length")?;
+    let comp_len = usize::try_from(raw_bytes).map_err(|_| AvroError::OutOfMemory)?;
+    if comp_len > opts.max_block_bytes {
+        return Err(AvroError::OutOfMemory);
+    }
+    Ok(Some((count, comp_len)))
+}
+
+fn compute_block_limit(
+    count: usize,
+    comp_len: usize,
+    opts: &AvroReadOptions,
+    cumulative: usize,
+) -> Result<usize, AvroError> {
+    let rem_budget = opts.max_cumulative_bytes.saturating_sub(cumulative);
+    let block_limit = if count == 0 {
+        0
+    } else {
+        opts.max_block_bytes.min(rem_budget)
+    };
+    if count > 0 && block_limit == 0 && comp_len > 0 {
+        return Err(AvroError::OutOfMemory);
+    }
+    Ok(block_limit)
+}
+
+fn verify_src_sync(
+    src: &mut impl AvroBlockSrc,
+    expected: &[u8; AVRO_SYNC_SIZE],
+) -> Result<(), AvroError> {
+    let mut sync = [0u8; AVRO_SYNC_SIZE];
+    src.read_exact_slice(&mut sync)?;
+    ensure(&sync == expected, "Avro OCF block sync marker mismatch")
+}
+
+/// Finalizes a verified OCF block payload after its sync marker has been checked.
+/// Returns `Ok(true)` only when `borrow_null` is enabled for an uncompressed `Null`-codec block
+/// so the caller can return a zero-copy borrow into the backing slice.
+#[allow(clippy::too_many_arguments)]
+fn finalize_decompressed_block(
+    meta: &AvroFileMeta,
+    opts: &AvroReadOptions,
+    count: usize,
+    comp: &[u8],
+    block_limit: usize,
+    borrow_null: bool,
+    cumulative: &mut usize,
+    out: &mut Vec<u8>,
+    raw_hwm: &mut usize,
+    lease: &mut BudgetLease,
+    cancel: &dyn CancelToken,
+) -> Result<bool, AvroError> {
+    if cancel.is_cancelled() {
+        return Err(AvroError::Cancelled);
+    }
+    if count == 0 && comp.is_empty() {
+        out.clear();
+        return Ok(false);
+    }
+    if comp.is_empty() && count > 0 && min_encoded_size(&meta.schema.root, 0, opts.max_depth) > 0 {
+        return Err(AvroError::Corrupt(
+            "empty Avro block payload with non-empty schema",
+        ));
+    }
+    if borrow_null && meta.codec == AvroCodec::Null {
+        if comp.len() > block_limit {
+            return Err(AvroError::OutOfMemory);
+        }
+        *cumulative = cumulative
+            .checked_add(comp.len())
+            .filter(|&total| total <= opts.max_cumulative_bytes)
+            .ok_or(AvroError::OutOfMemory)?;
+        return Ok(true);
+    }
+    decompress_avro_block(meta.codec, comp, block_limit, out)?;
+    lease.try_ensure_hwm_or(raw_hwm, out.len(), AvroError::OutOfMemory)?;
+    if count == 0 {
+        ensure(out.is_empty(), "non-empty payload in zero-row Avro block")?;
+        return Ok(false);
+    }
+    *cumulative = cumulative
+        .checked_add(out.len())
+        .filter(|&total| total <= opts.max_cumulative_bytes)
+        .ok_or(AvroError::OutOfMemory)?;
+    Ok(false)
+}
+
 /// Reads and decompresses the next OCF data block from `src`, accepting valid 0-row compressed
 /// blocks (decompressed with `limit = 0` and CRC-verified) and charging `comp_buf` / `raw_buf`
 /// high-water marks through `lease`.
@@ -571,63 +664,26 @@ pub(crate) fn read_next_block_src(
     lease: &mut BudgetLease,
     cancel: &dyn CancelToken,
 ) -> Result<Option<usize>, AvroError> {
-    if cancel.is_cancelled() {
-        return Err(AvroError::Cancelled);
-    }
-    let Some(raw_count) = src.read_zigzag_i64()? else {
+    let Some((count, comp_len)) = parse_block_header(&mut || src.read_zigzag_i64(), opts, cancel)?
+    else {
         return Ok(None);
     };
-    ensure(raw_count >= 0, "negative Avro block object count")?;
-    let count = usize::try_from(raw_count).map_err(|_| AvroError::OutOfMemory)?;
-    let raw_bytes = src.read_zigzag_i64()?.ok_or(AvroError::Corrupt(
-        "unexpected EOF reading block byte length",
-    ))?;
-    ensure(raw_bytes >= 0, "negative Avro block byte length")?;
-    let comp_len = usize::try_from(raw_bytes).map_err(|_| AvroError::OutOfMemory)?;
-    if comp_len > opts.max_block_bytes {
-        return Err(AvroError::OutOfMemory);
-    }
-    let rem_budget = opts.max_cumulative_bytes.saturating_sub(*cumulative);
-    let block_limit = if count == 0 {
-        0
-    } else {
-        opts.max_block_bytes.min(rem_budget)
-    };
-    if count > 0 && block_limit == 0 && comp_len > 0 {
-        return Err(AvroError::OutOfMemory);
-    }
-
+    let block_limit = compute_block_limit(count, comp_len, opts, *cumulative)?;
     src.read_exact_into(comp_buf, comp_len, lease, comp_hwm)?;
-    let mut sync = [0u8; AVRO_SYNC_SIZE];
-    src.read_exact_slice(&mut sync)?;
-    ensure(
-        sync == meta.sync_marker,
-        "Avro OCF block sync marker mismatch",
+    verify_src_sync(src, &meta.sync_marker)?;
+    finalize_decompressed_block(
+        meta,
+        opts,
+        count,
+        comp_buf,
+        block_limit,
+        false,
+        cumulative,
+        out,
+        raw_hwm,
+        lease,
+        cancel,
     )?;
-
-    if cancel.is_cancelled() {
-        return Err(AvroError::Cancelled);
-    }
-
-    if count == 0 && comp_len == 0 {
-        out.clear();
-        return Ok(Some(0));
-    }
-    if comp_len == 0 && count > 0 && min_encoded_size(&meta.schema.root, 0, opts.max_depth) > 0 {
-        return Err(AvroError::Corrupt(
-            "empty Avro block payload with non-empty schema",
-        ));
-    }
-    decompress_avro_block(meta.codec, comp_buf, block_limit, out)?;
-    lease.try_ensure_hwm_or(raw_hwm, out.len(), AvroError::OutOfMemory)?;
-    if count == 0 {
-        ensure(out.is_empty(), "non-empty payload in zero-row Avro block")?;
-        return Ok(Some(0));
-    }
-    *cumulative = cumulative
-        .checked_add(out.len())
-        .filter(|&total| total <= opts.max_cumulative_bytes)
-        .ok_or(AvroError::OutOfMemory)?;
     Ok(Some(count))
 }
 
@@ -636,28 +692,9 @@ fn read_slice_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<Option<i64>, Avr
     if *pos >= src.len() {
         return Ok(None);
     }
-    let b0 = src[*pos];
-    *pos += 1;
-    if (b0 & 0x80) == 0 {
-        return Ok(Some(zigzag_decode_64(u64::from(b0))));
-    }
-    let mut raw = u64::from(b0 & 0x7F);
-    let mut shift = 7u32;
-    loop {
-        if *pos >= src.len() {
-            return Err(AvroError::Corrupt("truncated Avro varint"));
-        }
-        let b = src[*pos];
-        *pos += 1;
-        if shift == 63 && (b & 0xFE) != 0 {
-            return Err(AvroError::Corrupt("Avro varint64 overflow"));
-        }
-        raw |= u64::from(b & 0x7F) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(Some(zigzag_decode_64(raw)));
-        }
-        shift += 7;
-    }
+    read_uleb128(src, pos)
+        .map(|raw| Some(zigzag_decode_64(raw)))
+        .ok_or(AvroError::Corrupt("truncated or overflowing Avro varint"))
 }
 
 /// Parsed block header/payload outcome from [`read_next_block_from_slice`].
@@ -713,22 +750,11 @@ pub(crate) fn read_next_block_from_slice(
     lease: &mut BudgetLease,
     cancel: &dyn CancelToken,
 ) -> Result<SliceBlockResult, AvroError> {
-    if cancel.is_cancelled() {
-        return Err(AvroError::Cancelled);
-    }
-    let Some(raw_count) = read_slice_zigzag_i64(full, pos)? else {
+    let Some((count, comp_len)) =
+        parse_block_header(&mut || read_slice_zigzag_i64(full, pos), opts, cancel)?
+    else {
         return Ok(None);
     };
-    ensure(raw_count >= 0, "negative Avro block object count")?;
-    let count = usize::try_from(raw_count).map_err(|_| AvroError::OutOfMemory)?;
-    let raw_bytes = read_slice_zigzag_i64(full, pos)?.ok_or(AvroError::Corrupt(
-        "unexpected EOF reading block byte length",
-    ))?;
-    ensure(raw_bytes >= 0, "negative Avro block byte length")?;
-    let comp_len = usize::try_from(raw_bytes).map_err(|_| AvroError::OutOfMemory)?;
-    if comp_len > opts.max_block_bytes {
-        return Err(AvroError::OutOfMemory);
-    }
     let p_start = *pos;
     let p_end = p_start
         .checked_add(comp_len)
@@ -749,48 +775,21 @@ pub(crate) fn read_next_block_from_slice(
         return Ok(Some((count, None)));
     }
 
-    let rem_budget = opts.max_cumulative_bytes.saturating_sub(*cumulative);
-    let block_limit = if count == 0 {
-        0
-    } else {
-        opts.max_block_bytes.min(rem_budget)
-    };
-    if count > 0 && block_limit == 0 && comp_len > 0 {
-        return Err(AvroError::OutOfMemory);
-    }
-    if cancel.is_cancelled() {
-        return Err(AvroError::Cancelled);
-    }
-    if count == 0 && comp_len == 0 {
-        out.clear();
-        return Ok(Some((0, None)));
-    }
-    if comp_len == 0 && count > 0 && min_encoded_size(&meta.schema.root, 0, opts.max_depth) > 0 {
-        return Err(AvroError::Corrupt(
-            "empty Avro block payload with non-empty schema",
-        ));
-    }
-    if meta.codec == AvroCodec::Null {
-        if comp_len > block_limit {
-            return Err(AvroError::OutOfMemory);
-        }
-        *cumulative = cumulative
-            .checked_add(comp_len)
-            .filter(|&total| total <= opts.max_cumulative_bytes)
-            .ok_or(AvroError::OutOfMemory)?;
-        return Ok(Some((count, Some((p_start, p_end)))));
-    }
-    decompress_avro_block(meta.codec, &full[p_start..p_end], block_limit, out)?;
-    lease.try_ensure_hwm_or(raw_hwm, out.len(), AvroError::OutOfMemory)?;
-    if count == 0 {
-        ensure(out.is_empty(), "non-empty payload in zero-row Avro block")?;
-        return Ok(Some((0, None)));
-    }
-    *cumulative = cumulative
-        .checked_add(out.len())
-        .filter(|&total| total <= opts.max_cumulative_bytes)
-        .ok_or(AvroError::OutOfMemory)?;
-    Ok(Some((count, None)))
+    let block_limit = compute_block_limit(count, comp_len, opts, *cumulative)?;
+    let borrowed = finalize_decompressed_block(
+        meta,
+        opts,
+        count,
+        &full[p_start..p_end],
+        block_limit,
+        true,
+        cumulative,
+        out,
+        raw_hwm,
+        lease,
+        cancel,
+    )?;
+    Ok(Some((count, borrowed.then_some((p_start, p_end)))))
 }
 
 /// Scans the next OCF block header from `src`, skips its compressed payload without decompressing,
@@ -802,30 +801,13 @@ pub(crate) fn skip_and_verify_next_block_src(
     zero_byte_elems: &mut usize,
     cancel: &dyn CancelToken,
 ) -> Result<Option<usize>, AvroError> {
-    if cancel.is_cancelled() {
-        return Err(AvroError::Cancelled);
-    }
-    let Some(raw_count) = src.read_zigzag_i64()? else {
+    let Some((count, comp_len)) = parse_block_header(&mut || src.read_zigzag_i64(), opts, cancel)?
+    else {
         return Ok(None);
     };
-    ensure(raw_count >= 0, "negative Avro block object count")?;
-    let count = usize::try_from(raw_count).map_err(|_| AvroError::OutOfMemory)?;
-    let raw_bytes = src.read_zigzag_i64()?.ok_or(AvroError::Corrupt(
-        "unexpected EOF reading block byte length",
-    ))?;
-    ensure(raw_bytes >= 0, "negative Avro block byte length")?;
-    let comp_len = usize::try_from(raw_bytes).map_err(|_| AvroError::OutOfMemory)?;
-    if comp_len > opts.max_block_bytes {
-        return Err(AvroError::OutOfMemory);
-    }
     check_skipped_block_count(meta, count, comp_len, opts, zero_byte_elems)?;
     src.skip_exact(comp_len)?;
-    let mut sync = [0u8; AVRO_SYNC_SIZE];
-    src.read_exact_slice(&mut sync)?;
-    ensure(
-        sync == meta.sync_marker,
-        "Avro OCF block sync marker mismatch",
-    )?;
+    verify_src_sync(src, &meta.sync_marker)?;
     Ok(Some(count))
 }
 

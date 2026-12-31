@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 
 use crate::model::value_view::ValueView;
 
+use super::vector::for_flat_data;
 use super::{
     BufferBacking, CmpOp, ColumnData, ColumnVector, DictKeys, LogicalType, ScalarValue, StringView,
     ValidityBitmap, VariantColumn, VariantRef,
@@ -574,21 +575,13 @@ pub(crate) fn materialize_flat_col<'src>(
             )
         }
         ColumnData::Constant { value, .. } => {
-            let data = match *value {
-                ScalarValue::Bool(b) => ColumnData::FlatBool(vec![u8::from(b); len]),
-                ScalarValue::Int32(v) | ScalarValue::Date32(v) => ColumnData::FlatI32(vec![v; len]),
-                ScalarValue::Int64(v) | ScalarValue::Timestamp64 { ticks: v, .. } => {
-                    ColumnData::FlatI64(vec![v; len])
-                }
-                ScalarValue::UInt64(v) => ColumnData::FlatU64(vec![v; len]),
-                ScalarValue::Int128(v) | ScalarValue::Decimal128 { value: v, .. } => {
-                    ColumnData::FlatI128(vec![v; len])
-                }
-                ScalarValue::Float64(v) => ColumnData::FlatF64(vec![v; len]),
-                _ => return col.clone(),
+            let ty = value.logical_type();
+            let Some(data) = super::variant::materialize_const_into_flat(&ty, value, len, None)
+            else {
+                return col.clone();
             };
             ColumnVector::with_validity_and_absent(
-                value.logical_type(),
+                ty,
                 data,
                 col.validity().cloned(),
                 col.absent().cloned().map(Box::new),
@@ -600,24 +593,17 @@ pub(crate) fn materialize_flat_col<'src>(
                 col.absent().cloned().map(Box::new),
                 col.validity(),
             );
-            macro_rules! g {
-                ($s:expr, $z:expr) => {
-                    gather_slice_with_keys($s, keys, vref, len, $z)
-                };
-            }
-            let data = match &values.data {
-                ColumnData::FlatI32(s) => ColumnData::FlatI32(g!(s, 0)),
-                ColumnData::FlatI64(s) => ColumnData::FlatI64(g!(s, 0)),
-                ColumnData::FlatU64(s) => ColumnData::FlatU64(g!(s, 0)),
-                ColumnData::FlatI128(s) => ColumnData::FlatI128(g!(s, 0)),
-                ColumnData::FlatF64(s) => ColumnData::FlatF64(g!(s, 0.0)),
-                ColumnData::FlatBool(s) => ColumnData::FlatBool(g!(s, 0)),
-                ColumnData::StringView { views, buffers } => ColumnData::StringView {
-                    views: g!(views, StringView::EMPTY),
-                    buffers: buffers.clone(),
-                },
-                _ => return col.clone(),
-            };
+            let data = for_flat_data!(
+                map &values.data,
+                s => gather_slice_with_keys(s, keys, vref, len, Default::default()),
+                other => match other {
+                    ColumnData::StringView { views, buffers } => ColumnData::StringView {
+                        views: gather_slice_with_keys(views, keys, vref, len, StringView::EMPTY),
+                        buffers: buffers.clone(),
+                    },
+                    _ => return col.clone(),
+                }
+            );
             ColumnVector::with_validity_and_absent(
                 values.logical_type.clone(),
                 data,

@@ -6,9 +6,10 @@ use libfuzzer_sys::fuzz_target;
 use stury::lang::sq::SqCompileOptions;
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{LogicalType, ScalarValue};
-use stury::model::cst::{FormatId, apply_edits};
+use stury::model::cst::FormatId;
 use stury::ops::edit::EditOptions;
 use stury::ops::query::{BatchTableSource, QueryEngine, SqRunOptions};
+use stury_fuzz::assert_text_edits_reproduce;
 
 const DEFAULT_JSON: &[u8] = br#"{"a":1,"b":[2,3],"s":"hello"}"#;
 const DEFAULT_JSONC: &[u8] =
@@ -133,10 +134,11 @@ fuzz_target!(|data: &[u8]| {
         ..EditOptions::default()
     };
     if let Ok(res) = engine.update_doc_sq(src, doc_bytes, fmt, edit_opts, &run_opts) {
-        assert_eq!(
-            apply_edits(doc_bytes, &res.edits),
-            res.bytes,
-            "sq update CST TextEdit reconstruction drift for format={fmt:?}"
+        assert_text_edits_reproduce(
+            doc_bytes,
+            &res.edits,
+            &res.bytes,
+            &format!("sq update ({fmt:?})"),
         );
     }
 });

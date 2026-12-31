@@ -8,8 +8,27 @@ use stury::formats::json::{
 };
 use stury::host::{InlineExecutor, NeverCancel};
 use stury::kern::{IsaTier, detect_tier};
-use stury::model::{NodeKind, node_flags};
+use stury::model::{NodeKind, ParseError, TreeTape, node_flags};
 use stury_fuzz::shared_pool;
+
+fn assert_tape_result_eq(
+    ref_b: &Result<TreeTape<'_>, ParseError>,
+    got_b: &Result<TreeTape<'_>, ParseError>,
+    label: &str,
+) {
+    match (ref_b, got_b) {
+        (Ok(rt), Ok(gt)) => {
+            assert_eq!(gt.nodes(), rt.nodes(), "{label} nodes mismatch");
+            assert_eq!(
+                gt.root_close(),
+                rt.root_close(),
+                "{label} root_close mismatch"
+            );
+        }
+        (Err(re), Err(ge)) => assert_eq!(ge, re, "{label} build err mismatch"),
+        _ => panic!("{label} build ok/err mismatch"),
+    }
+}
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 2 || data.len() > 65_536 {
@@ -60,18 +79,7 @@ fuzz_target!(|data: &[u8]| {
         ref_b.is_ok(),
         "Portable validate vs build ok/err mismatch"
     );
-    match (&ref_b, &simd_b) {
-        (Ok(rt), Ok(st)) => {
-            assert_eq!(st.nodes(), rt.nodes(), "SIMD vs Portable nodes mismatch");
-            assert_eq!(
-                st.root_close(),
-                rt.root_close(),
-                "SIMD vs Portable root_close mismatch"
-            );
-        }
-        (Err(re), Err(se)) => assert_eq!(se, re, "SIMD vs Portable build err mismatch"),
-        _ => panic!("SIMD vs Portable build ok/err mismatch"),
-    }
+    assert_tape_result_eq(&ref_b, &simd_b, "SIMD vs Portable");
 
     // 2. Parallel single-document exact parity against Portable single-thread oracle.
     let par_v = validate_parallel_with_tier_and_chunk(
@@ -114,43 +122,29 @@ fuzz_target!(|data: &[u8]| {
         par_tier,
         chunk_size,
     );
-    match (&ref_b, &par_b) {
-        (Ok(rt), Ok(pt)) => {
-            assert_eq!(
-                pt.nodes(),
-                rt.nodes(),
-                "parallel nodes mismatch (cs={chunk_size}, tier={par_tier:?})"
-            );
-            assert_eq!(
-                pt.root_close(),
-                rt.root_close(),
-                "parallel root_close mismatch (cs={chunk_size})"
-            );
-            let mut scratch = Vec::new();
-            for (i, &n) in rt.nodes().iter().enumerate() {
-                if n.is_container() {
-                    assert_eq!(
-                        pt.container_len(i as u32),
-                        rt.container_len(i as u32),
-                        "parallel container_len mismatch at {i}"
-                    );
-                } else if n.kind() == Some(NodeKind::String) {
-                    pt.decode_string(n, &mut scratch)
-                        .expect("string node")
-                        .expect("valid JSON string must decode");
-                    let s = core::str::from_utf8(&scratch).expect("decoded string must be UTF-8");
-                    let pure_ascii = (n.flags() & node_flags::PURE_ASCII) != 0;
-                    assert_eq!(s.is_ascii(), pure_ascii, "PURE_ASCII flag mismatch");
-                }
+    assert_tape_result_eq(
+        &ref_b,
+        &par_b,
+        &format!("parallel (cs={chunk_size}, tier={par_tier:?})"),
+    );
+    if let (Ok(rt), Ok(pt)) = (&ref_b, &par_b) {
+        let mut scratch = Vec::new();
+        for (i, &n) in rt.nodes().iter().enumerate() {
+            if n.is_container() {
+                assert_eq!(
+                    pt.container_len(i as u32),
+                    rt.container_len(i as u32),
+                    "parallel container_len mismatch at {i}"
+                );
+            } else if n.kind() == Some(NodeKind::String) {
+                pt.decode_string(n, &mut scratch)
+                    .expect("string node")
+                    .expect("valid JSON string must decode");
+                let s = core::str::from_utf8(&scratch).expect("decoded string must be UTF-8");
+                let pure_ascii = (n.flags() & node_flags::PURE_ASCII) != 0;
+                assert_eq!(s.is_ascii(), pure_ascii, "PURE_ASCII flag mismatch");
             }
         }
-        (Err(re), Err(pe)) => {
-            assert_eq!(
-                pe, re,
-                "parallel build err mismatch (cs={chunk_size}, tier={par_tier:?}, opts={opts:?})"
-            );
-        }
-        _ => panic!("parallel build ok/err mismatch (cs={chunk_size})"),
     }
 
     // 3. Multi-threaded parallel check on larger inputs (reuses static 2-thread pool).
@@ -163,17 +157,6 @@ fuzz_target!(|data: &[u8]| {
             active,
             chunk_size,
         );
-        match (&ref_b, &mt_b) {
-            (Ok(rt), Ok(pt)) => {
-                assert_eq!(pt.nodes(), rt.nodes(), "MT parallel nodes mismatch");
-                assert_eq!(
-                    pt.root_close(),
-                    rt.root_close(),
-                    "MT parallel root_close mismatch"
-                );
-            }
-            (Err(re), Err(pe)) => assert_eq!(pe, re, "MT parallel build err mismatch"),
-            _ => panic!("MT parallel build ok/err mismatch"),
-        }
+        assert_tape_result_eq(&ref_b, &mt_b, "MT parallel");
     }
 });

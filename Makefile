@@ -36,16 +36,14 @@ msrv:
 		CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --workspace --all-features --all-targets && \
 		CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --workspace --features derive,serde && \
 		CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --all-targets --no-default-features --features std && \
-		CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --lib --no-default-features && \
-		CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --lib --no-default-features --features schema && \
-		CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --lib --no-default-features --features $(NO_STD_ALL); \
+		for f in "" schema $(NO_STD_ALL); do \
+			CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --lib --no-default-features $${f:+--features $$f} || exit 1; \
+		done; \
 	fi
 
 fmt:
 	cargo fmt --all -- --check
-	cargo fmt --manifest-path fuzz/Cargo.toml -- --check
-	cargo fmt --manifest-path bindings/python/Cargo.toml -- --check
-	cargo fmt --manifest-path bindings/wasm/Cargo.toml -- --check
+	@for m in fuzz bindings/python bindings/wasm; do cargo fmt --manifest-path $$m/Cargo.toml -- --check || exit 1; done
 
 test:
 	cargo test --workspace
@@ -58,34 +56,18 @@ lint:
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo clippy --workspace --all-features --all-targets -- -D warnings
 	cargo clippy --all-targets --no-default-features --features std -- -D warnings
-	cargo clippy --lib --no-default-features -- -D warnings
-	cargo clippy --lib --no-default-features --features fmt-json -- -D warnings
-	cargo clippy --lib --no-default-features --features fmt-config,fmt-html,cst -- -D warnings
-	cargo clippy --lib --no-default-features --features fmt-binary,fmt-arrow,fmt-sheet -- -D warnings
-	cargo clippy --lib --no-default-features --features fmt-sty -- -D warnings
-	cargo clippy --lib --no-default-features --features dbsty -- -D warnings
-	cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,query-nav -- -D warnings
-	cargo clippy --lib --no-default-features --features query-core -- -D warnings
-	cargo clippy --lib --no-default-features --features schema-validate -- -D warnings
-	cargo clippy --lib --no-default-features --features schema -- -D warnings
-	cargo clippy --lib --no-default-features --features derive -- -D warnings
-	cargo clippy --lib --no-default-features --features serde,fmt-json -- -D warnings
+	@for f in "" fmt-json fmt-config,fmt-html,cst fmt-binary,fmt-arrow,fmt-sheet fmt-sty dbsty cst,fmt-json,fmt-yaml,fmt-xml,query-nav query-core schema-validate schema derive serde,fmt-json; do \
+		cargo clippy --lib --no-default-features $${f:+--features $$f} -- -D warnings || exit 1; \
+	done
 	@if cargo tree -e normal | grep -iq serde; then echo "error: serde must stay opt-in (not in default features)" >&2; exit 1; fi
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace --all-features
 	cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings
 	cargo clippy --manifest-path bindings/python/Cargo.toml -- -D warnings
 
 wasm:
-	cargo check --lib --no-default-features --target wasm32-unknown-unknown
-	cargo check --lib --no-default-features --features fmt-json --target wasm32-unknown-unknown
-	cargo check --lib --no-default-features --features fmt-sheet --target wasm32-unknown-unknown
-	cargo check --lib --no-default-features --features fmt-binary,fmt-arrow,fmt-sheet --target wasm32-unknown-unknown
-	cargo check --lib --no-default-features --features fmt-sty --target wasm32-unknown-unknown
-	cargo check --lib --no-default-features --features dbsty --target wasm32-unknown-unknown
-	cargo check --lib --no-default-features --features schema-validate --target wasm32-unknown-unknown
-	cargo check --lib --no-default-features --features schema --target wasm32-unknown-unknown
-	cargo check --lib --no-default-features --features derive,serde --target wasm32-unknown-unknown
-	cargo check --lib --no-default-features --features $(NO_STD_ALL) --target wasm32-unknown-unknown
+	@for f in "" fmt-json fmt-sheet fmt-binary,fmt-arrow,fmt-sheet fmt-sty dbsty schema-validate schema derive,serde $(NO_STD_ALL); do \
+		cargo check --lib --no-default-features $${f:+--features $$f} --target wasm32-unknown-unknown || exit 1; \
+	done
 	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" cargo check --lib --no-default-features --features $(NO_STD_ALL) --target wasm32-unknown-unknown
 	cargo check --target wasm32-wasip1
 	cargo check --target wasm32-wasip1 --no-default-features --features $(NO_STD_ALL)
@@ -97,10 +79,10 @@ wasm:
 	fi
 
 miri:
-	cargo +nightly miri test --lib --no-default-features --features std,$(NO_STD_ALL),serde
-	cargo +nightly miri test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
-	MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows" cargo +nightly miri test --lib --no-default-features --features std,$(NO_STD_ALL),serde
-	MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows" cargo +nightly miri test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
+	@for flags in "" "-Zmiri-strict-provenance -Zmiri-tree-borrows"; do \
+		MIRIFLAGS="$$flags" cargo +nightly miri test --lib --no-default-features --features std,$(NO_STD_ALL),serde && \
+		MIRIFLAGS="$$flags" cargo +nightly miri test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml || exit 1; \
+	done
 
 asan:
 	env CARGO_TARGET_$(HOST_TARGET_ENV)_RUSTFLAGS="-Zsanitizer=address" cargo +nightly test $(ASAN_TESTS) -Zbuild-std --target $(HOST_TARGET)

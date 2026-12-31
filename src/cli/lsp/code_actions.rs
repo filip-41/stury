@@ -14,13 +14,13 @@ use stury::model::cst::editor::TapeProvenance;
 use stury::model::format::FormatId as F;
 use stury::model::{NodeKind, TreeTape};
 use stury::ops::edit::{EditOptions, EditSession, EditTarget, InsertSpec, Position, ValueSpec};
-use stury::ops::schema::{Decimal128, ValidateOptions, ValidateScratch};
+use stury::ops::schema::{Decimal128, SchemaDoc, ValidateOptions, ValidateScratch};
 
 use super::position::{
     PathSeg, collect_object_keys_at, format_path, path_to_edit_steps, pointer_to_path,
     prov_byte_span, resolve_tape_node,
 };
-use super::schema_ctx::{I64_MAX_PLUS_ONE_F64, LoadedSchema};
+use super::schema_ctx::{I64_MAX_PLUS_ONE_F64, placeholder_value_spec, resolve_schema_path};
 use super::{DocEntry, LineIndex, MAX_DIAGS, PosEncoding, code_action, lsp_range};
 use crate::cli::input::{s_obj, sf, ss};
 
@@ -34,7 +34,7 @@ pub(super) fn build_code_actions(
     req_range: Option<(usize, usize)>,
     only_kinds: Option<&[String]>,
     enc: PosEncoding,
-    schema: Option<&LoadedSchema>,
+    schema: Option<&SchemaDoc>,
     session: Option<&EditSession>,
     scratch: &mut ValidateScratch,
 ) -> Vec<SV> {
@@ -247,7 +247,7 @@ fn add_schema_quick_fixes(
     idx: &LineIndex,
     enc: PosEncoding,
     req_range: Option<(usize, usize)>,
-    loaded: &LoadedSchema,
+    schema: &SchemaDoc,
     base_session: &EditSession,
     tape: &TreeTape<'_>,
     prov: &[TapeProvenance],
@@ -259,7 +259,7 @@ fn add_schema_quick_fixes(
     let mut opts = ValidateOptions::default();
     opts.max_errors = MAX_DIAGS;
     let rep = crate::cli::schema::validate_doc_bytes(
-        &loaded.doc,
+        schema,
         doc.format,
         doc.text.as_bytes(),
         &opts,
@@ -298,7 +298,7 @@ fn add_schema_quick_fixes(
                     continue;
                 };
                 let existing = collect_object_keys_at(tape, parent_nid);
-                let Some(parent_schema) = loaded.view.resolve_path(&path) else {
+                let Some(parent_schema) = resolve_schema_path(schema, &path) else {
                     continue;
                 };
                 let parent_steps = path_to_edit_steps(&path);
@@ -309,9 +309,9 @@ fn add_schema_quick_fixes(
                     }
                     let mut child_path = path.clone();
                     child_path.push(PathSeg::Key(req_key.clone()));
-                    let val_spec = loaded.view.resolve_path(&child_path).map_or_else(
+                    let val_spec = resolve_schema_path(schema, &child_path).map_or_else(
                         || ValueSpec::String(String::new()),
-                        |s| s.placeholder_value_spec(),
+                        |s| placeholder_value_spec(&s),
                     );
 
                     commit_session_action(
@@ -343,7 +343,7 @@ fn add_schema_quick_fixes(
                 let Some(target_nid) = resolve_tape_node(tape, &path) else {
                     continue;
                 };
-                let Some(expected) = loaded.view.resolve_path(&path) else {
+                let Some(expected) = resolve_schema_path(schema, &path) else {
                     continue;
                 };
                 let actual = tape.to_scalar(target_nid);
@@ -374,7 +374,7 @@ fn add_schema_quick_fixes(
                 };
                 let parent_path = &path[..path.len() - 1];
                 let is_disallowed_unknown =
-                    loaded.view.resolve_path(parent_path).is_some_and(|ps| {
+                    resolve_schema_path(schema, parent_path).is_some_and(|ps| {
                         ps.additional_properties_allowed == Some(false)
                             && !ps.properties.contains_key(key_name)
                     });

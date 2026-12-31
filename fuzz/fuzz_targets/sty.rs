@@ -9,11 +9,13 @@ use stury::formats::sty::{
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
 use stury::model::columnar::{
     BudgetAccount, CmpOp, ColumnData, ColumnPredicate, ColumnVector, DynamicFilterSlot,
-    LogicalType, OwnedBatch, PredicateOp, ScalarValue, ScanPredicate, StringView, TimeUnit,
-    ValidityBitmap, VectorBatch, eval_column_predicate,
+    LogicalType, PredicateOp, ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap,
+    VectorBatch, eval_column_predicate,
 };
 use stury::ops::query::{StyTableSource, TableSource};
-use stury_fuzz::{TrackingBudget, backing_from_vec, push_string_view};
+use stury_fuzz::{
+    TrackingBudget, assert_row_tables_eq, backing_from_vec, flatten_rows, push_string_view,
+};
 
 const MAX_FUZZ_INPUT: usize = 65_536;
 const FUZZ_BUDGET_BYTES: usize = 256 * 1024;
@@ -69,39 +71,6 @@ fn rich_predicate(seed: u8, col: usize, ty: &LogicalType) -> ScanPredicate {
         },
     };
     ScanPredicate { col, op }
-}
-
-fn flatten_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
-    let mut rows = Vec::new();
-    for b in batches {
-        if let Some(ref sel) = b.sel {
-            for &r in sel {
-                rows.push(
-                    b.columns
-                        .iter()
-                        .map(|c| c.slice_row_typed_scalar(r as usize))
-                        .collect(),
-                );
-            }
-        } else {
-            for r in 0..b.raw_len {
-                rows.push(
-                    b.columns
-                        .iter()
-                        .map(|c| c.slice_row_typed_scalar(r))
-                        .collect(),
-                );
-            }
-        }
-    }
-    rows
-}
-
-fn scalar_bit_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
-    match (a, b) {
-        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => x.to_bits() == y.to_bits(),
-        _ => a == b,
-    }
 }
 
 fn fuzz_container_reader(data: &[u8]) {
@@ -304,7 +273,7 @@ fn fuzz_differential_pruning(data: &[u8]) {
     let full = reader
         .read_all_batches(StyReadOptions::default(), &InlineExecutor, &NeverCancel)
         .expect("full scan");
-    let full_rows = flatten_rows(&full);
+    let full_rows = flatten_rows(&full, true);
     assert_eq!(full_rows.len(), rows);
 
     // Build 1 or 2 predicates over distinct projected columns and compare pruned scan vs in-memory filter!
@@ -338,7 +307,7 @@ fn fuzz_differential_pruning(data: &[u8]) {
             &NeverCancel,
         )
         .expect("pruned scan");
-    let pruned_rows = flatten_rows(&pruned);
+    let pruned_rows = flatten_rows(&pruned, true);
 
     // Compute ground truth by applying the exact same predicates in memory to `full`.
     let mut expected_rows = Vec::new();
@@ -368,19 +337,12 @@ fn fuzz_differential_pruning(data: &[u8]) {
         }
     }
 
-    assert_eq!(
-        pruned_rows.len(),
-        expected_rows.len(),
-        "pruning row count mismatch (preds={preds:?})"
+    assert_row_tables_eq(
+        &pruned_rows,
+        &expected_rows,
+        false,
+        &format!("pruning mismatch (preds={preds:?})"),
     );
-    for (i, (a, b)) in pruned_rows.iter().zip(expected_rows.iter()).enumerate() {
-        for (c, (sa, sb)) in a.iter().zip(b.iter()).enumerate() {
-            assert!(
-                scalar_bit_eq(sa, sb),
-                "pruning value mismatch at row {i} col {c}: {sa:?} vs {sb:?}"
-            );
-        }
-    }
 
     // Verify `fetch_rows` point lookup parity (including unsorted + duplicate ordinals).
     let lookup_ords: Vec<u64> = payload
@@ -391,20 +353,12 @@ fn fuzz_differential_pruning(data: &[u8]) {
     let fetched = reader
         .fetch_rows(&lookup_ords, None, &StyReadOptions::default(), &NeverCancel)
         .expect("fetch_rows");
-    let fetched_rows = flatten_rows(&[fetched]);
-    assert_eq!(fetched_rows.len(), lookup_ords.len());
-    for (i, &ord) in lookup_ords.iter().enumerate() {
-        for (c, (sa, sb)) in fetched_rows[i]
-            .iter()
-            .zip(full_rows[ord as usize].iter())
-            .enumerate()
-        {
-            assert!(
-                scalar_bit_eq(sa, sb),
-                "fetch_rows mismatch at pos {i} ord {ord} col {c}: {sa:?} vs {sb:?}"
-            );
-        }
-    }
+    let fetched_rows = flatten_rows(&[fetched], true);
+    let expected_fetched: Vec<Vec<ScalarValue>> = lookup_ords
+        .iter()
+        .map(|&ord| full_rows[ord as usize].clone())
+        .collect();
+    assert_row_tables_eq(&fetched_rows, &expected_fetched, false, "fetch_rows");
 }
 
 fuzz_target!(|data: &[u8]| {

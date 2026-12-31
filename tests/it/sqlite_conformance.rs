@@ -509,59 +509,40 @@ con.close()
         db_path.to_str().unwrap()
     );
     let _ = run_py_sqlite(&script);
-    let bin = env!("CARGO_BIN_EXE_stury");
+    use crate::common::cli::{cli_err, cli_err_contains, cli_ok_contains};
     let db_s = db_path.to_str().unwrap();
 
-    let join = Command::new(bin)
-        .args([
+    cli_ok_contains(
+        &[
             "--sql",
             "SELECT u.name, o.total FROM users u JOIN orders o ON u.id = o.user_id ORDER BY u.name",
             db_s,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        join.status.success(),
-        "{}",
-        String::from_utf8_lossy(&join.stderr)
+        ],
+        None,
+        &["alice", "50", "bob"],
     );
-    let jout = String::from_utf8_lossy(&join.stdout);
-    assert!(jout.contains("alice") && jout.contains("50") && jout.contains("bob"));
-
-    let sheet = Command::new(bin)
-        .args([
+    cli_ok_contains(
+        &[
             "--sql",
             "SELECT name FROM _ ORDER BY id",
             "--sheet",
             "users",
             db_s,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        sheet.status.success(),
-        "{}",
-        String::from_utf8_lossy(&sheet.stderr)
+        ],
+        None,
+        &["alice", "bob"],
     );
-    let sout = String::from_utf8_lossy(&sheet.stdout);
-    assert!(sout.contains("alice") && sout.contains("bob"));
-
-    let from_csv = Command::new(bin)
-        .args(["--from", "csv", "--sql", "SELECT * FROM users", db_s])
-        .output()
-        .unwrap();
-    assert!(
-        !from_csv.status.success(),
-        "--from csv must ignore SQLite tables"
+    cli_err(
+        &["--from", "csv", "--sql", "SELECT * FROM users", db_s],
+        None,
     );
 
     std::fs::write(format!("{db_s}-wal"), b"wal-data").unwrap();
-    let wal = Command::new(bin).args(["validate", db_s]).output().unwrap();
-    assert!(wal.status.success());
-    let werr = String::from_utf8_lossy(&wal.stderr);
-    assert!(
-        werr.contains("-wal") && werr.contains(&format!("'{db_s}'")),
-        "got: {werr}"
+    cli_err_contains(
+        &["validate", db_s],
+        None,
+        0,
+        &["-wal", &format!("'{db_s}'")],
     );
 }
 
@@ -815,23 +796,15 @@ con.close()
         db_path.to_str().unwrap()
     );
     let _ = run_py_sqlite(&script);
-    let bin = env!("CARGO_BIN_EXE_stury");
     let db_s = db_path.to_str().unwrap();
-
-    let out = Command::new(bin)
-        .args([
+    let sout = crate::common::cli::cli_ok(
+        &[
             "--sq",
             "~sql{ SELECT u.name, o.total FROM users u JOIN orders o ON u.id = o.user_id ORDER BY u.id }",
             db_s,
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "sq multi-table attach failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
+        ],
+        None,
     );
-    let sout = String::from_utf8_lossy(&out.stdout);
     assert!(
         sout.contains("alice")
             && sout.contains("50")
@@ -902,10 +875,6 @@ fn ddlless_sqlite_table_source_caps_wider_later_rows() {
         res[0].columns[0].slice_row_typed_scalar(1),
         stury::model::columnar::ScalarValue::Int64(1)
     );
-}
-
-fn stury_bin() -> &'static str {
-    env!("CARGO_BIN_EXE_stury")
 }
 
 fn verify_sqlite_with_python(db_path: &std::path::Path, check_script: &str) {
@@ -1112,8 +1081,11 @@ assert con.execute("SELECT label FROM rows12k WHERE id = 7777").fetchone() == ("
     }
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn cli_fmt_and_sql_to_sqlite_passes_integrity_check() {
+    use crate::common::cli::cli_ok;
+
     let tmp = TempDirGuard::new("cli_to_sqlite");
     let csv_path = tmp.root().join("sales.csv");
     std::fs::write(
@@ -1124,21 +1096,16 @@ fn cli_fmt_and_sql_to_sqlite_passes_integrity_check() {
 
     // 1. stury fmt --to sqlite
     let out_fmt = tmp.root().join("sales_fmt.sqlite");
-    let st = Command::new(stury_bin())
-        .args([
+    cli_ok(
+        &[
             "fmt",
             "--to",
             "sqlite",
             "-o",
             out_fmt.to_str().unwrap(),
             csv_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        st.status.success(),
-        "fmt --to sqlite failed: {}",
-        String::from_utf8_lossy(&st.stderr)
+        ],
+        None,
     );
     verify_sqlite_with_python(
         &out_fmt,
@@ -1153,8 +1120,8 @@ assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (3,)
 
     // 2. stury --sql '...' --to sqlite --out-sheet summary
     let out_sql = tmp.root().join("summary.sqlite");
-    let st2 = Command::new(stury_bin())
-        .args([
+    cli_ok(
+        &[
             "--sql",
             "SELECT region, SUM(amount) AS total FROM input GROUP BY region ORDER BY region",
             "--to",
@@ -1164,13 +1131,8 @@ assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (3,)
             "-o",
             out_sql.to_str().unwrap(),
             csv_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        st2.status.success(),
-        "--sql --to sqlite failed: {}",
-        String::from_utf8_lossy(&st2.stderr)
+        ],
+        None,
     );
     verify_sqlite_with_python(
         &out_sql,
@@ -1185,8 +1147,10 @@ assert rows == [("eu", 25.0), ("us", 25.0)], rows
     );
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn cli_pipeline_end_to_end_sql_anonymize_check_sqlite_and_partitioned() {
+    use crate::common::cli::{cli_expect_raw, cli_ok, cli_ok_contains};
     let tmp = TempDirGuard::new("cli_pipeline_e2e");
     let dir = tmp.root();
 
@@ -1255,28 +1219,15 @@ table = "clean_orders"
     .unwrap();
 
     // --dry-run must print plan and write NO files
-    let dry = Command::new(stury_bin())
-        .args(["pipeline", spec_toml.to_str().unwrap(), "--dry-run"])
-        .output()
-        .unwrap();
-    assert!(
-        dry.status.success(),
-        "pipeline --dry-run failed: {}",
-        String::from_utf8_lossy(&dry.stderr)
+    cli_ok_contains(
+        &["pipeline", spec_toml.to_str().unwrap(), "--dry-run"],
+        None,
+        &["Pipeline Plan: orders-etl"],
     );
-    assert!(String::from_utf8_lossy(&dry.stdout).contains("Pipeline Plan: orders-etl"));
     assert!(!dir.join("clean_orders.sqlite").exists());
 
     // Execute full pipeline
-    let run = Command::new(stury_bin())
-        .args(["pipeline", spec_toml.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        run.status.success(),
-        "pipeline execution failed: {}",
-        String::from_utf8_lossy(&run.stderr)
-    );
+    cli_ok(&["pipeline", spec_toml.to_str().unwrap()], None);
 
     verify_sqlite_with_python(
         &dir.join("clean_orders.sqlite"),
@@ -1316,19 +1267,14 @@ partition_by = ["region"]
 "#,
     )
     .unwrap();
-    let run_cfg = Command::new(stury_bin())
-        .args([
+    cli_ok(
+        &[
             "pipeline",
             "part_out",
             "--config",
             cfg_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        run_cfg.status.success(),
-        "stury.toml named pipeline failed: {}",
-        String::from_utf8_lossy(&run_cfg.stderr)
+        ],
+        None,
     );
     assert!(dir.join("part_parquet/region=us").is_dir());
     assert!(dir.join("part_parquet/region=eu").is_dir());
@@ -1346,27 +1292,22 @@ partition_by = ["region"]
 }"#,
     )
     .unwrap();
-    let run_fail = Command::new(stury_bin())
-        .args(["pipeline", fail_spec.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert_eq!(run_fail.status.code(), Some(1));
+    cli_expect_raw(&["pipeline", fail_spec.to_str().unwrap()], None, 1);
     assert!(!dir.join("should_not_exist.ndjson").exists());
 
     // 4. YAML pipeline spec with `jq` query stage + `sq` query stage + Parquet -> SQLite conversion
     let pq_path = dir.join("orders.parquet");
-    let st_pq = Command::new(stury_bin())
-        .args([
+    cli_ok(
+        &[
             "fmt",
             "--to",
             "parquet",
             "-o",
             pq_path.to_str().unwrap(),
             dir.join("orders.csv").to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(st_pq.status.success());
+        ],
+        None,
+    );
 
     let yaml_spec = dir.join("etl.yaml");
     std::fs::write(
@@ -1389,15 +1330,7 @@ sink:
 "#,
     )
     .unwrap();
-    let run_yaml = Command::new(stury_bin())
-        .args(["pipeline", yaml_spec.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        run_yaml.status.success(),
-        "YAML jq+sq pipeline failed: {}",
-        String::from_utf8_lossy(&run_yaml.stderr)
-    );
+    cli_ok(&["pipeline", yaml_spec.to_str().unwrap()], None);
     verify_sqlite_with_python(
         &dir.join("from_yaml.sqlite"),
         r#"
@@ -1414,21 +1347,16 @@ assert rows == [(1, "us", 241.0), (3, "eu", 160.0)], rows
     let json_path = dir.join("items.json");
     std::fs::write(&json_path, r#"[{"k":"a","v":1},{"k":"b","v":2}]"#).unwrap();
     let json_sqlite = dir.join("from_json.sqlite");
-    let st_json = Command::new(stury_bin())
-        .args([
+    cli_ok(
+        &[
             "fmt",
             "--to",
             "sqlite",
             "-o",
             json_sqlite.to_str().unwrap(),
             json_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        st_json.status.success(),
-        "json -> sqlite failed: {}",
-        String::from_utf8_lossy(&st_json.stderr)
+        ],
+        None,
     );
     verify_sqlite_with_python(
         &json_sqlite,
@@ -1441,34 +1369,28 @@ assert con.execute('SELECT k, v FROM "data" ORDER BY k').fetchall() == [("a", 1)
     );
 
     let xlsx_path = dir.join("items.xlsx");
-    let st_xlsx = Command::new(stury_bin())
-        .args([
+    cli_ok(
+        &[
             "fmt",
             "--to",
             "xlsx",
             "-o",
             xlsx_path.to_str().unwrap(),
             dir.join("orders.csv").to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(st_xlsx.status.success());
+        ],
+        None,
+    );
     let xlsx_sqlite = dir.join("from_xlsx.sqlite");
-    let st_x2s = Command::new(stury_bin())
-        .args([
+    cli_ok(
+        &[
             "fmt",
             "--to",
             "sqlite",
             "-o",
             xlsx_sqlite.to_str().unwrap(),
             xlsx_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        st_x2s.status.success(),
-        "xlsx -> sqlite failed: {}",
-        String::from_utf8_lossy(&st_x2s.stderr)
+        ],
+        None,
     );
     verify_sqlite_with_python(
         &xlsx_sqlite,
@@ -1591,8 +1513,10 @@ assert rows == [(None,)] * 7, rows
     );
 }
 
+#[cfg(feature = "cli")]
 #[test]
 fn pipeline_regressions_cwd_output_jq_variant_per_field_and_proto_avro_check() {
+    use crate::common::cli::{cli_ok, cli_ok_in};
     use stury::host::{InlineExecutor, NoopClock};
     use stury::lang::sql::TableSchema;
     use stury::model::columnar::{ColumnData, ColumnVector, TimeUnit, VectorBatch};
@@ -1623,20 +1547,15 @@ path = "default_in_specs.ndjson"
 "#,
     )
     .unwrap();
-    let run_cwd = Command::new(stury_bin())
-        .current_dir(&work_cwd)
-        .args([
+    cli_ok_in(
+        &work_cwd,
+        &[
             "pipeline",
             spec_path.to_str().unwrap(),
             "-o",
             "out_in_cwd.ndjson",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        run_cwd.status.success(),
-        "pipeline -o failed: {}",
-        String::from_utf8_lossy(&run_cwd.stderr)
+        ],
+        None,
     );
     assert!(
         work_cwd.join("out_in_cwd.ndjson").is_file(),
@@ -2019,14 +1938,6 @@ path = "checked.ndjson"
 "#,
     )
     .unwrap();
-    let pa_out = Command::new(stury_bin())
-        .args(["pipeline", cli_pa_spec.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(
-        pa_out.status.success(),
-        "CLI proto+avro pipeline check failed: {}",
-        String::from_utf8_lossy(&pa_out.stderr)
-    );
+    cli_ok(&["pipeline", cli_pa_spec.to_str().unwrap()], None);
     assert!(sub.join("checked.ndjson").is_file());
 }

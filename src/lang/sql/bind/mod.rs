@@ -447,21 +447,8 @@ impl<'a> Binder<'a> {
         {
             return input;
         }
-        let exprs = in_scope
-            .cols
-            .iter()
-            .zip(&target.cols)
-            .enumerate()
-            .map(|(i, (a, b))| {
-                let c = self.plan.exprs_mut().col(ColId(i as u32));
-                if a.ty == b.ty {
-                    c
-                } else {
-                    self.plan.exprs_mut().cast(c, b.ty.clone())
-                }
-            })
-            .collect();
-        self.add_project(input, exprs, target)
+        let mapping: Vec<Option<usize>> = (0..in_scope.cols.len()).map(Some).collect();
+        self.project_by_name(input, in_scope, &mapping, target)
     }
 
     pub(super) fn bind_stmt(&mut self, stmt: &Stmt) -> Result<(PlanId, Scope), SqlError> {

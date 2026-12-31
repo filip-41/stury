@@ -3,6 +3,10 @@
 
 use std::sync::Arc;
 
+use crate::common::sql::{
+    assert_exec_err_all, assert_rows, bval, engine_with, explain, explain_optimized, fval, int,
+    mk_table, nil, txt,
+};
 use stury::host::{InlineExecutor, MemSpillIo, NeverCancel, NoopClock, ThreadPoolExecutor};
 use stury::ir::{
     AsofCmp, AsofSpec, AsofTolerance, JoinKind, JoinSpec, PlanArena, PlanOp, RangeJoinSpec,
@@ -10,61 +14,6 @@ use stury::ir::{
 use stury::lang::sql::TableSchema;
 use stury::model::columnar::{LogicalType, ScalarValue, TimeUnit};
 use stury::ops::query::{BatchTableSource, QueryEngine, QueryOptions};
-
-#[inline]
-const fn int(v: i64) -> ScalarValue {
-    ScalarValue::Int64(v)
-}
-#[inline]
-const fn fval(v: f64) -> ScalarValue {
-    ScalarValue::Float64(v)
-}
-#[inline]
-const fn bval(v: bool) -> ScalarValue {
-    ScalarValue::Bool(v)
-}
-#[inline]
-fn txt(v: impl Into<String>) -> ScalarValue {
-    ScalarValue::Utf8(v.into())
-}
-#[inline]
-const fn nil() -> ScalarValue {
-    ScalarValue::Null
-}
-#[track_caller]
-fn assert_rows(eng: &QueryEngine, sql: &str, expected: &[Vec<ScalarValue>]) {
-    let res = eng.query_sql_serial(sql).unwrap();
-    assert_eq!(res.rows(), expected, "SQL: {sql}");
-}
-
-fn engine_with(tables: Vec<(&str, TableSchema, Vec<Vec<ScalarValue>>)>) -> QueryEngine {
-    let mut eng = QueryEngine::new();
-    for (name, schema, rows) in tables {
-        eng = eng.with_table(
-            name,
-            Arc::new(BatchTableSource::from_rows(schema, &rows).unwrap()),
-        );
-    }
-    eng
-}
-
-fn explain(eng: &QueryEngine, sql: &str) -> String {
-    let res = eng
-        .query_sql_serial(&format!("EXPLAIN {sql}"))
-        .expect("EXPLAIN failed");
-    match &res.rows()[0][0] {
-        ScalarValue::Utf8(s) => s.clone(),
-        other => panic!("expected Utf8 explain output, got {other:?}"),
-    }
-}
-
-fn explain_optimized(eng: &QueryEngine, sql: &str) -> String {
-    let full = explain(eng, sql);
-    full.split("== Optimized Physical Plan ==")
-        .nth(1)
-        .unwrap_or(&full)
-        .to_string()
-}
 
 #[test]
 fn shared_cte_single_scan_isolated_consumer_filters_and_union_pruning() {
@@ -257,66 +206,52 @@ fn asof_inner_and_left_all_four_comparators_and_keyed() {
             .collect::<Vec<_>>()
     };
 
-    // Ge: greatest r.ts <= l.ts
-    assert_eq!(
-        run(
-            "SELECT l.qty, r.px FROM l ASOF JOIN r ON l.sym = r.sym AND l.ts >= r.ts ORDER BY l.qty"
+    for (sql, want) in [
+        (
+            "SELECT l.qty, r.px FROM l ASOF JOIN r ON l.sym = r.sym AND l.ts >= r.ts ORDER BY l.qty",
+            vec![(2, Some(100)), (3, Some(100)), (4, Some(200))],
         ),
-        vec![(2, Some(100)), (3, Some(100)), (4, Some(200))]
-    );
-    assert_eq!(
-        run(
-            "SELECT l.qty, r.px FROM l ASOF LEFT JOIN r ON l.sym = r.sym AND l.ts >= r.ts ORDER BY l.qty"
+        (
+            "SELECT l.qty, r.px FROM l ASOF LEFT JOIN r ON l.sym = r.sym AND l.ts >= r.ts ORDER BY l.qty",
+            vec![
+                (1, None),
+                (2, Some(100)),
+                (3, Some(100)),
+                (4, Some(200)),
+                (5, None),
+            ],
         ),
-        vec![
-            (1, None),
-            (2, Some(100)),
-            (3, Some(100)),
-            (4, Some(200)),
-            (5, None)
-        ]
-    );
-    // Gt: greatest r.ts < l.ts
-    assert_eq!(
-        run(
-            "SELECT l.qty, r.px FROM l ASOF JOIN r ON l.sym = r.sym AND l.ts > r.ts ORDER BY l.qty"
+        (
+            "SELECT l.qty, r.px FROM l ASOF JOIN r ON l.sym = r.sym AND l.ts > r.ts ORDER BY l.qty",
+            vec![(3, Some(100)), (4, Some(200))],
         ),
-        vec![(3, Some(100)), (4, Some(200))]
-    );
-    // Le: least r.ts >= l.ts
-    assert_eq!(
-        run(
-            "SELECT l.qty, r.px FROM l ASOF LEFT JOIN r ON l.sym = r.sym AND l.ts <= r.ts ORDER BY l.qty"
+        (
+            "SELECT l.qty, r.px FROM l ASOF LEFT JOIN r ON l.sym = r.sym AND l.ts <= r.ts ORDER BY l.qty",
+            vec![
+                (1, Some(100)),
+                (2, Some(100)),
+                (3, Some(200)),
+                (4, None),
+                (5, None),
+            ],
         ),
-        vec![
-            (1, Some(100)),
-            (2, Some(100)),
-            (3, Some(200)),
-            (4, None),
-            (5, None)
-        ]
-    );
-    // Lt: least r.ts > l.ts
-    assert_eq!(
-        run(
-            "SELECT l.qty, r.px FROM l ASOF LEFT JOIN r ON l.sym = r.sym AND l.ts < r.ts ORDER BY l.qty"
+        (
+            "SELECT l.qty, r.px FROM l ASOF LEFT JOIN r ON l.sym = r.sym AND l.ts < r.ts ORDER BY l.qty",
+            vec![
+                (1, Some(100)),
+                (2, Some(200)),
+                (3, Some(200)),
+                (4, None),
+                (5, None),
+            ],
         ),
-        vec![
-            (1, Some(100)),
-            (2, Some(200)),
-            (3, Some(200)),
-            (4, None),
-            (5, None)
-        ]
-    );
-
-    // Flipped operand order (`r.ts <= l.ts` == `l.ts >= r.ts`).
-    assert_eq!(
-        run(
-            "SELECT l.qty, r.px FROM l ASOF JOIN r ON l.sym = r.sym AND r.ts <= l.ts ORDER BY l.qty"
+        (
+            "SELECT l.qty, r.px FROM l ASOF JOIN r ON l.sym = r.sym AND r.ts <= l.ts ORDER BY l.qty",
+            vec![(2, Some(100)), (3, Some(100)), (4, Some(200))],
         ),
-        vec![(2, Some(100)), (3, Some(100)), (4, Some(200))]
-    );
+    ] {
+        assert_eq!(run(sql), want, "SQL: {sql}");
+    }
 }
 
 #[test]
@@ -432,21 +367,18 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
     );
 
     // 4. Rejections: USING, NATURAL, arbitrary cross-side residual, negative/NaN tolerance, tz mismatch.
-    let bad_queries = [
-        "SELECT * FROM l ASOF JOIN r USING (ts)",
-        "SELECT * FROM l NATURAL ASOF JOIN r",
-        "SELECT * FROM l ASOF JOIN r ON l.ts >= r.ts AND l.id != r.id",
-        "SELECT * FROM l ASOF JOIN r ON l.ts >= r.ts TOLERANCE -5",
-        "SELECT * FROM l ASOF JOIN r ON l.ts >= r.ts TOLERANCE -1.5",
-        "SELECT * FROM l ASOF JOIN r ON l.ts >= r.ts TOLERANCE INTERVAL '-5 seconds'",
-        "SELECT * FROM l ASOF RIGHT JOIN r ON l.ts >= r.ts",
-    ];
-    for q in bad_queries {
-        assert!(
-            eng_d.query_sql_serial(q).is_err(),
-            "expected error for: {q}"
-        );
-    }
+    assert_exec_err_all(
+        &eng_d,
+        &[
+            "SELECT * FROM l ASOF JOIN r USING (ts)",
+            "SELECT * FROM l NATURAL ASOF JOIN r",
+            "SELECT * FROM l ASOF JOIN r ON l.ts >= r.ts AND l.id != r.id",
+            "SELECT * FROM l ASOF JOIN r ON l.ts >= r.ts TOLERANCE -5",
+            "SELECT * FROM l ASOF JOIN r ON l.ts >= r.ts TOLERANCE -1.5",
+            "SELECT * FROM l ASOF JOIN r ON l.ts >= r.ts TOLERANCE INTERVAL '-5 seconds'",
+            "SELECT * FROM l ASOF RIGHT JOIN r ON l.ts >= r.ts",
+        ],
+    );
     let tz_l = TableSchema::from_pairs([(
         "ts",
         LogicalType::Timestamp64 {
@@ -474,7 +406,7 @@ fn asof_tolerance_null_nan_skipping_tie_break_and_rejections() {
         cmp: AsofCmp::Ge,
         tolerance: Some(AsofTolerance::Float(f64::NAN)),
     });
-    let l_b = crate::sql_conformance::mk_table(
+    let l_b = mk_table(
         [("id", LogicalType::Int64), ("ts", LogicalType::Float64)],
         &[vec![int(1), fval(1.0)]],
     );
@@ -952,109 +884,38 @@ fn asof_and_range_cross_category_bounds_variant_and_syntax_checks() {
         ),
     ]);
 
+    let ts_sec = |ticks: i64, tz_id: u16| ScalarValue::Timestamp64 {
+        ticks,
+        unit: TimeUnit::Second,
+        tz_id,
+    };
     let mut loose_opts = QueryOptions::default();
     loose_opts.sql.strict_string_number_cmp = false;
-    let eng = QueryEngine::new()
-        .with_options(loose_opts)
-        .with_table(
-            "ti",
-            Arc::new(
-                BatchTableSource::from_rows(s_int.clone(), &[vec![int(10)], vec![int(20)]])
-                    .unwrap(),
-            ),
-        )
-        .with_table(
-            "ts",
-            Arc::new(
-                BatchTableSource::from_rows(s_str.clone(), &[vec![txt("a")], vec![txt("c")]])
-                    .unwrap(),
-            ),
-        )
-        .with_table(
-            "td",
-            Arc::new(
-                BatchTableSource::from_rows(s_date.clone(), &[vec![ScalarValue::Date32(5)]])
-                    .unwrap(),
-            ),
-        )
-        .with_table(
-            "tt0",
-            Arc::new(
-                BatchTableSource::from_rows(
-                    s_ts0.clone(),
-                    &[vec![ScalarValue::Timestamp64 {
-                        ticks: 100,
-                        unit: TimeUnit::Second,
-                        tz_id: 0,
-                    }]],
-                )
-                .unwrap(),
-            ),
-        )
-        .with_table(
-            "tt1",
-            Arc::new(
-                BatchTableSource::from_rows(
-                    s_ts1,
-                    &[vec![ScalarValue::Timestamp64 {
-                        ticks: 100,
-                        unit: TimeUnit::Second,
-                        tz_id: 1,
-                    }]],
-                )
-                .unwrap(),
-            ),
-        )
-        .with_table(
-            "tv_mix",
-            Arc::new(
-                BatchTableSource::from_rows(s_var, &[vec![int(1)], vec![txt("oops")]]).unwrap(),
-            ),
-        )
-        .with_table(
-            "ri",
-            Arc::new(
-                BatchTableSource::from_rows(s_rng_i.clone(), &[vec![int(0), int(100)]]).unwrap(),
-            ),
-        )
-        .with_table(
-            "rt1",
-            Arc::new(
-                BatchTableSource::from_rows(
-                    s_rng_ts1,
-                    &[vec![
-                        ScalarValue::Timestamp64 {
-                            ticks: 0,
-                            unit: TimeUnit::Second,
-                            tz_id: 1,
-                        },
-                        ScalarValue::Timestamp64 {
-                            ticks: 200,
-                            unit: TimeUnit::Second,
-                            tz_id: 1,
-                        },
-                    ]],
-                )
-                .unwrap(),
-            ),
-        );
+    let eng = engine_with(vec![
+        ("ti", s_int, vec![vec![int(10)], vec![int(20)]]),
+        ("ts", s_str, vec![vec![txt("a")], vec![txt("c")]]),
+        ("td", s_date, vec![vec![ScalarValue::Date32(5)]]),
+        ("tt0", s_ts0, vec![vec![ts_sec(100, 0)]]),
+        ("tt1", s_ts1, vec![vec![ts_sec(100, 1)]]),
+        ("tv_mix", s_var, vec![vec![int(1)], vec![txt("oops")]]),
+        ("ri", s_rng_i, vec![vec![int(0), int(100)]]),
+        ("rt1", s_rng_ts1, vec![vec![ts_sec(0, 1), ts_sec(200, 1)]]),
+    ])
+    .with_options(loose_opts);
 
-    // Cross-category ASOF rejections (even when strict_string_number_cmp is false).
-    for q in [
-        "SELECT * FROM ts ASOF JOIN ti ON ts.k >= ti.k",
-        "SELECT * FROM td ASOF JOIN ti ON td.k >= ti.k",
-        "SELECT * FROM ts ASOF JOIN td ON ts.k >= td.k",
-        "SELECT * FROM ts a ASOF JOIN ts b ON a.k >= b.k TOLERANCE 5",
-        "SELECT * FROM ts a ASOF JOIN ts b ON a.k >= b.k TOLERANCE 1.5",
-        "SELECT * FROM ti a ASOF JOIN ti b ON a.k >= b.k TOLERANCE INTERVAL '1 second'",
-        "SELECT * FROM ts a ASOF JOIN ts b ON a.k >= b.k TOLERANCE INTERVAL '1 second'",
-        "SELECT * FROM tv_mix a ASOF JOIN tv_mix b ON a.k >= b.k",
-    ] {
-        assert!(
-            eng.query_sql_serial(q).is_err(),
-            "expected cross-category/tolerance ASOF error for: {q}"
-        );
-    }
+    assert_exec_err_all(
+        &eng,
+        &[
+            "SELECT * FROM ts ASOF JOIN ti ON ts.k >= ti.k",
+            "SELECT * FROM td ASOF JOIN ti ON td.k >= ti.k",
+            "SELECT * FROM ts ASOF JOIN td ON ts.k >= td.k",
+            "SELECT * FROM ts a ASOF JOIN ts b ON a.k >= b.k TOLERANCE 5",
+            "SELECT * FROM ts a ASOF JOIN ts b ON a.k >= b.k TOLERANCE 1.5",
+            "SELECT * FROM ti a ASOF JOIN ti b ON a.k >= b.k TOLERANCE INTERVAL '1 second'",
+            "SELECT * FROM ts a ASOF JOIN ts b ON a.k >= b.k TOLERANCE INTERVAL '1 second'",
+            "SELECT * FROM tv_mix a ASOF JOIN tv_mix b ON a.k >= b.k",
+        ],
+    );
 
     // Pure Utf8 ASOF without tolerance still works cleanly!
     let utf8_ok = eng
@@ -1132,99 +993,56 @@ fn asof_and_range_cross_category_bounds_variant_and_syntax_checks() {
         eng.execute(&q, &InlineExecutor, &NeverCancel, &NoopClock)
     };
 
-    // Out-of-bounds right_hi
-    assert!(
-        run_ir_range(
+    let btw = |right_hi: usize| RangeJoinSpec::Between {
+        left_col: 0,
+        right_lo: 0,
+        right_hi,
+        lo_inclusive: true,
+        hi_inclusive: true,
+    };
+    for (lt, lty, rt, rty, spec) in [
+        (
             "ti",
             vec![LogicalType::Int64],
             "ri",
-            vec![LogicalType::Int64, LogicalType::Int64],
-            JoinSpec::new(JoinKind::Inner, Vec::new(), Vec::new()).with_range(
-                RangeJoinSpec::Between {
-                    left_col: 0,
-                    right_lo: 0,
-                    right_hi: 99,
-                    lo_inclusive: true,
-                    hi_inclusive: true,
-                }
-            ),
-        )
-        .is_err()
-    );
-    // Mismatched equality key arity
-    assert!(
-        run_ir_range(
+            vec![LogicalType::Int64; 2],
+            JoinSpec::new(JoinKind::Inner, vec![], vec![]).with_range(btw(99)),
+        ),
+        (
             "ti",
             vec![LogicalType::Int64],
             "ri",
-            vec![LogicalType::Int64, LogicalType::Int64],
-            JoinSpec::new(JoinKind::Inner, vec![0], Vec::new()).with_range(
-                RangeJoinSpec::Between {
-                    left_col: 0,
-                    right_lo: 0,
-                    right_hi: 1,
-                    lo_inclusive: true,
-                    hi_inclusive: true,
-                }
-            ),
-        )
-        .is_err()
-    );
-    // Cross-category Date32 vs Int64 in direct IR Between
-    assert!(
-        run_ir_range(
+            vec![LogicalType::Int64; 2],
+            JoinSpec::new(JoinKind::Inner, vec![0], vec![]).with_range(btw(1)),
+        ),
+        (
             "td",
             vec![LogicalType::Date32],
             "ri",
-            vec![LogicalType::Int64, LogicalType::Int64],
-            JoinSpec::new(JoinKind::Inner, Vec::new(), Vec::new()).with_range(
-                RangeJoinSpec::Between {
-                    left_col: 0,
-                    right_lo: 0,
-                    right_hi: 1,
-                    lo_inclusive: true,
-                    hi_inclusive: true,
-                }
-            ),
-        )
-        .is_err()
-    );
-    // Cross-category Utf8 vs Int64 in direct IR Between
-    assert!(
-        run_ir_range(
+            vec![LogicalType::Int64; 2],
+            JoinSpec::new(JoinKind::Inner, vec![], vec![]).with_range(btw(1)),
+        ),
+        (
             "ts",
             vec![LogicalType::Utf8],
             "ri",
-            vec![LogicalType::Int64, LogicalType::Int64],
-            JoinSpec::new(JoinKind::Inner, Vec::new(), Vec::new()).with_range(
-                RangeJoinSpec::Between {
-                    left_col: 0,
-                    right_lo: 0,
-                    right_hi: 1,
-                    lo_inclusive: true,
-                    hi_inclusive: true,
-                }
-            ),
-        )
-        .is_err()
-    );
-    // Runtime Variant category mix in direct IR Inequality
-    assert!(
-        run_ir_range(
+            vec![LogicalType::Int64; 2],
+            JoinSpec::new(JoinKind::Inner, vec![], vec![]).with_range(btw(1)),
+        ),
+        (
             "tv_mix",
             vec![LogicalType::Variant],
             "tv_mix",
             vec![LogicalType::Variant],
-            JoinSpec::new(JoinKind::Inner, Vec::new(), Vec::new()).with_range(
-                RangeJoinSpec::Inequality {
-                    left_col: 0,
-                    right_col: 0,
-                    cmp: AsofCmp::Ge,
-                }
-            ),
-        )
-        .is_err()
-    );
+            JoinSpec::new(JoinKind::Inner, vec![], vec![]).with_range(RangeJoinSpec::Inequality {
+                left_col: 0,
+                right_col: 0,
+                cmp: AsofCmp::Ge,
+            }),
+        ),
+    ] {
+        assert!(run_ir_range(lt, lty, rt, rty, spec).is_err());
+    }
 
     // Nit 14: LEFT OUTER ASOF JOIN accepted, RIGHT/FULL [OUTER] ASOF JOIN rejected with exact msg.
     let lo_asof = eng

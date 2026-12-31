@@ -94,14 +94,18 @@ pub(crate) const DEFAULT_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
 /// Mersenne prime `P = 2^61 - 1` used for exact rational cross-type numeric hashing.
 pub const MERSENNE_P: u64 = (1u64 << 61) - 1;
 
+/// Modular multiplication `(a * b) mod (2^61 - 1)` for inputs `< MERSENNE_P`.
 #[inline(always)]
-const fn mul_mod_p(a: u64, b: u64) -> u64 {
+#[must_use]
+pub(crate) const fn mul_mod_p(a: u64, b: u64) -> u64 {
     let prod = (a as u128) * (b as u128);
     let r = ((prod as u64) & MERSENNE_P) + ((prod >> 61) as u64);
     if r >= MERSENNE_P { r - MERSENNE_P } else { r }
 }
 
-const fn pow_mod_p(mut base: u64, mut exp: u32) -> u64 {
+/// Modular exponentiation `base^exp mod (2^61 - 1)` for `base < MERSENNE_P`.
+#[must_use]
+pub(crate) const fn pow_mod_p(mut base: u64, mut exp: u32) -> u64 {
     let mut acc = 1u64;
     while exp > 0 {
         if (exp & 1) != 0 {

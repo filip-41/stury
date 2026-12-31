@@ -824,6 +824,64 @@ fn load_cell_payload<R: ReadAt + ?Sized>(
     Ok((total, true))
 }
 
+#[inline]
+fn check_page_no(page_no: u32, max_pages: u32) -> Result<(), SqliteError> {
+    if page_no == 0 || page_no > max_pages {
+        return Err(SqliteError::Corrupt(format!(
+            "SQLite page number {page_no} out of range (1..={max_pages})"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_and_validate_page<R: ReadAt + ?Sized>(
+    reader: &R,
+    header: &SqliteHeader,
+    max_pages: u32,
+    page_no: u32,
+    is_index: bool,
+    free_pages: &mut Vec<Vec<u8>>,
+    read_ahead: Option<&mut ReadAheadSlab>,
+    spans: &mut Vec<(usize, usize)>,
+    free_cells: Option<&mut Vec<Vec<LeafCellMeta>>>,
+) -> Result<(PageStorage, PageHeader, Vec<LeafCellMeta>), SqliteError> {
+    let storage = read_page_storage(reader, header, max_pages, page_no, free_pages, read_ahead)?;
+    let usable = header.usable_size as usize;
+    let page = page_slice(&storage, reader);
+    let hdr = parse_page_header(page_no, page, usable)?;
+    let ok_type = if is_index {
+        matches!(hdr.page_type, PAGE_INTERIOR_INDEX | PAGE_LEAF_INDEX)
+    } else {
+        matches!(hdr.page_type, PAGE_INTERIOR_TABLE | PAGE_LEAF_TABLE)
+    };
+    if !ok_type {
+        return Err(SqliteError::Corrupt(format!(
+            "unexpected SQLite B-tree page type 0x{:02x} on page {page_no}",
+            hdr.page_type
+        )));
+    }
+    let is_leaf = matches!(hdr.page_type, PAGE_LEAF_TABLE | PAGE_LEAF_INDEX);
+    if is_leaf && free_cells.is_none() {
+        return Ok((storage, hdr, Vec::new()));
+    }
+    let mut cells = if is_leaf {
+        free_cells.and_then(Vec::pop).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    validate_page_cells(
+        page_no,
+        page,
+        hdr,
+        usable,
+        max_pages,
+        spans,
+        is_leaf.then_some(&mut cells),
+    )?;
+    Ok((storage, hdr, cells))
+}
+
 /// Partitions a B-tree root into disjoint ordered child subtrees for parallel scanning.
 ///
 /// Expands at most 2 interior levels when the root alone has fewer than `target_subtrees`
@@ -841,161 +899,156 @@ pub fn partition_root_subtrees<R: ReadAt + ?Sized>(
     max_trailing_bytes: usize,
     cancel: &dyn CancelToken,
 ) -> Result<Option<BtreePartition>, SqliteError> {
-    if root_page == 0 || root_page > max_pages {
-        return Err(SqliteError::Corrupt(format!(
-            "SQLite page number {root_page} out of range (1..={max_pages})"
-        )));
-    }
-    let usable = header.usable_size as usize;
-    let mut visited_interior = PageBitset::new();
-    let mut seen_overflow = PageBitset::new();
-    let mut free_pages = Vec::new();
-    let mut spans = Vec::new();
-    let mut ovf_buf = Vec::new();
-    let mut ovf_payload = Vec::new();
-    let mut trailing_bytes = 0usize;
-    let mut trailing_exceeded = false;
+    check_page_no(root_page, max_pages)?;
 
-    let extract_interior = |page_no: u32,
-                            visited_int: &mut PageBitset,
-                            seen_ovf: &mut PageBitset,
-                            free_p: &mut Vec<Vec<u8>>,
-                            sp: &mut Vec<(usize, usize)>,
-                            ob: &mut Vec<u8>,
-                            op: &mut Vec<u8>,
-                            tb: &mut usize,
-                            te: &mut bool|
-     -> Result<Option<Vec<BtreeSubtree>>, SqliteError> {
-        if cancel.is_cancelled() {
-            return Err(SqliteError::Cancelled);
-        }
-        if page_no == 0 || page_no > max_pages {
-            return Err(SqliteError::Corrupt(format!(
-                "SQLite page number {page_no} out of range (1..={max_pages})"
-            )));
-        }
-        if visited_int.contains(page_no) || seen_ovf.contains(page_no) {
-            return Err(SqliteError::Corrupt(format!(
-                "cycle detected in SQLite B-tree at page {page_no}"
-            )));
-        }
-        let storage = read_page_storage(reader, header, max_pages, page_no, free_p, None)?;
-        let page = page_slice(&storage, reader);
-        let hdr = parse_page_header(page_no, page, usable)?;
-        let ok_type = if is_index {
-            matches!(hdr.page_type, PAGE_INTERIOR_INDEX | PAGE_LEAF_INDEX)
-        } else {
-            matches!(hdr.page_type, PAGE_INTERIOR_TABLE | PAGE_LEAF_TABLE)
-        };
-        if !ok_type {
-            return Err(SqliteError::Corrupt(format!(
-                "unexpected SQLite B-tree page type 0x{:02x} on page {page_no}",
-                hdr.page_type
-            )));
-        }
-        if matches!(hdr.page_type, PAGE_LEAF_TABLE | PAGE_LEAF_INDEX) {
+    struct PartitionCtx<'a, R: ReadAt + ?Sized> {
+        reader: &'a R,
+        header: &'a SqliteHeader,
+        max_pages: u32,
+        is_index: bool,
+        max_trailing_bytes: usize,
+        cancel: &'a dyn CancelToken,
+        visited_interior: PageBitset,
+        seen_overflow: PageBitset,
+        free_pages: Vec<Vec<u8>>,
+        spans: Vec<(usize, usize)>,
+        ovf_buf: Vec<u8>,
+        ovf_payload: Vec<u8>,
+        trailing_bytes: usize,
+        trailing_exceeded: bool,
+    }
+
+    impl<R: ReadAt + ?Sized> PartitionCtx<'_, R> {
+        fn recycle(&mut self, storage: PageStorage) {
             if let PageStorage::Owned(v) = storage {
-                free_p.push(v);
+                self.free_pages.push(v);
             }
-            return Ok(None);
         }
-        validate_page_cells(page_no, page, hdr, usable, max_pages, sp, None)?;
-        visited_int.insert(page_no);
-        let mut out = Vec::with_capacity(hdr.cell_count + 1);
-        for idx in 0..hdr.cell_count {
-            if (idx & 63) == 0 && cancel.is_cancelled() {
+
+        fn extract_interior(
+            &mut self,
+            page_no: u32,
+        ) -> Result<Option<Vec<BtreeSubtree>>, SqliteError> {
+            if self.cancel.is_cancelled() {
                 return Err(SqliteError::Cancelled);
             }
-            let cp = cell_ptr(page_no, page, hdr, idx, usable)?;
-            let left_child = be_u32(page, cp);
-            if left_child == 0 || left_child > max_pages {
+            check_page_no(page_no, self.max_pages)?;
+            if self.visited_interior.contains(page_no) || self.seen_overflow.contains(page_no) {
                 return Err(SqliteError::Corrupt(format!(
-                    "SQLite page number {left_child} out of range (1..={max_pages})"
+                    "cycle detected in SQLite B-tree at page {page_no}"
                 )));
             }
-            let trailing_cell = if hdr.page_type == PAGE_INTERIOR_INDEX {
-                let mut pos = cp + 4;
-                let payload_len = take_varint(&page[..usable], &mut pos)?;
-                let (total_est, _, _) =
-                    validate_payload_bounds(page_no, pos, payload_len, usable, max_pages, false)?;
-                let Some(next_tb) = tb.checked_add(total_est) else {
-                    *te = true;
-                    if let PageStorage::Owned(v) = storage {
-                        free_p.push(v);
-                    }
-                    return Ok(None);
-                };
-                if next_tb > max_trailing_bytes {
-                    *te = true;
-                    if let PageStorage::Owned(v) = storage {
-                        free_p.push(v);
-                    }
-                    return Ok(None);
+            let (storage, hdr, _) = load_and_validate_page(
+                self.reader,
+                self.header,
+                self.max_pages,
+                page_no,
+                self.is_index,
+                &mut self.free_pages,
+                None,
+                &mut self.spans,
+                None,
+            )?;
+            if matches!(hdr.page_type, PAGE_LEAF_TABLE | PAGE_LEAF_INDEX) {
+                self.recycle(storage);
+                return Ok(None);
+            }
+            self.visited_interior.insert(page_no);
+            let usable = self.header.usable_size as usize;
+            let page = page_slice(&storage, self.reader);
+            let mut out = Vec::with_capacity(hdr.cell_count + 1);
+            for idx in 0..hdr.cell_count {
+                if (idx & 63) == 0 && self.cancel.is_cancelled() {
+                    return Err(SqliteError::Cancelled);
                 }
-                *tb = next_tb;
-                let (total, is_ovf) = load_cell_payload(
-                    reader,
-                    header,
-                    max_pages,
-                    page_no,
-                    page,
-                    pos,
-                    payload_len,
-                    false,
-                    None,
-                    None,
-                    visited_int,
-                    seen_ovf,
-                    ob,
-                    op,
-                    None,
-                )?;
-                let payload = if is_ovf {
-                    op[..total].to_vec()
+                let cp = cell_ptr(page_no, page, hdr, idx, usable)?;
+                let left_child = be_u32(page, cp);
+                check_page_no(left_child, self.max_pages)?;
+                let trailing_cell = if hdr.page_type == PAGE_INTERIOR_INDEX {
+                    let mut pos = cp + 4;
+                    let payload_len = take_varint(&page[..usable], &mut pos)?;
+                    let (total_est, _, _) = validate_payload_bounds(
+                        page_no,
+                        pos,
+                        payload_len,
+                        usable,
+                        self.max_pages,
+                        false,
+                    )?;
+                    let Some(next_tb) = self
+                        .trailing_bytes
+                        .checked_add(total_est)
+                        .filter(|&n| n <= self.max_trailing_bytes)
+                    else {
+                        self.trailing_exceeded = true;
+                        self.recycle(storage);
+                        return Ok(None);
+                    };
+                    self.trailing_bytes = next_tb;
+                    let (total, is_ovf) = load_cell_payload(
+                        self.reader,
+                        self.header,
+                        self.max_pages,
+                        page_no,
+                        page,
+                        pos,
+                        payload_len,
+                        false,
+                        None,
+                        None,
+                        &self.visited_interior,
+                        &mut self.seen_overflow,
+                        &mut self.ovf_buf,
+                        &mut self.ovf_payload,
+                        None,
+                    )?;
+                    let payload = if is_ovf {
+                        self.ovf_payload[..total].to_vec()
+                    } else {
+                        page[pos..pos + total].to_vec()
+                    };
+                    Some(BtreeCell {
+                        rowid: None,
+                        payload,
+                    })
                 } else {
-                    page[pos..pos + total].to_vec()
+                    None
                 };
-                Some(BtreeCell {
-                    rowid: None,
-                    payload,
-                })
-            } else {
-                None
-            };
-            out.push(BtreeSubtree {
-                root_page: left_child,
-                trailing_cell,
-            });
-        }
-        if let Some(rc) = hdr.right_child {
-            if rc == 0 || rc > max_pages {
-                return Err(SqliteError::Corrupt(format!(
-                    "SQLite page number {rc} out of range (1..={max_pages})"
-                )));
+                out.push(BtreeSubtree {
+                    root_page: left_child,
+                    trailing_cell,
+                });
             }
-            out.push(BtreeSubtree {
-                root_page: rc,
-                trailing_cell: None,
-            });
+            if let Some(rc) = hdr.right_child {
+                check_page_no(rc, self.max_pages)?;
+                out.push(BtreeSubtree {
+                    root_page: rc,
+                    trailing_cell: None,
+                });
+            }
+            self.recycle(storage);
+            Ok(Some(out))
         }
-        if let PageStorage::Owned(v) = storage {
-            free_p.push(v);
-        }
-        Ok(Some(out))
+    }
+
+    let mut ctx = PartitionCtx {
+        reader,
+        header,
+        max_pages,
+        is_index,
+        max_trailing_bytes,
+        cancel,
+        visited_interior: PageBitset::new(),
+        seen_overflow: PageBitset::new(),
+        free_pages: Vec::new(),
+        spans: Vec::new(),
+        ovf_buf: Vec::new(),
+        ovf_payload: Vec::new(),
+        trailing_bytes: 0,
+        trailing_exceeded: false,
     };
 
-    let Some(mut subtrees) = extract_interior(
-        root_page,
-        &mut visited_interior,
-        &mut seen_overflow,
-        &mut free_pages,
-        &mut spans,
-        &mut ovf_buf,
-        &mut ovf_payload,
-        &mut trailing_bytes,
-        &mut trailing_exceeded,
-    )?
-    else {
+    let Some(mut subtrees) = ctx.extract_interior(root_page)? else {
         return Ok(None);
     };
 
@@ -1003,17 +1056,7 @@ pub fn partition_root_subtrees<R: ReadAt + ?Sized>(
     if subtrees.len() < target_subtrees.max(2) {
         let mut expanded = Vec::with_capacity(subtrees.len() * 8);
         for sub in subtrees {
-            match extract_interior(
-                sub.root_page,
-                &mut visited_interior,
-                &mut seen_overflow,
-                &mut free_pages,
-                &mut spans,
-                &mut ovf_buf,
-                &mut ovf_payload,
-                &mut trailing_bytes,
-                &mut trailing_exceeded,
-            )? {
+            match ctx.extract_interior(sub.root_page)? {
                 Some(mut grandchildren) => {
                     if let Some(tc) = sub.trailing_cell
                         && let Some(last) = grandchildren.last_mut()
@@ -1023,7 +1066,7 @@ pub fn partition_root_subtrees<R: ReadAt + ?Sized>(
                     }
                     expanded.extend(grandchildren);
                 }
-                None if trailing_exceeded => return Ok(None),
+                None if ctx.trailing_exceeded => return Ok(None),
                 None => expanded.push(sub),
             }
         }
@@ -1037,8 +1080,8 @@ pub fn partition_root_subtrees<R: ReadAt + ?Sized>(
     // Verify no duplicate child roots or collisions with visited interior/overflow pages.
     let mut seen_children = PageBitset::new();
     for sub in &subtrees {
-        if visited_interior.contains(sub.root_page)
-            || seen_overflow.contains(sub.root_page)
+        if ctx.visited_interior.contains(sub.root_page)
+            || ctx.seen_overflow.contains(sub.root_page)
             || !seen_children.insert(sub.root_page)
         {
             return Err(SqliteError::Corrupt(format!(
@@ -1049,8 +1092,8 @@ pub fn partition_root_subtrees<R: ReadAt + ?Sized>(
     }
 
     Ok(Some(BtreePartition {
-        visited_interior,
-        seen_overflow,
+        visited_interior: ctx.visited_interior,
+        seen_overflow: ctx.seen_overflow,
         subtrees,
     }))
 }
@@ -1128,12 +1171,7 @@ impl<R: ReadAt> BtreeCore<R> {
     }
 
     fn push_page(&mut self, page_no: u32) -> Result<(), SqliteError> {
-        if page_no == 0 || page_no > self.max_pages {
-            return Err(SqliteError::Corrupt(format!(
-                "SQLite page number {page_no} out of range (1..={})",
-                self.max_pages
-            )));
-        }
+        check_page_no(page_no, self.max_pages)?;
         if self.stack.len() >= MAX_BTREE_DEPTH {
             return Err(SqliteError::Corrupt(format!(
                 "SQLite B-tree exceeds maximum depth ({MAX_BTREE_DEPTH})"
@@ -1154,45 +1192,16 @@ impl<R: ReadAt> BtreeCore<R> {
                 "cycle detected in SQLite B-tree at page {page_no}"
             )));
         }
-        let storage = read_page_storage(
+        let (storage, hdr, cells) = load_and_validate_page(
             &self.reader,
             &self.header,
             self.max_pages,
             page_no,
+            self.is_index,
             &mut self.free_pages,
             self.read_ahead.as_mut(),
-        )?;
-        let usable = self.header.usable_size as usize;
-        let page = page_slice(&storage, &self.reader);
-        let hdr = parse_page_header(page_no, page, usable)?;
-        let ok_type = if self.is_index {
-            matches!(hdr.page_type, PAGE_INTERIOR_INDEX | PAGE_LEAF_INDEX)
-        } else {
-            matches!(hdr.page_type, PAGE_INTERIOR_TABLE | PAGE_LEAF_TABLE)
-        };
-        if !ok_type {
-            return Err(SqliteError::Corrupt(format!(
-                "unexpected SQLite B-tree page type 0x{:02x} on page {page_no}",
-                hdr.page_type
-            )));
-        }
-        let mut cells = if matches!(hdr.page_type, PAGE_LEAF_TABLE | PAGE_LEAF_INDEX) {
-            self.free_cells.pop().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        validate_page_cells(
-            page_no,
-            page,
-            hdr,
-            usable,
-            self.max_pages,
             &mut self.spans_scratch,
-            if matches!(hdr.page_type, PAGE_LEAF_TABLE | PAGE_LEAF_INDEX) {
-                Some(&mut cells)
-            } else {
-                None
-            },
+            Some(&mut self.free_cells),
         )?;
         self.stack.push(StackFrame {
             page_no,

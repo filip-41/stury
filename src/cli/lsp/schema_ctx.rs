@@ -3,476 +3,106 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use stury::formats::json as fjson;
 use stury::formats::yaml::cst::{QuotingPolicy, needs_quoting as yaml_needs_quoting};
 use stury::model::columnar::ScalarValue as SV;
 use stury::model::format::FormatId as F;
-use stury::model::pointer::decode_seg;
 use stury::ops::edit::ValueSpec;
-use stury::ops::schema::{CodegenOptions, CodegenTarget, SchemaDoc, codegen_emit};
+use stury::ops::schema::{SchemaDoc, SchemaLiteral, SchemaPathInfo, SchemaPathStep};
 
 use super::position::PathSeg;
 use crate::cli::io::{json_quote, lexical_clean, percent_decode_utf8, strip_win_verbatim_path};
 use crate::cli::jail::{JailPolicy, JailedWorkspace};
-use crate::cli::jsonrpc::s_get;
 
-const MAX_SCHEMA_RESOLVE_DEPTH: usize = 32;
-const MAX_ENUM_ITEMS: usize = 64;
 /// Exact `f64` value of `2^63` (`i64::MAX + 1`); any `f64` strictly less than this and
 /// `>= i64::MIN as f64` with zero fractional part converts losslessly to `i64`.
 pub(super) const I64_MAX_PLUS_ONE_F64: f64 = 9_223_372_036_854_775_808.0;
 
-/// Compiled `SchemaDoc` paired with a cycle-safe indexed `SchemaView` for O(V+E) completion,
-/// hover, and quick-fix queries.
-pub(super) struct LoadedSchema {
-    pub(super) doc: SchemaDoc,
-    pub(super) view: SchemaView,
-}
-
-impl LoadedSchema {
-    pub(super) fn from_doc(doc: SchemaDoc) -> Self {
-        let view = SchemaView::from_schema_doc(&doc);
-        Self { doc, view }
-    }
-}
-
-/// Read-only canonical JSON Schema view indexed for cycle-safe path resolution.
-pub(super) struct SchemaView {
-    root: SV,
-}
-
-impl SchemaView {
-    pub(super) fn from_schema_doc(doc: &SchemaDoc) -> Self {
-        let root = codegen_emit(
-            doc,
-            CodegenTarget::JsonSchema202012,
-            &CodegenOptions::default(),
-        )
-        .ok()
-        .and_then(|js| {
-            fjson::build_with_options(js.as_bytes(), fjson::ParseOptions::default())
-                .ok()
-                .map(|tape| tape.to_scalar(0))
+/// Resolves cycle-safe schema metadata directly on `doc` at `path`.
+pub(super) fn resolve_schema_path(doc: &SchemaDoc, path: &[PathSeg]) -> Option<SchemaPathInfo> {
+    let steps: Vec<SchemaPathStep<'_>> = path
+        .iter()
+        .map(|seg| match seg {
+            PathSeg::Key(k) => SchemaPathStep::Prop(k.as_str()),
+            PathSeg::Index(_) => SchemaPathStep::Elem,
         })
-        .unwrap_or(SV::Null);
-        Self { root }
+        .collect();
+    doc.inspect_path(&steps)
+}
+
+pub(super) fn type_summary(info: &SchemaPathInfo) -> String {
+    if !info.types.is_empty() {
+        return info.types.join(" | ");
     }
-
-    /// Resolves schema metadata at `path`, also reporting whether the final key is required
-    /// by its parent object schema.
-    pub(super) fn resolve_path(&self, path: &[PathSeg]) -> Option<ResolvedSchemaInfo> {
-        if matches!(self.root, SV::Null) {
-            return None;
-        }
-        let mut nodes = vec![&self.root];
-        let mut required_in_parent: Option<bool> = None;
-
-        for seg in path {
-            let mut next_nodes = Vec::new();
-            let mut is_req = false;
-            let mut saw_parent_obj = false;
-            for node in nodes {
-                for sub in self.expand_node(node) {
-                    match seg {
-                        PathSeg::Key(k) => {
-                            if let Some(SV::List(reqs)) = s_get(sub, "required") {
-                                saw_parent_obj = true;
-                                if reqs.iter().any(|r| matches!(r, SV::Utf8(s) if s == k)) {
-                                    is_req = true;
-                                }
-                            }
-                            if let Some(props) = s_get(sub, "properties") {
-                                saw_parent_obj = true;
-                                if let Some(prop_schema) = s_get(props, k) {
-                                    next_nodes.push(prop_schema);
-                                    continue;
-                                }
-                            }
-                            if let Some(add @ (SV::Struct(_) | SV::Bool(true))) =
-                                s_get(sub, "additionalProperties")
-                            {
-                                next_nodes.push(add);
-                            }
-                        }
-                        PathSeg::Index(idx) => {
-                            if let Some(SV::List(prefix)) = s_get(sub, "prefixItems")
-                                && let Some(item) = prefix.get(*idx)
-                            {
-                                next_nodes.push(item);
-                            } else if let Some(items) = s_get(sub, "items") {
-                                match items {
-                                    SV::List(arr) => {
-                                        if let Some(item) = arr.get(*idx) {
-                                            next_nodes.push(item);
-                                        }
-                                    }
-                                    SV::Struct(_) | SV::Bool(true) => next_nodes.push(items),
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if next_nodes.is_empty() {
-                return None;
-            }
-            nodes = next_nodes;
-            required_in_parent = match seg {
-                PathSeg::Key(_) if saw_parent_obj => Some(is_req),
-                _ => None,
-            };
-        }
-
-        let mut info = ResolvedSchemaInfo {
-            required: required_in_parent,
-            ..ResolvedSchemaInfo::default()
-        };
-        let mut visited = Vec::new();
-        for node in nodes {
-            self.merge_into_info(node, &mut info, true, 0, &mut visited);
-        }
-        Some(info)
+    if !info.enum_vals.is_empty() {
+        return "enum".to_owned();
     }
-
-    fn deref<'a>(&'a self, mut node: &'a SV) -> &'a SV {
-        let mut seen = Vec::new();
-        for _ in 0..MAX_SCHEMA_RESOLVE_DEPTH {
-            let ptr = (node as *const SV) as usize;
-            if seen.contains(&ptr) {
-                break;
-            }
-            seen.push(ptr);
-            let Some(SV::Utf8(ref_str)) = s_get(node, "$ref") else {
-                break;
-            };
-            let Some(target) = self.resolve_ref(ref_str) else {
-                break;
-            };
-            node = target;
-        }
-        node
+    if info.const_val.is_some() {
+        return "const".to_owned();
     }
-
-    fn resolve_ref<'a>(&'a self, ref_str: &str) -> Option<&'a SV> {
-        let frag = ref_str.strip_prefix('#')?;
-        if frag.is_empty() {
-            return Some(&self.root);
-        }
-        let ptr = frag.strip_prefix('/')?;
-        let mut cur = &self.root;
-        for raw_seg in ptr.split('/') {
-            let seg = decode_seg(raw_seg)?;
-            cur = match cur {
-                SV::Struct(_) => s_get(cur, &seg)?,
-                SV::List(items) => items.get(seg.parse::<usize>().ok()?)?,
-                _ => return None,
-            };
-        }
-        Some(cur)
+    if !info.properties.is_empty() {
+        return "object".to_owned();
     }
+    "any".to_owned()
+}
 
-    /// Expands `$ref`, `allOf`, `anyOf`, `oneOf` into a bounded, cycle-free list of schema nodes.
-    fn expand_node<'a>(&'a self, node: &'a SV) -> Vec<&'a SV> {
-        let mut out = Vec::new();
-        let mut visited = Vec::new();
-        self.expand_rec(node, 0, &mut visited, &mut out);
-        out
+pub(super) fn placeholder_value_spec(info: &SchemaPathInfo) -> ValueSpec {
+    if let Some(ref d) = info.default {
+        return ValueSpec::from_scalar(&d.to_scalar());
     }
-
-    fn expand_rec<'a>(
-        &'a self,
-        node: &'a SV,
-        depth: usize,
-        visited: &mut Vec<usize>,
-        out: &mut Vec<&'a SV>,
-    ) {
-        if depth >= MAX_SCHEMA_RESOLVE_DEPTH || out.len() >= 64 {
-            return;
-        }
-        let resolved = self.deref(node);
-        let ptr = (resolved as *const SV) as usize;
-        if visited.contains(&ptr) {
-            return;
-        }
-        visited.push(ptr);
-        out.push(resolved);
-        for kw in ["allOf", "anyOf", "oneOf"] {
-            if let Some(SV::List(branches)) = s_get(resolved, kw) {
-                for b in branches.iter().take(16) {
-                    self.expand_rec(b, depth + 1, visited, out);
-                }
-            }
-        }
+    if let Some(ref c) = info.const_val {
+        return ValueSpec::from_scalar(&c.to_scalar());
     }
-
-    fn merge_into_info(
-        &self,
-        node: &SV,
-        info: &mut ResolvedSchemaInfo,
-        collect_properties: bool,
-        depth: usize,
-        visited: &mut Vec<usize>,
-    ) {
-        if depth >= MAX_SCHEMA_RESOLVE_DEPTH {
-            return;
+    if let Some(first) = info.enum_vals.first() {
+        return ValueSpec::from_scalar(&first.to_scalar());
+    }
+    match info.types.first().map(String::as_str) {
+        Some("string") => ValueSpec::String(String::new()),
+        Some("integer") => {
+            let n = info
+                .minimum
+                .as_deref()
+                .and_then(|s| s.parse::<i64>().ok())
+                .or_else(|| {
+                    info.exclusive_minimum
+                        .as_deref()
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .and_then(|v| v.checked_add(1))
+                })
+                .unwrap_or(0);
+            ValueSpec::Int(n)
         }
-        let resolved = self.deref(node);
-        let ptr = (resolved as *const SV) as usize;
-        if visited.contains(&ptr) {
-            return;
-        }
-        visited.push(ptr);
-
-        if let SV::Bool(b) = resolved {
-            if !b {
-                info.is_false = true;
-            }
-            return;
-        }
-
-        let str_opt = |k: &str| match s_get(resolved, k) {
-            Some(SV::Utf8(s)) => Some(s.clone()),
-            _ => None,
-        };
-        let fill = |dst: &mut Option<String>, val: Option<String>| {
-            if dst.is_none() {
-                *dst = val;
-            }
-        };
-        let fill_u64 = |dst: &mut Option<u64>, k: &str| {
-            if dst.is_none() {
-                *dst = scalar_u64(s_get(resolved, k));
-            }
-        };
-        fill(&mut info.title, str_opt("title"));
-        fill(&mut info.description, str_opt("description"));
-        if info.default.is_none() {
-            info.default = s_get(resolved, "default").cloned();
-        }
-        if info.const_val.is_none() {
-            info.const_val = s_get(resolved, "const").cloned();
-        }
-        info.deprecated |= matches!(s_get(resolved, "deprecated"), Some(SV::Bool(true)));
-        info.read_only |= matches!(s_get(resolved, "readOnly"), Some(SV::Bool(true)));
-        info.write_only |= matches!(s_get(resolved, "writeOnly"), Some(SV::Bool(true)));
-
-        match s_get(resolved, "type") {
-            Some(SV::Utf8(t)) if !info.types.contains(t) => info.types.push(t.clone()),
-            Some(SV::List(ts)) => {
-                for tv in ts {
-                    if let SV::Utf8(t) = tv
-                        && !info.types.contains(t)
-                    {
-                        info.types.push(t.clone());
-                    }
-                }
-            }
-            _ => {}
-        }
-        if let Some(SV::List(enums)) = s_get(resolved, "enum") {
-            for ev in enums.iter().take(MAX_ENUM_ITEMS) {
-                if info.enum_vals.len() < MAX_ENUM_ITEMS && !info.enum_vals.contains(ev) {
-                    info.enum_vals.push(ev.clone());
-                }
+        Some("number") => {
+            let n = info
+                .minimum
+                .as_deref()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0);
+            if n.fract() == 0.0 && n >= i64::MIN as f64 && n < I64_MAX_PLUS_ONE_F64 {
+                ValueSpec::Int(n as i64)
+            } else {
+                ValueSpec::Float(n)
             }
         }
-
-        fill(
-            &mut info.minimum,
-            scalar_num_str(s_get(resolved, "minimum")),
-        );
-        fill(
-            &mut info.exclusive_minimum,
-            scalar_num_str(s_get(resolved, "exclusiveMinimum")),
-        );
-        fill(
-            &mut info.maximum,
-            scalar_num_str(s_get(resolved, "maximum")),
-        );
-        fill(
-            &mut info.exclusive_maximum,
-            scalar_num_str(s_get(resolved, "exclusiveMaximum")),
-        );
-        fill(
-            &mut info.multiple_of,
-            scalar_num_str(s_get(resolved, "multipleOf")),
-        );
-        fill_u64(&mut info.min_length, "minLength");
-        fill_u64(&mut info.max_length, "maxLength");
-        fill(&mut info.pattern, str_opt("pattern"));
-        fill(&mut info.format, str_opt("format"));
-        fill_u64(&mut info.min_items, "minItems");
-        fill_u64(&mut info.max_items, "maxItems");
-        info.unique_items |= matches!(s_get(resolved, "uniqueItems"), Some(SV::Bool(true)));
-        fill_u64(&mut info.min_properties, "minProperties");
-        fill_u64(&mut info.max_properties, "maxProperties");
-        if let Some(SV::Bool(b)) = s_get(resolved, "additionalProperties") {
-            info.additional_properties_allowed = Some(match info.additional_properties_allowed {
-                Some(false) => false,
-                _ => *b,
-            });
-        }
-        if let Some(SV::List(reqs)) = s_get(resolved, "required") {
-            for r in reqs {
-                if let SV::Utf8(s) = r {
-                    info.required_keys.insert(s.clone());
-                }
-            }
-        }
-        if collect_properties && let Some(SV::Struct(props)) = s_get(resolved, "properties") {
-            for (k, prop_sv) in props {
-                let entry = info.properties.entry(k.to_string()).or_default();
-                let mut prop_visited = Vec::new();
-                // Never recurse into grandchildren when summarizing direct child properties.
-                self.merge_into_info(prop_sv, entry, false, depth + 1, &mut prop_visited);
-            }
-        }
-        for kw in ["allOf", "anyOf", "oneOf"] {
-            if let Some(SV::List(branches)) = s_get(resolved, kw) {
-                for b in branches.iter().take(16) {
-                    self.merge_into_info(b, info, collect_properties, depth + 1, visited);
-                }
-            }
-        }
-        if collect_properties {
-            for req in &info.required_keys {
-                let entry = info.properties.entry(req.clone()).or_default();
-                entry.required = Some(true);
+        Some("boolean") => ValueSpec::Bool(false),
+        Some("array") => ValueSpec::Array(Vec::new()),
+        Some("object") => ValueSpec::Object(Vec::new()),
+        Some("null") => ValueSpec::Null,
+        _ => {
+            if !info.properties.is_empty() {
+                ValueSpec::Object(Vec::new())
+            } else {
+                ValueSpec::String(String::new())
             }
         }
     }
 }
 
-#[derive(Clone, Default, Debug)]
-pub(super) struct ResolvedSchemaInfo {
-    pub(super) required: Option<bool>,
-    pub(super) is_false: bool,
-    pub(super) types: Vec<String>,
-    pub(super) title: Option<String>,
-    pub(super) description: Option<String>,
-    pub(super) default: Option<SV>,
-    pub(super) const_val: Option<SV>,
-    pub(super) enum_vals: Vec<SV>,
-    pub(super) properties: BTreeMap<String, ResolvedSchemaInfo>,
-    pub(super) required_keys: BTreeSet<String>,
-    pub(super) additional_properties_allowed: Option<bool>,
-    pub(super) minimum: Option<String>,
-    pub(super) exclusive_minimum: Option<String>,
-    pub(super) maximum: Option<String>,
-    pub(super) exclusive_maximum: Option<String>,
-    pub(super) multiple_of: Option<String>,
-    pub(super) min_length: Option<u64>,
-    pub(super) max_length: Option<u64>,
-    pub(super) pattern: Option<String>,
-    pub(super) format: Option<String>,
-    pub(super) min_items: Option<u64>,
-    pub(super) max_items: Option<u64>,
-    pub(super) unique_items: bool,
-    pub(super) min_properties: Option<u64>,
-    pub(super) max_properties: Option<u64>,
-    pub(super) deprecated: bool,
-    pub(super) read_only: bool,
-    pub(super) write_only: bool,
-}
-
-impl ResolvedSchemaInfo {
-    pub(super) fn type_summary(&self) -> String {
-        if !self.types.is_empty() {
-            return self.types.join(" | ");
-        }
-        if !self.enum_vals.is_empty() {
-            return "enum".to_owned();
-        }
-        if self.const_val.is_some() {
-            return "const".to_owned();
-        }
-        if !self.properties.is_empty() {
-            return "object".to_owned();
-        }
-        "any".to_owned()
-    }
-
-    pub(super) fn placeholder_value_spec(&self) -> ValueSpec {
-        if let Some(ref d) = self.default {
-            return ValueSpec::from_scalar(d);
-        }
-        if let Some(ref c) = self.const_val {
-            return ValueSpec::from_scalar(c);
-        }
-        if let Some(first) = self.enum_vals.first() {
-            return ValueSpec::from_scalar(first);
-        }
-        match self.types.first().map(String::as_str) {
-            Some("string") => ValueSpec::String(String::new()),
-            Some("integer") => {
-                let n = self
-                    .minimum
-                    .as_deref()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .or_else(|| {
-                        self.exclusive_minimum
-                            .as_deref()
-                            .and_then(|s| s.parse::<i64>().ok())
-                            .and_then(|v| v.checked_add(1))
-                    })
-                    .unwrap_or(0);
-                ValueSpec::Int(n)
-            }
-            Some("number") => {
-                let n = self
-                    .minimum
-                    .as_deref()
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|v| v.is_finite())
-                    .unwrap_or(0.0);
-                if n.fract() == 0.0 && n >= i64::MIN as f64 && n < I64_MAX_PLUS_ONE_F64 {
-                    ValueSpec::Int(n as i64)
-                } else {
-                    ValueSpec::Float(n)
-                }
-            }
-            Some("boolean") => ValueSpec::Bool(false),
-            Some("array") => ValueSpec::Array(Vec::new()),
-            Some("object") => ValueSpec::Object(Vec::new()),
-            Some("null") => ValueSpec::Null,
-            _ => {
-                if !self.properties.is_empty() {
-                    ValueSpec::Object(Vec::new())
-                } else {
-                    ValueSpec::String(String::new())
-                }
-            }
-        }
-    }
-}
-
-fn scalar_num_str(v: Option<&SV>) -> Option<String> {
-    match v? {
-        SV::Int32(n) => Some(n.to_string()),
-        SV::Int64(n) => Some(n.to_string()),
-        SV::UInt64(n) => Some(n.to_string()),
-        SV::Int128(n) => Some(n.to_string()),
-        SV::Float64(f) => Some(f.to_string()),
-        SV::Decimal128 { value, scale, .. } => {
-            let mut s = String::new();
-            stury::model::write::format_decimal128(*value, *scale, &mut s);
-            Some(s)
-        }
-        _ => None,
-    }
-}
-
-fn scalar_u64(v: Option<&SV>) -> Option<u64> {
-    match v? {
-        SV::Int32(n) => u64::try_from(*n).ok(),
-        SV::Int64(n) => u64::try_from(*n).ok(),
-        SV::UInt64(n) => Some(*n),
-        _ => None,
-    }
+/// Formats a `SchemaLiteral` for display in Markdown hover docs.
+pub(super) fn format_lit_display(lit: &SchemaLiteral) -> String {
+    format_scalar_display(&lit.to_scalar())
 }
 
 /// Formats a `ScalarValue` literal for display in Markdown hover docs.
@@ -480,12 +110,16 @@ pub(super) fn format_scalar_display(v: &SV) -> String {
     match v {
         SV::Null | SV::Absent => "null".into(),
         SV::Bool(b) => b.to_string(),
-        SV::Int32(_)
-        | SV::Int64(_)
-        | SV::UInt64(_)
-        | SV::Int128(_)
-        | SV::Float64(_)
-        | SV::Decimal128 { .. } => scalar_num_str(Some(v)).unwrap_or_else(|| "null".into()),
+        SV::Int32(n) => n.to_string(),
+        SV::Int64(n) => n.to_string(),
+        SV::UInt64(n) => n.to_string(),
+        SV::Int128(n) => n.to_string(),
+        SV::Float64(f) => f.to_string(),
+        SV::Decimal128 { value, scale, .. } => {
+            let mut s = String::new();
+            stury::model::write::format_decimal128(*value, *scale, &mut s);
+            s
+        }
         SV::Utf8(s) => json_quote(s),
         SV::List(xs) => {
             let inner: Vec<String> = xs.iter().take(8).map(format_scalar_display).collect();

@@ -184,8 +184,6 @@ pub struct CompiledRegex {
     inner_prefilter: Option<Prefilter>,
     pre_is_ascii: bool,
     matches_empty: bool,
-    backend: RegexBackendKind,
-    capture_backend: CaptureBackendKind,
 }
 
 fn push_nfa_succs(states: &[thompson::State], u: usize, out: &mut Vec<usize>) {
@@ -502,8 +500,8 @@ fn regex_owner_hash(pattern: &str, o: &RegexOptions, is_iregexp: bool) -> u64 {
 impl fmt::Debug for CompiledRegex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledRegex")
-            .field("backend", &self.backend)
-            .field("capture_backend", &self.capture_backend)
+            .field("backend", &self.backend_kind())
+            .field("capture_backend", &self.capture_backend_kind())
             .field("has_prefilter", &self.prefilter.is_some())
             .finish()
     }
@@ -605,17 +603,7 @@ impl CompiledRegex {
                 .build_from_nfa(nfa.clone())
                 .ok()
         };
-        let capture_backend = if onepass.is_some() {
-            CaptureBackendKind::OnePass
-        } else {
-            CaptureBackendKind::PikeVm
-        };
         let fwd = build_dfa_tier(&nfa, MatchKind::LeftmostFirst, pre.clone(), o);
-        let backend = match &fwd {
-            Some(DfaTier::Dense(_)) => RegexBackendKind::DenseDfa,
-            Some(DfaTier::Hybrid(_)) => RegexBackendKind::HybridDfa,
-            None => RegexBackendKind::PikeVmOnly,
-        };
         let rev = if match_only {
             None
         } else {
@@ -650,8 +638,6 @@ impl CompiledRegex {
             inner_prefilter,
             pre_is_ascii,
             matches_empty,
-            backend,
-            capture_backend,
         })
     }
 
@@ -671,12 +657,20 @@ impl CompiledRegex {
     /// Returns which forward automaton tier was compiled for this regex.
     #[must_use]
     pub const fn backend_kind(&self) -> RegexBackendKind {
-        self.backend
+        match &self.fwd {
+            Some(DfaTier::Dense(_)) => RegexBackendKind::DenseDfa,
+            Some(DfaTier::Hybrid(_)) => RegexBackendKind::HybridDfa,
+            None => RegexBackendKind::PikeVmOnly,
+        }
     }
     /// Returns which capture backend (`OnePass` vs `PikeVm`) is active for this regex.
     #[must_use]
     pub const fn capture_backend_kind(&self) -> CaptureBackendKind {
-        self.capture_backend
+        if self.onepass.is_some() {
+            CaptureBackendKind::OnePass
+        } else {
+            CaptureBackendKind::PikeVm
+        }
     }
     /// Returns `true` if a SIMD literal prefilter (`memchr`/`memmem`/Teddy) was extracted.
     #[must_use]
@@ -1308,6 +1302,26 @@ pub(crate) fn step_after_replace_match<E>(
 mod tests {
     use super::*;
 
+    const OPT_DEF: RegexOptions = RegexOptions {
+        unicode: false,
+        case_insensitive: false,
+        multi_line: false,
+        dot_matches_new_line: false,
+        dense_dfa_limit: DEFAULT_DENSE_DFA_LIMIT,
+        hybrid_cache_capacity: DEFAULT_HYBRID_CACHE_CAPACITY,
+        onepass_limit: DEFAULT_ONEPASS_LIMIT,
+        nfa_size_limit: DEFAULT_NFA_SIZE_LIMIT,
+        nest_limit: 128,
+    };
+    const OPT_CI: RegexOptions = RegexOptions {
+        case_insensitive: true,
+        ..OPT_DEF
+    };
+    const OPT_UNI: RegexOptions = RegexOptions {
+        unicode: true,
+        ..OPT_DEF
+    };
+
     fn count_lines_via_for_each(re: &CompiledRegex, buf: &[u8], sc: &mut RegexScratch) -> usize {
         let mut count = 0usize;
         let _ = re.for_each_matching_line::<core::convert::Infallible>(buf, sc, |_| {
@@ -1345,44 +1359,26 @@ mod tests {
         let specs: &[(&str, RegexOptions)] = &[
             (
                 r#""[A-Z]+ /api/v2/checkout/[0-9]+ HTTP/1\.1" 50[0234] "#,
-                RegexOptions::default(),
+                OPT_DEF,
             ),
-            (r"^$", RegexOptions::default()),
-            (r"a*", RegexOptions::default()),
-            (r"foo$", RegexOptions::default()),
-            (r"foo\r?$", RegexOptions::default()),
-            (r"foo|bar", RegexOptions::default()),
-            (r"ab?cdef", RegexOptions::default()),
-            (r"a{0,2}cdef", RegexOptions::default()),
-            (r"[0-9]{3}", RegexOptions::default()),
-            (
-                r"error-[0-9]",
-                RegexOptions {
-                    case_insensitive: true,
-                    ..RegexOptions::default()
-                },
-            ),
-            (r"(?i)error-[0-9]", RegexOptions::default()),
-            (r"foo\x20bar", RegexOptions::default()),
-            (r"\x41bc", RegexOptions::default()),
-            (r"\u0041bc", RegexOptions::default()),
-            (r"\U00000041bc", RegexOptions::default()),
-            (
-                r"\pLabc",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-            ),
-            (
-                r"\PNabc",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-            ),
-            (r"(?i)foo\x20bar", RegexOptions::default()),
-            (r"(?i)foo(?-i)bar", RegexOptions::default()),
+            (r"^$", OPT_DEF),
+            (r"a*", OPT_DEF),
+            (r"foo$", OPT_DEF),
+            (r"foo\r?$", OPT_DEF),
+            (r"foo|bar", OPT_DEF),
+            (r"ab?cdef", OPT_DEF),
+            (r"a{0,2}cdef", OPT_DEF),
+            (r"[0-9]{3}", OPT_DEF),
+            (r"error-[0-9]", OPT_CI),
+            (r"(?i)error-[0-9]", OPT_DEF),
+            (r"foo\x20bar", OPT_DEF),
+            (r"\x41bc", OPT_DEF),
+            (r"\u0041bc", OPT_DEF),
+            (r"\U00000041bc", OPT_DEF),
+            (r"\pLabc", OPT_UNI),
+            (r"\PNabc", OPT_UNI),
+            (r"(?i)foo\x20bar", OPT_DEF),
+            (r"(?i)foo(?-i)bar", OPT_DEF),
         ];
         let active_specs = if cfg!(miri) { &specs[1..3] } else { specs };
         let active_corpora = if cfg!(miri) { &corpora[..4] } else { corpora };
@@ -1393,9 +1389,11 @@ mod tests {
             let re = CompiledRegex::compile(pat, opts).unwrap();
             let mut sc = re.new_scratch();
             for &buf in active_corpora {
-                let got = count_lines_via_for_each(&re, buf, &mut sc);
-                let want = line_by_line_count(&re, buf);
-                assert_eq!(got, want, "parity mismatch for pat={pat:?}, buf={buf:?}");
+                assert_eq!(
+                    count_lines_via_for_each(&re, buf, &mut sc),
+                    line_by_line_count(&re, buf),
+                    "pat={pat:?}, buf={buf:?}"
+                );
             }
         }
     }
@@ -1403,70 +1401,34 @@ mod tests {
     #[test]
     fn for_each_matching_line_escapes_and_case_insensitivity() {
         let cases: &[(&str, RegexOptions, &[u8], usize)] = &[
-            (
-                r"foo\x20bar",
-                RegexOptions::default(),
-                b"foo bar\nfoo20bar\n",
-                1,
-            ),
-            (r"\x41bc", RegexOptions::default(), b"Abc\n41bc\n", 1),
-            (r"\u0041bc", RegexOptions::default(), b"Abc\n0041bc\n", 1),
-            (
-                r"\U00000041bc",
-                RegexOptions::default(),
-                b"Abc\n00000041bc\n",
-                1,
-            ),
-            (
-                r"\pLabc",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-                b"xabc\n1abc\nLabc\n",
-                2,
-            ),
-            (
-                r"\PNabc",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-                b"xabc\n1abc\nNabc\n",
-                2,
-            ),
+            (r"foo\x20bar", OPT_DEF, b"foo bar\nfoo20bar\n", 1),
+            (r"\x41bc", OPT_DEF, b"Abc\n41bc\n", 1),
+            (r"\u0041bc", OPT_DEF, b"Abc\n0041bc\n", 1),
+            (r"\U00000041bc", OPT_DEF, b"Abc\n00000041bc\n", 1),
+            (r"\pLabc", OPT_UNI, b"xabc\n1abc\nLabc\n", 2),
+            (r"\PNabc", OPT_UNI, b"xabc\n1abc\nNabc\n", 2),
             (
                 r"(?i)foo\x20bar",
-                RegexOptions::default(),
+                OPT_DEF,
                 b"FOO BAR\nfoo bar\nfoo20bar\n",
                 2,
             ),
-            (
-                r"foo\x20bar",
-                RegexOptions {
-                    case_insensitive: true,
-                    ..RegexOptions::default()
-                },
-                b"FOO BAR\nFoo Bar\n",
-                2,
-            ),
-            (
-                r"(?i)foo(?-i)bar",
-                RegexOptions::default(),
-                b"FOObar\nFOOBAR\nfoobar\n",
-                2,
-            ),
+            (r"foo\x20bar", OPT_CI, b"FOO BAR\nFoo Bar\n", 2),
+            (r"(?i)foo(?-i)bar", OPT_DEF, b"FOObar\nFOOBAR\nfoobar\n", 2),
         ];
-        let active_cases = if cfg!(miri) { &cases[..2] } else { cases };
-        for (pat, opts, buf, want) in active_cases {
+        let active = if cfg!(miri) { &cases[..2] } else { cases };
+        for (pat, opts, buf, want) in active {
             if cfg!(miri) && opts.unicode {
                 continue;
             }
             let re = CompiledRegex::compile(pat, opts).unwrap();
             let mut sc = re.new_scratch();
             let got = count_lines_via_for_each(&re, buf, &mut sc);
-            assert_eq!(got, *want, "count mismatch for pat={pat:?}");
-            assert_eq!(got, line_by_line_count(&re, buf));
+            assert_eq!(
+                (got, got),
+                (*want, line_by_line_count(&re, buf)),
+                "pat={pat:?}"
+            );
         }
     }
 
@@ -1474,74 +1436,70 @@ mod tests {
     fn new_scratch_is_lazy_on_line_scan() {
         let opts = RegexOptions {
             dense_dfa_limit: 64,
-            ..RegexOptions::default()
+            ..OPT_DEF
         };
         let re = CompiledRegex::compile(r"([a-z]+)-([0-9]{2,4})-(foo|bar)", &opts).unwrap();
         let mut sc = re.new_scratch();
-        assert!(sc.fwd_hybrid.0.is_none());
-        assert!(sc.rev_hybrid.0.is_none());
-        assert!(sc.onepass.0.is_none());
-        assert!(sc.pikevm.0.is_none());
+        assert!(
+            sc.fwd_hybrid.0.is_none()
+                && sc.rev_hybrid.0.is_none()
+                && sc.onepass.0.is_none()
+                && sc.pikevm.0.is_none()
+        );
         assert_eq!(
             count_lines_via_for_each(&re, b"abc-123-foo\nzzz\n", &mut sc),
             1
         );
-        assert!(sc.rev_hybrid.0.is_none());
-        assert!(sc.onepass.0.is_none());
+        assert!(sc.rev_hybrid.0.is_none() && sc.onepass.0.is_none());
     }
 
     #[test]
     fn read_at_line_chunk_handles_concurrent_truncation_without_panic() {
-        struct TruncatedReadAt {
-            reported_len: u64,
-            actual: Vec<u8>,
-        }
+        struct TruncatedReadAt(u64, Vec<u8>);
         impl ReadAt for TruncatedReadAt {
             fn len(&self) -> u64 {
-                self.reported_len
+                self.0
             }
             fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
-                let off = usize::try_from(offset).unwrap_or(self.actual.len());
-                if off >= self.actual.len() || buf.is_empty() {
+                let off = usize::try_from(offset).unwrap_or(self.1.len());
+                if off >= self.1.len() || buf.is_empty() {
                     return Ok(0);
                 }
-                let n = (self.actual.len() - off).min(buf.len());
-                buf[..n].copy_from_slice(&self.actual[off..off + n]);
+                let n = (self.1.len() - off).min(buf.len());
+                buf[..n].copy_from_slice(&self.1[off..off + n]);
                 Ok(n)
             }
-            fn read_exact_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<(), IoError> {
+            fn read_exact_at(&self, _: u64, _: &mut [u8]) -> Result<(), IoError> {
                 Err(IoError::UnexpectedEof)
             }
         }
 
-        // Case 1: 0-byte read when start > 0 (previously panicked on &buf[1..0]).
         let mut buf = Vec::new();
-        let zero = TruncatedReadAt {
-            reported_len: 1000,
-            actual: Vec::new(),
-        };
         assert_eq!(
-            CompiledRegex::read_at_line_chunk(&zero, 500, 1000, &mut buf).unwrap(),
+            CompiledRegex::read_at_line_chunk(
+                &TruncatedReadAt(1000, Vec::new()),
+                500,
+                1000,
+                &mut buf
+            )
+            .unwrap(),
             None
         );
-        // Case 2: 1-byte read at read_base = start - 1.
-        let one_nl = TruncatedReadAt {
-            reported_len: 1000,
-            actual: alloc::vec![b'\n'; 500],
-        };
         assert_eq!(
-            CompiledRegex::read_at_line_chunk(&one_nl, 500, 1000, &mut buf).unwrap(),
+            CompiledRegex::read_at_line_chunk(
+                &TruncatedReadAt(1000, alloc::vec![b'\n'; 500]),
+                500,
+                1000,
+                &mut buf
+            )
+            .unwrap(),
             None
         );
-        // Case 3: partial read shorter than chunk window [501, 800) with newline inside.
-        let mut partial_data = alloc::vec![b'a'; 500];
-        partial_data.extend_from_slice(b"\nhello\nrest");
-        let partial = TruncatedReadAt {
-            reported_len: 2000,
-            actual: partial_data,
-        };
+        let mut partial = alloc::vec![b'a'; 500];
+        partial.extend_from_slice(b"\nhello\nrest");
         assert_eq!(
-            CompiledRegex::read_at_line_chunk(&partial, 501, 800, &mut buf).unwrap(),
+            CompiledRegex::read_at_line_chunk(&TruncatedReadAt(2000, partial), 501, 800, &mut buf)
+                .unwrap(),
             Some(&b"hello\nrest"[..])
         );
     }
@@ -1549,13 +1507,10 @@ mod tests {
     #[test]
     fn compile_match_only_and_for_each_matching_line_raw_parity() {
         let naive_raw = |re: &CompiledRegex, buf: &[u8]| -> Vec<Vec<u8>> {
-            let mut sc = re.new_scratch();
-            let mut out = Vec::new();
-            let mut pos = 0usize;
+            let (mut sc, mut out, mut pos) = (re.new_scratch(), Vec::new(), 0usize);
             while pos < buf.len() {
                 let nl = memchr::memchr(b'\n', &buf[pos..]).map_or(buf.len(), |r| pos + r);
-                let raw = &buf[pos..nl];
-                let trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+                let trimmed = buf[pos..nl].strip_suffix(b"\r").unwrap_or(&buf[pos..nl]);
                 let lossy = String::from_utf8_lossy(trimmed);
                 if re.is_match(lossy.as_bytes(), &mut sc) {
                     out.push(lossy.as_bytes().to_vec());
@@ -1577,87 +1532,26 @@ mod tests {
             b"a\xFF\na\xEF\xBF\xBD\nok\n",
             b"status=5xx status=502\r\n",
         ];
-        let specs: &[(&str, RegexOptions, bool)] = &[
-            (
-                r"status=5[0-9]{2}",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-                true,
-            ),
-            (
-                r"foo$",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-                true,
-            ),
-            (
-                r"^status=50[0-9]",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-                true,
-            ),
-            (
-                r"\u{FFFD}",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-                false,
-            ),
-            (
-                r"a\u{FFFD}",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-                false,
-            ),
-            (
-                r"^$",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-                false,
-            ),
-            (
-                r"foo\rbar",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-                true,
-            ),
-            (
-                r"status=5[0-9]{2}.*",
-                RegexOptions {
-                    unicode: true,
-                    ..RegexOptions::default()
-                },
-                true,
-            ),
+        let specs: &[(&str, bool)] = &[
+            (r"status=5[0-9]{2}", true),
+            (r"foo$", true),
+            (r"^status=50[0-9]", true),
+            (r"\u{FFFD}", false),
+            (r"a\u{FFFD}", false),
+            (r"^$", false),
+            (r"foo\rbar", true),
+            (r"status=5[0-9]{2}.*", true),
         ];
-
-        for &(pat, opts, expect_ascii_pre) in specs {
-            if cfg!(miri) && opts.unicode {
-                continue;
-            }
-            let re = CompiledRegex::compile_match_only(pat, &opts).unwrap();
-            assert!(re.onepass.is_none());
-            assert!(re.rev.is_none());
+        if cfg!(miri) {
+            return;
+        }
+        for &(pat, expect_ascii_pre) in specs {
+            let re = CompiledRegex::compile_match_only(pat, &OPT_UNI).unwrap();
+            assert!(re.onepass.is_none() && re.rev.is_none());
             if cfg!(feature = "std") {
-                assert_eq!(
-                    re.pre_is_ascii, expect_ascii_pre,
-                    "unexpected pre_is_ascii for {pat:?}"
-                );
+                assert_eq!(re.pre_is_ascii, expect_ascii_pre, "pat={pat:?}");
             } else if !expect_ascii_pre {
-                assert!(!re.pre_is_ascii, "unexpected pre_is_ascii for {pat:?}");
+                assert!(!re.pre_is_ascii, "pat={pat:?}");
             }
             let mut sc = re.new_scratch();
             for &buf in corpora {
@@ -1667,8 +1561,7 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-                let want = naive_raw(&re, buf);
-                assert_eq!(got, want, "raw parity mismatch for pat={pat:?} buf={buf:?}");
+                assert_eq!(got, naive_raw(&re, buf), "pat={pat:?} buf={buf:?}");
             }
         }
     }

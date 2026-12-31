@@ -5,7 +5,7 @@
 //! Differential Privacy (ε-DP), and NOT k-anonymity/l-diversity.
 //!
 //! Zero ambient OS entropy is ever read inside this module: callers must inject an explicit
-//! non-empty key via [`Anonymizer::new`] or a [`crate::host::Rng`] via [`Anonymizer::from_rng`].
+//! non-empty key via [`Anonymizer::new`].
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::formats::json;
-use crate::host::{Rng, SplitMix64};
+use crate::host::SplitMix64;
 use crate::model::cst::FormatId;
 use crate::model::cst::driver::ValueSpec;
 use crate::model::cst::editor::TapeProvenance;
@@ -579,16 +579,20 @@ fn parse_rule_table(tape: &TreeTape<'_>, obj_idx: usize) -> Result<AnonRule, Ano
         }
     };
     let req_f64 = |idx: usize, key: &str| -> Result<f64, AnonymizeError> {
-        tape_number_str(tape, idx)
-            .and_then(|s| s.parse::<f64>().ok())
-            .ok_or_else(|| AnonymizeError::InvalidRule(format!("invalid float for {key}")))
+        matches!(
+            tape.nodes()[idx].kind(),
+            Some(NodeKind::Number | NodeKind::Int | NodeKind::Uint | NodeKind::Float)
+        )
+        .then(|| tape_scalar_str(tape, idx).and_then(|s| s.parse::<f64>().ok()))
+        .flatten()
+        .ok_or_else(|| AnonymizeError::InvalidRule(format!("invalid float for {key}")))
     };
     let req_int = |idx: usize, key: &str| -> Result<i64, AnonymizeError> {
         match tape.nodes()[idx].kind() {
             Some(NodeKind::Int) => Ok(tape.nodes()[idx].lo as i64),
             Some(NodeKind::Uint) => i64::try_from(tape.nodes()[idx].lo)
                 .map_err(|_| AnonymizeError::InvalidRule(format!("integer overflow for {key}"))),
-            Some(NodeKind::Number) => tape_number_str(tape, idx)
+            Some(NodeKind::Number) => tape_scalar_str(tape, idx)
                 .and_then(|s| s.parse::<i64>().ok())
                 .ok_or_else(|| AnonymizeError::InvalidRule(format!("invalid integer for {key}"))),
             _ => Err(AnonymizeError::InvalidRule(format!(
@@ -918,22 +922,6 @@ impl Anonymizer {
         })
     }
 
-    /// Creates a new [`Anonymizer`] drawing 32 bytes from an injected [`Rng`].
-    pub fn from_rng(rng: &mut dyn Rng, opts: AnonymizeOptions) -> Self {
-        let mut key = [0u8; 32];
-        for chunk in key.as_chunks_mut::<8>().0 {
-            chunk.copy_from_slice(&rng.next_u64().to_le_bytes());
-        }
-        let key_fp = key_fingerprint(&key);
-        Self {
-            key: key.to_vec(),
-            mode: AnonMode::Pseudonymize,
-            opts,
-            key_fp,
-            global_shift_days: BTreeMap::new(),
-        }
-    }
-
     /// Returns the non-secret 16-hex-char fingerprint of the configured key.
     #[must_use]
     pub fn key_fingerprint(&self) -> &str {
@@ -950,6 +938,21 @@ impl Anonymizer {
     #[must_use]
     pub fn match_rule(&self, path: &[String]) -> Option<&AnonRule> {
         self.opts.rules.iter().find(|r| r.matches(path))
+    }
+
+    #[cfg(feature = "query-core")]
+    pub(crate) fn has_date_shift_under(&self, prefix: &[String]) -> bool {
+        let root = prefix.first().map(String::as_str);
+        self.opts.rules.iter().any(|r| {
+            matches!(r.class, AnonClass::DateShift { .. })
+                && root.is_none_or(|rt| match r.pattern.strip_prefix('/') {
+                    Some(rest) => rest.split('/').next().is_some_and(|s| s == rt || s == "*"),
+                    None => r
+                        .pattern
+                        .split_once('.')
+                        .is_none_or(|(h, _)| h == rt || h == "*" || h == "**"),
+                })
+        })
     }
 
     fn scope_for(&self, rule: &AnonRule, path: &[String]) -> String {
@@ -1509,23 +1512,16 @@ fn tape_str(tape: &TreeTape<'_>, idx: usize) -> Option<String> {
     }
 }
 
-fn tape_number_str(tape: &TreeTape<'_>, idx: usize) -> Option<String> {
+fn tape_scalar_str(tape: &TreeTape<'_>, idx: usize) -> Option<String> {
     let node = tape.nodes()[idx];
     match node.kind() {
-        Some(NodeKind::Number) => tape
-            .raw_bytes(node)
-            .and_then(|b| core::str::from_utf8(b).ok())
+        Some(NodeKind::String) => tape_str(tape, idx),
+        Some(NodeKind::Number) => core::str::from_utf8(tape.raw_bytes(node)?)
+            .ok()
             .map(String::from),
         Some(NodeKind::Int) => Some(format!("{}", node.lo as i64)),
         Some(NodeKind::Uint) => Some(format!("{}", node.lo)),
         Some(NodeKind::Float) => Some(format_float_clean(f64::from_bits(node.lo))),
-        _ => None,
-    }
-}
-
-fn tape_temporal_str(tape: &TreeTape<'_>, idx: usize) -> Option<String> {
-    let node = tape.nodes()[idx];
-    match node.kind() {
         Some(NodeKind::Date32) => {
             let mut buf = String::new();
             crate::model::write::write_date32_bytes(node.lo() as i32, &mut buf);
@@ -1533,12 +1529,10 @@ fn tape_temporal_str(tape: &TreeTape<'_>, idx: usize) -> Option<String> {
         }
         Some(NodeKind::Timestamp64) => {
             let mut buf = String::new();
-            let unit_code = ((node.n() >> 16) & 3) as u8;
-            let tz_id = (node.n() & 0xFFFF) as u16;
             crate::model::write::write_timestamp64_raw_bytes(
                 node.lo() as i64,
-                unit_code,
-                tz_id,
+                ((node.n() >> 16) & 3) as u8,
+                (node.n() & 0xFFFF) as u16,
                 &mut buf,
             );
             Some(buf)
@@ -1684,9 +1678,7 @@ fn find_entity_in_tape(tape: &TreeTape<'_>, entity_field: &str) -> Option<String
         }
         cur_idx = found?;
     }
-    tape_str(tape, cur_idx)
-        .or_else(|| tape_number_str(tape, cur_idx))
-        .or_else(|| tape_temporal_str(tape, cur_idx))
+    tape_scalar_str(tape, cur_idx)
 }
 
 fn detect_tape(tape: &TreeTape<'_>, idx: usize, path: &mut Vec<String>, det: &mut Detector) {
@@ -2084,7 +2076,7 @@ fn walk_tape_anon(
             } = mode
             {
                 if let Some(rule) = anon.match_rule(path).cloned()
-                    && let Some(raw_dt) = tape_temporal_str(tape, idx)
+                    && let Some(raw_dt) = tape_scalar_str(tape, idx)
                 {
                     let pstr = format_rule_path(path);
                     let tgt = resolve_cst_target(*fmt, prov, cid_counts, idx, edit_steps, &pstr)?;
@@ -2115,7 +2107,7 @@ fn walk_tape_anon(
         }
         Some(NodeKind::Number | NodeKind::Int | NodeKind::Uint | NodeKind::Float) => {
             let rule = anon.match_rule(path).cloned();
-            let raw_num = tape_number_str(tape, idx);
+            let raw_num = tape_scalar_str(tape, idx);
             let transformed =
                 rule.as_ref()
                     .zip(raw_num.as_deref())

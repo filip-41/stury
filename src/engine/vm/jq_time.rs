@@ -9,7 +9,7 @@ use crate::engine::stdlib::{
     CivilTm, day_of_year, days_from_civil_i64, epoch_secs_to_tm, format_strftime_tm,
     parse_strptime_tm,
 };
-use crate::model::datetime::{format_timestamp_us_iso, parse_tz_offset, valid_date};
+use crate::model::datetime::{format_timestamp_us_iso, parse_rfc3339_parts};
 
 use super::jq::{array_elements, err_val};
 use super::jq_math::handle_as_f64;
@@ -154,54 +154,26 @@ pub(super) fn eval_fromrfc3339(
     let s = store
         .str_ref(&input)
         .ok_or_else(|| String::from("fromrfc3339 requires string input"))?;
-    let b = s.as_bytes();
     let bad = || alloc::format!("invalid RFC 3339 timestamp: \"{s}\"");
-    if b.len() < 20
-        || !valid_date(&s[..10], false)
-        || !matches!(b[10], b'T' | b't' | b' ')
-        || b[13] != b':'
-        || b[16] != b':'
+    let p = parse_rfc3339_parts(s.as_bytes(), false).ok_or_else(bad)?;
+    if p.second == 60
+        && (i64::from(p.hour) * 60 + i64::from(p.minute) - p.tz_offset_secs / 60).rem_euclid(1440)
+            != 1439
     {
         return Err(bad());
     }
-    let dig2 = |sl: &[u8], hi: i64| -> Result<i64, String> {
-        let (a, c) = (sl[0], sl[1]);
-        if !a.is_ascii_digit() || !c.is_ascii_digit() {
-            return Err(bad());
-        }
-        let v = i64::from(a - b'0') * 10 + i64::from(c - b'0');
-        (v <= hi).then_some(v).ok_or_else(bad)
+    let frac = if p.frac_digits.is_empty() {
+        0.0
+    } else {
+        let frac_str = core::str::from_utf8(p.frac_digits).unwrap_or("");
+        alloc::format!("0.{frac_str}").parse::<f64>().unwrap_or(0.0)
     };
-    let y = s[0..4].parse::<i64>().map_err(|_| bad())?;
-    let m = s[5..7].parse::<i64>().map_err(|_| bad())?;
-    let d = s[8..10].parse::<i64>().map_err(|_| bad())?;
-    let (hr, mn, sc) = (
-        dig2(&b[11..13], 23)?,
-        dig2(&b[14..16], 59)?,
-        dig2(&b[17..19], 60)?,
-    );
-    let (mut pos, mut frac) = (19usize, 0.0f64);
-    if b.get(pos) == Some(&b'.') {
-        pos += 1;
-        let fstart = pos;
-        while b.get(pos).is_some_and(u8::is_ascii_digit) {
-            pos += 1;
-        }
-        if pos == fstart {
-            return Err(bad());
-        }
-        frac = alloc::format!("0.{}", &s[fstart..pos])
-            .parse::<f64>()
-            .unwrap_or(0.0);
-    }
-    let tz_rest = &s[pos..];
-    let (tz_sec, used) = parse_tz_offset(tz_rest, false).ok_or_else(bad)?;
-    if used != tz_rest.len() || (used != 1 && used != 6) {
-        return Err(bad());
-    }
-    let whole = days_from_civil_i64(y, m, d)
+    let whole = days_from_civil_i64(p.year, i64::from(p.month), i64::from(p.day))
         .saturating_mul(86_400)
-        .saturating_add(hr * 3600 + mn * 60 + sc - tz_sec);
+        .saturating_add(
+            i64::from(p.hour) * 3600 + i64::from(p.minute) * 60 + i64::from(p.second)
+                - p.tz_offset_secs,
+        );
     Ok(if frac == 0.0 {
         ValueHandle::from_i64(whole)
     } else {

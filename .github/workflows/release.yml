@@ -374,16 +374,11 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then
             archive="${d}.zip"
             7z a -tzip "$archive" "$d" > /dev/null
-            sha256sum "$archive" > "${archive}.sha256"
           else
             archive="${d}.tar.gz"
             tar -czf "$archive" "$d"
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "$archive" > "${archive}.sha256"
-            else
-              shasum -a 256 "$archive" > "${archive}.sha256"
-            fi
           fi
+          bash tools/ci/write_sha256.sh "$archive"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cli-${{ matrix.name }}
@@ -413,13 +408,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-wasm
-      - name: Cache Binaryen
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: build/tools/binaryen
-          key: binaryen-version_123-linux-x86_64
-      - name: Install Binaryen (wasm-opt)
-        run: bash tools/install_binaryen.sh
+      - uses: ./.github/actions/install-binaryen
       - name: Build WASI stury.wasm
         run: |
           set -euo pipefail
@@ -427,7 +416,7 @@ jobs:
           out="stury-${ver}-wasm32-wasip1.wasm"
           bash tools/ci/opt_wasi.sh "$out"
           STURY_WASM="$PWD/$out" node playground/check.mjs
-          sha256sum "$out" > "${out}.sha256"
+          bash tools/ci/write_sha256.sh "$out"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wasm
@@ -460,13 +449,7 @@ jobs:
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: wasm-pack
-      - name: Cache Binaryen
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: build/tools/binaryen
-          key: binaryen-version_123-linux-x86_64
-      - name: Install Binaryen (wasm-opt)
-        run: bash tools/install_binaryen.sh
+      - uses: ./.github/actions/install-binaryen
       - name: Build, optimize, test, and pack @stury/wasm
         working-directory: bindings/wasm
         env:
@@ -487,7 +470,7 @@ jobs:
           contents="$(tar -tzf "$dst")"
           grep -qx 'package/pkg/stury_wasm_bg.wasm' <<< "$contents"
           grep -qx 'package/pkg-all/stury_wasm_bg.wasm' <<< "$contents"
-          (cd ../../dist-wasm-pkg && sha256sum "stury-wasm-${ver}.tgz" > "stury-wasm-${ver}.tgz.sha256")
+          bash ../../tools/ci/write_sha256.sh "$dst"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wasm-pkg
@@ -605,17 +588,7 @@ jobs:
           smoke_test "$py314t" .smoke-venv-314t 1
       - name: Checksum wheels
         shell: bash
-        run: |
-          set -euo pipefail
-          cd bindings/python/dist
-          for whl in *.whl; do
-            [ -f "$whl" ] || continue
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "$whl" > "${whl}.sha256"
-            else
-              shasum -a 256 "$whl" > "${whl}.sha256"
-            fi
-          done
+        run: bash tools/ci/write_sha256.sh bindings/python/dist/*.whl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: python-wheels-${{ matrix.os }}-${{ matrix.target }}
@@ -654,7 +627,7 @@ jobs:
           pyodide config get rustflags
           mkdir -p wheels-pyodide
           pyodide build bindings/python --outdir wheels-pyodide
-          (cd wheels-pyodide && for whl in *.whl; do [ -f "$whl" ] && sha256sum "$whl" > "${whl}.sha256"; done)
+          bash tools/ci/write_sha256.sh wheels-pyodide/*.whl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: python-wheels-pyodide
@@ -696,20 +669,13 @@ jobs:
           chmod +x "$nfpm"
 
           python3 tools/packages.py nfpm dist build/nfpm
-          "$nfpm" package --config build/nfpm/nfpm-deb-amd64.yaml --packager deb --target "dist/stury_${ver}_amd64.deb"
-          "$nfpm" package --config build/nfpm/nfpm-deb-arm64.yaml --packager deb --target "dist/stury_${ver}_arm64.deb"
-          "$nfpm" package --config build/nfpm/nfpm-rpm-amd64.yaml --packager rpm --target "dist/stury-${ver}-1.x86_64.rpm"
-          "$nfpm" package --config build/nfpm/nfpm-rpm-arm64.yaml --packager rpm --target "dist/stury-${ver}-1.aarch64.rpm"
-          "$nfpm" package --config build/nfpm/nfpm-apk-amd64.yaml --packager apk --target "dist/stury-${ver}-r0.x86_64.apk"
-          "$nfpm" package --config build/nfpm/nfpm-apk-arm64.yaml --packager apk --target "dist/stury-${ver}-r0.aarch64.apk"
-
-          (
-            cd dist
-            for pkg in stury_*.deb stury-*.rpm stury-*.apk; do
-              [ -f "$pkg" ] || continue
-              sha256sum "$pkg" > "${pkg}.sha256"
-            done
-          )
+          for spec in deb:amd64:stury_${ver}_amd64.deb deb:arm64:stury_${ver}_arm64.deb \
+                      rpm:amd64:stury-${ver}-1.x86_64.rpm rpm:arm64:stury-${ver}-1.aarch64.rpm \
+                      apk:amd64:stury-${ver}-r0.x86_64.apk apk:arm64:stury-${ver}-r0.aarch64.apk; do
+            IFS=: read -r pkg arch target <<< "$spec"
+            "$nfpm" package --config "build/nfpm/nfpm-${pkg}-${arch}.yaml" --packager "$pkg" --target "dist/${target}"
+          done
+          bash tools/ci/write_sha256.sh dist/stury_*.deb dist/stury-*.rpm dist/stury-*.apk
       - name: Package stury-cli binary wheels (.whl)
         run: |
           set -euo pipefail
@@ -717,13 +683,9 @@ jobs:
       - name: Generate combined SHA256SUMS.txt
         run: |
           set -euo pipefail
-          cd dist
-          rm -f SHA256SUMS.txt
-          for f in *.tar.gz *.tgz *.zip *.deb *.rpm *.apk *.wasm *.whl; do
-            [ -f "$f" ] || continue
-            sha256sum "$f" >> SHA256SUMS.txt
-          done
-          cat SHA256SUMS.txt
+          bash tools/ci/write_sha256.sh --out dist/SHA256SUMS.txt \
+            dist/*.tar.gz dist/*.tgz dist/*.zip dist/*.deb dist/*.rpm dist/*.apk dist/*.wasm dist/*.whl
+          cat dist/SHA256SUMS.txt
       - name: Attest build provenance (SLSA)
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:

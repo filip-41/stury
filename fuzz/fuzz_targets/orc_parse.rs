@@ -9,8 +9,7 @@ use stury::formats::orc::{
 };
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
 use stury::model::columnar::{ColumnData, ColumnVector, LogicalType, ValidityBitmap, VectorBatch};
-use stury::model::write::FormatBatchWriter;
-use stury_fuzz::fuzz_read_at;
+use stury_fuzz::{batch_row_count, fuzz_read_at, select_projection_bits, write_and_finish_batches};
 
 const MAX_FUZZ_INPUT: usize = 65_536;
 
@@ -29,20 +28,14 @@ fuzz_target!(|data: &[u8]| {
     // 1. Raw untrusted ORC parsing.
     if let Ok(src) = OrcSource::new(Arc::clone(&reader), None, Vec::new(), None) {
         let _ = read_orc_source_batches(&src, &InlineExecutor, &NeverCancel);
-        let ncols = src.logical_schema().len();
-        if ncols > 0 && (proj_bits & 0x80) != 0 {
-            let proj: Vec<usize> = (0..ncols.min(7))
-                .filter(|&i| (proj_bits & (1u8 << i)) != 0)
-                .collect();
-            if !proj.is_empty() {
-                let _ = read_orc_batches(
-                    Arc::clone(&reader),
-                    Some(proj),
-                    Vec::new(),
-                    &InlineExecutor,
-                    &NeverCancel,
-                );
-            }
+        if let Some(proj) = select_projection_bits(src.logical_schema().len(), proj_bits, false) {
+            let _ = read_orc_batches(
+                Arc::clone(&reader),
+                Some(proj),
+                Vec::new(),
+                &InlineExecutor,
+                &NeverCancel,
+            );
         }
     }
 
@@ -92,22 +85,18 @@ fuzz_target!(|data: &[u8]| {
             rows,
             0,
         );
-        let mut out = Vec::new();
         let wopts = OrcWriteOptions {
             codec,
             stripe_rows: 16,
             ..Default::default()
         };
         if let Ok(mut w) = OrcBatchWriter::with_options(wopts)
-            && w.begin(&names, &schema, &mut out).is_ok()
-            && w.write_batch(&batch, &mut out).is_ok()
-            && w.finish(&mut out).is_ok()
+            && let Some(out) = write_and_finish_batches(&mut w, &names, &schema, &[&batch])
         {
             let rt_reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(out));
             let rt = read_orc_batches(rt_reader, None, Vec::new(), &InlineExecutor, &NeverCancel)
                 .expect("ORC roundtrip read must succeed");
-            let total: usize = rt.iter().map(VectorBatch::len).sum();
-            assert_eq!(total, rows);
+            assert_eq!(batch_row_count(&rt), rows);
             if rows > 0 && !rt.is_empty() && !rt[0].columns.is_empty() {
                 let _ = rt[0].columns[0].slice_row_scalar(0);
             }

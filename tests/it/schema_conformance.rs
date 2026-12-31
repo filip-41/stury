@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::common::cli::{
     cli_err_code, cli_expect, cli_expect_raw, cli_ok, cli_ok_raw, code_of as code, run_cli,
-    stderr_str as stderr_s, stdout_lossy as stdout_s,
+    stdout_lossy as stdout_s,
 };
 use crate::common::mocks::TempDir;
 
@@ -2307,9 +2307,6 @@ fn proto_and_avro_schema_doc_impact_and_convert_roundtrips() {
 
 #[test]
 fn cli_proto_avro_check_impact_synth_and_convert() {
-    use std::process::Command;
-
-    let bin = env!("CARGO_BIN_EXE_stury");
     let dir = std::env::temp_dir().join(format!("stury-proto-avro-cli-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -2391,163 +2388,108 @@ message User {
     std::fs::write(&valid_event, r#"{"id":10,"kind":"CLICK","note":null}"#).unwrap();
     std::fs::write(&bad_event, r#"{"id":10,"kind":"NOPE"}"#).unwrap();
 
+    let p = |path: &std::path::Path| path.to_str().unwrap().to_owned();
+    let (pv1, pv2, av1, av2) = (p(&proto_v1), p(&proto_v2), p(&avsc_v1), p(&avsc_v2));
+    let (vu, bu, ve, be) = (p(&valid_user), p(&bad_user), p(&valid_event), p(&bad_event));
+
     // 1. `stury check --schema foo.proto` and `foo.avsc`
-    assert!(
-        Command::new(bin)
-            .args(["check", "--schema"])
-            .arg(&proto_v1)
-            .arg(&valid_user)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert_eq!(
-        Command::new(bin)
-            .args(["check", "--schema"])
-            .arg(&proto_v1)
-            .arg(&bad_user)
-            .status()
-            .unwrap()
-            .code(),
-        Some(1)
-    );
-    assert!(
-        Command::new(bin)
-            .args(["check", "--schema"])
-            .arg(&avsc_v1)
-            .arg(&valid_event)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert_eq!(
-        Command::new(bin)
-            .args(["check", "--schema"])
-            .arg(&avsc_v1)
-            .arg(&bad_event)
-            .status()
-            .unwrap()
-            .code(),
-        Some(1)
-    );
+    for (schema, data, code) in [
+        (&pv1, &vu, 0),
+        (&pv1, &bu, 1),
+        (&av1, &ve, 0),
+        (&av1, &be, 1),
+    ] {
+        crate::common::cli::cli_expect_raw(&["check", "--schema", schema, data], None, code);
+    }
 
     // 2. `stury schema impact` for `.proto` and `.avsc` with JSON counterexamples
-    let imp_proto = Command::new(bin)
-        .args(["schema", "impact", "--format", "json"])
-        .arg(&proto_v1)
-        .arg(&proto_v2)
-        .output()
-        .unwrap();
-    assert_eq!(imp_proto.status.code(), Some(1));
-    let imp_proto_out = String::from_utf8(imp_proto.stdout).unwrap();
-    assert!(
-        imp_proto_out.contains("\"verdict\":\"breaking\"")
-            && imp_proto_out.contains("\"witness\":"),
-        "proto impact output: {imp_proto_out}"
-    );
-
-    let imp_avro = Command::new(bin)
-        .args(["schema", "impact", "--format", "json"])
-        .arg(&avsc_v1)
-        .arg(&avsc_v2)
-        .output()
-        .unwrap();
-    assert_eq!(imp_avro.status.code(), Some(1));
-    let imp_avro_out = String::from_utf8(imp_avro.stdout).unwrap();
-    assert!(
-        imp_avro_out.contains("\"verdict\":\"breaking\"") && imp_avro_out.contains("\"witness\":"),
-        "avro impact output: {imp_avro_out}"
-    );
+    for (label, old_s, new_s) in [("proto", &pv1, &pv2), ("avro", &av1, &av2)] {
+        let (out, _) = crate::common::cli::cli_expect(
+            &["schema", "impact", "--format", "json", old_s, new_s],
+            None,
+            1,
+        );
+        assert!(
+            out.contains("\"verdict\":\"breaking\"") && out.contains("\"witness\":"),
+            "{label} impact output: {out}"
+        );
+    }
 
     // 3. `stury synth --schema` for `.proto` and `.avsc`, verified by `stury check --schema`
-    let synth_proto_out = dir.join("synth_users.ndjson");
-    assert!(
-        Command::new(bin)
-            .args(["synth", "--rows", "5", "--seed", "42", "--schema"])
-            .arg(&proto_v1)
-            .arg("-o")
-            .arg(&synth_proto_out)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new(bin)
-            .args(["check", "--schema"])
-            .arg(&proto_v1)
-            .arg(&synth_proto_out)
-            .status()
-            .unwrap()
-            .success(),
-        "synth rows from .proto must validate against .proto"
-    );
-
-    let synth_avro_out = dir.join("synth_events.ndjson");
-    assert!(
-        Command::new(bin)
-            .args(["synth", "--rows", "5", "--seed", "42", "--schema"])
-            .arg(&avsc_v1)
-            .arg("-o")
-            .arg(&synth_avro_out)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new(bin)
-            .args(["check", "--schema"])
-            .arg(&avsc_v1)
-            .arg(&synth_avro_out)
-            .status()
-            .unwrap()
-            .success(),
-        "synth rows from .avsc must validate against .avsc"
-    );
+    for (label, schema, out_name) in [
+        (".proto", &pv1, "synth_users.ndjson"),
+        (".avsc", &av1, "synth_events.ndjson"),
+    ] {
+        let out_p = p(&dir.join(out_name));
+        crate::common::cli::cli_ok(
+            &[
+                "synth", "--rows", "5", "--seed", "42", "--schema", schema, "-o", &out_p,
+            ],
+            None,
+        );
+        let _ = crate::common::cli::cli_ok(&["check", "--schema", schema, &out_p], None);
+        assert!(
+            std::path::Path::new(&out_p).exists(),
+            "synth rows from {label}"
+        );
+    }
 
     // 4. `stury schema convert` round-trips:
     //    (a) Rich Proto (with enum + repeated) -> Avro -> JSON Schema -> Proto
-    let rich_avro = dir.join("rich.avsc");
-    let rich_json = dir.join("rich.schema.json");
-    let rich_proto = dir.join("rich.proto");
-    assert!(
-        Command::new(bin)
-            .args(["schema", "convert"])
-            .arg(&proto_v1)
-            .args(["--to", "avro", "--name", "UserAccount", "--out"])
-            .arg(&rich_avro)
-            .status()
-            .unwrap()
-            .success()
+    let (rich_avro, rich_json, rich_proto) = (
+        p(&dir.join("rich.avsc")),
+        p(&dir.join("rich.schema.json")),
+        p(&dir.join("rich.proto")),
+    );
+    crate::common::cli::cli_ok(
+        &[
+            "schema",
+            "convert",
+            &pv1,
+            "--to",
+            "avro",
+            "--name",
+            "UserAccount",
+            "--out",
+            &rich_avro,
+        ],
+        None,
     );
     assert!(
         std::fs::read_to_string(&rich_avro)
             .unwrap()
             .contains("\"name\": \"UserAccount\"")
     );
-    assert!(
-        Command::new(bin)
-            .args(["schema", "convert"])
-            .arg(&rich_avro)
-            .args(["--to", "json-schema", "--out"])
-            .arg(&rich_json)
-            .status()
-            .unwrap()
-            .success()
+    crate::common::cli::cli_ok(
+        &[
+            "schema",
+            "convert",
+            &rich_avro,
+            "--to",
+            "json-schema",
+            "--out",
+            &rich_json,
+        ],
+        None,
     );
     assert!(
         std::fs::read_to_string(&rich_json)
             .unwrap()
             .contains("https://json-schema.org/draft/2020-12/schema")
     );
-    assert!(
-        Command::new(bin)
-            .args(["schema", "convert"])
-            .arg(&rich_json)
-            .args(["--to", "proto", "--name", "UserAccount", "--out"])
-            .arg(&rich_proto)
-            .status()
-            .unwrap()
-            .success()
+    crate::common::cli::cli_ok(
+        &[
+            "schema",
+            "convert",
+            &rich_json,
+            "--to",
+            "proto",
+            "--name",
+            "UserAccount",
+            "--out",
+            &rich_proto,
+        ],
+        None,
     );
     let final_rich_proto = std::fs::read_to_string(&rich_proto).unwrap();
     assert!(
@@ -2556,135 +2498,71 @@ message User {
             && final_rich_proto.contains("repeated string tags ="),
         "converted proto: {final_rich_proto}"
     );
-    assert!(
-        Command::new(bin)
-            .args(["check", "--schema"])
-            .arg(&rich_proto)
-            .arg(&valid_user)
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::common::cli::cli_ok(&["check", "--schema", &rich_proto, &vu], None);
 
     //    (b) 4-way relational round-trip: Avro -> SQL DDL -> JSON Schema -> Proto -> Avro
-    let cvt_sql = dir.join("cvt.sql");
-    let cvt_json = dir.join("cvt.schema.json");
-    let cvt_proto = dir.join("cvt.proto");
-    let cvt_avro2 = dir.join("cvt2.avsc");
-
-    assert!(
-        Command::new(bin)
-            .args(["schema", "convert"])
-            .arg(&avsc_v1)
-            .args(["--to", "sql-ddl", "--table", "events", "--out"])
-            .arg(&cvt_sql)
-            .status()
-            .unwrap()
-            .success()
+    let (cvt_sql, cvt_json, cvt_proto, cvt_avro2) = (
+        p(&dir.join("cvt.sql")),
+        p(&dir.join("cvt.schema.json")),
+        p(&dir.join("cvt.proto")),
+        p(&dir.join("cvt2.avsc")),
     );
+    for args in [
+        vec![
+            "schema", "convert", &av1, "--to", "sql-ddl", "--table", "events", "--out", &cvt_sql,
+        ],
+        vec![
+            "schema",
+            "convert",
+            &cvt_sql,
+            "--to",
+            "json-schema",
+            "--out",
+            &cvt_json,
+        ],
+        vec![
+            "schema", "convert", &cvt_json, "--to", "proto", "--name", "Event", "--out", &cvt_proto,
+        ],
+        vec![
+            "schema", "convert", &cvt_proto, "--to", "avro", "--name", "Event", "--out", &cvt_avro2,
+        ],
+    ] {
+        crate::common::cli::cli_ok(&args, None);
+    }
     assert!(
         std::fs::read_to_string(&cvt_sql)
             .unwrap()
             .contains("CREATE TABLE events")
     );
-    assert!(
-        Command::new(bin)
-            .args(["schema", "convert"])
-            .arg(&cvt_sql)
-            .args(["--to", "json-schema", "--out"])
-            .arg(&cvt_json)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new(bin)
-            .args(["schema", "convert"])
-            .arg(&cvt_json)
-            .args(["--to", "proto", "--name", "Event", "--out"])
-            .arg(&cvt_proto)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new(bin)
-            .args(["schema", "convert"])
-            .arg(&cvt_proto)
-            .args(["--to", "avro", "--name", "Event", "--out"])
-            .arg(&cvt_avro2)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        Command::new(bin)
-            .args(["check", "--schema"])
-            .arg(&cvt_avro2)
-            .arg(&valid_event)
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::common::cli::cli_ok(&["check", "--schema", &cvt_avro2, &ve], None);
 
     //    (c) Order-independent `--to` placed before `schema convert`
-    let pre_avro = Command::new(bin)
-        .args(["--to", "avro", "schema", "convert"])
-        .arg(&proto_v1)
-        .output()
-        .unwrap();
-    assert!(
-        pre_avro.status.success(),
-        "pre-subcommand --to avro failed: {}",
-        stderr_s(&pre_avro)
-    );
-    assert!(stdout_s(&pre_avro).contains("\"type\": \"record\""));
+    for (to, input, needle) in [
+        ("avro", &pv1, "\"type\": \"record\""),
+        ("json", &pv1, "https://json-schema.org/draft/2020-12/schema"),
+        ("protobuf", &av1, "syntax = \"proto3\";"),
+    ] {
+        crate::common::cli::cli_ok_contains(
+            &["--to", to, "schema", "convert", input],
+            None,
+            &[needle],
+        );
+    }
+    let (_, pre_bad_err) =
+        crate::common::cli::cli_err(&["--to", "yaml", "schema", "convert", &pv1], None);
+    assert!(pre_bad_err.contains("unsupported schema convert target"));
 
-    let pre_json = Command::new(bin)
-        .args(["--to", "json", "schema", "convert"])
-        .arg(&proto_v1)
-        .output()
-        .unwrap();
-    assert!(
-        pre_json.status.success(),
-        "pre-subcommand --to json failed: {}",
-        stderr_s(&pre_json)
-    );
-    assert!(stdout_s(&pre_json).contains("https://json-schema.org/draft/2020-12/schema"));
-
-    let pre_proto = Command::new(bin)
-        .args(["--to", "protobuf", "schema", "convert"])
-        .arg(&avsc_v1)
-        .output()
-        .unwrap();
-    assert!(
-        pre_proto.status.success(),
-        "pre-subcommand --to protobuf failed: {}",
-        stderr_s(&pre_proto)
-    );
-    assert!(stdout_s(&pre_proto).contains("syntax = \"proto3\";"));
-
-    let pre_bad = Command::new(bin)
-        .args(["--to", "yaml", "schema", "convert"])
-        .arg(&proto_v1)
-        .output()
-        .unwrap();
-    assert!(!pre_bad.status.success());
-    assert!(stderr_s(&pre_bad).contains("unsupported schema convert target"));
-
-    assert_eq!(
-        SchemaDialect::from_name("json"),
-        Some(SchemaDialect::JsonDraft202012)
-    );
-    assert_eq!(SchemaDialect::from_name("ddl"), Some(SchemaDialect::SqlDdl));
-    assert_eq!(SchemaDialect::from_name("xsd"), Some(SchemaDialect::Xsd10));
-    assert_eq!(SchemaDialect::from_name("dtd"), Some(SchemaDialect::XmlDtd));
-    assert_eq!(
-        SchemaDialect::from_name("PROTO"),
-        Some(SchemaDialect::Proto)
-    );
-    assert_eq!(SchemaDialect::from_name("avsc"), Some(SchemaDialect::Avro));
-    assert_eq!(SchemaDialect::from_name("unknown"), None);
+    for (name, expected) in [
+        ("json", Some(SchemaDialect::JsonDraft202012)),
+        ("ddl", Some(SchemaDialect::SqlDdl)),
+        ("xsd", Some(SchemaDialect::Xsd10)),
+        ("dtd", Some(SchemaDialect::XmlDtd)),
+        ("PROTO", Some(SchemaDialect::Proto)),
+        ("avsc", Some(SchemaDialect::Avro)),
+        ("unknown", None),
+    ] {
+        assert_eq!(SchemaDialect::from_name(name), expected);
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -635,35 +635,22 @@ impl<'a> Parser<'a> {
             T::Embed(eb) => {
                 let eb = eb.clone();
                 self.bump();
-                let target = eb
-                    .target
-                    .map(|(tsrc, toff)| {
-                        if tsrc.is_empty() {
-                            return Err(self.err_at(
-                                toff,
-                                JqErrorKind::Syntax,
-                                "empty embed target expression",
-                            ));
-                        }
+                let target = crate::lang::parse_embed_target_with(
+                    eb.target,
+                    true,
+                    |tsrc| {
                         let rem = self.max_depth.saturating_sub(self.depth);
-                        let mut sub = Parser::new(&tsrc, self.file, rem).map_err(|mut e| {
-                            e.offset = e.offset.saturating_add(toff);
-                            Box::new(e)
-                        })?;
-                        let expr = sub.parse_pipe_level(true).map_err(|mut e| {
-                            e.offset = e.offset.saturating_add(toff);
-                            e
-                        })?;
-                        if !matches!(sub.cur_kind(), T::Eof) {
-                            return Err(self.err_at(
-                                toff.saturating_add(sub.cur_offset()),
-                                JqErrorKind::Syntax,
-                                "unexpected trailing token in embed target expression",
-                            ));
-                        }
-                        Ok(expr)
-                    })
-                    .transpose()?;
+                        let mut sub = Parser::new(tsrc, self.file, rem).map_err(Box::new)?;
+                        let expr = sub.parse_pipe_level(true)?;
+                        let trail = (!matches!(sub.cur_kind(), T::Eof)).then(|| sub.cur_offset());
+                        Ok((expr, trail))
+                    },
+                    |off, msg| self.err_at(off, JqErrorKind::Syntax, msg),
+                    |mut e, toff| {
+                        e.offset = e.offset.saturating_add(toff);
+                        e
+                    },
+                )?;
                 let arg2 = matches!(self.cur_kind(), T::LParen)
                     .then(|| self.in_parens("expected ')' after embed bindings argument"))
                     .transpose()?;
@@ -911,26 +898,28 @@ fn write_const_json(
     file: &str,
     off: usize,
 ) -> Result<(), JqError> {
-    use core::fmt::Write as _;
+    use crate::model::columnar::ScalarValue as SV;
     let nc = |msg: &str| JqError::at(src, file, off, JqErrorKind::Syntax, msg);
-    match &e.kind {
-        EK::Null => out.push_str("null"),
-        EK::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        EK::Num(NumLit::Int(n)) => drop(write!(out, "{n}")),
-        EK::Num(NumLit::BigInt(s)) => out.push_str(s),
-        EK::Num(NumLit::Float(f)) if f.is_finite() => drop(write!(out, "{f}")),
-        EK::Num(NumLit::Float(_)) => out.push_str("null"),
+    let sv = match &e.kind {
+        EK::Null => SV::Null,
+        EK::Bool(b) => SV::Bool(*b),
+        EK::Num(NumLit::Int(n)) => SV::Int64(*n),
+        EK::Num(NumLit::Float(f)) => SV::Float64(*f),
+        EK::Str(s) => SV::Utf8(s.clone()),
+        EK::Num(NumLit::BigInt(s)) => {
+            out.push_str(s);
+            return Ok(());
+        }
         EK::Neg(inner) => match &inner.kind {
-            EK::Num(NumLit::Int(n)) => drop(write!(out, "{}", -i128::from(*n))),
+            EK::Num(NumLit::Int(n)) => SV::Int128(-i128::from(*n)),
+            EK::Num(NumLit::Float(f)) => SV::Float64(-*f),
             EK::Num(NumLit::BigInt(s)) => {
                 out.push('-');
                 out.push_str(s);
+                return Ok(());
             }
-            EK::Num(NumLit::Float(f)) if f.is_finite() => drop(write!(out, "{}", -*f)),
-            EK::Num(NumLit::Float(_)) => out.push_str("null"),
             _ => return Err(nc("Module metadata must be constant")),
         },
-        EK::Str(s) => write_json_escaped(s, out),
         EK::Array(inner) => {
             out.push('[');
             if let Some(body) = inner {
@@ -944,6 +933,7 @@ fn write_const_json(
                 }
             }
             out.push(']');
+            return Ok(());
         }
         EK::Object(entries) => {
             out.push('{');
@@ -964,9 +954,11 @@ fn write_const_json(
                 write_const_json(v, out, src, file, off)?;
             }
             out.push('}');
+            return Ok(());
         }
         _ => return Err(nc("Module metadata must be constant")),
-    }
+    };
+    crate::model::write::format_scalar_json(&sv, out);
     Ok(())
 }
 

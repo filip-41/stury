@@ -17,7 +17,7 @@ use crate::model::columnar::{
 
 use super::super::EngineError;
 use super::super::budget::{
-    BudgetPool, MemoryReservation, SeenDictPtrs, estimate_batch_untracked_bytes,
+    BatchSpillTracker, BudgetPool, MemoryReservation, estimate_batch_untracked_bytes,
     logical_type_row_width,
 };
 use super::super::pipeline::{BatchSink, CollectBatchSink, take_to_owned_batch};
@@ -1024,12 +1024,9 @@ pub(crate) struct SortCollector {
     keys: Arc<[SortKey]>,
     cmp_mode: CmpMode,
     in_memory: Vec<OwnedBatch>,
-    in_memory_bytes: usize,
-    in_memory_tracked_bytes: usize,
-    seen_dicts: SeenDictPtrs,
     spilled_runs: Vec<SpillSegment>,
     spill_appender: MultiplexedSpillAppender,
-    reservation: MemoryReservation,
+    tracker: BatchSpillTracker,
 }
 
 impl SortCollector {
@@ -1046,12 +1043,9 @@ impl SortCollector {
             keys: Arc::from(keys),
             cmp_mode,
             in_memory: Vec::new(),
-            in_memory_bytes: 0,
-            in_memory_tracked_bytes: 0,
-            seen_dicts: SeenDictPtrs::default(),
             spilled_runs: Vec::new(),
             spill_appender: MultiplexedSpillAppender::new(),
-            reservation,
+            tracker: BatchSpillTracker::new(reservation),
         })
     }
 
@@ -1070,30 +1064,16 @@ impl SortCollector {
         let clone_to_owned = || take_to_owned_batch(batch.clone(), budget_acct).ok();
         let owned = match clone_to_owned() {
             Some(b) => b,
-            None if !self.in_memory.is_empty() && self.reservation.pool().spill_io().is_some() => {
+            None if !self.in_memory.is_empty() && self.tracker.pool().spill_io().is_some() => {
                 self.spill_in_memory_run(spilled_counter)?;
                 clone_to_owned().ok_or(EngineError::OutOfMemory)?
             }
             None => return Err(EngineError::OutOfMemory),
         };
-        let (add_u, add_t) = self.seen_dicts.estimate_batch_bytes(&owned);
-        self.in_memory_bytes = self.in_memory_bytes.saturating_add(add_u);
-        self.in_memory_tracked_bytes = self.in_memory_tracked_bytes.saturating_add(add_t);
+        let should_spill = self.tracker.track_batch(&owned)?;
         self.in_memory.push(owned);
-
-        let total_held = self
-            .in_memory_bytes
-            .saturating_add(self.in_memory_tracked_bytes);
-        let over_budget = self.reservation.set_usage(self.in_memory_bytes).is_err();
-        let coop_spill = self.reservation.should_spill()
-            || (self.reservation.pool().is_under_pressure()
-                && total_held >= self.reservation.floor());
-        if over_budget || (coop_spill && total_held > 0) {
-            if self.reservation.pool().spill_io().is_some() {
-                self.spill_in_memory_run(spilled_counter)?;
-            } else if over_budget {
-                return Err(EngineError::OutOfMemory);
-            }
+        if should_spill {
+            self.spill_in_memory_run(spilled_counter)?;
         }
         Ok(())
     }
@@ -1109,12 +1089,12 @@ impl SortCollector {
             return Ok(());
         }
         let spill_io = self
-            .reservation
+            .tracker
             .pool()
             .spill_io()
             .cloned()
             .ok_or(EngineError::OutOfMemory)?;
-        let chunk_rows = spill_chunk_rows_for_budget(&self.schema, self.reservation.pool().limit());
+        let chunk_rows = spill_chunk_rows_for_budget(&self.schema, self.tracker.pool().limit());
         let sorted_batches = sort_and_chunk_run(
             core::mem::take(&mut self.in_memory),
             &self.schema,
@@ -1130,10 +1110,7 @@ impl SortCollector {
                 self.spilled_runs.push(seg);
             }
         }
-        self.in_memory_bytes = 0;
-        self.in_memory_tracked_bytes = 0;
-        self.seen_dicts.clear();
-        self.reservation.set_usage(0)?;
+        self.tracker.reset_after_spill()?;
         Ok(())
     }
 
@@ -1158,7 +1135,7 @@ impl SortCollector {
             first.schema.clone(),
             Arc::clone(&first.keys),
             first.cmp_mode,
-            first.reservation.pool().clone(),
+            first.tracker.pool().clone(),
         );
 
         if collectors.iter().all(|c| c.spilled_runs.is_empty()) {
@@ -1166,7 +1143,7 @@ impl SortCollector {
             let mut held_res = Vec::with_capacity(collectors.len());
             for c in collectors.drain(..) {
                 all_batches.extend(c.in_memory);
-                held_res.push(c.reservation);
+                held_res.push(c.tracker.into_reservation());
             }
             if all_batches.is_empty() {
                 return Ok(());

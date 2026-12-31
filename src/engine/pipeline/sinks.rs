@@ -216,6 +216,22 @@ impl<W: FormatBatchWriter, O: ByteWrite> Drop for ParallelWriteWorker<W, O> {
     }
 }
 
+impl<W: FormatBatchWriter, O: ByteWrite> ParallelWriteWorker<W, O> {
+    fn emit(
+        &self,
+        seq: BatchSeq,
+        bseq: u64,
+        item: WriteItem,
+        cancel: Option<&dyn CancelToken>,
+    ) -> Result<(), EngineError> {
+        if self.single_worker {
+            self.stream.with_out(|w| commit_write(w, item))
+        } else {
+            put_write(&self.stream, self.wid, Some((seq, bseq, item)), cancel)
+        }
+    }
+}
+
 impl<W: FormatBatchWriter + 'static, O: ByteWrite + 'static> WorkerSink
     for ParallelWriteWorker<W, O>
 {
@@ -228,64 +244,40 @@ impl<W: FormatBatchWriter + 'static, O: ByteWrite + 'static> WorkerSink
             return Ok(false);
         }
         let c = Some(ctx.stage_cancel as &dyn CancelToken);
-        let Some(ref mut b) = self.builder else {
+        let Some(mut b) = self.builder.take() else {
             let o = take_to_owned_batch(batch.clone(), Some(ctx.budget_acct))?;
-            if self.single_worker {
-                self.stream
-                    .with_out(|w| commit_write(w, WriteItem::Batch(o)))?;
-            } else {
-                let (s, bs) = (o.seq(), o.batch_seq);
-                put_write(
-                    &self.stream,
-                    self.wid,
-                    Some((s, bs, WriteItem::Batch(o))),
-                    c,
-                )?;
-            }
+            let (s, bs) = (o.seq(), o.batch_seq);
+            self.emit(s, bs, WriteItem::Batch(o), c)?;
             return Ok(false);
         };
         let ns = batch.batch_seq;
-        if let Some((fs, ls)) = self.seq
-            && ns != ls
-            && ns != ls.saturating_add(1)
-        {
-            if let Some(ch) = b.finish_chunk()? {
-                if self.single_worker {
-                    self.stream
-                        .with_out(|w| commit_write(w, WriteItem::Chunk(ch)))?;
-                } else {
-                    let it = Some((fs, ls, WriteItem::Chunk(ch)));
-                    put_write(&self.stream, self.wid, it, c)?;
+        let res = (|| -> Result<bool, EngineError> {
+            if let Some((fs, ls)) = self.seq
+                && ns != ls
+                && ns != ls.saturating_add(1)
+            {
+                if let Some(ch) = b.finish_chunk()? {
+                    self.emit(fs, ls, WriteItem::Chunk(ch), c)?;
                 }
+                self.seq = None;
             }
-            self.seq = None;
-        }
-        let (mut s0, mut done) = (self.seq.map_or_else(|| batch.seq(), |x| x.0), Vec::new());
-        b.push_batch(batch, &mut done)?;
-        for ch in done {
-            if self.single_worker {
-                self.stream
-                    .with_out(|w| commit_write(w, WriteItem::Chunk(ch)))?;
-            } else {
-                let it = Some((s0, ns, WriteItem::Chunk(ch)));
-                put_write(&self.stream, self.wid, it, c)?;
+            let (mut s0, mut done) = (self.seq.map_or_else(|| batch.seq(), |x| x.0), Vec::new());
+            b.push_batch(batch, &mut done)?;
+            for ch in done {
+                self.emit(s0, ns, WriteItem::Chunk(ch), c)?;
+                s0 = batch.seq();
             }
-            s0 = batch.seq();
-        }
-        self.seq = Some((s0, ns));
-        Ok(false)
+            self.seq = Some((s0, ns));
+            Ok(false)
+        })();
+        self.builder = Some(b);
+        res
     }
     fn finish_worker(&mut self, _: &SinkContext<'_>) -> Result<(), EngineError> {
         if let (Some((fs, ls)), Some(b)) = (self.seq.take(), self.builder.as_mut())
             && let Some(ch) = b.finish_chunk()?
         {
-            if self.single_worker {
-                self.stream
-                    .with_out(|w| commit_write(w, WriteItem::Chunk(ch)))?;
-            } else {
-                let it = Some((fs, ls, WriteItem::Chunk(ch)));
-                put_write(&self.stream, self.wid, it, None)?;
-            }
+            self.emit(fs, ls, WriteItem::Chunk(ch), None)?;
         }
         self.finished = true;
         if self.single_worker {
@@ -1108,7 +1100,7 @@ impl PipelineSink for Sink {
                 push_all_batches(out_sink, merged.finish_with_budget(Some(ctx.budget_acct))?)?;
             }
             Self::Window(spec) if spec.partition_by.is_empty() => {
-                if ctx.budget.spill_io().is_some() {
+                let (all, res, eval_budget) = if ctx.budget.spill_io().is_some() {
                     let stores: Vec<RadixPartitionStore> =
                         take_builtin!(BuiltInWorker::WindowSingleSpill(st, _) => *st);
                     let Some(flat_schema) = stores.first().map(|s| s.schema().to_vec()) else {
@@ -1140,34 +1132,19 @@ impl PipelineSink for Sink {
                         })?;
                     }
                     drop(input_res);
-                    let eval_budget = (!any_spilled).then_some(ctx.budget.as_ref());
-                    push_all_batches(
-                        out_sink,
-                        eval_window_owned(
-                            all,
-                            Vec::new(),
-                            spec,
-                            ctx.cmp_mode,
-                            eval_budget,
-                            exec,
-                            cancel,
-                        )?,
-                    )?;
+                    (
+                        all,
+                        Vec::new(),
+                        (!any_spilled).then_some(ctx.budget.as_ref()),
+                    )
                 } else {
                     let (all, res) = collect_sorted_workers(workers);
-                    push_all_batches(
-                        out_sink,
-                        eval_window_owned(
-                            all,
-                            res,
-                            spec,
-                            ctx.cmp_mode,
-                            Some(ctx.budget),
-                            exec,
-                            cancel,
-                        )?,
-                    )?;
-                }
+                    (all, res, Some(ctx.budget.as_ref()))
+                };
+                push_all_batches(
+                    out_sink,
+                    eval_window_owned(all, res, spec, ctx.cmp_mode, eval_budget, exec, cancel)?,
+                )?;
             }
             Self::Window(spec) => eval_window_partitioned_into_sink(
                 take_builtin!(BuiltInWorker::WindowPart(c) => *c),

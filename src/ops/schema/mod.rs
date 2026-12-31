@@ -74,8 +74,8 @@ pub use infer::{
 ))]
 pub(crate) use ir::Constraint;
 #[cfg(feature = "schema-tools")]
-pub(crate) use ir::SchemaType;
-pub use ir::{Decimal128, SchemaDoc, StringFormat};
+pub(crate) use ir::{BinaryEncoding, SchemaType, format_literal_json};
+pub use ir::{Decimal128, SchemaDoc, SchemaPathInfo, SchemaPathStep, StringFormat};
 #[doc(hidden)]
 pub use ir::{ExecTier, NodeMeta, SchemaLiteral, SchemaNode, SchemaNodeId, SymbolId, SymbolPool};
 #[cfg(feature = "fmt-avro")]

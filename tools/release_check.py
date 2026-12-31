@@ -14,7 +14,7 @@ import pathlib
 import re
 import sys
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+from _repo_checks import REPO_ROOT, read_def_symbols, read_header_api_symbols, read_mcp_tools
 
 
 def read_root_version() -> str:
@@ -35,59 +35,37 @@ def parse_semver(ver: str) -> tuple[str, str, str, bool]:
 def check_capi_symbol_parity(errs: list[str]) -> None:
     hdr_path = REPO_ROOT / "bindings/c/include/stury.h"
     def_path = REPO_ROOT / "bindings/c/stury.def"
-    if not hdr_path.is_file():
-        errs.append(f"missing file: {hdr_path.relative_to(REPO_ROOT)}")
-        return
-    if not def_path.is_file():
-        errs.append(f"missing file: {def_path.relative_to(REPO_ROOT)}")
-        return
+    for p in (hdr_path, def_path):
+        if not p.is_file():
+            errs.append(f"missing file: {p.relative_to(REPO_ROOT)}")
+            return
 
-    hdr_text = hdr_path.read_text(encoding="utf-8")
-    # Match every `STURY_API <ret-type> stury_foo(` declaration in stury.h.
-    hdr_syms = set(
-        re.findall(r"\bSTURY_API\b[^;()]*?\b(stury_[a-z0-9_]+)\s*\(", hdr_text)
-    )
-    def_syms = {
-        line.strip()
-        for line in def_path.read_text(encoding="utf-8").splitlines()
-        if line.strip().startswith("stury_")
-    }
+    hdr_syms = read_header_api_symbols(hdr_path)
+    def_syms = set(read_def_symbols(def_path))
 
-    missing_in_def = sorted(hdr_syms - def_syms)
-    extra_in_def = sorted(def_syms - hdr_syms)
-    if missing_in_def:
-        errs.append(
-            f"bindings/c/stury.def: missing symbols declared in stury.h: {missing_in_def}"
-        )
-    if extra_in_def:
-        errs.append(
-            f"bindings/c/stury.def: exports symbols absent from stury.h: {extra_in_def}"
-        )
+    if missing := sorted(hdr_syms - def_syms):
+        errs.append(f"bindings/c/stury.def: missing symbols declared in stury.h: {missing}")
+    if extra := sorted(def_syms - hdr_syms):
+        errs.append(f"bindings/c/stury.def: exports symbols absent from stury.h: {extra}")
     if not hdr_syms:
         errs.append("bindings/c/include/stury.h: found 0 STURY_API stury_* declarations")
 
 
 def check_mcp_tool_parity(errs: list[str]) -> None:
-    serve_rs = REPO_ROOT / "src/cli/serve.rs"
-    server_json_path = REPO_ROOT / "server.json"
-    if not serve_rs.is_file() or not server_json_path.is_file():
+    if not (REPO_ROOT / "src/cli/serve.rs").is_file() or not (REPO_ROOT / "server.json").is_file():
         errs.append("missing src/cli/serve.rs or server.json")
         return
-    src = serve_rs.read_text(encoding="utf-8")
-    m = re.search(r'const\s+MCP_TOOLS_JSON:\s*&str\s*=\s*r#"(\{.*?\})"#;', src, re.S)
-    if not m:
-        errs.append("src/cli/serve.rs: could not locate MCP_TOOLS_JSON")
+    try:
+        serve_list, json_tools = read_mcp_tools(REPO_ROOT)
+    except ValueError as exc:
+        errs.append(str(exc))
         return
-    serve_tools = {t["name"] for t in json.loads(m.group(1)).get("tools", [])}
+    serve_tools = set(serve_list)
     if not serve_tools:
         errs.append("src/cli/serve.rs: MCP_TOOLS_JSON has no tools")
-    sdoc = json.loads(server_json_path.read_text(encoding="utf-8"))
-    json_tools = set(sdoc.get("capabilities", {}).get("tools", []))
-    missing = sorted(serve_tools - json_tools)
-    extra = sorted(json_tools - serve_tools)
-    if missing:
+    if missing := sorted(serve_tools - json_tools):
         errs.append(f"server.json: missing MCP tool(s) from serve.rs: {missing}")
-    if extra:
+    if extra := sorted(json_tools - serve_tools):
         errs.append(f"server.json: extra MCP tool(s) absent from serve.rs: {extra}")
 
 
@@ -134,78 +112,42 @@ def main() -> int:
                 errs.append(f"{rel}: {desc} has stale version(s): {stale}")
 
     esc = re.escape(ver)
-    check("Cargo.toml", rf'^version\s*=\s*"{esc}"', f'version = "{ver}"')
+    for rel in (
+        "Cargo.toml",
+        "crates/stury-derive/Cargo.toml",
+        "bindings/c/Cargo.toml",
+        "bindings/python/Cargo.toml",
+        "bindings/python/pyproject.toml",
+        "bindings/wasm/Cargo.toml",
+        "bench/Cargo.toml",
+    ):
+        check(rel, rf'^version\s*=\s*"{esc}"', f'version = "{ver}"')
     check(
         "Cargo.toml",
         rf'stury-derive\s*=\s*\{{\s*version\s*=\s*"{esc}"',
         f'stury-derive version = "{ver}"',
     )
-    check(
-        "crates/stury-derive/Cargo.toml",
-        rf'^version\s*=\s*"{esc}"',
-        f'version = "{ver}"',
-    )
-    check("bindings/c/Cargo.toml", rf'^version\s*=\s*"{esc}"', f'version = "{ver}"')
-    check(
-        "bindings/python/Cargo.toml",
-        rf'^version\s*=\s*"{esc}"',
-        f'version = "{ver}"',
-    )
-    check(
-        "bindings/python/pyproject.toml",
-        rf'^version\s*=\s*"{esc}"',
-        f'version = "{ver}"',
-    )
-    check(
-        "bindings/wasm/Cargo.toml",
-        rf'^version\s*=\s*"{esc}"',
-        f'version = "{ver}"',
-    )
-    wasm_pkg_path = REPO_ROOT / "bindings/wasm/package.json"
-    if not wasm_pkg_path.is_file():
-        errs.append("missing file: bindings/wasm/package.json")
-    else:
-        wpkg = json.loads(wasm_pkg_path.read_text(encoding="utf-8"))
-        if wpkg.get("version") != ver:
-            errs.append(
-                f'bindings/wasm/package.json: expected version "{ver}", got {wpkg.get("version")!r}'
-            )
-    server_json_path = REPO_ROOT / "server.json"
-    if not server_json_path.is_file():
-        errs.append("missing file: server.json")
-    else:
-        sdoc = json.loads(server_json_path.read_text(encoding="utf-8"))
-        if sdoc.get("version") != ver:
-            errs.append(
-                f'server.json: expected version "{ver}", got {sdoc.get("version")!r}'
-            )
-        for pkg in sdoc.get("packages", []):
+    for rel in ("bindings/wasm/package.json", "server.json"):
+        p = REPO_ROOT / rel
+        if not p.is_file():
+            errs.append(f"missing file: {rel}")
+            continue
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        if doc.get("version") != ver:
+            errs.append(f'{rel}: expected version "{ver}", got {doc.get("version")!r}')
+        for pkg in doc.get("packages", []):
             if pkg.get("version") != ver:
                 errs.append(
-                    f'server.json: package {pkg.get("identifier")!r} expected version "{ver}", got {pkg.get("version")!r}'
+                    f'{rel}: package {pkg.get("identifier")!r} expected version "{ver}", got {pkg.get("version")!r}'
                 )
-    check("bench/Cargo.toml", rf'^version\s*=\s*"{esc}"', f'version = "{ver}"')
 
-    check(
-        "bindings/c/include/stury.h",
-        rf"#define\s+STURY_VERSION_MAJOR\s+{maj}u?\b",
-        f"STURY_VERSION_MAJOR {maj}",
-    )
-    check(
-        "bindings/c/include/stury.h",
-        rf"#define\s+STURY_VERSION_MINOR\s+{minor}u?\b",
-        f"STURY_VERSION_MINOR {minor}",
-    )
-    check(
-        "bindings/c/include/stury.h",
-        rf"#define\s+STURY_VERSION_PATCH\s+{pat}u?\b",
-        f"STURY_VERSION_PATCH {pat}",
-    )
-    check(
-        "bindings/c/include/stury.h",
-        rf'#define\s+STURY_VERSION_STRING\s+"{esc}"',
-        f'STURY_VERSION_STRING "{ver}"',
-    )
+    for macro, pat_re, desc in (
+        ("STURY_VERSION_MAJOR", rf"{maj}u?\b", f"STURY_VERSION_MAJOR {maj}"),
+        ("STURY_VERSION_MINOR", rf"{minor}u?\b", f"STURY_VERSION_MINOR {minor}"),
+        ("STURY_VERSION_PATCH", rf"{pat}u?\b", f"STURY_VERSION_PATCH {pat}"),
+        ("STURY_VERSION_STRING", rf'"{esc}"', f'STURY_VERSION_STRING "{ver}"'),
+    ):
+        check("bindings/c/include/stury.h", rf"#define\s+{macro}\s+{pat_re}", desc)
 
     check("flake.nix", r"cargoToml\.package\.version", "reads Cargo.toml package.version")
     check_absent(

@@ -7,8 +7,6 @@ use alloc::{vec, vec::Vec};
 use crate::engine::auto::{CompiledRegex, RegexOptions, RegexScratch};
 use crate::ir::Op;
 use crate::ir::{JqProgram, SqPatternKind, SqPatternSpec, SqSpecs, SqStructPat};
-use crate::model::NodeKind as NK;
-use crate::model::facts::FactKind;
 
 use super::super::jq::{EvalLimits, eval_fact_step, write_handle_json_with_work};
 use super::super::jq_exec::JqRuntimeHooks;
@@ -622,6 +620,20 @@ enum SearchMode<'a> {
     },
 }
 
+fn collect_all_node_comments(node: VH, st: &mut VmStore<'_>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for fact in ["comment", "comment_inline", "comment_foot"] {
+        if let Ok(cs) = vh_to_arr(eval_fact_step(node, fact, false, true, st)?, st) {
+            for c in cs {
+                if let Some(s) = vh_str(c, st) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_search_tree(
     root: VH,
@@ -640,7 +652,6 @@ fn walk_search_tree(
             seg: Option<PathSeg>,
         },
         Key(String),
-        Comment(String),
         PopPath,
     }
     let push_struct_hit = |val: VH,
@@ -702,16 +713,6 @@ fn walk_search_tree(
                 }
                 continue;
             }
-            Step::Comment(cs) => {
-                limits.check_work(&mut work, "search work budget exceeded")?;
-                check_sq_mem(st, limits, "search exceeds memory limit")?;
-                if let SearchMode::Text { pat, prog } = mode {
-                    search_text_slice(
-                        &cs, pat, o, &path, hit_cap, prog, st, hooks, &mut work, limits, hits,
-                    )?;
-                }
-                continue;
-            }
             Step::Visit { node, depth, seg } => {
                 if let Some(s) = seg {
                     path.push(s);
@@ -734,17 +735,11 @@ fn walk_search_tree(
                 }
             }
             SearchMode::Text { pat, prog } => {
-                if o.comments
-                    && o.scope != SearchScope::Keys
-                    && let Ok(cs) = vh_to_arr(eval_fact_step(node, "comment", false, true, st)?, st)
-                {
-                    for c in cs {
-                        if let Some(s) = vh_str(c, st) {
-                            search_text_slice(
-                                &s, pat, o, &path, hit_cap, prog, st, hooks, &mut work, limits,
-                                hits,
-                            )?;
-                        }
+                if o.comments && o.scope != SearchScope::Keys {
+                    for s in collect_all_node_comments(node, st)? {
+                        search_text_slice(
+                            &s, pat, o, &path, hit_cap, prog, st, hooks, &mut work, limits, hits,
+                        )?;
                     }
                 }
                 if let Some(s) = vh_str(node, st) {
@@ -752,53 +747,6 @@ fn walk_search_tree(
                         search_text_slice(
                             &s, pat, o, &path, hit_cap, prog, st, hooks, &mut work, limits, hits,
                         )?;
-                    }
-                    continue;
-                }
-                if o.comments
-                    && let Some((tid, nidx)) = node.as_tree_node()
-                    && let Some(tv) = st.tape_view(tid)
-                    && let Some(tf) = st.tape_facts(tid)
-                    && tv.nodes.get(nidx as usize).and_then(|n| n.kind()) == Some(NK::Object)
-                {
-                    let mut key_buf = Vec::new();
-                    let pairs: Vec<(String, Vec<String>, VH)> = tv
-                        .object_pairs(nidx as usize)
-                        .into_iter()
-                        .map(|(ki, vi)| {
-                            let kname = String::from_utf8_lossy(
-                                tv.key_bytes(tv.nodes[ki as usize], &mut key_buf),
-                            )
-                            .into_owned();
-                            let kcs = tf
-                                .entries()
-                                .iter()
-                                .filter(|e| e.node == ki)
-                                .filter_map(|e| match e.kind {
-                                    FactKind::Comment(sp) => sp
-                                        .resolve(tv.src, tf.arena())
-                                        .map(|b| String::from_utf8_lossy(b).into_owned()),
-                                    _ => None,
-                                })
-                                .collect();
-                            (kname, kcs, VH::from_tree_node(tid, vi))
-                        })
-                        .collect();
-                    if !pairs.is_empty() {
-                        chk_depth(depth)?;
-                        for (kname, kcs, vh) in pairs.into_iter().rev() {
-                            stack.push(Step::Visit {
-                                node: vh,
-                                depth: depth + 1,
-                                seg: Some(PathSeg::Key(kname.clone())),
-                            });
-                            if o.scope != SearchScope::Values {
-                                stack.push(Step::Key(kname));
-                            }
-                            if o.scope != SearchScope::Keys {
-                                stack.extend(kcs.into_iter().rev().map(Step::Comment));
-                            }
-                        }
                     }
                     continue;
                 }

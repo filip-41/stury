@@ -247,6 +247,37 @@ pub(crate) fn mask_is_all_zero(mask: &[u64; 32]) -> bool {
     any == 0
 }
 
+#[inline(always)]
+pub(crate) fn for_each_mask_row(mask: &[u64; 32], raw_len: usize, mut f: impl FnMut(usize)) {
+    let n_words = raw_len.div_ceil(64);
+    for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
+        let mut w = mw;
+        while w != 0 {
+            let p = (w_idx << 6) | (w.trailing_zeros() as usize);
+            f(p);
+            w &= w - 1;
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn try_for_each_mask_row<E>(
+    mask: &[u64; 32],
+    raw_len: usize,
+    mut f: impl FnMut(usize) -> Result<(), E>,
+) -> Result<(), E> {
+    let n_words = raw_len.div_ceil(64);
+    for (w_idx, &mw) in mask.iter().enumerate().take(n_words) {
+        let mut w = mw;
+        while w != 0 {
+            let p = (w_idx << 6) | (w.trailing_zeros() as usize);
+            f(p)?;
+            w &= w - 1;
+        }
+    }
+    Ok(())
+}
+
 /// Returns `(is_null_or_absent, is_absent)` for physical row `row`, recursively unwrapping
 /// [`ColumnData::Dictionary`] so NULL/Absent entries stored in `values` are honored.
 #[inline]
@@ -603,27 +634,6 @@ pub(crate) enum ScaledTolerance {
     Interval(crate::ir::FrameInterval),
     /// Mixed `Int64`/`Float64` tolerance evaluated by looking up raw values on the winning candidate.
     MixedNumeric(AsofTolerance),
-}
-
-pub(crate) fn validate_asof_tolerance(tol: Option<AsofTolerance>) -> Result<(), EngineError> {
-    tol.map_or(Ok(()), |t| t.validate().map_err(EngineError::InvalidPlan))
-}
-
-pub(crate) fn validate_asof_tolerance_category(
-    tol: Option<AsofTolerance>,
-    cat: Option<OrderKeyCategory>,
-) -> Result<(), EngineError> {
-    tol.map_or(Ok(()), |t| {
-        t.validate_for_category(cat)
-            .map_err(EngineError::InvalidPlan)
-    })
-}
-
-/// Validates static logical types of ordering columns for `ASOF` and range joins.
-pub(crate) fn validate_order_key_types(
-    tys: &[&LogicalType],
-) -> Result<(Option<OrderKeyCategory>, Option<u16>), EngineError> {
-    crate::ir::validate_order_key_types(tys).map_err(EngineError::InvalidPlan)
 }
 
 #[inline]
@@ -2467,6 +2477,27 @@ impl HasHashKey for AsOfEntry32 {
         self.order_hi
             .cmp(&other.order_hi)
             .then_with(|| self.order_lo.cmp(&other.order_lo))
+            .then_with(|| self.row_ref.0.cmp(&other.row_ref.0))
+    }
+}
+
+impl HasHashKey for AsOfGenericEntry24 {
+    #[inline(always)]
+    fn hash_key(&self) -> u64 {
+        self.eq_hash
+    }
+    #[inline(always)]
+    fn aux_tag(&self) -> u32 {
+        self.aux_tag
+    }
+    #[inline(always)]
+    fn row_ref(&self) -> PackedRowRef {
+        self.row_ref
+    }
+    #[inline(always)]
+    fn cmp_tie(&self, other: &Self) -> Ordering {
+        self.order_prefix
+            .cmp(&other.order_prefix)
             .then_with(|| self.row_ref.0.cmp(&other.row_ref.0))
     }
 }

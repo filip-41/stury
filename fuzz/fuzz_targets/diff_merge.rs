@@ -4,17 +4,18 @@ use std::collections::BTreeSet;
 
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
+use stury::model::TreeTape;
 use stury::model::columnar::{
-    BufferBacking, ColumnData, LogicalType, OwnedBatch, StringView, ValidityBitmap, VectorBatch,
+    ColumnData, ColumnVector, LogicalType, OwnedBatch, ValidityBitmap, VectorBatch,
 };
-use stury::model::cst::{FormatId, SourceEncoding, apply_edits};
+use stury::model::cst::{FormatId, SourceEncoding};
 use stury::ops::diff::{
     ColumnarDiffOptions, ConflictStrategy, DiffOp, DiffOptions, DiffValue, MergeOptions,
     MergeResult, apply_patch_cst, apply_patch_value, diff_batches, diff_batches_with_options,
     diff_tapes, diff_to_json_patch, diff_values, merge_cst, merge_values, parse_json_patch,
 };
 use stury::ops::edit::{EditOptions, EditSession};
-use stury_fuzz::truncate_utf8;
+use stury_fuzz::{assert_text_edits_reproduce, backing_from_vec, push_string_view, truncate_utf8};
 
 const MAX_FUZZ_INPUT: usize = 16_384;
 const MAX_VALUE_DEPTH: usize = 5;
@@ -121,12 +122,12 @@ fn format_for_byte(b: u8) -> FormatId {
 }
 
 fn strategy_for_byte(b: u8) -> ConflictStrategy {
-    match b % 4 {
-        0 => ConflictStrategy::Fail,
-        1 => ConflictStrategy::Ours,
-        2 => ConflictStrategy::Theirs,
-        _ => ConflictStrategy::Markers,
-    }
+    [
+        ConflictStrategy::Fail,
+        ConflictStrategy::Ours,
+        ConflictStrategy::Theirs,
+        ConflictStrategy::Markers,
+    ][usize::from(b % 4)]
 }
 
 fn build_structured_doc(
@@ -136,95 +137,47 @@ fn build_structured_doc(
     add_extra: bool,
     alt_shape: bool,
 ) -> Vec<u8> {
+    let e = |s: &'static str| if add_extra { s } else { "" };
     match fmt {
-        FormatId::Json => {
-            if add_extra {
-                format!("{{\"a\":{k1},\"b\":{k2},\"c\":true}}\n").into_bytes()
-            } else {
-                format!("{{\"a\":{k1},\"b\":{k2}}}\n").into_bytes()
-            }
+        FormatId::Json => format!("{{\"a\":{k1},\"b\":{k2}{}}}\n", e(",\"c\":true")),
+        FormatId::Jsonc => format!(
+            "// head\n{{\n  \"a\": {k1},\n  \"b\": {k2}{}\n}}\n",
+            e(",\n  \"c\": true")
+        ),
+        FormatId::Json5 => format!(
+            "// head\n{{\n  a: {k1},\n  b: {k2},{}\n}}\n",
+            e("\n  c: true,")
+        ),
+        FormatId::Yaml => format!("# head\na: {k1}\nb: {k2}\n{}", e("c: true\n")),
+        FormatId::Xml => format!("<root><a>{k1}</a><b>{k2}</b>{}</root>", e("<c>true</c>")),
+        FormatId::Toml if alt_shape => {
+            format!(
+                "# aot\na = {k1}\n[[items]]\nid = 1\nv = {k2}\n{}",
+                e("extra = true\n")
+            )
         }
-        FormatId::Jsonc => {
-            if add_extra {
-                format!("// head\n{{\n  \"a\": {k1},\n  \"b\": {k2},\n  \"c\": true\n}}\n")
-                    .into_bytes()
-            } else {
-                format!("// head\n{{\n  \"a\": {k1},\n  \"b\": {k2}\n}}\n").into_bytes()
-            }
-        }
-        FormatId::Json5 => {
-            if add_extra {
-                format!("// head\n{{\n  a: {k1},\n  b: {k2},\n  c: true,\n}}\n").into_bytes()
-            } else {
-                format!("// head\n{{\n  a: {k1},\n  b: {k2},\n}}\n").into_bytes()
-            }
-        }
-        FormatId::Yaml => {
-            if add_extra {
-                format!("# head\na: {k1}\nb: {k2}\nc: true\n").into_bytes()
-            } else {
-                format!("# head\na: {k1}\nb: {k2}\n").into_bytes()
-            }
-        }
-        FormatId::Xml => {
-            if add_extra {
-                format!("<root><a>{k1}</a><b>{k2}</b><c>true</c></root>").into_bytes()
-            } else {
-                format!("<root><a>{k1}</a><b>{k2}</b></root>").into_bytes()
-            }
-        }
-        FormatId::Toml => {
-            if alt_shape {
-                if add_extra {
-                    format!("# aot\na = {k1}\n[[items]]\nid = 1\nv = {k2}\nextra = true\n")
-                        .into_bytes()
-                } else {
-                    format!("# aot\na = {k1}\n[[items]]\nid = 1\nv = {k2}\n").into_bytes()
-                }
-            } else if add_extra {
-                format!("# cfg\na = {k1}\n\n[s]\nb = {k2}\nc = true\n").into_bytes()
-            } else {
-                format!("# cfg\na = {k1}\n\n[s]\nb = {k2}\n").into_bytes()
-            }
-        }
-        FormatId::Hcl => {
-            if add_extra {
-                format!("# hcl\na = {k1}\nserver \"web\" {{\n  b = {k2}\n  c = true\n}}\n")
-                    .into_bytes()
-            } else {
-                format!("# hcl\na = {k1}\nserver \"web\" {{\n  b = {k2}\n}}\n").into_bytes()
-            }
-        }
-        FormatId::Ini => {
-            if add_extra {
-                format!("; ini\n[s]\na = {k1}\nb = {k2}\nc = true\n").into_bytes()
-            } else {
-                format!("; ini\n[s]\na = {k1}\nb = {k2}\n").into_bytes()
-            }
-        }
-        FormatId::Dotenv => {
-            if add_extra {
-                format!("# env\nA={k1}\nB={k2}\nC=true\n").into_bytes()
-            } else {
-                format!("# env\nA={k1}\nB={k2}\n").into_bytes()
-            }
-        }
-        FormatId::Properties => {
-            if add_extra {
-                format!("# props\na={k1}\nb={k2}\nc=true\n").into_bytes()
-            } else {
-                format!("# props\na={k1}\nb={k2}\n").into_bytes()
-            }
-        }
-        FormatId::Lua => {
-            if add_extra {
-                format!("-- lua\nreturn {{\n  a = {k1},\n  b = {k2},\n  c = true\n}}\n")
-                    .into_bytes()
-            } else {
-                format!("-- lua\nreturn {{\n  a = {k1},\n  b = {k2}\n}}\n").into_bytes()
-            }
-        }
+        FormatId::Toml => format!("# cfg\na = {k1}\n\n[s]\nb = {k2}\n{}", e("c = true\n")),
+        FormatId::Hcl => format!(
+            "# hcl\na = {k1}\nserver \"web\" {{\n  b = {k2}\n{}}}\n",
+            e("  c = true\n")
+        ),
+        FormatId::Ini => format!("; ini\n[s]\na = {k1}\nb = {k2}\n{}", e("c = true\n")),
+        FormatId::Dotenv => format!("# env\nA={k1}\nB={k2}\n{}", e("C=true\n")),
+        FormatId::Properties => format!("# props\na={k1}\nb={k2}\n{}", e("c=true\n")),
+        FormatId::Lua => format!(
+            "-- lua\nreturn {{\n  a = {k1},\n  b = {k2}{}\n}}\n",
+            e(",\n  c = true")
+        ),
         _ => unreachable!(),
+    }
+    .into_bytes()
+}
+
+fn tape_to_diff_value(tape: &TreeTape<'_>) -> DiffValue {
+    if tape.nodes().is_empty() {
+        DiffValue::Null
+    } else {
+        DiffValue::from_tape(tape, 0)
     }
 }
 
@@ -242,10 +195,11 @@ fn verify_cst_patch_determinism(
         String::from_utf8_lossy(&res.bytes)
     );
     if matches!(res.encoding, SourceEncoding::Utf8 { has_bom: false }) {
-        assert_eq!(
-            apply_edits(src, &res.edits),
-            res.bytes,
-            "apply_patch_cst TextEdits did not reproduce bytes for {fmt:?}"
+        assert_text_edits_reproduce(
+            src,
+            &res.edits,
+            &res.bytes,
+            &format!("apply_patch_cst ({fmt:?})"),
         );
     }
     if check_repeat {
@@ -290,16 +244,7 @@ fn run_cst_diff_patch_roundtrip(
     };
 
     if diff_opts.max_ops.is_none() {
-        let val_a = if tape_a.nodes().is_empty() {
-            DiffValue::Null
-        } else {
-            DiffValue::from_tape(&tape_a, 0)
-        };
-        let val_b = if tape_b.nodes().is_empty() {
-            DiffValue::Null
-        } else {
-            DiffValue::from_tape(&tape_b, 0)
-        };
+        let (val_a, val_b) = (tape_to_diff_value(&tape_a), tape_to_diff_value(&tape_b));
         let patched = apply_patch_value(&val_a, &ops)
             .expect("apply_patch_value must succeed on diff_tapes output");
         assert_eq!(
@@ -314,13 +259,8 @@ fn run_cst_diff_patch_roundtrip(
                 && let Ok(reparsed) = EditSession::parse(&patched_bytes, fmt_a)
                 && let Ok((rtape, _, _)) = reparsed.project_tape()
             {
-                let rval = if rtape.nodes().is_empty() {
-                    DiffValue::Null
-                } else {
-                    DiffValue::from_tape(&rtape, 0)
-                };
                 assert_eq!(
-                    rval,
+                    tape_to_diff_value(&rtape),
                     val_b,
                     "apply_patch_cst semantic round-trip mismatch for {fmt_a:?}: {:?}",
                     String::from_utf8_lossy(&patched_bytes)
@@ -377,28 +317,19 @@ fn run_merge_cst_and_verify(
 
 fn build_fuzz_owned_batch(u: &mut Unstructured<'_>, batch_idx: u64) -> OwnedBatch {
     let nrows = usize::from(u8::arbitrary(u).unwrap_or(0) % 10);
-    let schema = [
-        LogicalType::Int64,
-        LogicalType::Utf8,
-        LogicalType::Float64,
-        LogicalType::Bool,
-        LogicalType::Decimal {
-            precision: 24,
-            scale: 4,
-        },
-    ];
-    let mut batch = VectorBatch::new_with_schema(&schema, nrows);
-
-    let mut blob = Vec::new();
-    let mut str_spans = Vec::with_capacity(nrows);
+    let (mut ids, mut views, mut blob, mut floats, mut bools, mut decs) = (
+        Vec::with_capacity(nrows),
+        Vec::with_capacity(nrows),
+        Vec::new(),
+        Vec::with_capacity(nrows),
+        Vec::with_capacity(nrows),
+        Vec::with_capacity(nrows),
+    );
     let mut key_nulls = ValidityBitmap::all_valid(nrows);
     let mut val_nulls = ValidityBitmap::all_valid(nrows);
 
     for r in 0..nrows {
-        let id = i64::from(i8::arbitrary(u).unwrap_or(0) % 12);
-        if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
-            v.push(id);
-        }
+        ids.push(i64::from(i8::arbitrary(u).unwrap_or(0) % 12));
         if u8::arbitrary(u).unwrap_or(1) % 7 == 0 {
             key_nulls.set_null(r);
         }
@@ -414,56 +345,53 @@ fn build_fuzz_owned_batch(u: &mut Unstructured<'_>, batch_idx: u64) -> OwnedBatc
                 raw
             }
         };
-        let start = blob.len();
-        blob.extend_from_slice(s.as_bytes());
-        str_spans.push((start, s.len()));
+        push_string_view(&mut views, &mut blob, s.as_bytes());
 
-        let f = match u8::arbitrary(u).unwrap_or(0) % 6 {
+        floats.push(match u8::arbitrary(u).unwrap_or(0) % 6 {
             0 => 0.0,
             1 => -0.0,
             2 => f64::NAN,
             3 => 1.5,
             _ => f64::from(i8::arbitrary(u).unwrap_or(0)) * 0.5,
-        };
-        if let ColumnData::FlatF64(v) = &mut batch.columns[2].data {
-            v.push(f);
-        }
-
-        let flag = u8::from(bool::arbitrary(u).unwrap_or(false));
-        if let ColumnData::FlatBool(v) = &mut batch.columns[3].data {
-            v.push(flag);
-        }
+        });
+        bools.push(u8::from(bool::arbitrary(u).unwrap_or(false)));
         if u8::arbitrary(u).unwrap_or(1) % 5 == 0 {
             val_nulls.set_null(r);
         }
-
-        let dec = i128::from(i16::arbitrary(u).unwrap_or(0)) * 100;
-        if let ColumnData::FlatI128(v) = &mut batch.columns[4].data {
-            v.push(dec);
-        }
+        decs.push(i128::from(i16::arbitrary(u).unwrap_or(0)) * 100);
     }
 
-    let backing = BufferBacking::from_vec(blob);
-    let raw_blob = backing.as_slice().to_vec();
-    if let ColumnData::StringView { views, buffers } = &mut batch.columns[1].data {
-        let bidx = buffers.push(backing);
-        for &(start, len) in &str_spans {
-            let slice = &raw_blob[start..start + len];
-            let sv = StringView::try_new_inline(slice)
-                .unwrap_or_else(|| StringView::new_outline(slice, bidx, start as u32));
-            views.push(sv);
-        }
-    }
-
-    if !key_nulls.all_are_valid() {
-        batch.columns[0].set_arrow_validity(Some(key_nulls));
-    }
-    if !val_nulls.all_are_valid() {
-        batch.columns[3].set_arrow_validity(Some(val_nulls));
-    }
-    batch.raw_len = nrows;
-    batch.batch_seq = batch_idx;
-    let mut owned = batch.into_owned();
+    let mut owned = VectorBatch::dense(
+        vec![
+            ColumnVector::with_validity(
+                LogicalType::Int64,
+                ColumnData::FlatI64(ids),
+                (!key_nulls.all_are_valid()).then_some(key_nulls),
+            ),
+            ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::StringView {
+                    views,
+                    buffers: backing_from_vec(blob),
+                },
+            ),
+            ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(floats)),
+            ColumnVector::with_validity(
+                LogicalType::Bool,
+                ColumnData::FlatBool(bools),
+                (!val_nulls.all_are_valid()).then_some(val_nulls),
+            ),
+            ColumnVector::new(
+                LogicalType::Decimal {
+                    precision: 24,
+                    scale: 4,
+                },
+                ColumnData::FlatI128(decs),
+            ),
+        ],
+        nrows,
+        batch_idx,
+    );
 
     if nrows > 1 && bool::arbitrary(u).unwrap_or(false) {
         let sel: Vec<u32> = (0..nrows as u32)

@@ -1334,27 +1334,33 @@ fn strip_hoisted_comments(tree: &mut CstTree, hoisted: &[HoistedComment]) -> Res
 mod tests {
     use super::*;
 
+    fn commit_v(s: &mut EditSession) -> CommitResult {
+        s.commit(EditOptions {
+            verify: true,
+            ..Default::default()
+        })
+        .expect("commit")
+    }
+    fn k(s: &str) -> EditStep<'_> {
+        EditStep::Key(s)
+    }
+
     #[test]
     fn edit_session_basic_roundtrip_and_strict_conversion() {
         let raw = b"{\n  \"a\": 1, // keep\n  \"b\": 'hi'\n}\n";
         let mut s = EditSession::parse(raw, FormatId::Json5).expect("parse");
-        s.set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(42))
-            .expect("set");
+        s.set(EditTarget::Path(&[k("a")]), ValueSpec::Int(42))
+            .unwrap();
         s.insert(
             EditTarget::Path(&[]),
             Position::Last,
             InsertSpec::Member {
-                key: String::from("c"),
+                key: "c".into(),
                 value: ValueSpec::Array(vec![ValueSpec::Bool(true), ValueSpec::Null]),
             },
         )
-        .expect("insert");
-        let res = s
-            .commit(EditOptions {
-                verify: true,
-                ..Default::default()
-            })
-            .expect("commit");
+        .unwrap();
+        let res = commit_v(&mut s);
         assert!(res.bytes.windows(16).any(|w| w == b"\"a\": 42, // keep"));
         let strict = s
             .commit(EditOptions {
@@ -1362,121 +1368,85 @@ mod tests {
                 verify: true,
                 ..Default::default()
             })
-            .expect("strict");
+            .unwrap();
         assert!(strict.dropped.contains(FactMask::COMMENT | FactMask::STYLE));
     }
 
     #[test]
     fn apply_batch_validates_overwritten_ops_and_deduplicates_index_deletes() {
         let raw = b"{\"a\": 1, \"arr\": [10, 20, 30, 40]}";
-        let mut s = EditSession::parse(raw, FormatId::Json).expect("parse");
-
-        // Invalid overwritten ReplaceRaw must fail and roll back cleanly.
-        assert!(
-            s.apply_batch(&[
-                BatchEditOp::ReplaceRaw {
-                    path: &[EditStep::Key("a")],
-                    raw: "{broken",
-                },
-                BatchEditOp::Set {
-                    path: &[EditStep::Key("a")],
-                    value: ValueSpec::Int(2),
-                },
-            ])
-            .is_err()
-        );
-        // Non-finite float overwritten by a valid Set must still fail and roll back.
-        assert!(
-            s.apply_batch(&[
-                BatchEditOp::Set {
-                    path: &[EditStep::Key("a")],
-                    value: ValueSpec::Float(f64::NAN),
-                },
-                BatchEditOp::Set {
-                    path: &[EditStep::Key("a")],
-                    value: ValueSpec::Int(3),
-                },
-            ])
-            .is_err()
-        );
-        assert_eq!(
-            s.commit(EditOptions::default()).unwrap().bytes,
-            raw.as_slice()
-        );
+        let mut s = EditSession::parse(raw, FormatId::Json).unwrap();
+        let pa = [k("a")];
+        // Invalid overwritten ReplaceRaw and non-finite float must fail and roll back cleanly.
+        for bad in [
+            BatchEditOp::ReplaceRaw {
+                path: &pa,
+                raw: "{broken",
+            },
+            BatchEditOp::Set {
+                path: &pa,
+                value: ValueSpec::Float(f64::NAN),
+            },
+        ] {
+            assert!(
+                s.apply_batch(&[
+                    bad,
+                    BatchEditOp::Set {
+                        path: &pa,
+                        value: ValueSpec::Int(2)
+                    }
+                ])
+                .is_err()
+            );
+        }
+        assert_eq!(s.commit(EditOptions::default()).unwrap().bytes, raw);
 
         // Duplicate indexed deletes targeting the same element remove it once.
+        let p_arr = [k("arr"), EditStep::Index(1)];
         s.apply_batch(&[
-            BatchEditOp::Delete {
-                path: &[EditStep::Key("arr"), EditStep::Index(1)],
-            },
-            BatchEditOp::Delete {
-                path: &[EditStep::Key("arr"), EditStep::Index(1)],
-            },
+            BatchEditOp::Delete { path: &p_arr },
+            BatchEditOp::Delete { path: &p_arr },
         ])
-        .expect("dedup delete");
-        let out = s
-            .commit(EditOptions {
-                verify: true,
-                ..Default::default()
-            })
-            .expect("commit");
-        assert_eq!(out.bytes, b"{\"a\": 1, \"arr\": [10, 30, 40]}");
+        .unwrap();
+        assert_eq!(commit_v(&mut s).bytes, b"{\"a\": 1, \"arr\": [10, 30, 40]}");
     }
 
     #[test]
     fn set_path_autovivify_rolls_back_on_nan_value() {
         let raw = br#"{"existing": 1}"#;
-        let mut s = EditSession::parse(raw, FormatId::Json).expect("parse");
+        let mut s = EditSession::parse(raw, FormatId::Json).unwrap();
         assert!(
-            s.set_path(
-                &[EditStep::Key("new"), EditStep::Key("nested")],
-                ValueSpec::Float(f64::NAN),
-                true,
-            )
-            .is_err()
+            s.set_path(&[k("new"), k("nested")], ValueSpec::Float(f64::NAN), true)
+                .is_err()
         );
-        assert_eq!(
-            s.commit(EditOptions::default()).unwrap().bytes,
-            raw.as_slice()
-        );
+        assert_eq!(s.commit(EditOptions::default()).unwrap().bytes, raw);
     }
 
     #[cfg(feature = "fmt-yaml")]
     #[test]
     fn yaml_edit_anchors_single_op_rollback_and_complex_key_verify() {
         let yaml = b"base: &a\n  x: 1\nref: *a\n";
-        let mut s = EditSession::parse(yaml, FormatId::Yaml).expect("parse yaml");
+        let mut s = EditSession::parse(yaml, FormatId::Yaml).unwrap();
         s.set_edit_anchors(true);
         assert!(
             crate::ops::diff::apply_patch_to_session(
                 &mut s,
                 &[crate::ops::diff::DiffOp::Replace {
-                    path: String::from("/ref/x"),
+                    path: "/ref/x".into(),
                     old_value: None,
                     value: crate::ops::diff::DiffValue::Bytes(vec![1, 2]),
                 }],
             )
             .is_err()
         );
-        let out = s.commit(EditOptions::default()).expect("commit").bytes;
-        assert_eq!(out, yaml.as_slice());
+        assert_eq!(s.commit(EditOptions::default()).unwrap().bytes, yaml);
 
         // YAML complex container key passes post-commit verifier without false positive.
-        let complex = b"? [a, b]\n: val\nother: 1\n";
-        let mut sc = EditSession::parse(complex, FormatId::Yaml).expect("parse complex yaml");
-        sc.set(
-            EditTarget::Path(&[EditStep::Key("other")]),
-            ValueSpec::Int(2),
-        )
-        .expect("set other");
-        let res = sc
-            .commit(EditOptions {
-                verify: true,
-                ..Default::default()
-            })
-            .expect("verify complex key yaml");
+        let mut sc = EditSession::parse(b"? [a, b]\n: val\nother: 1\n", FormatId::Yaml).unwrap();
+        sc.set(EditTarget::Path(&[k("other")]), ValueSpec::Int(2))
+            .unwrap();
         assert!(
-            core::str::from_utf8(&res.bytes)
+            core::str::from_utf8(&commit_v(&mut sc).bytes)
                 .unwrap()
                 .contains("other: 2")
         );
@@ -1486,34 +1456,30 @@ mod tests {
     #[test]
     fn failed_commit_preserves_pending_unshared_and_hoisted_detached() {
         let yaml = b"base: &a\n  x: 1\n# detached\n\ndrop_me: 0\n# detached\nref: *a\n";
-        let mut s = EditSession::parse(yaml, FormatId::Yaml).expect("parse yaml");
+        let mut s = EditSession::parse(yaml, FormatId::Yaml).unwrap();
         s.set_edit_anchors(true);
-        s.delete(EditTarget::Path(&[EditStep::Key("drop_me")]))
-            .expect("delete drop_me");
-        s.set(
-            EditTarget::Path(&[EditStep::Key("ref"), EditStep::Key("x")]),
-            ValueSpec::Int(2),
-        )
-        .expect("unshare ref/x");
-        assert!(!s.pending_unshared.is_empty());
-        assert!(!s.hoisted_detached.is_empty());
+        s.delete(EditTarget::Path(&[k("drop_me")])).unwrap();
+        s.set(EditTarget::Path(&[k("ref"), k("x")]), ValueSpec::Int(2))
+            .unwrap();
+        let assert_pending = |sess: &EditSession| {
+            assert!(!sess.pending_unshared.is_empty() && !sess.hoisted_detached.is_empty());
+        };
+        assert_pending(&s);
 
-        // A failing mid-commit with `DeleteAttached` (unsupported tree-writer target) must roll
-        // back `self.tree` and leave both `pending_unshared` and `hoisted_detached` intact.
+        let del_opts = EditOptions {
+            edit_anchors: true,
+            comment_policy: CommentPolicy::DeleteAttached,
+            ..Default::default()
+        };
         assert!(
             s.commit(EditOptions {
-                edit_anchors: true,
-                comment_policy: CommentPolicy::DeleteAttached,
                 target_format: Some(FormatId::Csv),
-                ..Default::default()
+                ..del_opts
             })
             .is_err()
         );
-        assert!(!s.pending_unshared.is_empty());
-        assert!(!s.hoisted_detached.is_empty());
+        assert_pending(&s);
 
-        // Retrying with `CommentPolicy::PreserveDetached` after the failed `DeleteAttached`
-        // commit keeps both `# detached` comments (hoisted + surviving entry's own comment).
         let mut s_preserve = s.clone();
         let preserved = s_preserve
             .commit(EditOptions {
@@ -1522,51 +1488,42 @@ mod tests {
                 verify: true,
                 ..Default::default()
             })
-            .expect("preserve retry after failed DeleteAttached commit");
-        assert!(!preserved.unshared.is_empty());
-        let preserved_out = core::str::from_utf8(&preserved.bytes).unwrap();
-        assert_eq!(
-            preserved_out.matches("# detached").count(),
-            2,
-            "{preserved_out}"
+            .unwrap();
+        let p_out = core::str::from_utf8(&preserved.bytes).unwrap();
+        assert!(
+            !preserved.unshared.is_empty()
+                && p_out.matches("# detached").count() == 2
+                && p_out.contains("x: 2")
         );
-        assert!(preserved_out.contains("x: 2"), "{preserved_out}");
 
-        // Retrying with `edit_anchors: false` must still fail with `AliasUnshare`
-        // without stripping or clearing `hoisted_detached`.
         assert_eq!(
             s.commit(EditOptions {
                 edit_anchors: false,
-                comment_policy: CommentPolicy::DeleteAttached,
-                ..Default::default()
+                ..del_opts
             }),
             Err(EditError::AliasUnshare)
         );
-        assert!(!s.pending_unshared.is_empty());
-        assert!(!s.hoisted_detached.is_empty());
+        assert_pending(&s);
 
-        // Retrying with `edit_anchors: true` and `DeleteAttached` strips ONLY the hoisted
-        // `# detached` comment, preserves the surviving entry's untouched `# detached` comment,
-        // reports the preserved unshare event, and clears both buffers.
         let res = s
             .commit(EditOptions {
-                edit_anchors: true,
-                comment_policy: CommentPolicy::DeleteAttached,
                 verify: true,
-                ..Default::default()
+                ..del_opts
             })
-            .expect("commit after retries");
-        assert!(!res.unshared.is_empty());
+            .unwrap();
         let out = core::str::from_utf8(&res.bytes).unwrap();
-        assert_eq!(out.matches("# detached").count(), 1, "{out}");
-        assert!(out.contains("# detached\nref:"), "{out}");
-        assert!(out.contains("x: 2"), "{out}");
-        assert!(s.pending_unshared.is_empty());
-        assert!(s.hoisted_detached.is_empty());
+        assert!(
+            !res.unshared.is_empty()
+                && out.matches("# detached").count() == 1
+                && out.contains("# detached\nref:")
+                && out.contains("x: 2")
+                && s.pending_unshared.is_empty()
+                && s.hoisted_detached.is_empty(),
+            "{out}"
+        );
 
-        // A failing mid-commit with `reflow: true` also restores `self.tree`.
         let flow = b"{a: 1, b: 2}\n";
-        let mut s_reflow = EditSession::parse(flow, FormatId::Yaml).expect("parse flow yaml");
+        let mut s_reflow = EditSession::parse(flow, FormatId::Yaml).unwrap();
         assert!(
             s_reflow
                 .commit(EditOptions {
@@ -1577,21 +1534,16 @@ mod tests {
                 })
                 .is_err()
         );
-        assert_eq!(
-            s_reflow.commit(EditOptions::default()).unwrap().bytes,
-            flow.as_slice()
-        );
+        assert_eq!(s_reflow.commit(EditOptions::default()).unwrap().bytes, flow);
     }
 
     #[cfg(feature = "fmt-yaml")]
     #[test]
     fn resolve_tape_path_ignores_non_string_yaml_scalar_keys() {
-        let yaml = b"null: 1\ntrue: 3\n\"\": 2\n";
-        let s = EditSession::parse(yaml, FormatId::Yaml).expect("parse yaml");
-        let (tape, _, _) = s.project_tape().expect("project yaml tape");
+        let s = EditSession::parse(b"null: 1\ntrue: 3\n\"\": 2\n", FormatId::Yaml).unwrap();
+        let (tape, _, _) = s.project_tape().unwrap();
         assert_eq!(tape.nodes()[1].kind(), Some(crate::model::NodeKind::Null));
-        let idx = resolve_tape_path(&tape, &[EditStep::Key("")], true)
-            .expect("empty string key must resolve uniquely despite non-string scalar keys");
+        let idx = resolve_tape_path(&tape, &[k("")], true).unwrap();
         assert_eq!(
             tape.nodes()[idx].kind(),
             Some(crate::model::NodeKind::Number)
@@ -1604,388 +1556,285 @@ mod tests {
 mod markdown_tests {
     use super::*;
 
-    #[cfg(feature = "fmt-yaml")]
-    #[test]
-    fn edit_session_markdown_yaml_frontmatter_preserves_comments_and_prose() {
-        let md = concat!(
-            "---\n",
-            "# Header comment\n",
-            "title: Original Title\n",
-            "draft: true\n",
-            "meta:\n",
-            "  author: Ada\n",
-            "  version: 1\n",
-            "tags:\n",
-            "  - rust\n",
-            "  - markdown\n",
-            "---\n\n",
-            "# Untouched Heading\n\n",
-            "Every byte of *this* prose   stays  verbatim!\n",
-        );
-        let mut s = EditSession::parse(md.as_bytes(), FormatId::Markdown).expect("parse");
-        s.set(
-            EditTarget::Path(&[EditStep::Key("frontmatter"), EditStep::Key("title")]),
-            ValueSpec::String(String::from("Updated Title")),
-        )
-        .expect("set title");
-        s.set(
-            EditTarget::Path(&[
-                EditStep::Key("frontmatter"),
-                EditStep::Key("meta"),
-                EditStep::Key("version"),
-            ]),
-            ValueSpec::Int(2),
-        )
-        .expect("set nested version");
-        s.set(
-            EditTarget::Path(&[
-                EditStep::Key("frontmatter"),
-                EditStep::Key("tags"),
-                EditStep::Index(1),
-            ]),
-            ValueSpec::String(String::from("cst")),
-        )
-        .expect("set tag");
-        s.insert(
-            EditTarget::Path(&[EditStep::Key("frontmatter")]),
-            Position::Last,
-            InsertSpec::Member {
-                key: String::from("published"),
-                value: ValueSpec::Bool(true),
-            },
-        )
-        .expect("insert published");
-        s.delete(EditTarget::Path(&[
-            EditStep::Key("frontmatter"),
-            EditStep::Key("draft"),
-        ]))
-        .expect("delete draft");
-
-        let res = s
-            .commit(EditOptions {
+    fn k(s: &str) -> EditStep<'_> {
+        EditStep::Key(s)
+    }
+    fn vs(s: &str) -> ValueSpec {
+        ValueSpec::String(s.into())
+    }
+    fn commit_v_str(s: &mut EditSession) -> String {
+        String::from_utf8(
+            s.commit(EditOptions {
                 verify: true,
                 ..Default::default()
             })
-            .expect("commit verified");
-        let out = core::str::from_utf8(&res.bytes).unwrap();
+            .unwrap()
+            .bytes,
+        )
+        .unwrap()
+    }
+
+    #[cfg(feature = "fmt-yaml")]
+    #[test]
+    fn edit_session_markdown_yaml_frontmatter_preserves_comments_and_prose() {
+        let md = "---\n# Header comment\ntitle: Original Title\ndraft: true\nmeta:\n  author: Ada\n  version: 1\ntags:\n  - rust\n  - markdown\n---\n\n# Untouched Heading\n\nEvery byte of *this* prose   stays  verbatim!\n";
+        let mut s = EditSession::parse(md.as_bytes(), FormatId::Markdown).unwrap();
+        s.set(
+            EditTarget::Path(&[k("frontmatter"), k("title")]),
+            vs("Updated Title"),
+        )
+        .unwrap();
+        s.set(
+            EditTarget::Path(&[k("frontmatter"), k("meta"), k("version")]),
+            ValueSpec::Int(2),
+        )
+        .unwrap();
+        s.set(
+            EditTarget::Path(&[k("frontmatter"), k("tags"), EditStep::Index(1)]),
+            vs("cst"),
+        )
+        .unwrap();
+        s.insert(
+            EditTarget::Path(&[k("frontmatter")]),
+            Position::Last,
+            InsertSpec::Member {
+                key: "published".into(),
+                value: ValueSpec::Bool(true),
+            },
+        )
+        .unwrap();
+        s.delete(EditTarget::Path(&[k("frontmatter"), k("draft")]))
+            .unwrap();
+        let out = commit_v_str(&mut s);
+        for needle in [
+            "# Header comment\n",
+            "title: Updated Title\n",
+            "version: 2\n",
+            "- cst\n",
+            "published: true\n",
+        ] {
+            assert!(out.contains(needle), "missing {needle:?}:\n{out}");
+        }
         assert!(
-            out.contains("# Header comment\n"),
-            "lost YAML comment:\n{out}"
+            !out.contains("draft:")
+                && out.ends_with(
+                    "\n# Untouched Heading\n\nEvery byte of *this* prose   stays  verbatim!\n"
+                ),
+            "{out}"
         );
-        assert!(out.contains("title: Updated Title\n"), "{out}");
-        assert!(out.contains("version: 2\n"), "{out}");
-        assert!(out.contains("- cst\n"), "{out}");
-        assert!(out.contains("published: true\n"), "{out}");
-        assert!(!out.contains("draft:"), "{out}");
-        let body_marker =
-            "\n# Untouched Heading\n\nEvery byte of *this* prose   stays  verbatim!\n";
-        assert!(out.ends_with(body_marker), "prose modified:\n{out}");
     }
 
     #[cfg(feature = "fmt-config")]
     #[test]
     fn edit_session_markdown_toml_frontmatter_edit_insert_delete() {
-        let md = concat!(
-            "+++\n",
-            "# TOML comment\n",
-            "title = \"Old\"\n",
-            "draft = true\n",
-            "+++\n\n",
-            "# Body\n\n",
-            "Keep this prose byte-for-byte.\n",
-        );
-        let mut s = EditSession::parse(md.as_bytes(), FormatId::Markdown).expect("parse");
-        s.set(
-            EditTarget::Path(&[EditStep::Key("frontmatter"), EditStep::Key("title")]),
-            ValueSpec::String(String::from("New")),
-        )
-        .expect("set toml title");
+        let md = "+++\n# TOML comment\ntitle = \"Old\"\ndraft = true\n+++\n\n# Body\n\nKeep this prose byte-for-byte.\n";
+        let mut s = EditSession::parse(md.as_bytes(), FormatId::Markdown).unwrap();
+        s.set(EditTarget::Path(&[k("frontmatter"), k("title")]), vs("New"))
+            .unwrap();
         s.insert(
-            EditTarget::Path(&[EditStep::Key("frontmatter")]),
+            EditTarget::Path(&[k("frontmatter")]),
             Position::Last,
             InsertSpec::Member {
-                key: String::from("weight"),
+                key: "weight".into(),
                 value: ValueSpec::Int(10),
             },
         )
-        .expect("insert weight");
-        s.delete(EditTarget::Path(&[
-            EditStep::Key("frontmatter"),
-            EditStep::Key("draft"),
-        ]))
-        .expect("delete draft");
-        let res = s
-            .commit(EditOptions {
-                verify: true,
-                ..Default::default()
-            })
-            .expect("commit verified");
-        let out = core::str::from_utf8(&res.bytes).unwrap();
-        assert!(out.contains("# TOML comment\n"), "{out}");
-        assert!(out.contains("title = \"New\""), "{out}");
-        assert!(out.contains("weight = 10"), "{out}");
-        assert!(!out.contains("draft"), "{out}");
+        .unwrap();
+        s.delete(EditTarget::Path(&[k("frontmatter"), k("draft")]))
+            .unwrap();
+        let out = commit_v_str(&mut s);
         assert!(
-            out.ends_with("\n+++\n\n# Body\n\nKeep this prose byte-for-byte.\n"),
+            out.contains("# TOML comment\n")
+                && out.contains("title = \"New\"")
+                && out.contains("weight = 10")
+                && !out.contains("draft")
+                && out.ends_with("\n+++\n\n# Body\n\nKeep this prose byte-for-byte.\n"),
             "{out}"
         );
     }
 
     #[test]
     fn edit_session_markdown_batch_rollback_patch_and_merge() {
-        let base = concat!(
-            "---\n",
-            "title: Guide\n",
-            "---\n\n",
-            "# Overview\n\n",
-            "See [Docs](https://old.example) for info.\n\n",
-            "- [ ] Task A\n",
-            "- [ ] Task B\n\n",
-            "| Item | State |\n",
-            "| --- | --- |\n",
-            "| Core | Todo |\n\n",
-            "## Notes\n\n",
-            "Untouched prose with  extra  spaces.\n",
-        );
+        let base = "---\ntitle: Guide\n---\n\n# Overview\n\nSee [Docs](https://old.example) for info.\n\n- [ ] Task A\n- [ ] Task B\n\n| Item | State |\n| --- | --- |\n| Core | Todo |\n\n## Notes\n\nUntouched prose with  extra  spaces.\n";
+        let v_opts = EditOptions {
+            verify: true,
+            ..Default::default()
+        };
 
         // 1. Transaction / apply_batch rollback leaves zero edits.
         let mut s = EditSession::parse(base.as_bytes(), FormatId::Markdown).unwrap();
         assert!(
             s.apply_batch(&[
                 BatchEditOp::Set {
-                    path: &[EditStep::Key("tasks"), EditStep::Index(0)],
-                    value: ValueSpec::Bool(true),
+                    path: &[k("tasks"), EditStep::Index(0)],
+                    value: ValueSpec::Bool(true)
                 },
                 BatchEditOp::Set {
-                    path: &[EditStep::Key("sections"), EditStep::Key("nonexistent")],
-                    value: ValueSpec::String(String::from("nope")),
+                    path: &[k("sections"), k("nonexistent")],
+                    value: vs("nope")
                 },
             ])
             .is_err()
         );
-        let clean = s
-            .commit(EditOptions {
-                verify: true,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(clean.bytes, base.as_bytes());
-        assert!(clean.edits.is_empty());
+        let clean = s.commit(v_opts).unwrap();
+        assert!(clean.bytes == base.as_bytes() && clean.edits.is_empty());
 
-        // 2. RFC 6902 patch across frontmatter (when `fmt-yaml` enabled), table, task, link, and section.
+        // 2. RFC 6902 patch across frontmatter, table, task, link, and section.
         #[cfg(not(feature = "fmt-yaml"))]
         assert_eq!(
             s.set(
-                EditTarget::Path(&[EditStep::Key("frontmatter"), EditStep::Key("title")]),
-                ValueSpec::String(String::from("Guide v2")),
+                EditTarget::Path(&[k("frontmatter"), k("title")]),
+                vs("Guide v2")
             ),
             Err(EditError::InvalidTarget)
         );
+        let rep = |path: &str, value| crate::ops::diff::DiffOp::Replace {
+            path: path.into(),
+            old_value: None,
+            value,
+        };
         let ops = vec![
             #[cfg(feature = "fmt-yaml")]
-            crate::ops::diff::DiffOp::Replace {
-                path: String::from("/frontmatter/title"),
-                old_value: None,
-                value: crate::ops::diff::DiffValue::String(String::from("Guide v2")),
-            },
-            crate::ops::diff::DiffOp::Replace {
-                path: String::from("/links/0/href"),
-                old_value: None,
-                value: crate::ops::diff::DiffValue::String(String::from("https://new.example")),
-            },
-            crate::ops::diff::DiffOp::Replace {
-                path: String::from("/tasks/1"),
-                old_value: None,
-                value: crate::ops::diff::DiffValue::Bool(true),
-            },
-            crate::ops::diff::DiffOp::Replace {
-                path: String::from("/tables/0/rows/0/State"),
-                old_value: None,
-                value: crate::ops::diff::DiffValue::String(String::from("Done")),
-            },
+            rep(
+                "/frontmatter/title",
+                crate::ops::diff::DiffValue::String("Guide v2".into()),
+            ),
+            rep(
+                "/links/0/href",
+                crate::ops::diff::DiffValue::String("https://new.example".into()),
+            ),
+            rep("/tasks/1", crate::ops::diff::DiffValue::Bool(true)),
+            rep(
+                "/tables/0/rows/0/State",
+                crate::ops::diff::DiffValue::String("Done".into()),
+            ),
         ];
-        let patched = crate::ops::diff::apply_patch_cst(
-            base.as_bytes(),
-            FormatId::Markdown,
-            &ops,
-            EditOptions {
-                verify: true,
-                ..Default::default()
-            },
-        )
-        .expect("patch markdown");
-        let patched_s = core::str::from_utf8(&patched.bytes).unwrap();
+        let patched =
+            crate::ops::diff::apply_patch_cst(base.as_bytes(), FormatId::Markdown, &ops, v_opts)
+                .unwrap();
+        let ps = core::str::from_utf8(&patched.bytes).unwrap();
         #[cfg(feature = "fmt-yaml")]
-        assert!(patched_s.contains("title: Guide v2\n"), "{patched_s}");
+        assert!(ps.contains("title: Guide v2\n"), "{ps}");
         assert!(
-            patched_s.contains("See [Docs](https://new.example) for info."),
-            "{patched_s}"
-        );
-        assert!(
-            patched_s.contains("- [ ] Task A\n- [x] Task B\n"),
-            "{patched_s}"
-        );
-        assert!(patched_s.contains("| Core | Done |\n"), "{patched_s}");
-        assert!(
-            patched_s.ends_with("## Notes\n\nUntouched prose with  extra  spaces.\n"),
-            "{patched_s}"
+            ps.contains("See [Docs](https://new.example) for info.")
+                && ps.contains("- [ ] Task A\n- [x] Task B\n")
+                && ps.contains("| Core | Done |\n")
+                && ps.ends_with("## Notes\n\nUntouched prose with  extra  spaces.\n"),
+            "{ps}"
         );
 
-        // 3. 3-way guarded lossless CST merge combining non-conflicting ours + theirs edits!
+        // 3. 3-way guarded lossless CST merge combining non-conflicting ours + theirs edits.
         let ours = base.replace("| Core | Todo |", "| Core | Shipped |");
         let theirs = base
             .replace("https://old.example", "https://merged.example")
             .replace("- [ ] Task B", "- [x] Task B");
-        let merged = crate::ops::diff::merge_cst(
+        let crate::ops::diff::MergeResult::Clean(merged_bytes) = crate::ops::diff::merge_cst(
             base.as_bytes(),
             ours.as_bytes(),
             theirs.as_bytes(),
             FormatId::Markdown,
             &crate::ops::diff::MergeOptions {
-                edit_options: EditOptions {
-                    verify: true,
-                    ..Default::default()
-                },
+                edit_options: v_opts,
                 ..Default::default()
             },
         )
-        .expect("merge markdown");
-        let crate::ops::diff::MergeResult::Clean(merged_bytes) = merged else {
-            panic!("expected Clean merge, got {merged:?}");
+        .unwrap() else {
+            panic!("expected Clean merge");
         };
-        let merged_s = core::str::from_utf8(&merged_bytes).unwrap();
-        assert!(merged_s.contains("| Core | Shipped |"), "{merged_s}");
-        assert!(merged_s.contains("https://merged.example"), "{merged_s}");
+        let ms = core::str::from_utf8(&merged_bytes).unwrap();
         assert!(
-            merged_s.contains("- [ ] Task A\n- [x] Task B\n"),
-            "{merged_s}"
-        );
-        assert!(
-            merged_s.ends_with("## Notes\n\nUntouched prose with  extra  spaces.\n"),
-            "{merged_s}"
+            ms.contains("| Core | Shipped |")
+                && ms.contains("https://merged.example")
+                && ms.contains("- [ ] Task A\n- [x] Task B\n")
+                && ms.ends_with("## Notes\n\nUntouched prose with  extra  spaces.\n"),
+            "{ms}"
         );
     }
 
     #[cfg(feature = "fmt-yaml")]
     #[test]
     fn edit_session_markdown_comment_only_fm_crlf_creation_yaml11_and_cached_batch() {
-        // 1. Comment-only YAML frontmatter (via `#text` or after deleting last key) preserves
-        //    comments cleanly when inserting the first key through `run_inner_fm`.
         let doc = "---\n# Keep this header comment\ndraft: true\n---\n\n# Body\n\nProse.\n";
         let mut s = EditSession::parse(doc.as_bytes(), FormatId::Markdown).unwrap();
-        // Reset body to comment-only (`# Keep this header comment\n`), clearing `inner_fm`.
         s.set(
-            EditTarget::Path(&[EditStep::Key("frontmatter"), EditStep::Key("#text")]),
-            ValueSpec::String(String::from("# Keep this header comment\n")),
+            EditTarget::Path(&[k("frontmatter"), k("#text")]),
+            vs("# Keep this header comment\n"),
         )
-        .expect("set comment-only fm body");
+        .unwrap();
         assert!(
-            s.resolve(EditTarget::Path(&[
-                EditStep::Key("frontmatter"),
-                EditStep::Key("title"),
-            ]))
-            .is_err()
+            s.resolve(EditTarget::Path(&[k("frontmatter"), k("title")]))
+                .is_err()
         );
         s.insert(
-            EditTarget::Path(&[EditStep::Key("frontmatter")]),
+            EditTarget::Path(&[k("frontmatter")]),
             Position::Last,
             InsertSpec::Member {
-                key: String::from("title"),
-                value: ValueSpec::String(String::from("Hello")),
+                key: "title".into(),
+                value: vs("Hello"),
             },
         )
-        .expect("insert first key into comment-only yaml fm");
-        // Cached `inner_fm` sees the newly inserted key immediately via `resolve` and `project_tape`!
+        .unwrap();
         assert!(
-            s.resolve(EditTarget::Path(&[
-                EditStep::Key("frontmatter"),
-                EditStep::Key("title"),
-            ]))
-            .is_ok()
+            s.resolve(EditTarget::Path(&[k("frontmatter"), k("title")]))
+                .is_ok()
         );
-        let (tape, _, _) = s.project_tape().expect("project dirty inner_fm");
-        assert!(!tape.nodes().is_empty());
-        // Second frontmatter edit reuses the same cached `inner_fm` and quotes YAML 1.1 `"yes"`.
+        assert!(!s.project_tape().unwrap().0.nodes().is_empty());
         s.insert(
-            EditTarget::Path(&[EditStep::Key("frontmatter")]),
+            EditTarget::Path(&[k("frontmatter")]),
             Position::Last,
             InsertSpec::Member {
-                key: String::from("confirm"),
-                value: ValueSpec::String(String::from("yes")),
+                key: "confirm".into(),
+                value: vs("yes"),
             },
         )
-        .expect("insert yaml 1.1 scalar");
-        // Transaction rollback on dirty cached `inner_fm` restores prior state cleanly.
+        .unwrap();
         assert!(
             s.transaction::<EditError>(|tx| {
                 tx.set(
-                    EditTarget::Path(&[EditStep::Key("frontmatter"), EditStep::Key("title")]),
-                    ValueSpec::String(String::from("Rolled Back")),
+                    EditTarget::Path(&[k("frontmatter"), k("title")]),
+                    vs("Rolled Back"),
                 )?;
                 Err(EditError::NotFound)
             })
             .is_err()
         );
-        let committed = s
-            .commit(EditOptions {
-                verify: true,
-                ..Default::default()
-            })
-            .expect("commit verified");
-        let out = core::str::from_utf8(&committed.bytes).unwrap();
-        assert!(out.contains("# Keep this header comment\n"), "{out}");
-        assert!(out.contains("title: Hello\n"), "{out}");
-        assert!(!out.contains("Rolled Back"), "{out}");
+        let out = commit_v_str(&mut s);
         assert!(
-            out.contains("confirm: \"yes\"\n") || out.contains("confirm: 'yes'\n"),
-            "YAML 1.1 string 'yes' must be quoted:\n{out}"
+            out.contains("# Keep this header comment\n")
+                && out.contains("title: Hello\n")
+                && !out.contains("Rolled Back")
+                && (out.contains("confirm: \"yes\"\n") || out.contains("confirm: 'yes'\n"))
+                && out.ends_with("\n---\n\n# Body\n\nProse.\n"),
+            "{out}"
         );
-        assert!(out.ends_with("\n---\n\n# Body\n\nProse.\n"), "{out}");
 
-        // 2. Creating new frontmatter on a CRLF document uses `\r\n` throughout + YAML 1.1 quoting.
-        let crlf_doc = "# Title\r\n\r\nBody prose.\r\n";
-        let mut s_crlf = EditSession::parse(crlf_doc.as_bytes(), FormatId::Markdown).unwrap();
+        let mut s_crlf =
+            EditSession::parse(b"# Title\r\n\r\nBody prose.\r\n", FormatId::Markdown).unwrap();
         s_crlf
             .insert(
                 EditTarget::Path(&[]),
                 Position::First,
                 InsertSpec::Member {
-                    key: String::from("frontmatter"),
+                    key: "frontmatter".into(),
                     value: ValueSpec::Object(vec![
-                        (
-                            String::from("title"),
-                            ValueSpec::String(String::from("Doc")),
-                        ),
-                        (String::from("flag"), ValueSpec::String(String::from("yes"))),
+                        ("title".into(), vs("Doc")),
+                        ("flag".into(), vs("yes")),
                     ]),
                 },
             )
-            .expect("insert new crlf frontmatter");
-        let res_crlf = s_crlf
-            .commit(EditOptions {
-                verify: true,
-                ..Default::default()
-            })
-            .expect("commit crlf fm");
-        let out_crlf = core::str::from_utf8(&res_crlf.bytes).unwrap();
-        assert!(out_crlf.starts_with("---\r\n"), "{out_crlf:?}");
-        assert!(out_crlf.contains("title: Doc\r\n"), "{out_crlf:?}");
+            .unwrap();
+        let out_crlf = commit_v_str(&mut s_crlf);
         assert!(
-            out_crlf.contains("flag: \"yes\"\r\n") || out_crlf.contains("flag: 'yes'\r\n"),
+            out_crlf.starts_with("---\r\n")
+                && out_crlf.contains("title: Doc\r\n")
+                && (out_crlf.contains("flag: \"yes\"\r\n") || out_crlf.contains("flag: 'yes'\r\n"))
+                && out_crlf.ends_with("---\r\n\r\n# Title\r\n\r\nBody prose.\r\n")
+                && !out_crlf
+                    .as_bytes()
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &b)| b == b'\n' && (i == 0 || out_crlf.as_bytes()[i - 1] != b'\r')),
             "{out_crlf:?}"
-        );
-        assert!(
-            out_crlf.ends_with("---\r\n\r\n# Title\r\n\r\nBody prose.\r\n"),
-            "{out_crlf:?}"
-        );
-        // Ensure zero bare `\n` (every `\n` is preceded by `\r`).
-        assert!(
-            !out_crlf
-                .as_bytes()
-                .iter()
-                .enumerate()
-                .any(|(i, &b)| b == b'\n' && (i == 0 || out_crlf.as_bytes()[i - 1] != b'\r')),
-            "found bare LF in CRLF document:\n{out_crlf:?}"
         );
     }
 }
@@ -1994,6 +1843,18 @@ mod markdown_tests {
 mod html_tests {
     use super::*;
 
+    fn k(s: &str) -> EditStep<'_> {
+        EditStep::Key(s)
+    }
+    fn vs(s: &str) -> ValueSpec {
+        ValueSpec::String(s.into())
+    }
+    fn mem(key: &str, value: ValueSpec) -> InsertSpec {
+        InsertSpec::Member {
+            key: key.into(),
+            value,
+        }
+    }
     fn commit_v(s: &mut EditSession) -> Vec<u8> {
         s.commit(EditOptions {
             verify: true,
@@ -2002,17 +1863,13 @@ mod html_tests {
         .unwrap()
         .bytes
     }
-
     fn commit_v_str(s: &mut EditSession) -> String {
         String::from_utf8(commit_v(s)).unwrap()
     }
-
     fn nested_div_spec(levels: usize) -> ValueSpec {
-        let mut cur = ValueSpec::String(String::from("leaf"));
-        for _ in 0..levels {
-            cur = ValueSpec::Object(vec![(String::from("div"), cur)]);
-        }
-        cur
+        (0..levels).fold(vs("leaf"), |cur, _| {
+            ValueSpec::Object(vec![("div".into(), cur)])
+        })
     }
 
     fn assert_depth_boundary(
@@ -2025,84 +1882,47 @@ mod html_tests {
         use crate::model::cst::CstLimitError;
         let mut sess = EditSession::parse(doc, FormatId::Html).unwrap();
         assert_eq!(
-            sess.insert(
-                EditTarget::Path(path),
-                Position::Last,
-                InsertSpec::Member {
-                    key: String::from(key),
-                    value: too_deep,
-                },
-            )
-            .unwrap_err(),
+            sess.insert(EditTarget::Path(path), Position::Last, mem(key, too_deep))
+                .unwrap_err(),
             EditError::Limit(CstLimitError::DepthExceeded)
         );
         assert_eq!(commit_v(&mut sess), doc);
-        sess.insert(
-            EditTarget::Path(path),
-            Position::Last,
-            InsertSpec::Member {
-                key: String::from(key),
-                value: exact_ok,
-            },
-        )
-        .unwrap();
+        sess.insert(EditTarget::Path(path), Position::Last, mem(key, exact_ok))
+            .unwrap();
         assert!(commit_v_str(&mut sess).contains("leaf"));
     }
 
     #[test]
     fn edit_session_html_lossless_attrs_text_delete_and_insert() {
-        let html = concat!(
-            "<!DOCTYPE html>\n",
-            "<html>\n",
-            "<body>\n",
-            "  <!-- keep -->\n",
-            "  <ul>\n",
-            "    <li>one\n",
-            "    <li>two\n",
-            "  </ul>\n",
-            "  <a class=\"ad\" href='/old'>Buy</a>\n",
-            "  <script>if (a < b) {}</script>\n",
-            "</body>\n",
-            "</html>\n",
-        );
-
-        let a_path = [
-            EditStep::Key("html"),
-            EditStep::Key("body"),
-            EditStep::Key("a"),
-        ];
-        let mut s = EditSession::parse(html.as_bytes(), FormatId::Html).expect("parse html");
+        let html = "<!DOCTYPE html>\n<html>\n<body>\n  <!-- keep -->\n  <ul>\n    <li>one\n    <li>two\n  </ul>\n  <a class=\"ad\" href='/old'>Buy</a>\n  <script>if (a < b) {}</script>\n</body>\n</html>\n";
+        let a_path = [k("html"), k("body"), k("a")];
+        let mut s = EditSession::parse(html.as_bytes(), FormatId::Html).unwrap();
         s.set(
             EditTarget::Path(&[a_path[0], a_path[1], a_path[2], EditStep::Attr("href")]),
-            ValueSpec::String(String::from("/sale")),
+            vs("/sale"),
         )
-        .expect("set href");
+        .unwrap();
         s.set_fact(
             EditTarget::Path(&a_path),
             FactEdit::XmlAttr {
-                name: String::from("rel"),
-                value: String::from("noopener"),
+                name: "rel".into(),
+                value: "noopener".into(),
             },
         )
-        .expect("set_fact rel");
+        .unwrap();
         s.delete(EditTarget::Path(&[
             a_path[0],
             a_path[1],
             a_path[2],
-            EditStep::Key("@class"),
+            k("@class"),
         ]))
-        .expect("del @class");
-        s.set(
-            EditTarget::Path(&a_path),
-            ValueSpec::String(String::from("Shop & Save")),
-        )
-        .expect("set text");
-
+        .unwrap();
+        s.set(EditTarget::Path(&a_path), vs("Shop & Save")).unwrap();
         assert_eq!(
             commit_v_str(&mut s),
             html.replace(
                 "<a class=\"ad\" href='/old'>Buy</a>",
-                "<a href='/sale' rel=\"noopener\">Shop &amp; Save</a>",
+                "<a href='/sale' rel=\"noopener\">Shop &amp; Save</a>"
             )
         );
     }
@@ -2111,19 +1931,12 @@ mod html_tests {
     fn edit_session_html_delete_unclosed_li_and_insert_child() {
         let mut s =
             EditSession::parse(b"<ul><li>one<li>two<li>three</ul>", FormatId::Html).unwrap();
-        s.delete(EditTarget::Path(&[
-            EditStep::Key("ul"),
-            EditStep::Key("li"),
-            EditStep::Index(1),
-        ]))
-        .unwrap();
+        s.delete(EditTarget::Path(&[k("ul"), k("li"), EditStep::Index(1)]))
+            .unwrap();
         s.insert(
-            EditTarget::Path(&[EditStep::Key("ul")]),
+            EditTarget::Path(&[k("ul")]),
             Position::Last,
-            InsertSpec::Member {
-                key: String::from("li"),
-                value: ValueSpec::String(String::from("four")),
-            },
+            mem("li", vs("four")),
         )
         .unwrap();
         assert_eq!(
@@ -2136,20 +1949,15 @@ mod html_tests {
     fn edit_session_html_transaction_rollback_and_fast_commit() {
         let html = b"<div id='x'><a href='/old'>hi</a><script>var a = 1;</script></div>";
         let mut s = EditSession::parse(html, FormatId::Html).unwrap();
-
         assert!(
             s.apply_batch(&[
                 BatchEditOp::Set {
-                    path: &[
-                        EditStep::Key("div"),
-                        EditStep::Key("a"),
-                        EditStep::Key("@href")
-                    ],
-                    value: ValueSpec::String(String::from("/new")),
+                    path: &[k("div"), k("a"), k("@href")],
+                    value: vs("/new")
                 },
                 BatchEditOp::Set {
-                    path: &[EditStep::Key("div"), EditStep::Key("script")],
-                    value: ValueSpec::String(String::from("</script>")),
+                    path: &[k("div"), k("script")],
+                    value: vs("</script>")
                 },
             ])
             .is_err()
@@ -2159,12 +1967,8 @@ mod html_tests {
         let fast = EditSession::try_fast_html_commit(
             html,
             &[BatchEditOp::Set {
-                path: &[
-                    EditStep::Key("div"),
-                    EditStep::Key("a"),
-                    EditStep::Key("@href"),
-                ],
-                value: ValueSpec::String(String::from("/sale")),
+                path: &[k("div"), k("a"), k("@href")],
+                value: vs("/sale"),
             }],
             EditOptions {
                 verify: true,
@@ -2183,27 +1987,15 @@ mod html_tests {
     fn edit_session_html_set_path_upsert_attr_and_delete_fact() {
         let mut s =
             EditSession::parse(b"<main><a href='/old'>go</a></main>", FormatId::Html).unwrap();
-        let target_attr = [
-            EditStep::Key("main"),
-            EditStep::Key("a"),
-            EditStep::Attr("target"),
-        ];
+        let target_attr = [k("main"), k("a"), EditStep::Attr("target")];
         assert_eq!(
-            s.set(
-                EditTarget::Path(&target_attr),
-                ValueSpec::String(String::from("_blank"))
-            ),
+            s.set(EditTarget::Path(&target_attr), vs("_blank")),
             Err(EditError::NotFound)
         );
-        s.set_path(
-            &target_attr,
-            ValueSpec::String(String::from("_blank")),
-            false,
-        )
-        .unwrap();
+        s.set_path(&target_attr, vs("_blank"), false).unwrap();
         s.delete_fact(
-            EditTarget::Path(&[EditStep::Key("main"), EditStep::Key("a")]),
-            FactSelector::XmlAttr(String::from("href")),
+            EditTarget::Path(&[k("main"), k("a")]),
+            FactSelector::XmlAttr("href".into()),
         )
         .unwrap();
         assert_eq!(
@@ -2214,14 +2006,14 @@ mod html_tests {
 
     #[test]
     fn edit_session_html_provenance_reorder_and_layout_errors() {
-        let html = b"<ul>\n  <li>a</li>\n  <li>b</li>\n  <li>c</li>\n</ul>";
-        let mut s = EditSession::parse(html, FormatId::Html).unwrap();
-        let ul = [EditStep::Key("ul")];
-
+        let mut s = EditSession::parse(
+            b"<ul>\n  <li>a</li>\n  <li>b</li>\n  <li>c</li>\n</ul>",
+            FormatId::Html,
+        )
+        .unwrap();
+        let ul = [k("ul")];
         let (tape, _, prov) = s.project_tape().unwrap();
-        assert_eq!(prov.len(), tape.nodes().len());
-        assert!(!prov.is_empty());
-
+        assert!(prov.len() == tape.nodes().len() && !prov.is_empty());
         assert_eq!(
             s.flow_to_block(EditTarget::Path(&ul), 2, false),
             Err(EditError::LayoutConflict)
@@ -2236,10 +2028,9 @@ mod html_tests {
             commit_v_str(&mut s),
             "<ul>\n  <li>c</li>\n  <li>a</li>\n  <li>b</li>\n</ul>"
         );
-
         s.set(
-            EditTarget::Path(&[EditStep::Key("ul"), EditStep::Key("li"), EditStep::Index(0)]),
-            ValueSpec::String(String::from("C!")),
+            EditTarget::Path(&[k("ul"), k("li"), EditStep::Index(0)]),
+            vs("C!"),
         )
         .unwrap();
         s.reorder(EditTarget::Path(&ul), &[1, 0, 2]).unwrap();
@@ -2251,11 +2042,7 @@ mod html_tests {
         let mut s_del =
             EditSession::parse(b"<ul><li>1</li><li>2</li><li>3</li></ul>", FormatId::Html).unwrap();
         s_del
-            .delete(EditTarget::Path(&[
-                EditStep::Key("ul"),
-                EditStep::Key("li"),
-                EditStep::Index(1),
-            ]))
+            .delete(EditTarget::Path(&[k("ul"), k("li"), EditStep::Index(1)]))
             .unwrap();
         s_del.reorder(EditTarget::Path(&ul), &[1, 0]).unwrap();
         assert_eq!(commit_v_str(&mut s_del), "<ul><li>3</li><li>1</li></ul>");
@@ -2281,9 +2068,11 @@ mod html_tests {
                 })?
             })
             .collect();
-        assert_eq!(elem_tags.len(), 3);
-        assert_ne!(elem_tags[0].1, elem_tags[1].1);
-        assert_ne!(elem_tags[1].1, elem_tags[2].1);
+        assert!(
+            elem_tags.len() == 3
+                && elem_tags[0].1 != elem_tags[1].1
+                && elem_tags[1].1 != elem_tags[2].1
+        );
 
         let mut frag_t = EditSession::parse(b"<div><a>1</a>tail</div>", FormatId::Html).unwrap();
         let (tt, _, tp) = frag_t.project_tape().unwrap();
@@ -2292,25 +2081,23 @@ mod html_tests {
             let TapeProvenance::Direct(cid) = tp[idx] else {
                 continue;
             };
-            if n.kind() == Some(crate::model::NodeKind::Element) {
-                match tt.raw_bytes(tt.nodes()[idx + 1]).unwrap_or(b"") {
-                    b"div" => div_cid = Some(cid),
-                    b"a" => a_cid = Some(cid),
-                    _ => {}
+            match n.kind() {
+                Some(crate::model::NodeKind::Element) => {
+                    match tt.raw_bytes(tt.nodes()[idx + 1]).unwrap_or(b"") {
+                        b"div" => div_cid = Some(cid),
+                        b"a" => a_cid = Some(cid),
+                        _ => {}
+                    }
                 }
-            } else if n.kind() == Some(crate::model::NodeKind::Text)
-                && tt.raw_bytes(*n) == Some(b"tail")
-            {
-                tail_cid = Some(cid);
+                Some(crate::model::NodeKind::Text) if tt.raw_bytes(*n) == Some(b"tail") => {
+                    tail_cid = Some(cid)
+                }
+                _ => {}
             }
         }
-        assert_eq!(tail_cid, div_cid, "trailing text must map to parent <div>");
-        assert_ne!(tail_cid, a_cid);
-
+        assert!(tail_cid == div_cid && tail_cid != a_cid);
         let a_target = EditTarget::Node(a_cid.unwrap());
-        frag_t
-            .set(a_target, ValueSpec::String(String::from("ONE")))
-            .unwrap();
+        frag_t.set(a_target, vs("ONE")).unwrap();
         assert_eq!(commit_v(&mut frag_t), b"<div><a>ONE</a>tail</div>");
         frag_t.delete(a_target).unwrap();
         assert_eq!(commit_v(&mut frag_t), b"<div>tail</div>");
@@ -2319,43 +2106,40 @@ mod html_tests {
     #[test]
     fn html_unified_api_edit_patch_merge_and_cst_driver() {
         let flags = FormatId::Html.caps().flags;
-        assert!(flags.contains(crate::model::format::CapFlags::HAS_CST));
-        assert!(flags.contains(crate::model::format::CapFlags::WRITE_SORT_KEYS));
+        assert!(flags.contains(
+            crate::model::format::CapFlags::HAS_CST
+                | crate::model::format::CapFlags::WRITE_SORT_KEYS
+        ));
 
         let mut s = crate::edit(b"<div id='x'><p>hello</p></div>", FormatId::Html).unwrap();
-        s.set(
-            EditTarget::Path(&[EditStep::Key("div"), EditStep::Key("p")]),
-            ValueSpec::String(String::from("world")),
-        )
-        .unwrap();
+        s.set(EditTarget::Path(&[k("div"), k("p")]), vs("world"))
+            .unwrap();
         assert_eq!(
             s.commit(EditOptions::default()).unwrap().bytes,
             b"<div id='x'><p>world</p></div>"
         );
 
         let base = b"<html><body><div><a>1</a><b>2</b></div></body></html>";
-        let merged = crate::merge(
-            base,
-            b"<html><body><div><a>10</a><b>2</b></div></body></html>",
-            b"<html><body><div><a>1</a><b>20</b></div></body></html>",
-            FormatId::Html,
-            &crate::MergeOptions::default(),
-        )
-        .unwrap();
         assert_eq!(
-            merged,
+            crate::merge(
+                base,
+                b"<html><body><div><a>10</a><b>2</b></div></body></html>",
+                b"<html><body><div><a>1</a><b>20</b></div></body></html>",
+                FormatId::Html,
+                &crate::MergeOptions::default(),
+            )
+            .unwrap(),
             crate::MergeResult::Clean(
                 b"<html><body><div><a>10</a><b>20</b></div></body></html>".to_vec()
             )
         );
-
         let patched = crate::patch(
             base,
             FormatId::Html,
             &[crate::DiffOp::Replace {
-                path: String::from("/html/body/div/a"),
+                path: "/html/body/div/a".into(),
                 old_value: None,
-                value: crate::DiffValue::String(String::from("99")),
+                value: crate::DiffValue::String("99".into()),
             }],
             EditOptions::default(),
         )
@@ -2369,84 +2153,68 @@ mod html_tests {
     #[test]
     fn html_batch_consecutive_sets_id_roundtrip_and_move_node_guard() {
         let html = b"<div><a href='/1'>one</a><b id='x'>two</b></div>";
+        let want = b"<div><a href='/1'>ONE</a><b id='x'>TWO</b></div>";
         let ops = [
             BatchEditOp::Set {
-                path: &[EditStep::Key("div"), EditStep::Key("a")],
-                value: ValueSpec::String(String::from("ONE")),
+                path: &[k("div"), k("a")],
+                value: vs("ONE"),
             },
             BatchEditOp::Set {
-                path: &[EditStep::Key("div"), EditStep::Key("b")],
-                value: ValueSpec::String(String::from("TWO")),
+                path: &[k("div"), k("b")],
+                value: vs("TWO"),
             },
         ];
-
         let mut s = EditSession::parse(html, FormatId::Html).unwrap();
         s.apply_batch(&ops).unwrap();
+        assert_eq!(commit_v(&mut s), want);
         assert_eq!(
-            commit_v(&mut s),
-            b"<div><a href='/1'>ONE</a><b id='x'>TWO</b></div>"
+            EditSession::try_fast_html_commit(
+                html,
+                &ops,
+                EditOptions {
+                    verify: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .unwrap()
+            .bytes,
+            want
         );
-
-        let fast = EditSession::try_fast_html_commit(
-            html,
-            &ops,
-            EditOptions {
-                verify: true,
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .expect("fast html batch commit");
-        assert_eq!(
-            fast.bytes,
-            b"<div><a href='/1'>ONE</a><b id='x'>TWO</b></div>"
-        );
-
         assert_eq!(
             s.move_node(
-                EditTarget::Path(&[EditStep::Key("div"), EditStep::Key("a")]),
-                EditTarget::Path(&[EditStep::Key("div")]),
-                Position::Last,
+                EditTarget::Path(&[k("div"), k("a")]),
+                EditTarget::Path(&[k("div")]),
+                Position::Last
             ),
             Err(EditError::LayoutConflict)
         );
 
         let mut s2 = EditSession::parse(b"<div><a>1</a><b>2</b></div>", FormatId::Html).unwrap();
-        let a_resolved = s2
-            .resolve(EditTarget::Path(&[
-                EditStep::Key("div"),
-                EditStep::Key("a"),
-            ]))
-            .unwrap();
+        let a_resolved = s2.resolve(EditTarget::Path(&[k("div"), k("a")])).unwrap();
         let (tape, _, prov) = s2.project_tape().unwrap();
         let a_prov = tape
             .nodes()
             .iter()
             .enumerate()
-            .find_map(|(idx, n)| {
+            .find_map(|(i, n)| {
                 (n.kind() == Some(crate::model::NodeKind::Element)
-                    && tape.raw_bytes(tape.nodes()[idx + 1]) == Some(b"a"))
-                .then_some(prov[idx])
+                    && tape.raw_bytes(tape.nodes()[i + 1]) == Some(b"a"))
+                .then_some(prov[i])
             })
             .unwrap();
         assert_eq!(a_prov, TapeProvenance::Direct(a_resolved));
 
-        let ins_id = s2
-            .insert(
-                EditTarget::Path(&[EditStep::Key("div")]),
+        let ins_cid = ChildId::node(
+            s2.insert(
+                EditTarget::Path(&[k("div")]),
                 Position::After(a_resolved),
-                InsertSpec::Member {
-                    key: String::from("span"),
-                    value: ValueSpec::String(String::from("mid")),
-                },
+                mem("span", vs("mid")),
             )
-            .unwrap();
-        let ins_cid = ChildId::node(ins_id).unwrap();
-        s2.set(
-            EditTarget::Node(ins_cid),
-            ValueSpec::String(String::from("MID")),
+            .unwrap(),
         )
         .unwrap();
+        s2.set(EditTarget::Node(ins_cid), vs("MID")).unwrap();
         assert_eq!(
             commit_v(&mut s2),
             b"<div><a>1</a><span>MID</span><b>2</b></div>"
@@ -2458,15 +2226,8 @@ mod html_tests {
 
     #[test]
     fn html_insert_array_preserves_order_and_rolls_back_bad_script_child() {
-        let pair = |a: &str, b: &str| {
-            ValueSpec::Array(vec![
-                ValueSpec::String(String::from(a)),
-                ValueSpec::String(String::from(b)),
-            ])
-        };
-        let nested = ValueSpec::Array(vec![pair("a", "b"), ValueSpec::String(String::from("c"))]);
-
-        // Direct position variants (`First`, `At(1)` flat & nested, `After`, `Before`).
+        let pair = |a: &str, b: &str| ValueSpec::Array(vec![vs(a), vs(b)]);
+        let nested = ValueSpec::Array(vec![pair("a", "b"), vs("c")]);
         for (doc, kind, val, want) in [
             (
                 b"<ul><li>old</li></ul>".as_slice(),
@@ -2504,41 +2265,30 @@ mod html_tests {
                 0 => Position::First,
                 1 => Position::At(1),
                 2 => Position::After(
-                    s.resolve(EditTarget::Path(&[EditStep::Key("ul"), EditStep::Index(0)]))
+                    s.resolve(EditTarget::Path(&[k("ul"), EditStep::Index(0)]))
                         .unwrap(),
                 ),
                 _ => Position::Before(
-                    s.resolve(EditTarget::Path(&[EditStep::Key("ul"), EditStep::Index(1)]))
+                    s.resolve(EditTarget::Path(&[k("ul"), EditStep::Index(1)]))
                         .unwrap(),
                 ),
             };
-            s.insert(
-                EditTarget::Path(&[EditStep::Key("ul")]),
-                pos,
-                InsertSpec::Member {
-                    key: String::from("li"),
-                    value: val,
-                },
-            )
-            .unwrap();
+            s.insert(EditTarget::Path(&[k("ul")]), pos, mem("li", val))
+                .unwrap();
             assert_eq!(commit_v(&mut s), want);
         }
 
-        // Object insertion with unsafe </script> child rolls back cleanly.
         let base = b"<div><p>keep</p></div>";
         let mut s_bad = EditSession::parse(base, FormatId::Html).unwrap();
         assert!(
             s_bad
                 .insert(
-                    EditTarget::Path(&[EditStep::Key("div")]),
+                    EditTarget::Path(&[k("div")]),
                     Position::Last,
-                    InsertSpec::Member {
-                        key: String::from("section"),
-                        value: ValueSpec::Object(vec![(
-                            String::from("script"),
-                            ValueSpec::String(String::from("</script>")),
-                        )]),
-                    },
+                    mem(
+                        "section",
+                        ValueSpec::Object(vec![("script".into(), vs("</script>"))])
+                    ),
                 )
                 .is_err()
         );
@@ -2549,27 +2299,27 @@ mod html_tests {
     fn html_canonical_decimals_on_attr_text_and_item_insert() {
         let mut s = EditSession::parse(b"<p a=\"0\">old</p>", FormatId::Html).unwrap();
         s.set(
-            EditTarget::Path(&[EditStep::Key("p"), EditStep::Attr("a")]),
-            ValueSpec::Raw(String::from("123456789012345678901234567890.50")),
+            EditTarget::Path(&[k("p"), EditStep::Attr("a")]),
+            ValueSpec::Raw("123456789012345678901234567890.50".into()),
         )
         .unwrap();
         assert!(matches!(
             s.set(
-                EditTarget::Path(&[EditStep::Key("p"), EditStep::Attr("a")]),
-                ValueSpec::Raw(String::from("<bad>")),
+                EditTarget::Path(&[k("p"), EditStep::Attr("a")]),
+                ValueSpec::Raw("<bad>".into())
             ),
             Err(EditError::UnspellableValue)
         ));
         s.set(
-            EditTarget::Path(&[EditStep::Key("p"), EditStep::Key("#text")]),
-            ValueSpec::Raw(String::from("-99.2500")),
+            EditTarget::Path(&[k("p"), k("#text")]),
+            ValueSpec::Raw("-99.2500".into()),
         )
         .unwrap();
         for raw in ["42.0", "<b>hi</b>"] {
             s.insert(
-                EditTarget::Path(&[EditStep::Key("p")]),
+                EditTarget::Path(&[k("p")]),
                 Position::Last,
-                InsertSpec::Item(ValueSpec::Raw(String::from(raw))),
+                InsertSpec::Item(ValueSpec::Raw(raw.into())),
             )
             .unwrap();
         }
@@ -2581,38 +2331,32 @@ mod html_tests {
 
     #[test]
     fn html_insert_depth_limit_accounts_for_parent_depth_and_rolls_back() {
-        use crate::formats::html::DEFAULT_HTML_MAX_DEPTH;
+        use crate::formats::html::DEFAULT_HTML_MAX_DEPTH as MAX_D;
         use crate::model::cst::CstLimitError;
 
         let base = b"<html><body><p>keep</p></body></html>";
-        let body_path = [EditStep::Key("html"), EditStep::Key("body")];
-
-        // 1. Deeply nested object under `<html><body>` exceeding DEFAULT_HTML_MAX_DEPTH rolls back.
+        let body_path = [k("html"), k("body")];
         let mut s = EditSession::parse(base, FormatId::Html).unwrap();
         assert_eq!(
             s.insert(
                 EditTarget::Path(&body_path),
                 Position::Last,
-                InsertSpec::Member {
-                    key: String::from("div"),
-                    value: nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 2),
-                },
+                mem("div", nested_div_spec(MAX_D - 2))
             )
             .unwrap_err(),
             EditError::Limit(CstLimitError::DepthExceeded)
         );
         assert_eq!(commit_v(&mut s), base);
 
-        // 2. Existing parent depth (2 + 498 = 500): +13 rejects, +12 verifies at exact depth 512.
         let existing_divs = 498;
         let deep_html = alloc::format!(
             "<html><body>{}<p>ok</p>{}</body></html>",
             "<div>".repeat(existing_divs),
-            "</div>".repeat(existing_divs),
+            "</div>".repeat(existing_divs)
         );
         let mut path = Vec::with_capacity(existing_divs + 2);
         path.extend_from_slice(&body_path);
-        path.resize(existing_divs + 2, EditStep::Key("div"));
+        path.resize(existing_divs + 2, k("div"));
         assert_depth_boundary(
             deep_html.as_bytes(),
             &path,
@@ -2621,40 +2365,26 @@ mod html_tests {
             nested_div_spec(11),
         );
 
-        // 3. Deeply nested `ValueSpec::Array` wrappers & max-depth empty vs non-empty arrays.
-        let mut arr = ValueSpec::String(String::from("x"));
-        for _ in 0..=DEFAULT_HTML_MAX_DEPTH {
-            arr = ValueSpec::Array(vec![arr]);
-        }
+        let arr = (0..=MAX_D).fold(vs("x"), |a, _| ValueSpec::Array(vec![a]));
         let mut s_arr = EditSession::parse(base, FormatId::Html).unwrap();
         assert_eq!(
             s_arr
                 .insert(
                     EditTarget::Path(&body_path),
                     Position::Last,
-                    InsertSpec::Member {
-                        key: String::from("span"),
-                        value: arr
-                    },
+                    mem("span", arr)
                 )
                 .unwrap_err(),
             EditError::Limit(CstLimitError::DepthExceeded)
         );
         assert_eq!(commit_v(&mut s_arr), base);
 
-        let wrap_to_max = |mut cur: ValueSpec| {
-            for _ in 0..(DEFAULT_HTML_MAX_DEPTH - 2) {
-                cur = ValueSpec::Object(vec![(String::from("div"), cur)]);
-            }
-            cur
-        };
+        let wrap_to_max =
+            |leaf| (0..(MAX_D - 2)).fold(leaf, |c, _| ValueSpec::Object(vec![("div".into(), c)]));
         for (leaf, want_err) in [
             (ValueSpec::Array(Vec::new()), EditError::EmptyMarkupArray),
             (
-                ValueSpec::Array(vec![
-                    ValueSpec::String(String::from("a")),
-                    ValueSpec::String(String::from("b")),
-                ]),
+                ValueSpec::Array(vec![vs("a"), vs("b")]),
                 EditError::Limit(CstLimitError::DepthExceeded),
             ),
         ] {
@@ -2663,10 +2393,7 @@ mod html_tests {
                 sess.insert(
                     EditTarget::Path(&body_path),
                     Position::Last,
-                    InsertSpec::Member {
-                        key: String::from("div"),
-                        value: wrap_to_max(leaf)
-                    },
+                    mem("div", wrap_to_max(leaf))
                 )
                 .unwrap_err(),
                 want_err
@@ -2674,57 +2401,43 @@ mod html_tests {
             assert_eq!(commit_v(&mut sess), base);
         }
 
-        // 4 & 5. Implicit html/body/head/tbody/tr wrappers across fragments & table contexts.
         let depth_cases: &[(&[u8], &[EditStep<'_>], &str, usize)] = &[
-            (b"<div><p>ok</p></div>", &[EditStep::Key("div")], "div", 3),
-            (
-                b"<body><p>ok</p></body>",
-                &[EditStep::Key("body")],
-                "div",
-                2,
-            ),
+            (b"<div><p>ok</p></div>", &[k("div")], "div", 3),
+            (b"<body><p>ok</p></body>", &[k("body")], "div", 2),
             (
                 b"<html><div><p>ok</p></div></html>",
-                &[EditStep::Key("html"), EditStep::Key("div")],
+                &[k("html"), k("div")],
                 "div",
                 3,
             ),
             (
                 b"<html><head></head></html>",
-                &[EditStep::Key("html"), EditStep::Key("head")],
+                &[k("html"), k("head")],
                 "template",
                 2,
             ),
             (
                 b"<table><tr><td></td></tr></table>",
-                &[
-                    EditStep::Key("table"),
-                    EditStep::Key("tr"),
-                    EditStep::Key("td"),
-                ],
+                &[k("table"), k("tr"), k("td")],
                 "div",
                 6,
             ),
             (
                 b"<table><td></td></table>",
-                &[EditStep::Key("table"), EditStep::Key("td")],
+                &[k("table"), k("td")],
                 "div",
                 6,
             ),
             (
                 b"<TABLE><TBODY><TD></TD></TBODY></TABLE>",
-                &[
-                    EditStep::Key("table"),
-                    EditStep::Key("tbody"),
-                    EditStep::Key("td"),
-                ],
+                &[k("table"), k("tbody"), k("td")],
                 "div",
                 6,
             ),
-            (b"<table></table>", &[EditStep::Key("table")], "td", 5),
+            (b"<table></table>", &[k("table")], "td", 5),
             (
                 b"<table><tbody></tbody></table>",
-                &[EditStep::Key("table"), EditStep::Key("tbody")],
+                &[k("table"), k("tbody")],
                 "td",
                 5,
             ),
@@ -2734,75 +2447,58 @@ mod html_tests {
                 doc,
                 target_path,
                 key,
-                nested_div_spec(DEFAULT_HTML_MAX_DEPTH - eff_depth),
-                nested_div_spec(DEFAULT_HTML_MAX_DEPTH - eff_depth - 1),
+                nested_div_spec(MAX_D - eff_depth),
+                nested_div_spec(MAX_D - eff_depth - 1),
             );
         }
 
-        // Subtree table insertions under `<html><body>`.
         let empty_body = b"<html><body></body></html>";
+        fn obj(k: &str, v: ValueSpec) -> ValueSpec {
+            ValueSpec::Object(vec![(k.into(), v)])
+        }
         for (key, build_spec) in [
             (
                 "table",
-                (|l| {
-                    ValueSpec::Object(vec![(
-                        String::from("tr"),
-                        ValueSpec::Object(vec![(String::from("td"), nested_div_spec(l))]),
-                    )])
-                }) as fn(usize) -> ValueSpec,
+                (|l| obj("tr", obj("td", nested_div_spec(l)))) as fn(usize) -> ValueSpec,
             ),
-            ("table", |l| {
-                ValueSpec::Object(vec![(String::from("td"), nested_div_spec(l))])
-            }),
-            ("TABLE", |l| {
-                ValueSpec::Object(vec![(
-                    String::from("TBODY"),
-                    ValueSpec::Object(vec![(String::from("TH"), nested_div_spec(l))]),
-                )])
-            }),
+            (
+                "table",
+                (|l| obj("td", nested_div_spec(l))) as fn(usize) -> ValueSpec,
+            ),
+            (
+                "TABLE",
+                (|l| obj("TBODY", obj("TH", nested_div_spec(l)))) as fn(usize) -> ValueSpec,
+            ),
         ] {
             assert_depth_boundary(
                 empty_body,
                 &body_path,
                 key,
-                build_spec(DEFAULT_HTML_MAX_DEPTH - 5),
-                build_spec(DEFAULT_HTML_MAX_DEPTH - 6),
+                build_spec(MAX_D - 5),
+                build_spec(MAX_D - 6),
             );
         }
 
-        // 6. Direct DOCUMENT (`&[]`) insertions for html/body/div & non-section child under html.
         for (key, too_deep, exact_ok) in [
             (
                 "html",
-                ValueSpec::Object(vec![(
-                    String::from("body"),
-                    nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 1),
-                )]),
-                ValueSpec::Object(vec![(
-                    String::from("body"),
-                    nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 2),
-                )]),
+                obj("body", nested_div_spec(MAX_D - 1)),
+                obj("body", nested_div_spec(MAX_D - 2)),
             ),
             (
                 "body",
-                nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 1),
-                nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 2),
+                nested_div_spec(MAX_D - 1),
+                nested_div_spec(MAX_D - 2),
             ),
             (
                 "div",
-                nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 2),
-                nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 3),
+                nested_div_spec(MAX_D - 2),
+                nested_div_spec(MAX_D - 3),
             ),
             (
                 "html",
-                ValueSpec::Object(vec![(
-                    String::from("div"),
-                    nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 2),
-                )]),
-                ValueSpec::Object(vec![(
-                    String::from("div"),
-                    nested_div_spec(DEFAULT_HTML_MAX_DEPTH - 3),
-                )]),
+                obj("div", nested_div_spec(MAX_D - 2)),
+                obj("div", nested_div_spec(MAX_D - 3)),
             ),
         ] {
             assert_depth_boundary(b"", &[], key, too_deep, exact_ok);
@@ -2816,35 +2512,28 @@ mod html_tests {
         use crate::model::cst::CstLimitError;
 
         let s = EditSession::parse(b"<div></div>", FormatId::Html).unwrap();
-
         let max_synth = HtmlNodeId(SYNTH_HTML_TAG - 1);
-        let nid = encode_html_id(&s.tree, &[], max_synth).unwrap();
-        let cid = ChildId::node(nid).unwrap();
+        let cid = ChildId::node(encode_html_id(&s.tree, &[], max_synth).unwrap()).unwrap();
         assert_eq!(
             decode_html_id(&s.tree, cid.as_node().unwrap()),
             Ok(max_synth)
         );
-
-        assert_eq!(
-            encode_html_id(&s.tree, &[], HtmlNodeId(SYNTH_HTML_TAG)),
-            Err(EditError::Limit(CstLimitError::NodeLimitExceeded))
-        );
-        assert_eq!(
-            encode_html_id(&s.tree, &[], HtmlNodeId(1 << 31)),
-            Err(EditError::Limit(CstLimitError::NodeLimitExceeded))
-        );
+        for bad in [SYNTH_HTML_TAG, 1 << 31] {
+            assert_eq!(
+                encode_html_id(&s.tree, &[], HtmlNodeId(bad)),
+                Err(EditError::Limit(CstLimitError::NodeLimitExceeded))
+            );
+        }
     }
 }
 
 #[cfg(all(test, feature = "__columnar"))]
 mod columnar_tests {
     use alloc::boxed::Box;
-    use alloc::string::String;
     use alloc::vec;
 
-    use crate::model::columnar::{ScalarValue, TimeUnit};
-
     use super::ValueSpec;
+    use crate::model::columnar::{ScalarValue, TimeUnit};
 
     fn drop_deep_scalar(mut cur: ScalarValue) {
         loop {
@@ -2875,123 +2564,86 @@ mod columnar_tests {
 
     #[test]
     fn value_spec_from_scalar_covers_types_nesting_and_depth_truncation() {
-        assert_eq!(ValueSpec::from_scalar(&ScalarValue::Null), ValueSpec::Null);
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Absent),
-            ValueSpec::Null
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Bool(true)),
-            ValueSpec::Bool(true)
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Int32(-12)),
-            ValueSpec::Int(-12)
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Int64(99)),
-            ValueSpec::Int(99)
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Float64(1.25)),
-            ValueSpec::Float(1.25)
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Utf8(String::from("hi"))),
-            ValueSpec::String(String::from("hi"))
-        );
+        for (sc, want) in [
+            (ScalarValue::Null, ValueSpec::Null),
+            (ScalarValue::Absent, ValueSpec::Null),
+            (ScalarValue::Bool(true), ValueSpec::Bool(true)),
+            (ScalarValue::Int32(-12), ValueSpec::Int(-12)),
+            (ScalarValue::Int64(99), ValueSpec::Int(99)),
+            (ScalarValue::Float64(1.25), ValueSpec::Float(1.25)),
+            (
+                ScalarValue::Utf8("hi".into()),
+                ValueSpec::String("hi".into()),
+            ),
+            (ScalarValue::UInt64(42), ValueSpec::Int(42)),
+            (
+                ScalarValue::UInt64(u64::MAX),
+                ValueSpec::Raw("18446744073709551615".into()),
+            ),
+            (ScalarValue::Int128(-7), ValueSpec::Int(-7)),
+            (
+                ScalarValue::Int128(i128::MIN),
+                ValueSpec::Raw("-170141183460469231731687303715884105728".into()),
+            ),
+            (
+                ScalarValue::Int128(i128::MAX),
+                ValueSpec::Raw("170141183460469231731687303715884105727".into()),
+            ),
+            (
+                ScalarValue::Decimal128 {
+                    value: 12_345,
+                    precision: 10,
+                    scale: 2,
+                },
+                ValueSpec::Raw("123.45".into()),
+            ),
+            (
+                ScalarValue::Decimal128 {
+                    value: -5,
+                    precision: 10,
+                    scale: 3,
+                },
+                ValueSpec::Raw("-0.005".into()),
+            ),
+            (
+                ScalarValue::Decimal128 {
+                    value: 42,
+                    precision: 10,
+                    scale: -3,
+                },
+                ValueSpec::Raw("42000".into()),
+            ),
+            (
+                ScalarValue::Decimal128 {
+                    value: -7,
+                    precision: 10,
+                    scale: -2,
+                },
+                ValueSpec::Raw("-700".into()),
+            ),
+            (ScalarValue::Date32(19_723), ValueSpec::Int(19_723)),
+            (ScalarValue::Date32(-5), ValueSpec::Int(-5)),
+            (
+                ScalarValue::Timestamp64 {
+                    ticks: 1_700_000_000_123,
+                    tz_id: 0,
+                    unit: TimeUnit::Millisecond,
+                },
+                ValueSpec::Int(1_700_000_000_123),
+            ),
+            (ScalarValue::Binary(vec![]), ValueSpec::String("0x".into())),
+            (
+                ScalarValue::Binary(vec![0x00, 0x0a, 0xde, 0xad, 0xff]),
+                ValueSpec::String("0x000adeadff".into()),
+            ),
+            (
+                ScalarValue::Variant(vec![0x01, 0xbe, 0xef]),
+                ValueSpec::String("0x01beef".into()),
+            ),
+        ] {
+            assert_eq!(ValueSpec::from_scalar(&sc), want);
+        }
 
-        // UInt64: i64-fitting vs u64::MAX raw decimal fallback.
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::UInt64(42)),
-            ValueSpec::Int(42)
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::UInt64(u64::MAX)),
-            ValueSpec::Raw(String::from("18446744073709551615"))
-        );
-
-        // Int128: i64-fitting vs i128::MIN / i128::MAX raw decimal fallback.
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Int128(-7)),
-            ValueSpec::Int(-7)
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Int128(i128::MIN)),
-            ValueSpec::Raw(String::from("-170141183460469231731687303715884105728"))
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Int128(i128::MAX)),
-            ValueSpec::Raw(String::from("170141183460469231731687303715884105727"))
-        );
-
-        // Decimal128: positive, zero, and negative scale.
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Decimal128 {
-                value: 12_345,
-                precision: 10,
-                scale: 2,
-            }),
-            ValueSpec::Raw(String::from("123.45"))
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Decimal128 {
-                value: -5,
-                precision: 10,
-                scale: 3,
-            }),
-            ValueSpec::Raw(String::from("-0.005"))
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Decimal128 {
-                value: 42,
-                precision: 10,
-                scale: -3,
-            }),
-            ValueSpec::Raw(String::from("42000"))
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Decimal128 {
-                value: -7,
-                precision: 10,
-                scale: -2,
-            }),
-            ValueSpec::Raw(String::from("-700"))
-        );
-
-        // Date32 and Timestamp64.
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Date32(19_723)),
-            ValueSpec::Int(19_723)
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Date32(-5)),
-            ValueSpec::Int(-5)
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Timestamp64 {
-                ticks: 1_700_000_000_123,
-                tz_id: 0,
-                unit: TimeUnit::Millisecond,
-            }),
-            ValueSpec::Int(1_700_000_000_123)
-        );
-
-        // Binary and Variant lowercase hex encoding.
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Binary(vec![])),
-            ValueSpec::String(String::from("0x"))
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Binary(vec![0x00, 0x0a, 0xde, 0xad, 0xff])),
-            ValueSpec::String(String::from("0x000adeadff"))
-        );
-        assert_eq!(
-            ValueSpec::from_scalar(&ScalarValue::Variant(vec![0x01, 0xbe, 0xef])),
-            ValueSpec::String(String::from("0x01beef"))
-        );
-
-        // Nested List and Struct (including empty containers).
         let nested = ScalarValue::Struct(vec![
             (Box::from("empty_list"), ScalarValue::List(vec![])),
             (Box::from("empty_obj"), ScalarValue::Struct(vec![])),
@@ -3009,48 +2661,35 @@ mod columnar_tests {
         assert_eq!(
             ValueSpec::from_scalar(&nested),
             ValueSpec::Object(vec![
-                (String::from("empty_list"), ValueSpec::Array(vec![])),
-                (String::from("empty_obj"), ValueSpec::Object(vec![])),
+                ("empty_list".into(), ValueSpec::Array(vec![])),
+                ("empty_obj".into(), ValueSpec::Object(vec![])),
                 (
-                    String::from("items"),
+                    "items".into(),
                     ValueSpec::Array(vec![
                         ValueSpec::Int(1),
-                        ValueSpec::Object(vec![(
-                            String::from("raw"),
-                            ValueSpec::String(String::from("0xcafe")),
-                        )]),
-                    ]),
+                        ValueSpec::Object(vec![("raw".into(), ValueSpec::String("0xcafe".into()))]),
+                    ])
                 ),
             ])
         );
 
-        // Depth boundary: 1023 wrappers preserve inner leaf; > 1024 truncates to Null at depth 1024.
-        let mut ok_list = ScalarValue::Int64(42);
-        for _ in 0..1023 {
-            ok_list = ScalarValue::List(vec![ok_list]);
-        }
-        let (ok_depth, ok_leaf) = unwrap_nested_value_spec(ValueSpec::from_scalar(&ok_list));
-        assert_eq!(ok_depth, 1023);
-        assert_eq!(ok_leaf, ValueSpec::Int(42));
-        drop_deep_scalar(ok_list);
-
-        let mut deep_list = ScalarValue::Int64(42);
-        for _ in 0..1026 {
-            deep_list = ScalarValue::List(vec![deep_list]);
-        }
-        let (list_depth, list_leaf) = unwrap_nested_value_spec(ValueSpec::from_scalar(&deep_list));
-        assert_eq!(list_depth, 1024);
-        assert_eq!(list_leaf, ValueSpec::Null);
-        drop_deep_scalar(deep_list);
-
-        let mut deep_struct = ScalarValue::Int64(42);
-        for _ in 0..1026 {
-            deep_struct = ScalarValue::Struct(vec![(Box::from("k"), deep_struct)]);
-        }
-        let (struct_depth, struct_leaf) =
-            unwrap_nested_value_spec(ValueSpec::from_scalar(&deep_struct));
-        assert_eq!(struct_depth, 1024);
-        assert_eq!(struct_leaf, ValueSpec::Null);
-        drop_deep_scalar(deep_struct);
+        let check_depth = |n: usize, is_struct: bool, want_depth: usize, want_leaf: ValueSpec| {
+            let mut v = ScalarValue::Int64(42);
+            for _ in 0..n {
+                v = if is_struct {
+                    ScalarValue::Struct(vec![(Box::from("k"), v)])
+                } else {
+                    ScalarValue::List(vec![v])
+                };
+            }
+            assert_eq!(
+                unwrap_nested_value_spec(ValueSpec::from_scalar(&v)),
+                (want_depth, want_leaf)
+            );
+            drop_deep_scalar(v);
+        };
+        check_depth(1023, false, 1023, ValueSpec::Int(42));
+        check_depth(1026, false, 1024, ValueSpec::Null);
+        check_depth(1026, true, 1024, ValueSpec::Null);
     }
 }

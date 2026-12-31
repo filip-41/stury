@@ -253,6 +253,12 @@ const LINKS_COLS: &[(&str, LogicalType)] = &[
     ("post", LogicalType::Int32),
 ];
 
+const ALL_SHEETS_PROVENANCE_COLS: &[(&str, LogicalType)] = &[
+    ("_table_idx", LogicalType::Int64),
+    ("_section_slug", LogicalType::Utf8),
+    ("_section_heading", LogicalType::Utf8),
+];
+
 // ---------------------------------------------------------------------------
 // Compact column builders for zero-overhead Arrow StringView & flat vectors
 // ---------------------------------------------------------------------------
@@ -1453,7 +1459,11 @@ impl MarkdownMorselSource {
             return Ok(0);
         }
         let rows = &tp.rows[start..end];
-        let data_offset = if tp.all_sheets { 3usize } else { 0usize };
+        let data_offset = if tp.all_sheets {
+            ALL_SHEETS_PROVENANCE_COLS.len()
+        } else {
+            0
+        };
         let mut columns = Vec::with_capacity(self.projection.len());
 
         for &ci in &self.projection {
@@ -1465,18 +1475,14 @@ impl MarkdownMorselSource {
                 ));
                 continue;
             }
-            if tp.all_sheets && ci == 1 {
+            if tp.all_sheets && matches!(ci, 1 | 2) {
                 let mut b = Utf8ColBuilder::with_capacity(nrows);
                 for r in rows {
-                    b.push_opt_str(r.section_slug.as_deref())?;
-                }
-                columns.push(b.finish());
-                continue;
-            }
-            if tp.all_sheets && ci == 2 {
-                let mut b = Utf8ColBuilder::with_capacity(nrows);
-                for r in rows {
-                    b.push_opt_str(r.section_heading.as_deref())?;
+                    b.push_opt_str(if ci == 1 {
+                        r.section_slug.as_deref()
+                    } else {
+                        r.section_heading.as_deref()
+                    })?;
                 }
                 columns.push(b.finish());
                 continue;
@@ -2228,27 +2234,16 @@ fn build_tables_plan(
     };
 
     if selected.is_empty() {
-        if opts.all_sheets {
-            let names = vec![
-                String::from("_table_idx"),
-                String::from("_section_slug"),
-                String::from("_section_heading"),
-            ];
-            let schema = vec![LogicalType::Int64, LogicalType::Utf8, LogicalType::Utf8];
-            return Ok((
-                names,
-                schema,
-                ViewPlan::Tables(TablesPlan {
-                    all_sheets: true,
-                    rows: Vec::new(),
-                }),
-            ));
-        }
+        let (names, schema) = if opts.all_sheets {
+            fixed_cols_schema(ALL_SHEETS_PROVENANCE_COLS)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         return Ok((
-            Vec::new(),
-            Vec::new(),
+            names,
+            schema,
             ViewPlan::Tables(TablesPlan {
-                all_sheets: false,
+                all_sheets: opts.all_sheets,
                 rows: Vec::new(),
             }),
         ));
@@ -2395,15 +2390,8 @@ fn build_tables_plan(
     }
 
     let (names, schema) = if opts.all_sheets {
-        let mut n = Vec::with_capacity(3 + data_names.len());
-        n.push(String::from("_table_idx"));
-        n.push(String::from("_section_slug"));
-        n.push(String::from("_section_heading"));
+        let (mut n, mut s) = fixed_cols_schema(ALL_SHEETS_PROVENANCE_COLS);
         n.extend(data_names);
-        let mut s = Vec::with_capacity(3 + col_types.len());
-        s.push(LogicalType::Int64);
-        s.push(LogicalType::Utf8);
-        s.push(LogicalType::Utf8);
         s.extend(col_types);
         (n, s)
     } else {

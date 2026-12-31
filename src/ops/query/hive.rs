@@ -9,14 +9,14 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
+use crate::engine::eval_expr_arena;
 use crate::host::is_windows_reserved_name;
-use crate::ir::BinaryOp;
+use crate::ir::{BinaryOp, EvalDialect, ExprArena, ExprId, UnaryOp};
 use crate::lang::sql::SqlError;
 use crate::lang::sql::glob_extract::extract_raw_glob_targets;
 pub use crate::lang::sql::glob_extract::{RawPartExpr as PartExpr, RawPartUnaryOp as PartUnaryOp};
-use crate::model::columnar::{LogicalType, ScalarValue, VariantRef};
+use crate::model::columnar::{LogicalType, ScalarValue, VariantRef, VectorBatch};
 use crate::model::datetime::parse_iso_date32;
 
 /// Sentinel directory value representing SQL `NULL` in Hive partitioning.
@@ -246,35 +246,7 @@ fn match_glob_segment(pat_s: &str, text_s: &str) -> bool {
 // Percent decoding / encoding & Hive `key=value` segment parsing
 // ---------------------------------------------------------------------------
 
-/// Decodes `%XX` hex escapes in `s`, leaving invalid `%` sequences untouched.
-#[must_use]
-pub fn percent_decode(s: &str) -> String {
-    if !s.contains('%') {
-        return String::from(s);
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            let (hi, lo) = (
-                crate::model::hex_nibble(b[i + 1]),
-                crate::model::hex_nibble(b[i + 2]),
-            );
-            if (hi | lo) < 16 {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    match String::from_utf8(out) {
-        Ok(valid) => valid,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    }
-}
+pub use crate::model::format_validate::percent_decode;
 
 #[inline]
 fn push_pct_byte(out: &mut String, byte: u8) {
@@ -584,225 +556,67 @@ pub fn expr_is_partition_only(
     }
 }
 
-enum EvalVal {
-    Scalar(ScalarValue),
-    Bool3(TriBool),
-    Unknown,
-}
-
-impl EvalVal {
-    fn as_scalar(&self) -> Option<&ScalarValue> {
-        match self {
-            Self::Scalar(v) => Some(v),
-            Self::Bool3(TriBool::True) => Some(&ScalarValue::Bool(true)),
-            Self::Bool3(TriBool::False) => Some(&ScalarValue::Bool(false)),
-            Self::Bool3(TriBool::Null) => Some(&ScalarValue::Null),
-            Self::Bool3(TriBool::Indeterminate) | Self::Unknown => None,
-        }
-    }
-
-    fn as_tri_bool(&self) -> TriBool {
-        match self {
-            Self::Bool3(t) => *t,
-            Self::Scalar(ScalarValue::Bool(true)) => TriBool::True,
-            Self::Scalar(ScalarValue::Bool(false)) => TriBool::False,
-            Self::Scalar(ScalarValue::Null) => TriBool::Null,
-            Self::Scalar(_) | Self::Unknown => TriBool::Indeterminate,
-        }
-    }
-}
-
-fn cmp_scalars_strict(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
-    let compatible = matches!(
-        (a, b),
-        (ScalarValue::Bool(_), ScalarValue::Bool(_))
-            | (ScalarValue::Date32(_), ScalarValue::Date32(_))
-            | (ScalarValue::Utf8(_), ScalarValue::Utf8(_))
-    ) || (is_numeric_scalar(a) && is_numeric_scalar(b));
-    if !compatible {
-        return None;
-    }
-    Some(crate::engine::eval_ops::cmp_scalars(
-        a,
-        b,
-        &crate::ir::SortKey::asc(0),
-        crate::ir::CmpMode::Sql3vl,
-    ))
-}
-
-fn is_numeric_scalar(v: &ScalarValue) -> bool {
-    matches!(
-        v,
-        ScalarValue::Int32(_)
-            | ScalarValue::Int64(_)
-            | ScalarValue::UInt64(_)
-            | ScalarValue::Int128(_)
-            | ScalarValue::Float64(_)
-            | ScalarValue::Decimal128 { .. }
-    )
-}
-
-fn is_nan_scalar(v: &ScalarValue) -> bool {
-    matches!(v, ScalarValue::Float64(f) if f.is_nan())
-}
-
-fn eval_cmp(op: BinaryOp, lv: &EvalVal, rv: &EvalVal) -> TriBool {
-    let (Some(l), Some(r)) = (lv.as_scalar(), rv.as_scalar()) else {
-        return TriBool::Indeterminate;
-    };
-    if matches!(l, ScalarValue::Null) || matches!(r, ScalarValue::Null) {
-        return TriBool::Null;
-    }
-    // Match `Sql3vl` IEEE-754 NaN semantics (`src/engine/filter/cmp.rs`): any comparison with NaN
-    // evaluates to `TRUE` for `!=` and `FALSE` for `=`, `<`, `<=`, `>`, `>=`.
-    if is_numeric_scalar(l) && is_numeric_scalar(r) && (is_nan_scalar(l) || is_nan_scalar(r)) {
-        return match op {
-            BinaryOp::Ne => TriBool::True,
-            BinaryOp::Eq | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-                TriBool::False
-            }
-            _ => TriBool::Indeterminate,
-        };
-    }
-    let Some(ord) = cmp_scalars_strict(l, r) else {
-        return TriBool::Indeterminate;
-    };
-    let hit = match op {
-        BinaryOp::Eq => ord == Ordering::Equal,
-        BinaryOp::Ne => ord != Ordering::Equal,
-        BinaryOp::Lt => ord == Ordering::Less,
-        BinaryOp::Le => ord != Ordering::Greater,
-        BinaryOp::Gt => ord == Ordering::Greater,
-        BinaryOp::Ge => ord != Ordering::Less,
-        _ => return TriBool::Indeterminate,
-    };
-    if hit { TriBool::True } else { TriBool::False }
-}
-
-fn eval_is_distinct(lv: &EvalVal, rv: &EvalVal, negated: bool) -> TriBool {
-    let (Some(l), Some(r)) = (lv.as_scalar(), rv.as_scalar()) else {
-        return TriBool::Indeterminate;
-    };
-    let equal = match (l, r) {
-        (ScalarValue::Null, ScalarValue::Null) => true,
-        (ScalarValue::Null, _) | (_, ScalarValue::Null) => false,
-        _ => match cmp_scalars_strict(l, r) {
-            Some(ord) => ord == Ordering::Equal,
-            None => return TriBool::Indeterminate,
-        },
-    };
-    let distinct = !equal;
-    let res = if negated { !distinct } else { distinct };
-    if res { TriBool::True } else { TriBool::False }
-}
-
-fn eval_cast(v: ScalarValue, ty: &LogicalType) -> Option<ScalarValue> {
-    if matches!(v, ScalarValue::Null) {
-        return Some(ScalarValue::Null);
-    }
-    match (&v, ty) {
-        (ScalarValue::Utf8(s), LogicalType::Date32) => parse_iso_date32(s).map(ScalarValue::Date32),
-        (ScalarValue::Utf8(s), LogicalType::Int64) => {
-            s.trim().parse::<i64>().ok().map(ScalarValue::Int64)
-        }
-        (ScalarValue::Utf8(s), LogicalType::Float64) => {
-            s.trim().parse::<f64>().ok().map(ScalarValue::Float64)
-        }
-        (ScalarValue::Utf8(s), LogicalType::Bool) => {
-            if s.eq_ignore_ascii_case("true") {
-                Some(ScalarValue::Bool(true))
-            } else if s.eq_ignore_ascii_case("false") {
-                Some(ScalarValue::Bool(false))
-            } else {
-                None
-            }
-        }
-        (
-            ScalarValue::Bool(_)
-            | ScalarValue::Int32(_)
-            | ScalarValue::Int64(_)
-            | ScalarValue::UInt64(_)
-            | ScalarValue::Date32(_)
-            | ScalarValue::Utf8(_),
-            LogicalType::Utf8,
-        ) => Some(ScalarValue::Utf8(crate::engine::stdlib::scalar_to_string(
-            &v,
-        ))),
-        _ => {
-            let coerced = crate::model::columnar::coerce_scalar_to_type(ty, v);
-            (coerced.logical_type() == *ty).then_some(coerced)
-        }
-    }
-}
-
-fn eval_val(
+fn lower_part_expr(
+    arena: &mut ExprArena,
     expr: &PartExpr,
     table_alias: Option<&str>,
     row: &BTreeMap<String, ScalarValue>,
-) -> EvalVal {
+) -> Option<ExprId> {
     match expr {
         PartExpr::Col { table, name } => {
             if let Some(q) = table
                 && !table_alias.is_some_and(|a| a.eq_ignore_ascii_case(q))
             {
-                return EvalVal::Unknown;
+                return None;
             }
-            match row.get(&name.to_ascii_lowercase()) {
-                Some(v) => EvalVal::Scalar(v.clone()),
-                None => EvalVal::Unknown,
-            }
+            Some(arena.lit_expr(row.get(&name.to_ascii_lowercase())?.clone()))
         }
-        PartExpr::Lit(v) => EvalVal::Scalar(v.clone()),
+        PartExpr::Lit(v) => Some(arena.lit_expr(v.clone())),
         PartExpr::Unary { op, expr } => {
-            let v = eval_val(expr, table_alias, row);
-            match op {
-                PartUnaryOp::Neg => match v.as_scalar() {
-                    Some(ScalarValue::Null) => EvalVal::Scalar(ScalarValue::Null),
-                    Some(ScalarValue::Int64(n)) => n
-                        .checked_neg()
-                        .map_or(EvalVal::Unknown, |x| EvalVal::Scalar(ScalarValue::Int64(x))),
-                    Some(ScalarValue::Int32(n)) => n
-                        .checked_neg()
-                        .map_or(EvalVal::Unknown, |x| EvalVal::Scalar(ScalarValue::Int32(x))),
-                    Some(ScalarValue::Float64(f)) => EvalVal::Scalar(ScalarValue::Float64(-f)),
-                    _ => EvalVal::Unknown,
-                },
-                PartUnaryOp::Not => EvalVal::Bool3(v.as_tri_bool().not()),
-                PartUnaryOp::IsNull => match v.as_scalar() {
-                    Some(ScalarValue::Null) => EvalVal::Bool3(TriBool::True),
-                    Some(_) => EvalVal::Bool3(TriBool::False),
-                    None => EvalVal::Bool3(TriBool::Indeterminate),
-                },
-                PartUnaryOp::IsNotNull => match v.as_scalar() {
-                    Some(ScalarValue::Null) => EvalVal::Bool3(TriBool::False),
-                    Some(_) => EvalVal::Bool3(TriBool::True),
-                    None => EvalVal::Bool3(TriBool::Indeterminate),
-                },
-            }
+            let e = lower_part_expr(arena, expr, table_alias, row)?;
+            let uop = match op {
+                PartUnaryOp::Neg => UnaryOp::Neg,
+                PartUnaryOp::Not => UnaryOp::Not,
+                PartUnaryOp::IsNull => UnaryOp::IsNull,
+                PartUnaryOp::IsNotNull => UnaryOp::IsNotNull,
+            };
+            Some(arena.unary(uop, e))
         }
-        PartExpr::Binary { op, left, right } => {
-            let lv = eval_val(left, table_alias, row);
-            let rv = eval_val(right, table_alias, row);
-            match op {
-                BinaryOp::And => EvalVal::Bool3(lv.as_tri_bool().and(rv.as_tri_bool())),
-                BinaryOp::Or => EvalVal::Bool3(lv.as_tri_bool().or(rv.as_tri_bool())),
-                BinaryOp::Eq
-                | BinaryOp::Ne
-                | BinaryOp::Lt
-                | BinaryOp::Le
-                | BinaryOp::Gt
-                | BinaryOp::Ge => EvalVal::Bool3(eval_cmp(*op, &lv, &rv)),
-                _ => EvalVal::Unknown,
-            }
+        PartExpr::Binary { op, left, right }
+            if matches!(
+                op,
+                BinaryOp::And
+                    | BinaryOp::Or
+                    | BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+            ) =>
+        {
+            let l = lower_part_expr(arena, left, table_alias, row)?;
+            let r = lower_part_expr(arena, right, table_alias, row)?;
+            Some(arena.binary(*op, l, r))
         }
+        PartExpr::Binary { .. } | PartExpr::Unknown => None,
         PartExpr::IsDistinctFrom {
             left,
             right,
             negated,
         } => {
-            let lv = eval_val(left, table_alias, row);
-            let rv = eval_val(right, table_alias, row);
-            EvalVal::Bool3(eval_is_distinct(&lv, &rv, *negated))
+            let l = lower_part_expr(arena, left, table_alias, row)?;
+            let r = lower_part_expr(arena, right, table_alias, row)?;
+            let l_null = arena.unary(UnaryOp::IsNull, l);
+            let r_null = arena.unary(UnaryOp::IsNull, r);
+            let any_null = arena.binary(BinaryOp::Or, l_null, r_null);
+            let dist = arena.is_distinct_from(l, r, *negated);
+            // Guard non-null comparisons with `=` so incompatible types (e.g. Date32 vs Utf8)
+            // fail with `TypeMismatch` -> `Indeterminate` instead of falsely pruning.
+            let eq = arena.binary(BinaryOp::Eq, l, r);
+            let eq_ok = arena.unary(UnaryOp::IsNotNull, eq);
+            let checked = arena.binary(BinaryOp::And, eq_ok, dist);
+            Some(arena.case_expr(&[(any_null, dist)], Some(checked)))
         }
         PartExpr::Between {
             expr,
@@ -810,36 +624,37 @@ fn eval_val(
             hi,
             negated,
         } => {
-            let ev = eval_val(expr, table_alias, row);
-            let lov = eval_val(lo, table_alias, row);
-            let hiv = eval_val(hi, table_alias, row);
-            let r = eval_cmp(BinaryOp::Ge, &ev, &lov).and(eval_cmp(BinaryOp::Le, &ev, &hiv));
-            EvalVal::Bool3(if *negated { r.not() } else { r })
+            let e = lower_part_expr(arena, expr, table_alias, row)?;
+            let l = lower_part_expr(arena, lo, table_alias, row)?;
+            let h = lower_part_expr(arena, hi, table_alias, row)?;
+            let b = arena.between(e, l, h, true, true);
+            Some(if *negated {
+                arena.unary(UnaryOp::Not, b)
+            } else {
+                b
+            })
         }
         PartExpr::InList {
             expr,
             list,
             negated,
         } => {
-            let ev = eval_val(expr, table_alias, row);
-            let mut acc = TriBool::False;
-            for item in list {
-                let iv = eval_val(item, table_alias, row);
-                acc = acc.or(eval_cmp(BinaryOp::Eq, &ev, &iv));
-                if acc == TriBool::True {
-                    break;
-                }
-            }
-            EvalVal::Bool3(if *negated { acc.not() } else { acc })
+            let e = lower_part_expr(arena, expr, table_alias, row)?;
+            let items: Vec<ExprId> = list
+                .iter()
+                .map(|x| lower_part_expr(arena, x, table_alias, row))
+                .collect::<Option<_>>()?;
+            let in_id = arena.in_list(e, &items);
+            Some(if *negated {
+                arena.unary(UnaryOp::Not, in_id)
+            } else {
+                in_id
+            })
         }
         PartExpr::Cast { expr, ty } => {
-            let v = eval_val(expr, table_alias, row);
-            match v.as_scalar().cloned().and_then(|s| eval_cast(s, ty)) {
-                Some(s) => EvalVal::Scalar(s),
-                None => EvalVal::Unknown,
-            }
+            let e = lower_part_expr(arena, expr, table_alias, row)?;
+            Some(arena.cast(e, ty.clone()))
         }
-        PartExpr::Unknown => EvalVal::Unknown,
     }
 }
 
@@ -850,7 +665,49 @@ pub fn eval_part_expr(
     table_alias: Option<&str>,
     row: &BTreeMap<String, ScalarValue>,
 ) -> TriBool {
-    eval_val(expr, table_alias, row).as_tri_bool()
+    match expr {
+        PartExpr::Unary {
+            op: PartUnaryOp::Not,
+            expr,
+        } => return eval_part_expr(expr, table_alias, row).not(),
+        PartExpr::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            return eval_part_expr(left, table_alias, row).and(eval_part_expr(
+                right,
+                table_alias,
+                row,
+            ));
+        }
+        PartExpr::Binary {
+            op: BinaryOp::Or,
+            left,
+            right,
+        } => {
+            return eval_part_expr(left, table_alias, row).or(eval_part_expr(
+                right,
+                table_alias,
+                row,
+            ));
+        }
+        _ => {}
+    }
+    let mut arena = ExprArena::default();
+    let Some(eid) = lower_part_expr(&mut arena, expr, table_alias, row) else {
+        return TriBool::Indeterminate;
+    };
+    let batch = VectorBatch::dense(Vec::new(), 1, 0);
+    match eval_expr_arena(&batch, &arena, eid, EvalDialect::Sql3vl) {
+        Ok(col) => match col.slice_row_typed_scalar(0) {
+            ScalarValue::Bool(true) => TriBool::True,
+            ScalarValue::Bool(false) => TriBool::False,
+            ScalarValue::Null => TriBool::Null,
+            _ => TriBool::Indeterminate,
+        },
+        Err(_) => TriBool::Indeterminate,
+    }
 }
 
 /// Returns `true` if a partitioned file must be kept (cannot be pruned) for `conjuncts`.

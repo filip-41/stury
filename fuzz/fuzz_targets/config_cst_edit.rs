@@ -25,12 +25,15 @@ use stury::formats::toml::{
     self, TomlCstAdapter, TomlLimits, TomlSpec, parse_toml_cst_with_limits, project_toml_tape,
     write_toml,
 };
-use stury::model::cst::{ChildId, CommentPolicy, SourceBuf};
+use stury::model::cst::{ChildId, SourceBuf};
 use stury::model::format::Duplicates;
-use stury::model::write::{FormatWriter, WriteOptions};
+use stury::model::write::WriteOptions;
 use stury::model::{NodeKind, TreeTape};
-use stury::ops::edit::{EditStep, FactEdit, FactSelector, InsertSpec, Position, ValueSpec};
-use stury_fuzz::collect_cst_nodes;
+use stury::ops::edit::{EditStep, FactEdit, FactSelector, InsertSpec, Position};
+use stury_fuzz::{
+    collect_cst_nodes, comment_policy_for_bit, decode_tape_key, make_value_spec,
+    write_and_finish_tree,
+};
 
 const MAX_FUZZ_INPUT: usize = 16_384;
 const MAX_CONFIG_DEPTH: usize = 48;
@@ -45,35 +48,8 @@ fn duplicates_for_byte(b: u8) -> Duplicates {
     ][usize::from(b % 4)]
 }
 
-fn value_spec_for_byte(b: u8) -> ValueSpec {
-    match b % 7 {
-        0 => ValueSpec::Null,
-        1 => ValueSpec::Bool((b & 8) != 0),
-        2 => ValueSpec::Int(i64::from(b as i8)),
-        3 => ValueSpec::Float(f64::from(b) * 0.5),
-        4 => ValueSpec::String(String::from("fuzz_val")),
-        5 => ValueSpec::Array(vec![
-            ValueSpec::Int(1),
-            ValueSpec::String(String::from("x")),
-        ]),
-        _ => ValueSpec::Object(vec![(String::from("k"), ValueSpec::Bool(true))]),
-    }
-}
-
-fn comment_policy_for_byte(b: u8) -> CommentPolicy {
-    if (b & 1) == 0 {
-        CommentPolicy::DeleteAttached
-    } else {
-        CommentPolicy::PreserveDetached
-    }
-}
-
 fn position_for_byte(b: u8) -> Position {
-    match b % 3 {
-        0 => Position::First,
-        1 => Position::Last,
-        _ => Position::At(0),
-    }
+    [Position::First, Position::Last, Position::At(0)][usize::from(b % 3)]
 }
 
 fn first_object_key(tape: &TreeTape<'_>) -> Option<String> {
@@ -81,17 +57,7 @@ fn first_object_key(tape: &TreeTape<'_>) -> Option<String> {
     if root.kind() != Some(NodeKind::Object) || tape.container_len(0)? == 0 {
         return None;
     }
-    let key_node = *tape.nodes().get(1)?;
-    let mut buf = Vec::new();
-    match key_node.kind() {
-        Some(NodeKind::String) => matches!(tape.decode_string(key_node, &mut buf), Some(Ok(())))
-            .then(|| String::from_utf8(buf).ok())
-            .flatten(),
-        _ => tape
-            .raw_bytes(key_node)
-            .and_then(|b| core::str::from_utf8(b).ok())
-            .map(String::from),
-    }
+    decode_tape_key(tape, *tape.nodes().get(1)?, &mut Vec::new())
 }
 
 macro_rules! fuzz_path_config {
@@ -116,7 +82,7 @@ macro_rules! fuzz_path_config {
             None
         };
         let $ad = $adapter;
-        let $val = value_spec_for_byte($b1);
+        let $val = make_value_spec($b1, false);
         if let Some(ref k) = key {
             let $path = [EditStep::Key(k.as_str())];
             $on_key;
@@ -155,16 +121,14 @@ macro_rules! fuzz_node_config {
         if let Ok((tape, facts, _)) = $project(&$tree, opts)
             && let Ok(mut w) = <$writer>::new($wopts)
         {
-            let mut out = Vec::new();
-            let _ = w.write_tree(&tape, facts.as_ref(), &mut out);
-            let _ = w.finish(&mut out);
+            let _ = write_and_finish_tree(&mut w, &tape, facts.as_ref());
         }
         let $ad = <$adapter>::new(opts);
         let nodes = collect_cst_nodes(&$tree, 32);
         if let Some(&nid) = nodes.get(usize::from($b1) % nodes.len())
             && let Ok($cid) = ChildId::node(nid)
         {
-            let $iv = value_spec_for_byte($b1);
+            let $iv = make_value_spec($b1, false);
             match $b1 % 6 {
                 0 => {
                     let _ = $ad.set(&mut $tree, $cid, $iv);
@@ -173,7 +137,7 @@ macro_rules! fuzz_node_config {
                     let _ = $ad.insert(&mut $tree, $cid, position_for_byte($b1), $insert);
                 }
                 2 => {
-                    let _ = $ad.delete(&mut $tree, $cid, comment_policy_for_byte($b1));
+                    let _ = $ad.delete(&mut $tree, $cid, comment_policy_for_bit(($b1 & 1) != 0));
                 }
                 3 => {
                     let _ = $ad.rename(&mut $tree, $cid, $rename);
@@ -243,7 +207,8 @@ fuzz_target!(|data: &[u8]| {
                         let _ = ad.set_path(&mut tree, &path, val);
                     }
                     1 => {
-                        let _ = ad.delete_path(&mut tree, &path, comment_policy_for_byte(b1));
+                        let _ =
+                            ad.delete_path(&mut tree, &path, comment_policy_for_bit((b1 & 1) != 0));
                     }
                     2 => {
                         let _ = ad.rename_path(&mut tree, &path, "renamed_key");
@@ -290,7 +255,8 @@ fuzz_target!(|data: &[u8]| {
                         let _ = ad.set_path(&mut tree, &path, val);
                     }
                     1 => {
-                        let _ = ad.delete_path(&mut tree, &path, comment_policy_for_byte(b1));
+                        let _ =
+                            ad.delete_path(&mut tree, &path, comment_policy_for_bit((b1 & 1) != 0));
                     }
                     2 => {
                         let _ = ad.rename_path(&mut tree, &path, "renamed_attr");

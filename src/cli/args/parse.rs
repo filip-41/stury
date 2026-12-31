@@ -13,7 +13,7 @@ use stury::lang::did_you_mean;
 use stury::lang::sq::ShadowingPolicy as SP;
 use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::BinaryFormat as BF;
-use stury::ops::diff::MergeFavor;
+use stury::ops::diff::{ConflictStrategy, MergeFavor};
 use stury::ops::schema::{PythonStyle as PS, SchemaDialect};
 
 use super::help::{
@@ -22,9 +22,9 @@ use super::help::{
 use super::{
     ArgBinding, CONFIG_SUBCMDS, CliDupsPolicy as DP, CliFactsPolicy as FP, CliOptions,
     ColorMode as CM, ConfigSubcmd, DB_INDEX_SUBCMDS, DB_SUBCMDS, DbIndexKindArg, DbIndexSubcmd,
-    DbSubcmd, KNOWN_FLAGS, KNOWN_FORMATS, MergeStrategyArg as MS, OutputFormat, QueryLang,
-    ReportFormat, RewriteAction, RewriteContentKind, RewriteRule, SCHEMA_SUBCMDS, SchemaSubcmd,
-    Subcommand, WithSpec, uerr, validate_shell_or_err,
+    DbSubcmd, KNOWN_FLAGS, KNOWN_FORMATS, OutputFormat, QueryLang, ReportFormat, RewriteAction,
+    RewriteContentKind, RewriteRule, SCHEMA_SUBCMDS, SchemaSubcmd, Subcommand, WithSpec, uerr,
+    validate_shell_or_err,
 };
 use crate::cli::diag::CliError;
 
@@ -790,12 +790,9 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("no-moves") => o.no_moves = true,
             Long("key") => parse_csv_cols(&mut p, "--key", &mut o.keys)?,
             Long("strategy") => {
-                o.merge_strategy = choice!("--strategy", None::<&str>, {
-                    "ours" => MS::Ours,
-                    "theirs" => MS::Theirs,
-                    "strict" | "fail" => MS::Strict,
-                    "conflict-markers" | "markers" => MS::ConflictMarkers,
-                });
+                let v = next_val(&mut p, "--strategy")?;
+                o.merge_strategy = ConflictStrategy::from_name(&v)
+                    .ok_or_else(|| uerr(format!("--strategy: invalid '{v}'")))?;
             }
             Long("diff") => o.diff_preview = true,
             Long("create") | Long("upsert") => o.create = true,

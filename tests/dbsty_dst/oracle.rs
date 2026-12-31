@@ -1,19 +1,13 @@
 //! Multi-version linearizability and ACID `ShadowOracle` for `.dbsty/` DST.
 //!
-//! Tracks the exact commit history `H = [(S_1, delta_1), ..., (S_m, delta_m)]`, distinguishing
-//! `DurableAcked` (`Durability::Immediate` or checkpointed) commits from `InFlight` commits, and
-//! enforces all five storage invariants across live execution and simulated power-loss recovery:
-//!
+//! Enforces all five storage invariants across live execution and simulated power-loss recovery:
 //! 1. **Zero lost durable commits:** `S_rec >= S_max_durable_acked`.
-//! 2. **Atomic prefix closure:** recovered state matches exact prefix `H[0..=S_rec]` across all
-//!    tables (zero half-applied batches, zero sequence gaps).
-//! 3. **Strict Snapshot Isolation & First-Committer-Wins:** pinned `ReadTx` snapshots remain
-//!    bit-exact across concurrent writes, flushes, compactions, and VLog GC; conflicting
-//!    `OptimisticTx` commits fail with `TxError::WriteConflict`.
-//! 4. **Cross-access-path bit-equivalence:** `ReadTx::get` (PK B+Tree + `.sty` `fetch_rows` +
-//!    VLog) == `ReadTx::scan_rows` == `ReadTx::scan_table` (full and projected).
-//! 5. **Zero space and file leaks:** `verify()` confirms `reachable + pending + free == allocated`
-//!    and `SimVfs::durable_file_names()` contains zero orphan files after clean checkpoint + close.
+//! 2. **Atomic prefix closure:** recovered state matches exact prefix `H[0..=S_rec]`.
+//! 3. **Strict Snapshot Isolation & FCW:** pinned `ReadTx` snapshots remain bit-exact across
+//!    concurrent writes, flushes, compactions, and VLog GC.
+//! 4. **Cross-access-path bit-equivalence:** `get` == `scan_rows` == `scan_table` == SQL == index
+//!    lookups == full-text search.
+//! 5. **Zero space and file leaks:** `verify()` page conservation + clean durable directory.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -32,10 +26,6 @@ use stury::ops::store::{
 };
 
 use crate::sim_vfs::SimVfs;
-
-// ============================================================================
-// Canonical Deterministic Scalar Key & Bit-Exact Comparison
-// ============================================================================
 
 /// Total-order canonical key wrapper for [`ScalarValue`] (deterministic across `f64` bit patterns).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -67,7 +57,6 @@ pub enum CanonicalScalar {
 }
 
 impl CanonicalScalar {
-    /// Converts a [`ScalarValue`] into its canonical totally-ordered representation.
     #[must_use]
     pub fn from_scalar(v: &ScalarValue) -> Self {
         match v {
@@ -109,16 +98,85 @@ impl CanonicalScalar {
     }
 }
 
-/// Bit-exact equality for [`ScalarValue`] (distinguishing `-0.0` vs `+0.0` and comparing `NaN` bits).
 #[must_use]
 pub fn scalar_bit_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
     CanonicalScalar::from_scalar(a) == CanonicalScalar::from_scalar(b)
 }
 
-/// Bit-exact equality for two rows.
 #[must_use]
 pub fn row_bit_eq(a: &[ScalarValue], b: &[ScalarValue]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| scalar_bit_eq(x, y))
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| scalar_bit_eq(x, y))
+}
+
+fn assert_rows_bit_eq(a: &[Vec<ScalarValue>], b: &[Vec<ScalarValue>], ctx: &str) {
+    assert_eq!(a.len(), b.len(), "{ctx}: len {} != {}", a.len(), b.len());
+    for (idx, (x, y)) in a.iter().zip(b).enumerate() {
+        assert!(row_bit_eq(x, y), "{ctx}[{idx}]: {x:?} != {y:?}");
+    }
+}
+
+fn assert_rows_match_table_map(rows: &[Vec<ScalarValue>], tmodel: &TableModel, ctx: &str) {
+    assert_eq!(
+        rows.len(),
+        tmodel.rows.len(),
+        "{ctx}: count {} != expected {}",
+        rows.len(),
+        tmodel.rows.len()
+    );
+    let mut seen = BTreeSet::new();
+    for row in rows {
+        let pk = tmodel.extract_pk(row);
+        let key = PkKey::from_scalars(&pk);
+        assert!(seen.insert(key.clone()), "{ctx}: duplicate PK {pk:?}");
+        let (_, exp_row) = tmodel
+            .rows
+            .get(&key)
+            .unwrap_or_else(|| panic!("{ctx}: unexpected row PK={pk:?}"));
+        assert!(
+            row_bit_eq(row, exp_row),
+            "{ctx}: row mismatch PK={pk:?}: actual={row:?} expected={exp_row:?}"
+        );
+    }
+}
+
+fn assert_rows_match_pk_set(
+    got: &[Vec<ScalarValue>],
+    exp: &[Vec<ScalarValue>],
+    tmodel: &TableModel,
+    ctx: &str,
+) {
+    fn to_map<'a>(
+        rs: &'a [Vec<ScalarValue>],
+        tmodel: &TableModel,
+    ) -> BTreeMap<PkKey, &'a Vec<ScalarValue>> {
+        rs.iter()
+            .map(|r| (PkKey::from_scalars(&tmodel.extract_pk(r)), r))
+            .collect()
+    }
+    let (gm, em) = (to_map(got, tmodel), to_map(exp, tmodel));
+    assert_eq!(
+        got.len(),
+        exp.len(),
+        "{ctx}: len {} != expected {}",
+        got.len(),
+        exp.len()
+    );
+    assert_eq!(
+        gm.len(),
+        em.len(),
+        "{ctx}: unique PK count {} != {}",
+        gm.len(),
+        em.len()
+    );
+    for (k, er) in &em {
+        let gr = gm
+            .get(k)
+            .unwrap_or_else(|| panic!("{ctx}: missed PK {k:?}"));
+        assert!(
+            row_bit_eq(gr, er),
+            "{ctx}: row mismatch PK={k:?}: {gr:?} != {er:?}"
+        );
+    }
 }
 
 /// Canonical primary-key tuple used as `BTreeMap` key inside the shadow state.
@@ -126,44 +184,31 @@ pub fn row_bit_eq(a: &[ScalarValue], b: &[ScalarValue]) -> bool {
 pub struct PkKey(pub Vec<CanonicalScalar>);
 
 impl PkKey {
-    /// Builds a [`PkKey`] from a slice of primary-key [`ScalarValue`]s.
     #[must_use]
     pub fn from_scalars(pk: &[ScalarValue]) -> Self {
         Self(pk.iter().map(CanonicalScalar::from_scalar).collect())
     }
 }
 
-/// Flattens columnar [`OwnedBatch`]es returned by `ReadTx::scan_table` into row vectors.
+/// Flattens columnar [`OwnedBatch`]es into row vectors.
 #[must_use]
 pub fn flatten_owned_batches(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
     let mut rows = Vec::new();
     for b in batches {
+        let row_of = |r: usize| {
+            b.columns
+                .iter()
+                .map(|c| c.slice_row_typed_scalar(r))
+                .collect()
+        };
         if let Some(ref sel) = b.sel {
-            for &r in sel {
-                rows.push(
-                    b.columns
-                        .iter()
-                        .map(|c| c.slice_row_typed_scalar(r as usize))
-                        .collect(),
-                );
-            }
+            rows.extend(sel.iter().map(|&r| row_of(r as usize)));
         } else {
-            for r in 0..b.raw_len {
-                rows.push(
-                    b.columns
-                        .iter()
-                        .map(|c| c.slice_row_typed_scalar(r))
-                        .collect(),
-                );
-            }
+            rows.extend((0..b.raw_len).map(row_of));
         }
     }
     rows
 }
-
-// ============================================================================
-// Model Operations & Snapshot State
-// ============================================================================
 
 /// Atomic logical mutation tracked by [`ShadowOracle`].
 #[derive(Debug, Clone)]
@@ -386,23 +431,12 @@ fn oracle_batch_source(tmodel: &TableModel) -> BatchTableSource {
     BatchTableSource::new(schema, batches)
 }
 
-/// Durability state of a recorded commit in `H`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommitDurability {
-    /// Committed and acknowledged under `Durability::Immediate` (or persisted by checkpoint/reopen).
-    DurableAcked,
-    /// Committed under `Durability::Buffered` or interrupted mid-commit by a simulated crash.
-    InFlight,
-}
-
 /// Reference table state at a single MVCC commit sequence.
 #[derive(Debug, Clone)]
 pub struct TableModel {
     pub columns: Vec<ColumnSpec>,
     pub pk_cols: Vec<usize>,
-    /// Live rows keyed by canonical PK, storing `(raw_pk_scalars, full_row_scalars)`.
     pub rows: BTreeMap<PkKey, (Vec<ScalarValue>, Vec<ScalarValue>)>,
-    /// Historical PKs ever touched in this table (used as negative/tombstone lookup probes).
     pub touched_pks: BTreeMap<PkKey, Vec<ScalarValue>>,
 }
 
@@ -415,7 +449,6 @@ impl TableModel {
             touched_pks: BTreeMap::new(),
         }
     }
-
     fn extract_pk(&self, row: &[ScalarValue]) -> Vec<ScalarValue> {
         self.pk_cols.iter().map(|&idx| row[idx].clone()).collect()
     }
@@ -430,41 +463,41 @@ pub struct DbSnapshot {
 }
 
 impl DbSnapshot {
-    /// Checks whether inserting/updating `row` into `table` violates any `Unique` index
-    /// (enforcing SQL NULL-distinct semantics and allowing self-upsert on the same PK).
-    #[allow(dead_code)]
     #[must_use]
     pub fn check_unique_put(&self, table: &str, row: &[ScalarValue]) -> Option<String> {
         let tbl = self.tables.get(table)?;
         let pk = PkKey::from_scalars(&tbl.extract_pk(row));
         for idx in self.indexes.values() {
-            if idx.table != table || idx.kind != IndexKind::Unique {
-                continue;
-            }
-            if idx.cols.iter().any(|&c| row[c].is_null_or_absent()) {
+            if idx.table != table
+                || idx.kind != IndexKind::Unique
+                || idx.cols.iter().any(|&c| row[c].is_null_or_absent())
+            {
                 continue;
             }
             let key_vals: Vec<ScalarValue> = idx.cols.iter().map(|&c| row[c].clone()).collect();
-            for (other_pk, (_, other_row)) in &tbl.rows {
-                if *other_pk != pk && sec_tuple_eq(other_row, &idx.cols, &key_vals) {
-                    return Some(idx.name.clone());
-                }
+            if tbl
+                .rows
+                .iter()
+                .any(|(opk, (_, orow))| *opk != pk && sec_tuple_eq(orow, &idx.cols, &key_vals))
+            {
+                return Some(idx.name.clone());
             }
         }
         None
     }
 
-    /// Computes expected matching rows for `index_name` + `key_vals` in this snapshot.
     #[must_use]
     pub fn expected_rows_by_index(
         &self,
         index_name: &str,
         key_vals: &[ScalarValue],
     ) -> Vec<Vec<ScalarValue>> {
-        let Some(idx) = self.indexes.get(index_name) else {
-            return Vec::new();
-        };
-        let Some(tbl) = self.tables.get(&idx.table) else {
+        let (Some(idx), Some(tbl)) = (
+            self.indexes.get(index_name),
+            self.indexes
+                .get(index_name)
+                .and_then(|i| self.tables.get(&i.table)),
+        ) else {
             return Vec::new();
         };
         if idx.kind == IndexKind::Unique && key_vals.iter().any(ScalarValue::is_null_or_absent) {
@@ -541,29 +574,12 @@ impl DbSnapshot {
     }
 }
 
-/// Single entry in the multi-version commit history `H`.
-#[derive(Debug, Clone)]
-pub struct CommitRecord {
-    pub seq: CommitSeq,
-    #[allow(dead_code)]
-    pub delta: Vec<ModelOp>,
-    pub durability: CommitDurability,
-    pub snapshot: DbSnapshot,
-}
-
-// ============================================================================
-// ShadowOracle
-// ============================================================================
-
 /// Multi-version ACID & Snapshot Isolation oracle tracking commit history `H[0..=m]`.
 #[derive(Debug, Clone)]
 pub struct ShadowOracle {
-    /// `history[s]` holds the materialized state after commit `s` (`history[0]` is empty DB).
-    history: Vec<CommitRecord>,
-    /// Highest commit sequence acknowledged as durable (`S_max_durable_acked`).
+    history: Vec<DbSnapshot>,
     max_durable_acked: CommitSeq,
-    /// Optional staged in-flight batch currently executing `commit()` (may or may not persist on crash).
-    staged_in_flight: Option<(CommitSeq, Vec<ModelOp>, DbSnapshot)>,
+    staged_in_flight: Option<DbSnapshot>,
 }
 
 impl Default for ShadowOracle {
@@ -573,67 +589,42 @@ impl Default for ShadowOracle {
 }
 
 impl ShadowOracle {
-    /// Creates a fresh [`ShadowOracle`] initialized at `seq = 0` (empty database).
     #[must_use]
     pub fn new() -> Self {
-        let initial = CommitRecord {
-            seq: 0,
-            delta: Vec::new(),
-            durability: CommitDurability::DurableAcked,
-            snapshot: DbSnapshot::default(),
-        };
         Self {
-            history: vec![initial],
+            history: vec![DbSnapshot::default()],
             max_durable_acked: 0,
             staged_in_flight: None,
         }
     }
 
-    /// Returns the highest committed sequence currently recorded in `H`.
     #[must_use]
     pub fn head_seq(&self) -> CommitSeq {
-        self.history.last().map_or(0, |r| r.seq)
+        self.history.last().map_or(0, |s| s.seq)
     }
 
-    /// Returns the highest sequence guaranteed durable (`S_max_durable_acked`).
-    #[allow(dead_code)]
-    #[must_use]
-    pub fn max_durable_acked(&self) -> CommitSeq {
-        self.max_durable_acked
-    }
-
-    /// Returns the maximum sequence that could legally appear after recovery (includes any staged
-    /// mid-flight commit that may have reached disk before power loss).
     #[must_use]
     pub fn max_possible_recovered_seq(&self) -> CommitSeq {
         self.staged_in_flight
             .as_ref()
-            .map_or_else(|| self.head_seq(), |(s, _, _)| *s)
+            .map_or_else(|| self.head_seq(), |s| s.seq)
     }
 
-    /// Returns the materialized [`DbSnapshot`] at commit sequence `seq`.
     #[must_use]
     pub fn snapshot_at(&self, seq: CommitSeq) -> &DbSnapshot {
-        if let Some((s, _, ref snap)) = self.staged_in_flight
-            && s == seq
+        if let Some(ref snap) = self.staged_in_flight
+            && snap.seq == seq
         {
             return snap;
         }
-        let idx = usize::try_from(seq).expect("commit_seq fits usize");
-        &self.history[idx].snapshot
+        &self.history[usize::try_from(seq).expect("commit_seq fits usize")]
     }
 
-    /// Returns the latest committed [`DbSnapshot`] at `head_seq()`.
     #[must_use]
     pub fn latest_snapshot(&self) -> &DbSnapshot {
         self.snapshot_at(self.head_seq())
     }
 
-    /// Stages a batch of operations right before calling `tx.commit()`.
-    ///
-    /// If `tx.commit()` is interrupted by a power loss (`IoError::Detached` / `IoPoisoned`),
-    /// leaving it staged allows crash recovery to legally recover either `head_seq()` (commit
-    /// dropped/torn) or `head_seq() + 1` (commit fully persisted before crash).
     pub fn stage_commit(&mut self, ops: Vec<ModelOp>) {
         assert!(
             self.staged_in_flight.is_none(),
@@ -642,16 +633,14 @@ impl ShadowOracle {
         if ops.is_empty() {
             return;
         }
-        let next_seq = self.head_seq() + 1;
         let mut next_snap = self.latest_snapshot().clone();
-        next_snap.seq = next_seq;
+        next_snap.seq = self.head_seq() + 1;
         next_snap.apply_ops(&ops);
-        self.staged_in_flight = Some((next_seq, ops, next_snap));
+        self.staged_in_flight = Some(next_snap);
     }
 
-    /// Confirms a previously staged commit that returned `Ok(seq)`.
     pub fn confirm_staged(&mut self, seq: CommitSeq, durability: Durability) {
-        let Some((expected_seq, delta, snapshot)) = self.staged_in_flight.take() else {
+        let Some(snapshot) = self.staged_in_flight.take() else {
             assert_eq!(
                 seq,
                 self.head_seq(),
@@ -660,57 +649,26 @@ impl ShadowOracle {
             return;
         };
         assert_eq!(
-            seq, expected_seq,
-            "commit sequence gap: expected {expected_seq}, got {seq}"
+            seq, snapshot.seq,
+            "commit sequence gap: expected {}, got {seq}",
+            snapshot.seq
         );
-        let dur_state = match durability {
-            Durability::Immediate => {
-                self.max_durable_acked = self.max_durable_acked.max(seq);
-                CommitDurability::DurableAcked
-            }
-            Durability::Buffered => CommitDurability::InFlight,
-            _ => unreachable!("unexpected durability variant"),
-        };
-        self.history.push(CommitRecord {
-            seq,
-            delta,
-            durability: dur_state,
-            snapshot,
-        });
+        if durability == Durability::Immediate {
+            self.max_durable_acked = self.max_durable_acked.max(seq);
+        }
+        self.history.push(snapshot);
     }
 
-    /// Discards a previously staged commit that cleanly aborted (e.g. `WriteConflict` or `ENOSPC`
-    /// where the engine remained `Ready` and never wrote a valid WAL commit).
     pub fn discard_staged(&mut self) {
         self.staged_in_flight = None;
     }
 
-    /// Marks all commits up to `seq` as durably acknowledged (e.g. after `flush_and_checkpoint`,
-    /// `compact_all`, or clean `close`).
     pub fn mark_durable_up_to(&mut self, seq: CommitSeq) {
-        let capped = seq.min(self.head_seq());
-        self.max_durable_acked = self.max_durable_acked.max(capped);
-        for rec in &mut self.history {
-            if rec.seq <= capped {
-                rec.durability = CommitDurability::DurableAcked;
-            }
-        }
+        self.max_durable_acked = self.max_durable_acked.max(seq.min(self.head_seq()));
     }
 
-    // ---- Invariant Assertions ----
-
-    /// **Invariants 1, 2, 4 on Crash Recovery:**
-    /// Verifies that the reopened `db`:
-    /// - Lost zero durable commits (`S_rec >= S_max_durable_acked`),
-    /// - Recovered an exact atomic prefix `H[0..=S_rec]` across every table and row,
-    /// - Satisfies cross-access-path bit-equivalence (`get` == `scan_rows` == `scan_table`).
-    ///
-    /// Collapses `ShadowOracle` history to `H[0..=S_rec]` so subsequent mutations continue cleanly.
-    pub fn verify_and_adopt_recovery(
-        &mut self,
-        db: &std::sync::Arc<DbEngine>,
-        ctx: &str,
-    ) -> CommitSeq {
+    /// **Invariants 1, 2, 4 on Crash Recovery.**
+    pub fn verify_and_adopt_recovery(&mut self, db: &Arc<DbEngine>, ctx: &str) -> CommitSeq {
         let rec_seq = db.status().published_commit_seq;
         let min_ok = self.max_durable_acked;
         let max_ok = self.max_possible_recovered_seq();
@@ -722,25 +680,15 @@ impl ShadowOracle {
             rec_seq <= max_ok,
             "[{ctx}] INVARIANT 2 VIOLATION (phantom future commit): recovered seq {rec_seq} > max_possible {max_ok}"
         );
-
-        // If the staged in-flight commit survived the crash atomically, promote it into history.
-        if let Some((staged_seq, delta, snapshot)) = self.staged_in_flight.take()
-            && rec_seq == staged_seq
+        if let Some(snapshot) = self.staged_in_flight.take()
+            && rec_seq == snapshot.seq
         {
-            self.history.push(CommitRecord {
-                seq: staged_seq,
-                delta,
-                durability: CommitDurability::DurableAcked,
-                snapshot,
-            });
+            self.history.push(snapshot);
         }
-
-        // Truncate any un-persisted buffered tail beyond `rec_seq`.
-        let keep_len = usize::try_from(rec_seq + 1).expect("rec_seq fits usize");
-        self.history.truncate(keep_len);
+        self.history
+            .truncate(usize::try_from(rec_seq + 1).expect("rec_seq fits usize"));
         self.mark_durable_up_to(rec_seq);
 
-        // Verify exact bit-level prefix closure across all access paths.
         let rtx = Arc::new(
             db.begin_read()
                 .unwrap_or_else(|e| panic!("[{ctx}] begin_read failed after recovery: {e}")),
@@ -754,11 +702,7 @@ impl ShadowOracle {
         rec_seq
     }
 
-    /// **Invariants 2, 3, 4 on any `ReadTx`:**
-    /// Verifies that `rtx` sees the exact table catalog and bit-exact rows of `H[0..=expected_seq]`,
-    /// AND that `ReadTx::get`, `ReadTx::scan_rows`, full `ReadTx::scan_table`, projected
-    /// `ReadTx::scan_table`, and `DbTableSource` / `QueryEngine` SQL (`COUNT(*)` + `SELECT *` +
-    /// `RowLookup`) are all bit-identical.
+    /// **Invariants 2, 3, 4 on any `ReadTx`.**
     pub fn assert_snapshot_matches(&self, rtx: &Arc<ReadTx>, expected_seq: CommitSeq, ctx: &str) {
         assert_eq!(
             rtx.read_seq(),
@@ -768,27 +712,27 @@ impl ShadowOracle {
         let expected = self.snapshot_at(expected_seq);
 
         // 1. Catalog table & index set exact match.
-        let actual_tables: Vec<TableDef> = rtx.tables();
-        let actual_names: BTreeSet<String> = actual_tables.iter().map(|t| t.name.clone()).collect();
+        let actual_names: BTreeSet<String> = rtx.tables().into_iter().map(|t| t.name).collect();
         let expected_names: BTreeSet<String> = expected.tables.keys().cloned().collect();
         assert_eq!(
             actual_names, expected_names,
             "[{ctx}] table catalog mismatch at seq={expected_seq}"
         );
-        let actual_indexes: Vec<IndexDef> = rtx.indexes();
-        let actual_idx_names: BTreeSet<String> =
-            actual_indexes.iter().map(|i| i.name.clone()).collect();
-        let expected_idx_names: BTreeSet<String> = expected.indexes.keys().cloned().collect();
+        let actual_idx: BTreeSet<String> = rtx.indexes().into_iter().map(|i| i.name).collect();
+        let expected_idx: BTreeSet<String> = expected.indexes.keys().cloned().collect();
         assert_eq!(
-            actual_idx_names, expected_idx_names,
+            actual_idx, expected_idx,
             "[{ctx}] index catalog mismatch at seq={expected_seq}"
         );
 
         // 2. Per-table cross-access-path equivalence & bit-exact content check.
         for (tname, tmodel) in &expected.tables {
-            let def = rtx.table_def(tname).unwrap_or_else(|| {
-                panic!("[{ctx}] missing table_def({tname}) at seq={expected_seq}")
-            });
+            let def: TableDef = rtx
+                .table_def(tname)
+                .unwrap_or_else(|| {
+                    panic!("[{ctx}] missing table_def({tname}) at seq={expected_seq}")
+                })
+                .clone();
             assert_eq!(
                 def.columns, tmodel.columns,
                 "[{ctx}] column spec mismatch for `{tname}` at seq={expected_seq}"
@@ -798,157 +742,91 @@ impl ShadowOracle {
                 "[{ctx}] pk_cols mismatch for `{tname}` at seq={expected_seq}"
             );
 
-            // Access path A: ReadTx::scan_rows
+            // Access paths A, B, C: scan_rows, full scan_table, projected scan_table.
             let scanned_rows: Vec<Vec<ScalarValue>> = rtx
                 .scan_rows(tname)
-                .unwrap_or_else(|e| {
-                    panic!("[{ctx}] scan_rows({tname}) failed at seq={expected_seq}: {e}")
-                })
+                .unwrap_or_else(|e| panic!("[{ctx}] scan_rows({tname}) failed: {e}"))
                 .collect();
-
-            // Access path B: ReadTx::scan_table (full projection)
-            let scanned_batches = rtx
-                .scan_table(tname, None, &NeverCancel)
-                .unwrap_or_else(|e| {
-                    panic!("[{ctx}] scan_table({tname}) failed at seq={expected_seq}: {e}")
-                });
-            let batch_rows = flatten_owned_batches(&scanned_batches);
-
-            assert_eq!(
-                scanned_rows.len(),
-                batch_rows.len(),
-                "[{ctx}] INVARIANT 4 VIOLATION: scan_rows len != scan_table len for `{tname}` at seq={expected_seq}"
+            let batch_rows = flatten_owned_batches(
+                &rtx.scan_table(tname, None, &NeverCancel)
+                    .unwrap_or_else(|e| panic!("[{ctx}] scan_table({tname}) failed: {e}")),
             );
-            for (idx, (a, b)) in scanned_rows.iter().zip(batch_rows.iter()).enumerate() {
-                assert!(
-                    row_bit_eq(a, b),
-                    "[{ctx}] INVARIANT 4 VIOLATION: scan_rows[{idx}] != scan_table[{idx}] for `{tname}` at seq={expected_seq}: {a:?} vs {b:?}"
-                );
-            }
+            assert_rows_bit_eq(
+                &scanned_rows,
+                &batch_rows,
+                &format!(
+                    "[{ctx}] INVARIANT 4 scan_rows vs scan_table `{tname}` seq={expected_seq}"
+                ),
+            );
 
-            // Access path C: projected ReadTx::scan_table (first PK + last column if >1 col)
-            let proj: Vec<usize> = if def.columns.len() >= 2 {
-                let last = def.columns.len() - 1;
-                if def.pk_cols[0] == last {
-                    vec![0]
+            let proj: Vec<usize> =
+                if def.columns.len() >= 2 && def.pk_cols[0] != def.columns.len() - 1 {
+                    vec![def.pk_cols[0], def.columns.len() - 1]
                 } else {
-                    vec![def.pk_cols[0], last]
-                }
-            } else {
-                vec![0]
-            };
-            let proj_batches = rtx
-                .scan_table(tname, Some(&proj), &NeverCancel)
-                .unwrap_or_else(|e| panic!("[{ctx}] projected scan_table({tname}) failed: {e}"));
-            let proj_rows = flatten_owned_batches(&proj_batches);
-            assert_eq!(
-                proj_rows.len(),
-                scanned_rows.len(),
-                "[{ctx}] INVARIANT 4 VIOLATION: projected scan_table len mismatch for `{tname}`"
+                    vec![0]
+                };
+            let proj_rows = flatten_owned_batches(
+                &rtx.scan_table(tname, Some(&proj), &NeverCancel)
+                    .unwrap_or_else(|e| {
+                        panic!("[{ctx}] projected scan_table({tname}) failed: {e}")
+                    }),
             );
-            for (idx, (full, p_row)) in scanned_rows.iter().zip(proj_rows.iter()).enumerate() {
-                let expected_proj: Vec<ScalarValue> =
-                    proj.iter().map(|&c| full[c].clone()).collect();
-                assert!(
-                    row_bit_eq(p_row, &expected_proj),
-                    "[{ctx}] INVARIANT 4 VIOLATION: projected scan_table[{idx}] mismatch for `{tname}`: {p_row:?} vs {expected_proj:?}"
-                );
-            }
-
-            // Verify scanned row set matches exact oracle map (checking no duplicates, no missing, no extras).
-            assert_eq!(
-                scanned_rows.len(),
-                tmodel.rows.len(),
-                "[{ctx}] INVARIANT 2/3 VIOLATION: row count mismatch for `{tname}` at seq={expected_seq}: actual={} expected={}",
-                scanned_rows.len(),
-                tmodel.rows.len()
+            let expected_proj: Vec<Vec<ScalarValue>> = scanned_rows
+                .iter()
+                .map(|r| proj.iter().map(|&c| r[c].clone()).collect())
+                .collect();
+            assert_rows_bit_eq(
+                &proj_rows,
+                &expected_proj,
+                &format!("[{ctx}] INVARIANT 4 projected scan_table `{tname}`"),
             );
-            let mut seen_pks = BTreeSet::new();
-            for row in &scanned_rows {
-                let pk = tmodel.extract_pk(row);
-                let key = PkKey::from_scalars(&pk);
-                assert!(
-                    seen_pks.insert(key.clone()),
-                    "[{ctx}] duplicate PK {pk:?} returned by scan_rows({tname}) at seq={expected_seq}"
-                );
-                let (_, exp_row) = tmodel.rows.get(&key).unwrap_or_else(|| {
-                    panic!("[{ctx}] unexpected row PK={pk:?} in `{tname}` at seq={expected_seq}")
-                });
-                assert!(
-                    row_bit_eq(row, exp_row),
-                    "[{ctx}] row value mismatch for `{tname}` PK={pk:?} at seq={expected_seq}: actual={row:?} expected={exp_row:?}"
-                );
-            }
+            assert_rows_match_table_map(
+                &scanned_rows,
+                tmodel,
+                &format!("[{ctx}] INVARIANT 2/3 scan_rows `{tname}` seq={expected_seq}"),
+            );
 
-            // Access path D: ReadTx::get for every live AND historically touched (including deleted) PK!
+            // Access path D: ReadTx::get for every live AND historically touched PK.
             for (key, pk) in &tmodel.touched_pks {
-                let got = rtx.get(tname, pk).unwrap_or_else(|e| {
-                    panic!("[{ctx}] ReadTx::get({tname}, {pk:?}) failed at seq={expected_seq}: {e}")
-                });
+                let got = rtx
+                    .get(tname, pk)
+                    .unwrap_or_else(|e| panic!("[{ctx}] get({tname}, {pk:?}) failed: {e}"));
                 match (got, tmodel.rows.get(key)) {
-                    (Some(actual_row), Some((_, exp_row))) => {
-                        assert!(
-                            row_bit_eq(&actual_row, exp_row),
-                            "[{ctx}] INVARIANT 4 VIOLATION: get({tname}, {pk:?}) mismatch at seq={expected_seq}: actual={actual_row:?} expected={exp_row:?}"
-                        );
-                    }
+                    (Some(actual_row), Some((_, exp_row))) => assert!(
+                        row_bit_eq(&actual_row, exp_row),
+                        "[{ctx}] INVARIANT 4 get({tname}, {pk:?}) mismatch at seq={expected_seq}: {actual_row:?} != {exp_row:?}"
+                    ),
                     (None, None) => {}
-                    (actual, expected_opt) => {
-                        panic!(
-                            "[{ctx}] INVARIANT 4 VIOLATION: get({tname}, {pk:?}) presence mismatch at seq={expected_seq}: actual={actual:?}, expected={expected_opt:?}"
-                        );
-                    }
+                    (actual, expected_opt) => panic!(
+                        "[{ctx}] INVARIANT 4 get({tname}, {pk:?}) presence mismatch: {actual:?} vs {expected_opt:?}"
+                    ),
                 }
             }
 
-            // Access path E: DbTableSource + QueryEngine SQL parity (`COUNT(*)`, `SELECT *`, `RowLookup`)
+            // Access path E: DbTableSource + QueryEngine SQL parity (`COUNT(*)`, `SELECT *`, `RowLookup`).
             let src = Arc::new(
-                DbTableSource::from_read_tx(Arc::clone(rtx), tname).unwrap_or_else(|e| {
-                    panic!("[{ctx}] DbTableSource::from_read_tx({tname}) failed: {e}")
-                }),
+                DbTableSource::from_read_tx(Arc::clone(rtx), tname)
+                    .unwrap_or_else(|e| panic!("[{ctx}] DbTableSource({tname}) failed: {e}")),
             );
             let qe = QueryEngine::new().with_table(tname, Arc::clone(&src) as Arc<dyn TableSource>);
             let cnt_rows = qe
                 .query_sql_serial(&format!("SELECT COUNT(*) FROM {tname}"))
-                .unwrap_or_else(|e| panic!("[{ctx}] SQL COUNT(*) on `{tname}` failed: {e}"))
+                .unwrap_or_else(|e| panic!("[{ctx}] SQL COUNT(*) `{tname}` failed: {e}"))
                 .rows();
             assert_eq!(
-                cnt_rows.len(),
-                1,
-                "[{ctx}] SQL COUNT(*) must return 1 row for `{tname}`"
+                cnt_rows,
+                vec![vec![ScalarValue::Int64(tmodel.rows.len() as i64)]],
+                "[{ctx}] INVARIANT 4 SQL COUNT(*) mismatch for `{tname}` at seq={expected_seq}"
             );
-            assert_eq!(
-                cnt_rows[0][0],
-                ScalarValue::Int64(tmodel.rows.len() as i64),
-                "[{ctx}] INVARIANT 4 VIOLATION: SQL COUNT(*) mismatch for `{tname}` at seq={expected_seq}"
-            );
-
             let sql_rows = qe
                 .query_sql_serial(&format!("SELECT * FROM {tname}"))
-                .unwrap_or_else(|e| panic!("[{ctx}] SQL SELECT * on `{tname}` failed: {e}"))
+                .unwrap_or_else(|e| panic!("[{ctx}] SQL SELECT * `{tname}` failed: {e}"))
                 .rows();
-            assert_eq!(
-                sql_rows.len(),
-                tmodel.rows.len(),
-                "[{ctx}] INVARIANT 4 VIOLATION: SQL SELECT * len mismatch for `{tname}` at seq={expected_seq}"
+            assert_rows_match_table_map(
+                &sql_rows,
+                tmodel,
+                &format!("[{ctx}] INVARIANT 4 SQL SELECT * `{tname}` seq={expected_seq}"),
             );
-            let mut sql_seen = BTreeSet::new();
-            for row in &sql_rows {
-                let pk = tmodel.extract_pk(row);
-                let key = PkKey::from_scalars(&pk);
-                assert!(
-                    sql_seen.insert(key.clone()),
-                    "[{ctx}] duplicate PK {pk:?} from SQL SELECT * on `{tname}`"
-                );
-                let (_, exp_row) = tmodel
-                    .rows
-                    .get(&key)
-                    .unwrap_or_else(|| panic!("[{ctx}] unexpected SQL row PK={pk:?} in `{tname}`"));
-                assert!(
-                    row_bit_eq(row, exp_row),
-                    "[{ctx}] INVARIANT 4 VIOLATION: SQL SELECT * row mismatch for `{tname}` PK={pk:?}"
-                );
-            }
 
             if def.pk_cols.len() == 1 {
                 let pk_col = def.pk_cols[0];
@@ -958,40 +836,28 @@ impl ShadowOracle {
                     {
                         continue;
                     }
-                    let looked = src
-                        .lookup_rows(pk_col, &pk[0], None, &NeverCancel)
-                        .unwrap_or_else(|e| {
-                            panic!("[{ctx}] RowLookup({tname}, {:?}) failed: {e}", pk[0])
-                        });
-                    let lrows = flatten_owned_batches(&looked);
+                    let lrows = flatten_owned_batches(
+                        &src.lookup_rows(pk_col, &pk[0], None, &NeverCancel)
+                            .unwrap_or_else(|e| panic!("[{ctx}] RowLookup({tname}) failed: {e}")),
+                    );
                     match tmodel.rows.get(key) {
                         Some((_, exp_row)) => {
-                            assert_eq!(
-                                lrows.len(),
-                                1,
-                                "[{ctx}] RowLookup expected 1 row for `{tname}` PK={pk:?}"
-                            );
-                            assert!(
-                                row_bit_eq(&lrows[0], exp_row),
-                                "[{ctx}] RowLookup row mismatch for `{tname}` PK={pk:?}"
-                            );
+                            assert_eq!(lrows.len(), 1, "[{ctx}] RowLookup expected 1 row");
+                            assert!(row_bit_eq(&lrows[0], exp_row));
                         }
-                        None => assert!(
-                            lrows.is_empty(),
-                            "[{ctx}] RowLookup expected 0 rows for deleted PK={pk:?}"
-                        ),
+                        None => assert!(lrows.is_empty(), "[{ctx}] RowLookup expected 0 rows"),
                     }
                 }
             }
 
-            // Access path F: Secondary index parity (`ReadTx::get_by_index`, `RowLookup`, and SQL `WHERE`).
+            // Access path F: Secondary index parity (`get_by_index`, `RowLookup`, SQL `WHERE`).
             for idx in expected.indexes.values() {
                 if idx.table != *tname
                     || !matches!(idx.kind, IndexKind::Unique | IndexKind::Secondary)
                 {
                     continue;
                 }
-                let mut probe_keys: Vec<Vec<ScalarValue>> = Vec::new();
+                let mut probe_keys = Vec::new();
                 let mut seen_probes = BTreeSet::new();
                 for (_, row) in tmodel.rows.values() {
                     let kv: Vec<ScalarValue> = idx.cols.iter().map(|&c| row[c].clone()).collect();
@@ -1003,82 +869,55 @@ impl ShadowOracle {
                         }
                     }
                 }
-                // Also probe a synthetic absent key to verify zero phantom index hits.
-                let absent_key: Vec<ScalarValue> = idx
-                    .cols
-                    .iter()
-                    .map(|&c| match def.columns[c].logical_type.unwrap_dict() {
-                        stury::model::columnar::LogicalType::Int64 => {
-                            ScalarValue::Int64(-999_999_999)
-                        }
-                        stury::model::columnar::LogicalType::Utf8 => {
-                            ScalarValue::Utf8(String::from("__dbsty_absent_probe__"))
-                        }
-                        stury::model::columnar::LogicalType::Float64 => {
-                            ScalarValue::Float64(-999_999.25)
-                        }
-                        _ => ScalarValue::Null,
-                    })
-                    .collect();
-                probe_keys.push(absent_key);
-
+                probe_keys.push(
+                    idx.cols
+                        .iter()
+                        .map(|&c| match def.columns[c].logical_type.unwrap_dict() {
+                            LogicalType::Int64 => ScalarValue::Int64(-999_999_999),
+                            LogicalType::Utf8 => {
+                                ScalarValue::Utf8(String::from("__dbsty_absent_probe__"))
+                            }
+                            LogicalType::Float64 => ScalarValue::Float64(-999_999.25),
+                            _ => ScalarValue::Null,
+                        })
+                        .collect(),
+                );
                 for key_vals in &probe_keys {
                     let exp_rows = expected.expected_rows_by_index(&idx.name, key_vals);
-                    let got_rows = rtx
-                        .get_by_index(tname, &idx.name, key_vals)
-                        .unwrap_or_else(|e| {
-                            panic!(
-                                "[{ctx}] get_by_index({tname}, {}, {key_vals:?}) failed at seq={expected_seq}: {e}",
-                                idx.name
-                            )
-                        });
-                    assert_eq!(
-                        got_rows.len(),
-                        exp_rows.len(),
-                        "[{ctx}] INVARIANT 4 VIOLATION: get_by_index({}, {key_vals:?}) len {} != expected {} at seq={expected_seq}",
-                        idx.name,
-                        got_rows.len(),
-                        exp_rows.len()
-                    );
-                    let exp_map: BTreeMap<PkKey, &Vec<ScalarValue>> = exp_rows
-                        .iter()
-                        .map(|r| (PkKey::from_scalars(&tmodel.extract_pk(r)), r))
-                        .collect();
-                    for row in &got_rows {
-                        let pk_k = PkKey::from_scalars(&tmodel.extract_pk(row));
-                        let exp_r = exp_map.get(&pk_k).unwrap_or_else(|| {
-                            panic!(
-                                "[{ctx}] INVARIANT 4 VIOLATION: unexpected row from get_by_index({}, {key_vals:?}): {row:?}",
-                                idx.name
-                            )
-                        });
-                        assert!(
-                            row_bit_eq(row, exp_r),
-                            "[{ctx}] INVARIANT 4 VIOLATION: get_by_index({}, {key_vals:?}) value mismatch",
+                    let got_rows =
+                        rtx.get_by_index(tname, &idx.name, key_vals)
+                            .unwrap_or_else(|e| {
+                                panic!("[{ctx}] get_by_index({tname}, {}) failed: {e}", idx.name)
+                            });
+                    assert_rows_match_pk_set(
+                        &got_rows,
+                        &exp_rows,
+                        tmodel,
+                        &format!(
+                            "[{ctx}] INVARIANT 4 get_by_index({}, {key_vals:?})",
                             idx.name
-                        );
-                    }
-
-                    // Single-col index RowLookup parity (for non-null, non-NaN keys).
+                        ),
+                    );
                     if idx.cols.len() == 1
                         && !key_vals[0].is_null_or_absent()
                         && !matches!(key_vals[0], ScalarValue::Float64(f) if f.is_nan())
                     {
-                        let looked = src
-                            .lookup_rows(idx.cols[0], &key_vals[0], None, &NeverCancel)
-                            .unwrap_or_else(|e| {
-                                panic!("[{ctx}] sec RowLookup({tname}, {}) failed: {e}", idx.name)
-                            });
-                        let lrows = flatten_owned_batches(&looked);
+                        let lrows = flatten_owned_batches(
+                            &src.lookup_rows(idx.cols[0], &key_vals[0], None, &NeverCancel)
+                                .unwrap_or_else(|e| {
+                                    panic!(
+                                        "[{ctx}] sec RowLookup({tname}, {}) failed: {e}",
+                                        idx.name
+                                    )
+                                }),
+                        );
                         assert_eq!(
                             lrows.len(),
                             exp_rows.len(),
-                            "[{ctx}] INVARIANT 4 VIOLATION: sec RowLookup({}, {key_vals:?}) len mismatch",
+                            "[{ctx}] INVARIANT 4 sec RowLookup({}, {key_vals:?}) len mismatch",
                             idx.name
                         );
                     }
-
-                    // SQL index-accelerated WHERE predicate parity (when all key_vals have SQL literals).
                     let lits: Option<Vec<String>> = idx
                         .cols
                         .iter()
@@ -1096,16 +935,13 @@ impl ShadowOracle {
                         assert_eq!(
                             qrows.len(),
                             exp_rows.len(),
-                            "[{ctx}] INVARIANT 4 VIOLATION: SQL `{sql}` len {} != expected {} at seq={expected_seq}",
-                            qrows.len(),
-                            exp_rows.len()
+                            "[{ctx}] INVARIANT 4 SQL `{sql}` len mismatch"
                         );
                     }
                 }
             }
 
-            // Access path G: Search index parity (`ReadTx::search`, `search_source`, and SQL
-            // `search()`/`LIKE`/`ILIKE`/`contains()`/`=~` pushdown vs unindexed brute-force oracle).
+            // Access path G: Search index parity (`search`, `search_source`, SQL pushdown, Regex).
             let search_idxs: Vec<_> = expected
                 .indexes
                 .values()
@@ -1125,44 +961,25 @@ impl ShadowOracle {
                         .query_sql_serial(sql)
                         .unwrap_or_else(|e| panic!("[{ctx}] oracle SQL `{sql}` failed: {e}"))
                         .rows();
-                    let to_map = |rs: &[Vec<ScalarValue>]| -> BTreeMap<PkKey, Vec<ScalarValue>> {
-                        rs.iter()
-                            .map(|r| (PkKey::from_scalars(&tmodel.extract_pk(r)), r.clone()))
-                            .collect()
-                    };
-                    let (gm, em) = (to_map(&got), to_map(&exp));
-                    assert_eq!(
-                        gm.len(),
-                        em.len(),
-                        "[{ctx}] INVARIANT 4 VIOLATION: SQL `{sql}` len {} != oracle {} at seq={expected_seq}",
-                        gm.len(),
-                        em.len()
+                    assert_rows_match_pk_set(
+                        &got,
+                        &exp,
+                        tmodel,
+                        &format!("[{ctx}] INVARIANT 4 SQL `{sql}` seq={expected_seq}"),
                     );
-                    for (k, er) in &em {
-                        let gr = gm.get(k).unwrap_or_else(|| {
-                            panic!("[{ctx}] INVARIANT 4 VIOLATION: SQL `{sql}` missed PK {k:?}")
-                        });
-                        assert!(
-                            row_bit_eq(gr, er),
-                            "[{ctx}] INVARIANT 4 VIOLATION: SQL `{sql}` row mismatch for PK {k:?}"
-                        );
-                    }
                 };
                 for idx in search_idxs {
                     let mut sample_toks = Vec::new();
-                    for (_, row) in tmodel.rows.values() {
+                    'collect_toks: for (_, row) in tmodel.rows.values() {
                         for &c in &idx.cols {
                             for tok in oracle_tokenize(oracle_row_text(&row[c])) {
                                 if !sample_toks.contains(&tok) {
                                     sample_toks.push(tok);
                                 }
                                 if sample_toks.len() >= 4 {
-                                    break;
+                                    break 'collect_toks;
                                 }
                             }
-                        }
-                        if sample_toks.len() >= 4 {
-                            break;
                         }
                     }
                     let mut queries = vec![String::from("__dbsty_absent_tok__")];
@@ -1172,9 +989,18 @@ impl ShadowOracle {
                     if sample_toks.len() >= 2 {
                         queries.push(format!("{} {}", sample_toks[0], sample_toks[1]));
                     }
+                    let col_weights = rtx
+                        .table_indexes(def.table_id)
+                        .into_iter()
+                        .find(|i: &IndexDef| i.name == idx.name)
+                        .map(|i| i.col_weights)
+                        .unwrap_or_default();
                     for q in &queries {
-                        let q_toks_set: BTreeSet<String> = oracle_tokenize(q).into_iter().collect();
-                        let q_toks_vec: Vec<String> = q_toks_set.iter().cloned().collect();
+                        let q_toks_vec: Vec<String> = oracle_tokenize(q)
+                            .into_iter()
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .collect();
                         for req_all in [false, true] {
                             #[allow(clippy::field_reassign_with_default)]
                             let sopts = {
@@ -1186,12 +1012,6 @@ impl ShadowOracle {
                                 rtx.search(tname, &idx.name, q, &sopts).unwrap_or_else(|e| {
                                     panic!("[{ctx}] search({}, `{q}`) failed: {e}", idx.name)
                                 });
-                            let col_weights = rtx
-                                .table_indexes(def.table_id)
-                                .into_iter()
-                                .find(|i| i.name == idx.name)
-                                .map(|i| i.col_weights)
-                                .unwrap_or_default();
                             let exp_scores = oracle_bm25f_scores(
                                 tmodel,
                                 &idx.cols,
@@ -1204,7 +1024,7 @@ impl ShadowOracle {
                                 hits.iter().map(|h| PkKey::from_scalars(&h.pk)).collect();
                             assert_eq!(
                                 got_pks, exp_pks,
-                                "[{ctx}] INVARIANT 4 VIOLATION: ReadTx::search({}, `{q}`, all={req_all}) PK set mismatch at seq={expected_seq}",
+                                "[{ctx}] INVARIANT 4 search({}, `{q}`, all={req_all}) PK set mismatch",
                                 idx.name
                             );
                             for w in hits.windows(2) {
@@ -1218,7 +1038,7 @@ impl ShadowOracle {
                                     assert!(
                                         PkKey::from_scalars(&w[0].pk)
                                             < PkKey::from_scalars(&w[1].pk),
-                                        "[{ctx}] INVARIANT 4 VIOLATION: search tie-break (score DESC, pk ASC) broken"
+                                        "[{ctx}] search tie-break (score DESC, pk ASC) broken"
                                     );
                                 }
                             }
@@ -1256,32 +1076,26 @@ impl ShadowOracle {
                             .first()
                             .map_or("xyz", String::as_str)
                             .replace('\'', "''");
-                        assert_sql_eq(&format!(
-                            "SELECT * FROM {tname} WHERE search({cn}, '{probe}')"
-                        ));
-                        assert_sql_eq(&format!(
-                            "SELECT * FROM {tname} WHERE {cn} LIKE '%{probe}%'"
-                        ));
-                        assert_sql_eq(&format!(
-                            "SELECT * FROM {tname} WHERE {cn} ILIKE '%{}%'",
-                            probe.to_uppercase()
-                        ));
-                        assert_sql_eq(&format!(
-                            "SELECT * FROM {tname} WHERE contains({cn}, '{probe}')"
-                        ));
-                        assert_sql_eq(&format!(
-                            "SELECT * FROM {tname} WHERE search({cn}, '__dbsty_absent_tok__')"
-                        ));
-                        // Verify `TextSearchHint::Regex` pre-filter returns a sound superset of all
-                        // matching rows (zero false negatives) across literal, alternation, `(?i)`,
-                        // and non-quantifier `{...}` with `|`.
-                        let re_probes = [
+                        for sql in [
+                            format!("SELECT * FROM {tname} WHERE search({cn}, '{probe}')"),
+                            format!("SELECT * FROM {tname} WHERE {cn} LIKE '%{probe}%'"),
+                            format!(
+                                "SELECT * FROM {tname} WHERE {cn} ILIKE '%{}%'",
+                                probe.to_uppercase()
+                            ),
+                            format!("SELECT * FROM {tname} WHERE contains({cn}, '{probe}')"),
+                            format!(
+                                "SELECT * FROM {tname} WHERE search({cn}, '__dbsty_absent_tok__')"
+                            ),
+                        ] {
+                            assert_sql_eq(&sql);
+                        }
+                        for (pat, ci) in [
                             (probe.clone(), false),
                             (format!("{probe}|__dbsty_alt_tok__"), false),
                             (format!("(?i){}", probe.to_uppercase()), true),
                             (format!("zzzz{{x|{probe}}}"), false),
-                        ];
-                        for (pat, ci) in re_probes {
+                        ] {
                             let mut re_hint = ScanHint::default();
                             re_hint
                                 .text_hints
@@ -1317,12 +1131,10 @@ impl ShadowOracle {
                                 } else {
                                     txt.contains(&needle)
                                 };
-                                if matches {
-                                    assert!(
-                                        re_pks.contains(k),
-                                        "[{ctx}] INVARIANT 4 VIOLATION: TextSearchHint::Regex(`{pat}`) missed matching PK {k:?}"
-                                    );
-                                }
+                                assert!(
+                                    !matches || re_pks.contains(k),
+                                    "[{ctx}] INVARIANT 4 TextSearchHint::Regex(`{pat}`) missed PK {k:?}"
+                                );
                             }
                         }
                     }
@@ -1331,11 +1143,7 @@ impl ShadowOracle {
         }
     }
 
-    /// **Invariant 5 (Zero space and file leaks):**
-    /// Runs `db.verify()` and verifies page conservation (`verified_index_pages + free_index_pages
-    /// == index_allocated_pages`). When `require_clean_directory` is `true` (after clean
-    /// checkpoint/compact/close with zero active snapshots), also asserts zero orphan files in
-    /// `SimVfs::durable_file_names()`.
+    /// **Invariant 5 (Zero space and file leaks).**
     pub fn assert_zero_leaks(
         db: &DbEngine,
         vfs: &SimVfs,
@@ -1344,91 +1152,61 @@ impl ShadowOracle {
     ) {
         let rep = db
             .verify()
-            .unwrap_or_else(|e| panic!("[{ctx}] INVARIANT 5 VIOLATION: verify() failed: {e}"));
+            .unwrap_or_else(|e| panic!("[{ctx}] INVARIANT 5 verify() failed: {e}"));
         let st = db.status();
         assert_eq!(
             rep.verified_index_pages + rep.free_index_pages,
             st.index_allocated_pages,
-            "[{ctx}] INVARIANT 5 VIOLATION: page leak in INDEX: verified={} + free={} != allocated={}",
+            "[{ctx}] INVARIANT 5 page leak: verified={} + free={} != allocated={}",
             rep.verified_index_pages,
             rep.free_index_pages,
             st.index_allocated_pages
         );
-        assert_eq!(
-            rep.live_tables,
-            st.tables.len(),
-            "[{ctx}] INVARIANT 5 VIOLATION: live_tables mismatch"
-        );
+        assert_eq!(rep.live_tables, st.tables.len(), "[{ctx}] live_tables");
         assert_eq!(
             rep.verified_sty_segments, st.live_sty_segments,
-            "[{ctx}] INVARIANT 5 VIOLATION: verified_sty_segments mismatch"
+            "[{ctx}] verified_sty_segments"
         );
         assert_eq!(
             rep.verified_sidx_segments, st.live_sidx_segments,
-            "[{ctx}] INVARIANT 5 VIOLATION: verified_sidx_segments mismatch"
+            "[{ctx}] verified_sidx_segments"
         );
         assert_eq!(
             rep.verified_vlog_segments, st.live_vlog_segments,
-            "[{ctx}] INVARIANT 5 VIOLATION: verified_vlog_segments mismatch"
+            "[{ctx}] verified_vlog_segments"
         );
 
         if require_clean_directory {
             let durable = vfs.durable_file_names();
-            let mut manifests = 0usize;
-            let mut indexes = 0usize;
-            let mut wals = 0usize;
-            let mut stys = 0usize;
-            let mut sidxs = 0usize;
-            let mut vlogs = 0usize;
+            let specs: &[(&str, &str, usize)] = &[
+                ("MANIFEST-", ".mnf", 1),
+                ("INDEX-", ".idx", 1),
+                ("WAL-", ".wal", st.live_wal_segments),
+                ("SEG-", ".sty", rep.verified_sty_segments),
+                ("SRCH-", ".sidx", rep.verified_sidx_segments),
+                ("VLOG-", ".vlg", rep.verified_vlog_segments),
+            ];
+            let mut counts = [0usize; 6];
             for name in &durable {
-                if name == "LOCK" || name == "GC.lock" || name == "CURRENT" {
+                if matches!(name.as_str(), "LOCK" | "GC.lock" | "CURRENT") {
                     continue;
-                } else if name.starts_with("MANIFEST-") && name.ends_with(".mnf") {
-                    manifests += 1;
-                } else if name.starts_with("INDEX-") && name.ends_with(".idx") {
-                    indexes += 1;
-                } else if name.starts_with("WAL-") && name.ends_with(".wal") {
-                    wals += 1;
-                } else if name.starts_with("SEG-") && name.ends_with(".sty") {
-                    stys += 1;
-                } else if name.starts_with("SRCH-") && name.ends_with(".sidx") {
-                    sidxs += 1;
-                } else if name.starts_with("VLOG-") && name.ends_with(".vlg") {
-                    vlogs += 1;
-                } else {
-                    panic!(
-                        "[{ctx}] INVARIANT 5 VIOLATION: unexpected orphan file `{name}` in durable dir: {durable:?}"
-                    );
                 }
+                let Some(idx) = specs
+                    .iter()
+                    .position(|(p, s, _)| name.starts_with(p) && name.ends_with(s))
+                else {
+                    panic!(
+                        "[{ctx}] INVARIANT 5 unexpected orphan file `{name}` in durable dir: {durable:?}"
+                    );
+                };
+                counts[idx] += 1;
             }
-            assert_eq!(
-                manifests, 1,
-                "[{ctx}] INVARIANT 5 VIOLATION: expected 1 MANIFEST file, got {manifests}: {durable:?}"
-            );
-            assert_eq!(
-                indexes, 1,
-                "[{ctx}] INVARIANT 5 VIOLATION: expected 1 INDEX file, got {indexes}: {durable:?}"
-            );
-            assert_eq!(
-                wals, st.live_wal_segments,
-                "[{ctx}] INVARIANT 5 VIOLATION: durable WAL file count {wals} != live_wal_segments {} ({durable:?})",
-                st.live_wal_segments
-            );
-            assert_eq!(
-                stys, rep.verified_sty_segments,
-                "[{ctx}] INVARIANT 5 VIOLATION: durable SEG file count {stys} != verified {} ({durable:?})",
-                rep.verified_sty_segments
-            );
-            assert_eq!(
-                sidxs, rep.verified_sidx_segments,
-                "[{ctx}] INVARIANT 5 VIOLATION: durable SRCH file count {sidxs} != verified {} ({durable:?})",
-                rep.verified_sidx_segments
-            );
-            assert_eq!(
-                vlogs, rep.verified_vlog_segments,
-                "[{ctx}] INVARIANT 5 VIOLATION: durable VLOG file count {vlogs} != verified {} ({durable:?})",
-                rep.verified_vlog_segments
-            );
+            for ((pfx, _, expected), &actual) in specs.iter().zip(&counts) {
+                assert_eq!(
+                    actual, *expected,
+                    "[{ctx}] INVARIANT 5 durable {pfx}* count {actual} != expected {expected} ({durable:?})"
+                );
+            }
         }
     }
 }

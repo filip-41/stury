@@ -173,7 +173,7 @@ pub fn find_trailing_lanes(report: &RunReport) -> Vec<(String, String, f64, Stri
     out
 }
 
-fn fmt_ns(ns: f64) -> String {
+pub(crate) fn fmt_ns(ns: f64) -> String {
     if ns >= 1_000_000_000.0 {
         format!("{:.3} s", ns / 1e9)
     } else if ns >= 1_000_000.0 {

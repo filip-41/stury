@@ -440,6 +440,41 @@ fn run_str_scan_at(
     res
 }
 
+fn step_hcl_tpl_token(
+    body: &[u8],
+    bstr: &str,
+    i: usize,
+    preserve_tpl_esc: bool,
+    normalize_crlf: bool,
+    out: &mut String,
+) -> Result<usize, EE> {
+    let b = body[i];
+    if body.get(i + 1) == Some(&b) && body.get(i + 2) == Some(&b'{') {
+        if preserve_tpl_esc {
+            out.push(b as char);
+        }
+        out.push(b as char);
+        out.push('{');
+        Ok(i + 3)
+    } else if body.get(i + 1) == Some(&b'{') {
+        let e = scan_hcl_template_close(body, i + 2, body.len(), DEFAULT_MAX_DEPTH)?;
+        if normalize_crlf {
+            for (k, part) in bstr[i..e].split("\r\n").enumerate() {
+                if k > 0 {
+                    out.push('\n');
+                }
+                out.push_str(part);
+            }
+        } else {
+            out.push_str(&bstr[i..e]);
+        }
+        Ok(e)
+    } else {
+        out.push(b as char);
+        Ok(i + 1)
+    }
+}
+
 /// Decodes a validated HCL2 double-quoted string token (`"..."`) into UTF-8.
 pub(super) fn decode_hcl_string(raw: &[u8]) -> Result<Cow<'_, str>, EE> {
     decode_hcl_string_preserving_tpl(raw, false)
@@ -480,22 +515,8 @@ pub(crate) fn decode_hcl_string_preserving_tpl(
                 }
                 i = n;
             }
-            b @ (b'$' | b'%') if body.get(i + 1) == Some(&b) && body.get(i + 2) == Some(&b'{') => {
-                if preserve_tpl_esc {
-                    out.push(b as char);
-                }
-                out.push(b as char);
-                out.push('{');
-                i += 3;
-            }
-            b'$' | b'%' if body.get(i + 1) == Some(&b'{') => {
-                let e = scan_hcl_template_close(body, i + 2, body.len(), DEFAULT_MAX_DEPTH)?;
-                out.push_str(&bs[i..e]);
-                i = e;
-            }
-            b @ (b'$' | b'%') => {
-                out.push(b as char);
-                i += 1;
+            b'$' | b'%' => {
+                i = step_hcl_tpl_token(body, bs, i, preserve_tpl_esc, false, &mut out)?;
             }
             _ => {
                 let n = body[i..]
@@ -613,27 +634,8 @@ pub(crate) fn decode_hcl_heredoc_preserving_tpl(
                 i += 1;
                 sol = true;
             }
-            b @ (b'$' | b'%') if body.get(i + 1) == Some(&b) && body.get(i + 2) == Some(&b'{') => {
-                if preserve_tpl_esc {
-                    out.push(b as char);
-                }
-                out.push(b as char);
-                out.push('{');
-                i += 3;
-            }
-            b'$' | b'%' if body.get(i + 1) == Some(&b'{') => {
-                let e = scan_hcl_template_close(body, i + 2, body.len(), DEFAULT_MAX_DEPTH)?;
-                for (k, part) in bstr[i..e].split("\r\n").enumerate() {
-                    if k > 0 {
-                        out.push('\n');
-                    }
-                    out.push_str(part);
-                }
-                i = e;
-            }
-            b @ (b'$' | b'%') => {
-                out.push(b as char);
-                i += 1;
+            b'$' | b'%' => {
+                i = step_hcl_tpl_token(body, bstr, i, preserve_tpl_esc, true, &mut out)?;
             }
             _ => {
                 let n = body[i..]

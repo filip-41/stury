@@ -1504,16 +1504,59 @@ fn push_all_rows(sel_in: Option<&[u32]>, raw_len: usize, sel_out: &mut Vec<u32>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::columnar::{LogicalType, ValidityBitmap};
+    use crate::model::columnar::{LogicalType, TimeUnit, ValidityBitmap};
     use alloc::boxed::Box;
     use alloc::sync::Arc;
+
+    fn may(op: PredicateOp, lo: &ScalarValue, hi: &ScalarValue, nulls: u64, rows: u64) -> bool {
+        eval_stats_may_match(&ScanPredicate { col: 0, op }, lo, hi, nulls, rows)
+    }
+
+    fn eval_pred(col: &ColumnVector<'_>, op: PredicateOp, sel: Option<&[u32]>) -> Vec<u32> {
+        let mut out = Vec::new();
+        eval_column_predicate(col, &op, sel, col.len(), &mut out);
+        out
+    }
+
+    fn between(
+        lo: ScalarValue,
+        hi: ScalarValue,
+        lo_inclusive: bool,
+        hi_inclusive: bool,
+    ) -> PredicateOp {
+        PredicateOp::Between {
+            lo,
+            hi,
+            lo_inclusive,
+            hi_inclusive,
+        }
+    }
+
+    fn s_utf8(s: &str) -> ScalarValue {
+        ScalarValue::Utf8(String::from(s))
+    }
+
+    fn ts(ticks: i64, unit: TimeUnit) -> ScalarValue {
+        ScalarValue::Timestamp64 {
+            ticks,
+            tz_id: 0,
+            unit,
+        }
+    }
+
+    fn inline_strs(items: &[&[u8]]) -> ColumnVector<'static> {
+        ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views: items.iter().map(|s| StringView::new_inline(s)).collect(),
+                buffers: super::super::BufferBackingList::Empty,
+            },
+        )
+    }
 
     #[test]
     fn stats_pruning_soundness() {
         let (min, max) = (ScalarValue::Int64(10), ScalarValue::Int64(20));
-        let may = |op, lo: &ScalarValue, hi: &ScalarValue, nulls, rows| {
-            eval_stats_may_match(&ScanPredicate { col: 0, op }, lo, hi, nulls, rows)
-        };
         assert!(may(
             PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(15)),
             &min,
@@ -1544,18 +1587,13 @@ mod tests {
         ));
         assert!(!may(
             PredicateOp::Cmp(CmpOp::Ne, ScalarValue::Int64(10)),
-            &ScalarValue::Int64(10),
-            &ScalarValue::Int64(10),
+            &min,
+            &min,
             0,
             100
         ));
         assert!(!may(
-            PredicateOp::Between {
-                lo: ScalarValue::Int64(21),
-                hi: ScalarValue::Int64(30),
-                lo_inclusive: true,
-                hi_inclusive: true
-            },
+            between(ScalarValue::Int64(21), ScalarValue::Int64(30), true, true),
             &min,
             &max,
             0,
@@ -1590,10 +1628,7 @@ mod tests {
             0,
             100
         ));
-        let (smin, smax) = (
-            ScalarValue::Utf8(String::from("aaa")),
-            ScalarValue::Utf8(String::from("fon")),
-        );
+        let (smin, smax) = (s_utf8("aaa"), s_utf8("fon"));
         assert!(!may(
             PredicateOp::Prefix(String::from("foo")),
             &smin,
@@ -1603,15 +1638,15 @@ mod tests {
         ));
         assert!(!may(
             PredicateOp::Prefix(String::from("foo")),
-            &ScalarValue::Utf8(String::from("fop")),
-            &ScalarValue::Utf8(String::from("zzz")),
+            &s_utf8("fop"),
+            &s_utf8("zzz"),
             0,
             10
         ));
         assert!(may(
             PredicateOp::Prefix(String::from("foo")),
-            &ScalarValue::Utf8(String::from("aaa")),
-            &ScalarValue::Utf8(String::from("zzz")),
+            &smin,
+            &s_utf8("zzz"),
             0,
             10
         ));
@@ -1641,40 +1676,23 @@ mod tests {
 
     #[test]
     fn prefix_and_or_column_predicate_eval() {
-        use super::super::BufferBackingList;
-        let strs = ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::StringView {
-                views: vec![
-                    StringView::new_inline(b"foo"),
-                    StringView::new_inline(b"foobar"),
-                    StringView::new_inline(b"fop"),
-                    StringView::new_inline(b"bar"),
-                ],
-                buffers: BufferBackingList::Empty,
-            },
+        let strs = inline_strs(&[b"foo", b"foobar", b"fop", b"bar"]);
+        assert_eq!(
+            eval_pred(&strs, PredicateOp::Prefix(String::from("foo")), None),
+            vec![0, 1]
         );
-        let mut out = Vec::new();
-        eval_column_predicate(
-            &strs,
-            &PredicateOp::Prefix(String::from("foo")),
-            None,
-            4,
-            &mut out,
+        assert_eq!(
+            eval_pred(
+                &strs,
+                PredicateOp::Or(vec![
+                    PredicateOp::Prefix(String::from("foo")),
+                    PredicateOp::Cmp(CmpOp::Eq, s_utf8("foobar")),
+                    PredicateOp::Cmp(CmpOp::Eq, s_utf8("bar")),
+                ]),
+                Some(&[3, 1, 0]),
+            ),
+            vec![3, 1, 0]
         );
-        assert_eq!(out, vec![0, 1]);
-        eval_column_predicate(
-            &strs,
-            &PredicateOp::Or(vec![
-                PredicateOp::Prefix(String::from("foo")),
-                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("foobar"))),
-                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("bar"))),
-            ]),
-            Some(&[3, 1, 0]),
-            4,
-            &mut out,
-        );
-        assert_eq!(out, vec![3, 1, 0]);
         let mut bm = ValidityBitmap::all_valid(3);
         bm.set_null(1);
         let ints = ColumnVector::with_validity(
@@ -1682,23 +1700,22 @@ mod tests {
             ColumnData::FlatI64(vec![10, 0, 30]),
             Some(bm),
         );
-        eval_column_predicate(
-            &ints,
-            &PredicateOp::Or(vec![
-                PredicateOp::IsNull,
-                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(30)),
-            ]),
-            None,
-            3,
-            &mut out,
+        assert_eq!(
+            eval_pred(
+                &ints,
+                PredicateOp::Or(vec![
+                    PredicateOp::IsNull,
+                    PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(30)),
+                ]),
+                None,
+            ),
+            vec![1, 2]
         );
-        assert_eq!(out, vec![1, 2]);
     }
 
     #[test]
     fn column_predicate_eval_across_types() {
         use super::super::{BufferBacking, BufferBackingList, DictKeys};
-        let mut out = Vec::new();
         let mut bm = ValidityBitmap::all_valid(5);
         bm.set_null(2);
         let col_i64 = ColumnVector::with_validity(
@@ -1706,29 +1723,19 @@ mod tests {
             ColumnData::FlatI64(vec![5, 15, 25, 35, 45]),
             Some(bm),
         );
-        eval_column_predicate(
-            &col_i64,
-            &PredicateOp::Between {
-                lo: ScalarValue::Int64(15),
-                hi: ScalarValue::Int64(45),
-                lo_inclusive: true,
-                hi_inclusive: false,
-            },
-            None,
-            5,
-            &mut out,
+        assert_eq!(
+            eval_pred(
+                &col_i64,
+                between(ScalarValue::Int64(15), ScalarValue::Int64(45), true, false),
+                None,
+            ),
+            vec![1, 3]
         );
-        assert_eq!(out, vec![1, 3]);
-        eval_column_predicate(&col_i64, &PredicateOp::IsNull, None, 5, &mut out);
-        assert_eq!(out, vec![2]);
-        eval_column_predicate(
-            &col_i64,
-            &PredicateOp::IsNotNull,
-            Some(&[1, 2, 4]),
-            5,
-            &mut out,
+        assert_eq!(eval_pred(&col_i64, PredicateOp::IsNull, None), vec![2]);
+        assert_eq!(
+            eval_pred(&col_i64, PredicateOp::IsNotNull, Some(&[1, 2, 4])),
+            vec![1, 4]
         );
-        assert_eq!(out, vec![1, 4]);
 
         let backing = b"long_string_value_alpha_long_string_value_beta";
         let col_str = ColumnVector::new(
@@ -1743,25 +1750,18 @@ mod tests {
                 buffers: BufferBackingList::One(BufferBacking::Borrowed(backing)),
             },
         );
-        eval_column_predicate(
-            &col_str,
-            &PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("hi"))),
-            None,
-            4,
-            &mut out,
+        assert_eq!(
+            eval_pred(&col_str, PredicateOp::Cmp(CmpOp::Eq, s_utf8("hi")), None),
+            vec![0]
         );
-        assert_eq!(out, vec![0]);
-        eval_column_predicate(
-            &col_str,
-            &PredicateOp::InList(vec![
-                ScalarValue::Utf8(String::from("bye")),
-                ScalarValue::Utf8(String::from("long_string_value_beta")),
-            ]),
-            None,
-            4,
-            &mut out,
+        assert_eq!(
+            eval_pred(
+                &col_str,
+                PredicateOp::InList(vec![s_utf8("bye"), s_utf8("long_string_value_beta")]),
+                None,
+            ),
+            vec![2, 3]
         );
-        assert_eq!(out, vec![2, 3]);
 
         let dict_col = ColumnVector::new(
             LogicalType::Dict {
@@ -1770,33 +1770,21 @@ mod tests {
             },
             ColumnData::Dictionary {
                 keys: DictKeys::U16(vec![0, 1, 0, 2, 1]),
-                values: Arc::new(ColumnVector::new(
-                    LogicalType::Utf8,
-                    ColumnData::StringView {
-                        views: vec![
-                            StringView::new_inline(b"red"),
-                            StringView::new_inline(b"green"),
-                            StringView::new_inline(b"blue"),
-                        ],
-                        buffers: BufferBackingList::Empty,
-                    },
-                )),
+                values: Arc::new(inline_strs(&[b"red", b"green", b"blue"])),
             },
         );
-        eval_column_predicate(
-            &dict_col,
-            &PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("green"))),
-            None,
-            5,
-            &mut out,
+        assert_eq!(
+            eval_pred(
+                &dict_col,
+                PredicateOp::Cmp(CmpOp::Eq, s_utf8("green")),
+                None
+            ),
+            vec![1, 4]
         );
-        assert_eq!(out, vec![1, 4]);
     }
 
     #[test]
     fn temporal_predicates_require_matching_temporal_scalars() {
-        use crate::model::columnar::TimeUnit;
-
         let dcol = ColumnVector::new(LogicalType::Date32, ColumnData::FlatI32(vec![10, 20, 30]));
         let tcol = ColumnVector::new(
             LogicalType::Timestamp64 {
@@ -1805,7 +1793,6 @@ mod tests {
             },
             ColumnData::FlatI64(vec![1_000, 2_000, 3_000]),
         );
-        let mut out = Vec::new();
 
         // Untyped integer scalars must never match Date32 or Timestamp64 columns.
         for bad in [
@@ -1813,114 +1800,68 @@ mod tests {
             ScalarValue::Int64(20),
             ScalarValue::UInt64(20),
         ] {
-            eval_column_predicate(&dcol, &PredicateOp::Cmp(CmpOp::Eq, bad), None, 3, &mut out);
-            assert!(out.is_empty());
+            assert!(eval_pred(&dcol, PredicateOp::Cmp(CmpOp::Eq, bad), None).is_empty());
         }
         for bad in [ScalarValue::Int64(2_000), ScalarValue::UInt64(2_000)] {
-            eval_column_predicate(&tcol, &PredicateOp::Cmp(CmpOp::Eq, bad), None, 3, &mut out);
-            assert!(out.is_empty());
+            assert!(eval_pred(&tcol, PredicateOp::Cmp(CmpOp::Eq, bad), None).is_empty());
         }
 
         // Matching temporal scalars evaluate accurately (including cross-unit Timestamp64).
-        eval_column_predicate(
-            &dcol,
-            &PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Date32(20)),
-            None,
-            3,
-            &mut out,
-        );
-        assert_eq!(out, vec![1, 2]);
-        eval_column_predicate(
-            &tcol,
-            &PredicateOp::Cmp(
-                CmpOp::Eq,
-                ScalarValue::Timestamp64 {
-                    ticks: 2,
-                    tz_id: 0,
-                    unit: TimeUnit::Second,
-                },
+        assert_eq!(
+            eval_pred(
+                &dcol,
+                PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Date32(20)),
+                None
             ),
-            None,
-            3,
-            &mut out,
+            vec![1, 2]
         );
-        assert_eq!(out, vec![1]);
+        assert_eq!(
+            eval_pred(
+                &tcol,
+                PredicateOp::Cmp(CmpOp::Eq, ts(2, TimeUnit::Second)),
+                None
+            ),
+            vec![1]
+        );
 
         // Statistics pruning matches the same temporal type discipline.
-        assert!(!eval_stats_may_match(
-            &ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(20)),
-            },
-            &ScalarValue::Date32(10),
-            &ScalarValue::Date32(30),
+        let (d_lo, d_hi) = (ScalarValue::Date32(10), ScalarValue::Date32(30));
+        let (t_lo, t_hi) = (
+            ts(1_000, TimeUnit::Millisecond),
+            ts(3_000, TimeUnit::Millisecond),
+        );
+        assert!(!may(
+            PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(20)),
+            &d_lo,
+            &d_hi,
             0,
-            3,
+            3
         ));
-        assert!(eval_stats_may_match(
-            &ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Date32(20)),
-            },
-            &ScalarValue::Date32(10),
-            &ScalarValue::Date32(30),
+        assert!(may(
+            PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Date32(20)),
+            &d_lo,
+            &d_hi,
             0,
-            3,
+            3
         ));
-        assert!(!eval_stats_may_match(
-            &ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(2_000)),
-            },
-            &ScalarValue::Timestamp64 {
-                ticks: 1_000,
-                tz_id: 0,
-                unit: TimeUnit::Millisecond,
-            },
-            &ScalarValue::Timestamp64 {
-                ticks: 3_000,
-                tz_id: 0,
-                unit: TimeUnit::Millisecond,
-            },
+        assert!(!may(
+            PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(2_000)),
+            &t_lo,
+            &t_hi,
             0,
-            3,
+            3
         ));
-        assert!(eval_stats_may_match(
-            &ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(
-                    CmpOp::Eq,
-                    ScalarValue::Timestamp64 {
-                        ticks: 2,
-                        tz_id: 0,
-                        unit: TimeUnit::Second,
-                    },
-                ),
-            },
-            &ScalarValue::Timestamp64 {
-                ticks: 1_000,
-                tz_id: 0,
-                unit: TimeUnit::Millisecond,
-            },
-            &ScalarValue::Timestamp64 {
-                ticks: 3_000,
-                tz_id: 0,
-                unit: TimeUnit::Millisecond,
-            },
+        assert!(may(
+            PredicateOp::Cmp(CmpOp::Eq, ts(2, TimeUnit::Second)),
+            &t_lo,
+            &t_hi,
             0,
-            3,
+            3
         ));
     }
 
     #[test]
     fn native_width_bounds_nan_nulls_and_cross_unit_ts_exact() {
-        use crate::model::columnar::TimeUnit;
-
-        let eval = |col: &ColumnVector<'_>, op: PredicateOp| {
-            let mut out = Vec::new();
-            eval_column_predicate(col, &op, None, col.len(), &mut out);
-            out
-        };
         let n = 135usize;
         let mut bm = ValidityBitmap::with_capacity(n);
         let (mut v_i64, mut v_u64) = (Vec::with_capacity(n), Vec::with_capacity(n));
@@ -1947,55 +1888,68 @@ mod tests {
             ColumnVector::with_validity(LogicalType::UInt64, ColumnData::FlatU64(v_u64), Some(bm));
 
         assert_eq!(
-            eval(
+            eval_pred(
                 &col_i64,
-                PredicateOp::Cmp(CmpOp::Lt, ScalarValue::Int128(i128::MAX))
+                PredicateOp::Cmp(CmpOp::Lt, ScalarValue::Int128(i128::MAX)),
+                None
             ),
             valid
         );
         assert!(
-            eval(
+            eval_pred(
                 &col_i64,
-                PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int128(i128::MAX))
+                PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int128(i128::MAX)),
+                None
             )
             .is_empty()
         );
         assert_eq!(
-            eval(
+            eval_pred(
                 &col_i64,
-                PredicateOp::Cmp(CmpOp::Ne, ScalarValue::UInt64(u64::MAX))
+                PredicateOp::Cmp(CmpOp::Ne, ScalarValue::UInt64(u64::MAX)),
+                None
             ),
             valid
         );
         assert_eq!(
-            eval(
+            eval_pred(
                 &col_u64,
-                PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(-1))
-            ),
-            valid
-        );
-        assert!(eval(&col_u64, PredicateOp::Cmp(CmpOp::Lt, ScalarValue::Int64(0))).is_empty());
-        assert_eq!(
-            eval(
-                &col_u64,
-                PredicateOp::Between {
-                    lo: ScalarValue::Int64(-5),
-                    hi: ScalarValue::UInt64(u64::MAX),
-                    lo_inclusive: true,
-                    hi_inclusive: true,
-                }
+                PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(-1)),
+                None
             ),
             valid
         );
         assert!(
-            eval(
+            eval_pred(
+                &col_u64,
+                PredicateOp::Cmp(CmpOp::Lt, ScalarValue::Int64(0)),
+                None
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            eval_pred(
+                &col_u64,
+                between(
+                    ScalarValue::Int64(-5),
+                    ScalarValue::UInt64(u64::MAX),
+                    true,
+                    true
+                ),
+                None,
+            ),
+            valid
+        );
+        assert!(
+            eval_pred(
                 &col_i64,
-                PredicateOp::Between {
-                    lo: ScalarValue::Int128(i128::MAX),
-                    hi: ScalarValue::Int128(i128::MAX),
-                    lo_inclusive: false,
-                    hi_inclusive: true,
-                }
+                between(
+                    ScalarValue::Int128(i128::MAX),
+                    ScalarValue::Int128(i128::MAX),
+                    false,
+                    true
+                ),
+                None,
             )
             .is_empty()
         );
@@ -2006,38 +1960,37 @@ mod tests {
             ColumnData::FlatF64(vec![f64::NAN, -0.0, 0.0, 1.5, f64::INFINITY]),
         );
         assert_eq!(
-            eval(
+            eval_pred(
                 &col_f64,
-                PredicateOp::Cmp(CmpOp::Ne, ScalarValue::Float64(0.0))
+                PredicateOp::Cmp(CmpOp::Ne, ScalarValue::Float64(0.0)),
+                None
             ),
             vec![0, 3, 4]
         );
         assert_eq!(
-            eval(
+            eval_pred(
                 &col_f64,
-                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Float64(0.0))
+                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Float64(0.0)),
+                None
             ),
             vec![1, 2]
         );
         assert_eq!(
-            eval(
+            eval_pred(
                 &col_f64,
-                PredicateOp::Between {
-                    lo: ScalarValue::Float64(-1.0),
-                    hi: ScalarValue::Float64(2.0),
-                    lo_inclusive: true,
-                    hi_inclusive: true,
-                }
+                between(
+                    ScalarValue::Float64(-1.0),
+                    ScalarValue::Float64(2.0),
+                    true,
+                    true
+                ),
+                None,
             ),
             vec![1, 2, 3]
         );
 
         // Cross-unit Timestamp64 with fractional non-divisible ticks (positive & negative).
-        let ts_ms = |ticks| ScalarValue::Timestamp64 {
-            ticks,
-            unit: TimeUnit::Millisecond,
-            tz_id: 0,
-        };
+        let ts_ms = |ticks| ts(ticks, TimeUnit::Millisecond);
         let ts_sec = ColumnVector::new(
             LogicalType::Timestamp64 {
                 unit: TimeUnit::Second,
@@ -2046,19 +1999,15 @@ mod tests {
             ColumnData::FlatI64(vec![-3, -2, 0, 2, 3, 4, 5]),
         );
         assert_eq!(
-            eval(&ts_sec, PredicateOp::Cmp(CmpOp::Lt, ts_ms(-2_500))),
+            eval_pred(&ts_sec, PredicateOp::Cmp(CmpOp::Lt, ts_ms(-2_500)), None),
             vec![0]
         );
-        assert!(eval(&ts_sec, PredicateOp::Cmp(CmpOp::Eq, ts_ms(2_500))).is_empty());
+        assert!(eval_pred(&ts_sec, PredicateOp::Cmp(CmpOp::Eq, ts_ms(2_500)), None).is_empty());
         assert_eq!(
-            eval(
+            eval_pred(
                 &ts_sec,
-                PredicateOp::Between {
-                    lo: ts_ms(-2_500),
-                    hi: ts_ms(3_500),
-                    lo_inclusive: true,
-                    hi_inclusive: true,
-                }
+                between(ts_ms(-2_500), ts_ms(3_500), true, true),
+                None
             ),
             vec![1, 2, 3, 4]
         );
@@ -2076,16 +2025,12 @@ mod tests {
             ..PruningStats::default()
         };
         let p = |op| ScanPredicate { col: 0, op };
-        // Unknown null_count MUST NOT prune IS NULL or IS NOT NULL.
         assert!(stats.may_match(&p(PredicateOp::IsNull), 50));
         assert!(stats.may_match(&p(PredicateOp::IsNotNull), 50));
-        // Comparison in range still matches, out of range still prunes via min/max.
         assert!(stats.may_match(&p(PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42))), 50));
         assert!(!stats.may_match(&p(PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(999))), 50));
-        // Empty row_count always prunes.
         assert!(!stats.may_match(&p(PredicateOp::IsNull), 0));
 
-        // Known null_count == 0 still prunes IS NULL.
         let no_nulls = PruningStats {
             column: ColumnStats {
                 null_count: Some(0),
@@ -2096,7 +2041,6 @@ mod tests {
         assert!(!no_nulls.may_match(&p(PredicateOp::IsNull), 50));
         assert!(no_nulls.may_match(&p(PredicateOp::IsNotNull), 50));
 
-        // Known all-null still prunes IS NOT NULL and Cmp.
         let all_nulls = PruningStats {
             column: ColumnStats {
                 null_count: Some(50),

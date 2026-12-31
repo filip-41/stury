@@ -119,51 +119,33 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         1 => {
-            let dense_opts = RegexOptions {
-                dense_dfa_limit: 32 * 1024,
-                hybrid_cache_capacity: 64 * 1024,
-                onepass_limit: 32 * 1024,
-                nfa_size_limit: 256 * 1024,
-                ..RegexOptions::default()
-            };
-            let hybrid_opts = RegexOptions {
-                dense_dfa_limit: 0,
-                hybrid_cache_capacity: 64 * 1024,
-                onepass_limit: 0,
-                nfa_size_limit: 256 * 1024,
-                ..RegexOptions::default()
-            };
-            let pike_opts = RegexOptions {
-                dense_dfa_limit: 0,
-                hybrid_cache_capacity: 0,
-                onepass_limit: 0,
+            let mk_opts = |dense, hybrid, onepass| RegexOptions {
+                dense_dfa_limit: dense,
+                hybrid_cache_capacity: hybrid,
+                onepass_limit: onepass,
                 nfa_size_limit: 256 * 1024,
                 ..RegexOptions::default()
             };
             if let (Ok(r_dense), Ok(r_hybrid), Ok(r_pike)) = (
-                CompiledRegex::compile(pat_str, &dense_opts),
-                CompiledRegex::compile(pat_str, &hybrid_opts),
-                CompiledRegex::compile(pat_str, &pike_opts),
+                CompiledRegex::compile(pat_str, &mk_opts(32 * 1024, 64 * 1024, 32 * 1024)),
+                CompiledRegex::compile(pat_str, &mk_opts(0, 64 * 1024, 0)),
+                CompiledRegex::compile(pat_str, &mk_opts(0, 0, 0)),
             ) {
                 let (mut s_d, mut s_h, mut s_p) = (
                     r_dense.new_scratch(),
                     r_hybrid.new_scratch(),
                     r_pike.new_scratch(),
                 );
-                let (md, mh, mp) = (
+                let assert_3 = |a: bool, b: bool, c: bool, op: &str| {
+                    assert_eq!(a, b, "Regex {op} DenseDfa vs Hybrid drift for {pat_str:?}");
+                    assert_eq!(a, c, "Regex {op} DenseDfa vs PikeVm drift for {pat_str:?}");
+                };
+                assert_3(
                     r_dense.is_match(input_bytes, &mut s_d),
                     r_hybrid.is_match(input_bytes, &mut s_h),
                     r_pike.is_match(input_bytes, &mut s_p),
+                    "is_match",
                 );
-                assert_eq!(
-                    md, mh,
-                    "Regex is_match DenseDfa vs Hybrid drift for {pat_str:?}"
-                );
-                assert_eq!(
-                    md, mp,
-                    "Regex is_match DenseDfa vs PikeVm drift for {pat_str:?}"
-                );
-
                 let (fd, fh, fp) = (
                     r_dense.find(input_bytes, &mut s_d),
                     r_hybrid.find(input_bytes, &mut s_h),
@@ -177,7 +159,6 @@ fuzz_target!(|data: &[u8]| {
                     fd, fp,
                     "Regex find DenseDfa vs PikeVm drift for {pat_str:?}"
                 );
-
                 let (ad, ah, ap) = (
                     r_dense.match_anchored_end(input_bytes, 0, &mut s_d),
                     r_hybrid.match_anchored_end(input_bytes, 0, &mut s_h),

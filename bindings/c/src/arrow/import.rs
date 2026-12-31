@@ -22,16 +22,8 @@ pub const MAX_ARROW_DEPTH: usize = 128;
 const MAX_ARROW_METADATA_BYTES: usize = 16 * 1024 * 1024;
 
 /// RAII guard guaranteeing `ArrowSchema::release_in_place` runs even on early error returns.
-pub struct ArrowSchemaGuard<'a>(pub &'a mut ArrowSchema);
+struct ArrowSchemaGuard<'a>(&'a mut ArrowSchema);
 impl Drop for ArrowSchemaGuard<'_> {
-    fn drop(&mut self) {
-        self.0.release_in_place();
-    }
-}
-
-/// RAII guard guaranteeing `ArrowArray::release_in_place` runs even on early error returns.
-pub struct ArrowArrayGuard<'a>(pub &'a mut ArrowArray);
-impl Drop for ArrowArrayGuard<'_> {
     fn drop(&mut self) {
         self.0.release_in_place();
     }
@@ -1267,26 +1259,6 @@ unsafe fn import_column_inner(
     }
 }
 
-/// Imports a single column (`ArrowSchema` + `ArrowArray`) into a [`ColumnVector<'static>`],
-/// interning any named timestamp timezones into `tz_table`.
-///
-/// # Safety
-/// `schema` and `array` must be valid matching Arrow C Data Interface structures.
-pub unsafe fn import_column_with_tz(
-    schema: &ArrowSchema,
-    array: &ArrowArray,
-    tz_table: &mut TimezoneTable,
-) -> Result<ColumnVector<'static>, ArrowFfiError> {
-    let mut ctx = ImportCtx {
-        tz_table,
-        owner: None,
-        budget: None,
-        depth: 0,
-    };
-    // SAFETY: Forwarding caller's Arrow C Data invariants.
-    unsafe { import_column_inner(schema, array, &mut ctx) }
-}
-
 /// Imports a single column (`ArrowSchema` + `ArrowArray`) into a [`ColumnVector<'static>`].
 ///
 /// # Safety
@@ -1295,8 +1267,15 @@ pub unsafe fn import_column(
     schema: &ArrowSchema,
     array: &ArrowArray,
 ) -> Result<ColumnVector<'static>, ArrowFfiError> {
+    let mut tz_table = TimezoneTable::new();
+    let mut ctx = ImportCtx {
+        tz_table: &mut tz_table,
+        owner: None,
+        budget: None,
+        depth: 0,
+    };
     // SAFETY: Forwarding caller's Arrow C Data invariants.
-    unsafe { import_column_with_tz(schema, array, &mut TimezoneTable::new()) }
+    unsafe { import_column_inner(schema, array, &mut ctx) }
 }
 
 unsafe fn import_batch_inner(
@@ -1352,18 +1331,6 @@ pub unsafe fn import_batch_with_tz(
     unsafe { import_batch_inner(schema, array, tz_table, None, None) }
 }
 
-/// Imports a top-level `"+s"` Struct `ArrowSchema` + `ArrowArray` without releasing them.
-///
-/// # Safety
-/// `schema` and `array` must be valid Arrow C Data Interface structures.
-pub unsafe fn import_batch(
-    schema: &ArrowSchema,
-    array: &ArrowArray,
-) -> Result<(Vec<String>, OwnedBatch), ArrowFfiError> {
-    // SAFETY: Forwarding caller's Arrow C Data invariants.
-    unsafe { import_batch_with_tz(schema, array, &mut TimezoneTable::new()) }
-}
-
 /// Borrows `schema` WITHOUT releasing it, consumes `*array` into an `Arc<OwnedArrowArray>`
 /// release guard shared by zero-copy [`BufferBacking::from_foreign`] string, binary, and view
 /// buffers (reserving bytes against `budget` when supplied), and always marks `*array` released
@@ -1411,16 +1378,4 @@ pub unsafe fn import_batch_consuming_with_tz(
     let _sg = ArrowSchemaGuard(unsafe { &mut *schema });
     // SAFETY: `_sg.0` and `array` are valid Arrow C Data structures.
     unsafe { import_batch_consuming_array_with_tz(_sg.0, array, tz_table, None) }
-}
-
-/// Consuming zero-copy variant of [`import_batch`].
-///
-/// # Safety
-/// `schema` and `array` must be valid non-NULL mutable pointers to Arrow C Data structures.
-pub unsafe fn import_batch_consuming(
-    schema: *mut ArrowSchema,
-    array: *mut ArrowArray,
-) -> Result<(Vec<String>, OwnedBatch), ArrowFfiError> {
-    // SAFETY: Forwarding caller's Arrow C Data invariants.
-    unsafe { import_batch_consuming_with_tz(schema, array, &mut TimezoneTable::new()) }
 }

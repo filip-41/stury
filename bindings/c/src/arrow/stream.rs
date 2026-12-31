@@ -493,14 +493,14 @@ impl ArrowArrayStream {
     }
 }
 
-/// Spawns a backpressured, panic-safe producer thread (or single-threaded collector on `wasm`)
-/// feeding an [`ArrowArrayStream`].
-fn spawn_stream<F>(
-    #[cfg_attr(target_family = "wasm", allow(unused_variables))] thread_name: &str,
+/// Bridges a producer closure with an external [`AtomicCancelToken`] and [`TimezoneTable`] into an
+/// [`ArrowArrayStream`] (using a backpressured producer thread natively, or a single-threaded
+/// collector on `wasm`).
+pub fn stream_from_sink_producer_with_cancel_with_tz<F>(
     names: Vec<String>,
     schema: Vec<LogicalType>,
-    tz_table: TimezoneTable,
     cancel: Arc<AtomicCancelToken>,
+    tz_table: TimezoneTable,
     body: F,
 ) -> Result<ArrowArrayStream, ArrowFfiError>
 where
@@ -512,7 +512,7 @@ where
         let cancel_bg = Arc::clone(&cancel);
 
         let producer = thread::Builder::new()
-            .name(String::from(thread_name))
+            .name(String::from("stury-arrow-stream"))
             .spawn(move || {
                 let mut sink = ChannelBatchSink {
                     tx: tx.clone(),
@@ -594,96 +594,17 @@ pub fn stream_from_query_plan_with_cancel_with_tz(
     tz_table: TimezoneTable,
 ) -> Result<ArrowArrayStream, ArrowFfiError> {
     let (names, schema) = (plan.output_names.clone(), plan.output_schema.clone());
-    spawn_stream(
-        "stury-arrow-stream",
+    stream_from_sink_producer_with_cancel_with_tz(
         names,
         schema,
-        tz_table,
         cancel,
+        tz_table,
         move |sink, tok| {
             engine
                 .execute_into_sink(&plan, &InlineExecutor, tok, &NoopClock, sink)
                 .map(|_| ())
                 .map_err(|e| e.to_string())
         },
-    )
-}
-
-/// Bridges a compiled [`QueryPlan`] with an external [`AtomicCancelToken`] into an
-/// [`ArrowArrayStream`].
-pub fn stream_from_query_plan_with_cancel(
-    engine: QueryEngine,
-    plan: QueryPlan,
-    cancel: Arc<AtomicCancelToken>,
-) -> Result<ArrowArrayStream, ArrowFfiError> {
-    stream_from_query_plan_with_cancel_with_tz(engine, plan, cancel, TimezoneTable::new())
-}
-
-/// Bridges a compiled [`QueryPlan`] executing via `QueryEngine::execute_into_sink` into a
-/// backpressured, cancellable Apache Arrow [`ArrowArrayStream`].
-pub fn stream_from_query_plan(
-    engine: QueryEngine,
-    plan: QueryPlan,
-) -> Result<ArrowArrayStream, ArrowFfiError> {
-    stream_from_query_plan_with_cancel(engine, plan, Arc::new(AtomicCancelToken::new()))
-}
-
-/// Bridges a producer closure with an external [`AtomicCancelToken`] and [`TimezoneTable`] into an
-/// [`ArrowArrayStream`].
-pub fn stream_from_sink_producer_with_cancel_with_tz<F>(
-    names: Vec<String>,
-    schema: Vec<LogicalType>,
-    cancel: Arc<AtomicCancelToken>,
-    tz_table: TimezoneTable,
-    producer_fn: F,
-) -> Result<ArrowArrayStream, ArrowFfiError>
-where
-    F: FnOnce(&mut dyn BatchSink, &dyn CancelToken) -> Result<(), String> + Send + 'static,
-{
-    spawn_stream(
-        "stury-arrow-stream",
-        names,
-        schema,
-        tz_table,
-        cancel,
-        producer_fn,
-    )
-}
-
-/// Bridges a producer closure with an external [`AtomicCancelToken`] into an [`ArrowArrayStream`].
-pub fn stream_from_sink_producer_with_cancel<F>(
-    names: Vec<String>,
-    schema: Vec<LogicalType>,
-    cancel: Arc<AtomicCancelToken>,
-    producer_fn: F,
-) -> Result<ArrowArrayStream, ArrowFfiError>
-where
-    F: FnOnce(&mut dyn BatchSink, &dyn CancelToken) -> Result<(), String> + Send + 'static,
-{
-    stream_from_sink_producer_with_cancel_with_tz(
-        names,
-        schema,
-        cancel,
-        TimezoneTable::new(),
-        producer_fn,
-    )
-}
-
-/// Bridges a `FnOnce(&mut dyn BatchSink, &dyn CancelToken) -> Result<(), String>` producer into a
-/// backpressured, cancellable Apache Arrow [`ArrowArrayStream`].
-pub fn stream_from_sink_producer<F>(
-    names: Vec<String>,
-    schema: Vec<LogicalType>,
-    producer_fn: F,
-) -> Result<ArrowArrayStream, ArrowFfiError>
-where
-    F: FnOnce(&mut dyn BatchSink, &dyn CancelToken) -> Result<(), String> + Send + 'static,
-{
-    stream_from_sink_producer_with_cancel(
-        names,
-        schema,
-        Arc::new(AtomicCancelToken::new()),
-        producer_fn,
     )
 }
 

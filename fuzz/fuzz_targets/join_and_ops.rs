@@ -36,30 +36,21 @@ fn make_ts_table(data: &[u8], offset: usize, max_rows: usize) -> Vec<(i64, i64, 
 
 fn to_batch_source(name: &str, rows: &[(i64, i64, i64)]) -> Arc<BatchTableSource> {
     let n = rows.len();
-    let gs: Vec<i64> = rows.iter().map(|r| r.0).collect();
-    let ts: Vec<i64> = rows.iter().map(|r| r.1).collect();
-    let vs: Vec<i64> = rows.iter().map(|r| r.2).collect();
-    let batch = VectorBatch::dense(
-        vec![
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(gs),
-                Some(ValidityBitmap::all_valid(n)),
-            ),
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(ts),
-                Some(ValidityBitmap::all_valid(n)),
-            ),
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vs),
-                Some(ValidityBitmap::all_valid(n)),
-            ),
-        ],
-        n,
-        0,
-    );
+    let cols = [
+        rows.iter().map(|r| r.0).collect(),
+        rows.iter().map(|r| r.1).collect(),
+        rows.iter().map(|r| r.2).collect(),
+    ]
+    .into_iter()
+    .map(|v| {
+        ColumnVector::with_validity(
+            LogicalType::Int64,
+            ColumnData::FlatI64(v),
+            Some(ValidityBitmap::all_valid(n)),
+        )
+    })
+    .collect();
+    let batch = VectorBatch::dense(cols, n, 0);
     let schema = TableSchema::from_pairs([
         (String::from("grp"), LogicalType::Int64),
         (String::from("ts"), LogicalType::Int64),
@@ -85,63 +76,54 @@ fuzz_target!(|data: &[u8]| {
     let payload = &data[2..];
 
     match selector & 3 {
-        0 => {
-            // Vectorized ASOF JOIN parity against reference oracle.
+        0 | 1 => {
+            let max_rows = if (selector & 3) == 0 { 24 } else { 16 };
             let mid = payload.len() / 2;
-            let left_rows = make_ts_table(&payload[..mid], 0, 24);
-            let right_rows = make_ts_table(&payload[mid..], 0, 24);
+            let left_rows = make_ts_table(&payload[..mid], 0, max_rows);
+            let right_rows = make_ts_table(&payload[mid..], 0, max_rows);
             if left_rows.is_empty() || right_rows.is_empty() {
                 return;
             }
             let engine = QueryEngine::new()
                 .with_primary(to_batch_source("l", &left_rows))
                 .with_table("r", to_batch_source("r", &right_rows));
-            let sql = "SELECT l.grp, l.ts, l.l_val, r.r_val \
-                       FROM input l ASOF LEFT JOIN r ON l.grp = r.grp AND l.ts >= r.ts \
-                       ORDER BY l.grp, l.ts, l.l_val";
-            if let Ok(res) = engine.query_sql_serial(sql) {
-                assert_eq!(res.rows().len(), left_rows.len());
-                for row in res.rows() {
-                    if let (Some(lg), Some(lts), Some(rv)) =
-                        (as_i64(&row[0]), as_i64(&row[1]), as_i64(&row[3]))
-                    {
-                        assert!(
-                            right_rows
-                                .iter()
-                                .any(|&(rg, rts, rval)| rg == lg && rts <= lts && rval == rv),
-                            "ASOF match violated join predicate"
-                        );
-                    }
-                }
-            }
-        }
-        1 => {
-            // Vectorized range / inequality JOIN parity against reference oracle.
-            let mid = payload.len() / 2;
-            let left_rows = make_ts_table(&payload[..mid], 0, 16);
-            let right_rows = make_ts_table(&payload[mid..], 0, 16);
-            if left_rows.is_empty() || right_rows.is_empty() {
-                return;
-            }
-            let engine = QueryEngine::new()
-                .with_primary(to_batch_source("l", &left_rows))
-                .with_table("r", to_batch_source("r", &right_rows));
-            let sql = format!(
-                "SELECT COUNT(*) FROM input l JOIN r \
-                 ON l.grp = r.grp AND r.ts >= l.ts - {tol} AND r.ts <= l.ts + {tol}"
-            );
-            if let Ok(res) = engine.query_sql_serial(&sql)
-                && let Some(got) = res.rows().first().and_then(|r| r.first()).and_then(as_i64)
-            {
-                let mut expected = 0i64;
-                for &(lg, lts, _) in &left_rows {
-                    for &(rg, rts, _) in &right_rows {
-                        if lg == rg && rts >= lts - tol && rts <= lts + tol {
-                            expected += 1;
+            if (selector & 3) == 0 {
+                let sql = "SELECT l.grp, l.ts, l.l_val, r.r_val \
+                           FROM input l ASOF LEFT JOIN r ON l.grp = r.grp AND l.ts >= r.ts \
+                           ORDER BY l.grp, l.ts, l.l_val";
+                if let Ok(res) = engine.query_sql_serial(sql) {
+                    assert_eq!(res.rows().len(), left_rows.len());
+                    for row in res.rows() {
+                        if let (Some(lg), Some(lts), Some(rv)) =
+                            (as_i64(&row[0]), as_i64(&row[1]), as_i64(&row[3]))
+                        {
+                            assert!(
+                                right_rows
+                                    .iter()
+                                    .any(|&(rg, rts, rval)| rg == lg && rts <= lts && rval == rv),
+                                "ASOF match violated join predicate"
+                            );
                         }
                     }
                 }
-                assert_eq!(got, expected, "range join count mismatch vs oracle");
+            } else {
+                let sql = format!(
+                    "SELECT COUNT(*) FROM input l JOIN r \
+                     ON l.grp = r.grp AND r.ts >= l.ts - {tol} AND r.ts <= l.ts + {tol}"
+                );
+                if let Ok(res) = engine.query_sql_serial(&sql)
+                    && let Some(got) = res.rows().first().and_then(|r| r.first()).and_then(as_i64)
+                {
+                    let mut expected = 0i64;
+                    for &(lg, lts, _) in &left_rows {
+                        for &(rg, rts, _) in &right_rows {
+                            if lg == rg && rts >= lts - tol && rts <= lts + tol {
+                                expected += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(got, expected, "range join count mismatch vs oracle");
+                }
             }
         }
         2 => {

@@ -24,7 +24,7 @@ use super::spec::{
     ValidatorHook, ValidatorKind,
 };
 use crate::convert::{
-    DATETIME_MOD, DECIMAL_CLS, UUID_CLS, cached_import, date32_to_py, ts64_to_py,
+    DATETIME_MOD, DECIMAL_CLS, UUID_CLS, cached_import, date32_to_py, split_decimal_str, ts64_to_py,
 };
 
 /// Owned, format-agnostic captured value used by `DemandSink` `CaptureMode`, `TreeTape`,
@@ -348,41 +348,42 @@ pub fn decimal_from_text<'py>(py: Python<'py>, text: &str) -> PyResult<Bound<'py
     cls.call1((text,))
 }
 
-/// Constructs `datetime.date` from ISO-8601 `YYYY-MM-DD`.
-pub fn parse_date_py<'py>(py: Python<'py>, s: &str) -> Result<Bound<'py, PyAny>, &'static str> {
+fn parse_iso_temporal<'py>(
+    py: Python<'py>,
+    cls: &str,
+    s: &str,
+    norm_z: bool,
+    err_msg: &'static str,
+) -> Result<Bound<'py, PyAny>, &'static str> {
     let dt =
         cached_import(py, &DATETIME_MOD, "datetime", None).map_err(|_| "datetime import failed")?;
-    dt.getattr("date")
-        .and_then(|cls| cls.call_method1("fromisoformat", (s,)))
-        .map_err(|_| "Input should be a valid date in the format YYYY-MM-DD")
+    let norm = norm_z
+        .then(|| s.strip_suffix(['Z', 'z']).map(|p| format!("{p}+00:00")))
+        .flatten();
+    dt.getattr(cls)
+        .and_then(|c| c.call_method1("fromisoformat", (norm.as_deref().unwrap_or(s),)))
+        .map_err(|_| err_msg)
+}
+
+/// Constructs `datetime.date` from ISO-8601 `YYYY-MM-DD`.
+pub fn parse_date_py<'py>(py: Python<'py>, s: &str) -> Result<Bound<'py, PyAny>, &'static str> {
+    parse_iso_temporal(
+        py,
+        "date",
+        s,
+        false,
+        "Input should be a valid date in the format YYYY-MM-DD",
+    )
 }
 
 /// Constructs `datetime.datetime` from ISO-8601 (normalizing trailing `Z` for Python 3.9/3.10 `abi3-py39`).
 pub fn parse_datetime_py<'py>(py: Python<'py>, s: &str) -> Result<Bound<'py, PyAny>, &'static str> {
-    let dt =
-        cached_import(py, &DATETIME_MOD, "datetime", None).map_err(|_| "datetime import failed")?;
-    let normalized = if let Some(prefix) = s.strip_suffix(['Z', 'z']) {
-        format!("{prefix}+00:00")
-    } else {
-        s.to_owned()
-    };
-    dt.getattr("datetime")
-        .and_then(|cls| cls.call_method1("fromisoformat", (normalized.as_str(),)))
-        .map_err(|_| "Input should be a valid datetime")
+    parse_iso_temporal(py, "datetime", s, true, "Input should be a valid datetime")
 }
 
 /// Constructs `datetime.time` from ISO-8601 (normalizing trailing `Z` for Python 3.9/3.10 `abi3-py39`).
 pub fn parse_time_py<'py>(py: Python<'py>, s: &str) -> Result<Bound<'py, PyAny>, &'static str> {
-    let dt =
-        cached_import(py, &DATETIME_MOD, "datetime", None).map_err(|_| "datetime import failed")?;
-    let normalized = if let Some(prefix) = s.strip_suffix(['Z', 'z']) {
-        format!("{prefix}+00:00")
-    } else {
-        s.to_owned()
-    };
-    dt.getattr("time")
-        .and_then(|cls| cls.call_method1("fromisoformat", (normalized.as_str(),)))
-        .map_err(|_| "Input should be a valid time")
+    parse_iso_temporal(py, "time", s, true, "Input should be a valid time")
 }
 
 /// Parses an ISO-8601 duration (`P[nD]T[nH][nM][nS]`) or numeric seconds into `datetime.timedelta`.
@@ -390,15 +391,14 @@ pub fn parse_timedelta_str<'py>(
     py: Python<'py>,
     s: &str,
 ) -> Result<Bound<'py, PyAny>, &'static str> {
+    const BAD_DUR: &str = "Input should be a valid duration";
     let dt =
         cached_import(py, &DATETIME_MOD, "datetime", None).map_err(|_| "datetime import failed")?;
     let td_cls = dt
         .getattr("timedelta")
         .map_err(|_| "timedelta unavailable")?;
     if let Ok(secs) = s.parse::<f64>() {
-        return td_cls
-            .call1((0, secs))
-            .map_err(|_| "Input should be a valid duration");
+        return td_cls.call1((0, secs)).map_err(|_| BAD_DUR);
     }
     let (neg, rest) = match s.strip_prefix('-') {
         Some(r) => (true, r),
@@ -408,62 +408,45 @@ pub fn parse_timedelta_str<'py>(
         .strip_prefix('P')
         .ok_or("Input should be a valid ISO 8601 duration")?;
     let (date_part, time_part) = match rest.split_once('T') {
-        Some((d, t)) => {
-            if t.is_empty() {
-                return Err("Input should be a valid duration");
-            }
-            (d, t)
-        }
+        Some((d, t)) if !t.is_empty() => (d, t),
+        Some(_) => return Err(BAD_DUR),
         None => (rest, ""),
     };
-    let mut days = 0f64;
-    let mut secs = 0f64;
-    let mut saw_component = false;
-    let mut num = String::new();
-    for ch in date_part.chars() {
-        if ch.is_ascii_digit() || ch == '.' {
-            num.push(ch);
-        } else {
-            let v: f64 = num
-                .parse()
-                .map_err(|_| "Input should be a valid duration")?;
-            num.clear();
-            match ch {
-                'Y' => days += v * 365.0,
-                'W' => days += v * 7.0,
-                'D' => days += v,
-                _ => return Err("Input should be a valid duration"),
+    let (mut days, mut secs, mut saw_component) = (0f64, 0f64, false);
+    let mut parse_part = |part: &str, is_date: bool| -> Result<(), &'static str> {
+        let mut num = String::new();
+        for ch in part.chars() {
+            if ch.is_ascii_digit() || ch == '.' {
+                num.push(ch);
+            } else {
+                let v: f64 = num.parse().map_err(|_| BAD_DUR)?;
+                num.clear();
+                match (is_date, ch) {
+                    (true, 'Y') => days += v * 365.0,
+                    (true, 'W') => days += v * 7.0,
+                    (true, 'D') => days += v,
+                    (false, 'H') => secs += v * 3600.0,
+                    (false, 'M') => secs += v * 60.0,
+                    (false, 'S') => secs += v,
+                    _ => return Err(BAD_DUR),
+                }
+                saw_component = true;
             }
-            saw_component = true;
         }
-    }
-    if !num.is_empty() {
-        return Err("Input should be a valid duration");
-    }
-    for ch in time_part.chars() {
-        if ch.is_ascii_digit() || ch == '.' {
-            num.push(ch);
-        } else {
-            let v: f64 = num
-                .parse()
-                .map_err(|_| "Input should be a valid duration")?;
-            num.clear();
-            match ch {
-                'H' => secs += v * 3600.0,
-                'M' => secs += v * 60.0,
-                'S' => secs += v,
-                _ => return Err("Input should be a valid duration"),
-            }
-            saw_component = true;
+        if !num.is_empty() {
+            return Err(BAD_DUR);
         }
-    }
-    if !num.is_empty() || !saw_component {
-        return Err("Input should be a valid duration");
+        Ok(())
+    };
+    parse_part(date_part, true)?;
+    parse_part(time_part, false)?;
+    if !saw_component {
+        return Err(BAD_DUR);
     }
     let sign = if neg { -1.0 } else { 1.0 };
     td_cls
         .call1((sign * days, sign * secs))
-        .map_err(|_| "Input should be a valid duration")
+        .map_err(|_| BAD_DUR)
 }
 
 /// Constructs `uuid.UUID(s)`.
@@ -540,48 +523,30 @@ pub fn check_str_constraints<'a>(
 
 /// Validates numeric constraints (`gt`, `ge`, `lt`, `le`, `multiple_of`) against an `f64` value.
 pub fn check_num_constraints(c: &NumConstraints, val: f64, preview: &str, ec: &mut ErrorCollector) {
-    if let Some(gt) = c.gt
-        && !matches!(val.partial_cmp(&gt), Some(std::cmp::Ordering::Greater))
-    {
-        ec.push(
-            "greater_than",
-            format!("Input should be greater than {gt}"),
-            preview,
-        );
+    use std::cmp::Ordering as O;
+    macro_rules! check_cmp {
+        ($bound:expr, $pat:pat, $code:literal, $label:literal) => {
+            if let Some(b) = $bound
+                && !matches!(val.partial_cmp(&b), Some($pat))
+            {
+                ec.push($code, format!("Input should be {} {b}", $label), preview);
+            }
+        };
     }
-    if let Some(ge) = c.ge
-        && !matches!(
-            val.partial_cmp(&ge),
-            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
-        )
-    {
-        ec.push(
-            "greater_than_equal",
-            format!("Input should be greater than or equal to {ge}"),
-            preview,
-        );
-    }
-    if let Some(lt) = c.lt
-        && !matches!(val.partial_cmp(&lt), Some(std::cmp::Ordering::Less))
-    {
-        ec.push(
-            "less_than",
-            format!("Input should be less than {lt}"),
-            preview,
-        );
-    }
-    if let Some(le) = c.le
-        && !matches!(
-            val.partial_cmp(&le),
-            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-        )
-    {
-        ec.push(
-            "less_than_equal",
-            format!("Input should be less than or equal to {le}"),
-            preview,
-        );
-    }
+    check_cmp!(c.gt, O::Greater, "greater_than", "greater than");
+    check_cmp!(
+        c.ge,
+        O::Greater | O::Equal,
+        "greater_than_equal",
+        "greater than or equal to"
+    );
+    check_cmp!(c.lt, O::Less, "less_than", "less than");
+    check_cmp!(
+        c.le,
+        O::Less | O::Equal,
+        "less_than_equal",
+        "less than or equal to"
+    );
     if let Some(m) = c.multiple_of
         && m != 0.0
     {
@@ -632,15 +597,12 @@ struct NormDecimal<'a> {
 
 impl<'a> NormDecimal<'a> {
     fn parse(raw: &'a str) -> Option<Self> {
-        let rest = raw.strip_prefix(['-', '+']).unwrap_or(raw);
-        let (mant, mut exp) = match rest.find(['e', 'E']) {
-            Some(i) => (&rest[..i], rest[i + 1..].parse::<i128>().ok()?),
-            None => (rest, 0i128),
+        let (_, ip, fp, exp_str) = split_decimal_str(raw);
+        let mut exp = match exp_str {
+            Some(es) => es.parse::<i128>().ok()?,
+            None => 0i128,
         };
-        let (mut int, mut frac) = match mant.split_once('.') {
-            Some((ip, fp)) => (ip.as_bytes(), fp.as_bytes()),
-            None => (mant.as_bytes(), &[][..]),
-        };
+        let (mut int, mut frac) = (ip.as_bytes(), fp.as_bytes());
         if (int.is_empty() && frac.is_empty())
             || !int.iter().all(u8::is_ascii_digit)
             || !frac.iter().all(u8::is_ascii_digit)
@@ -796,18 +758,11 @@ pub fn check_decimal_constraints<'py>(
         && (max_digits.is_some() || decimal_places.is_some())
         && let Ok(s) = obj.str().and_then(|st| Ok(st.to_cow()?.into_owned()))
     {
-        let rest = s.strip_prefix(['-', '+']).unwrap_or(&s);
-        let (mant, exp_res) = match rest.find(['e', 'E']) {
-            Some(i) => {
-                let exp_s = &rest[i + 1..];
-                (
-                    &rest[..i],
-                    exp_s.parse::<i64>().map_err(|_| exp_s.starts_with('-')),
-                )
-            }
-            None => (rest, Ok(0i64)),
+        let (_, ip, fp, exp_str) = split_decimal_str(&s);
+        let exp_res = match exp_str {
+            Some(es) => es.parse::<i64>().map_err(|_| es.starts_with('-')),
+            None => Ok(0i64),
         };
-        let (ip, fp) = mant.split_once('.').unwrap_or((mant, ""));
         let (frac_len, total) = match exp_res {
             Ok(exp) => {
                 let raw_scale = (fp.len() as i128) - i128::from(exp);

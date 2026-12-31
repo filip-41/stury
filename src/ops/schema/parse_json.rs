@@ -30,7 +30,7 @@ use super::{SchemaDialect, SchemaError, SchemaLoadOptions, SchemaResolver};
 const RECURSIVE_ANCHOR_NAME: &str = "__recursive_root__";
 const DEFAULT_BASE_URI: &str = "urn:stury:root";
 
-fn opt_u32(val: &JVal, key: &str, ptr: &str) -> Result<Option<u32>, SchemaError> {
+fn opt_u32(val: &SchemaLiteral, key: &str, ptr: &str) -> Result<Option<u32>, SchemaError> {
     val.get(key)
         .map(|v| {
             v.as_u32_nonneg().ok_or_else(|| {
@@ -40,20 +40,24 @@ fn opt_u32(val: &JVal, key: &str, ptr: &str) -> Result<Option<u32>, SchemaError>
         .transpose()
 }
 fn req_obj<'a>(
-    v: &'a JVal,
+    v: &'a SchemaLiteral,
     key: &str,
     ptr: &str,
-) -> Result<&'a [(String, Arc<JVal>)], SchemaError> {
+) -> Result<&'a [(String, SchemaLiteral)], SchemaError> {
     v.as_object()
         .ok_or_else(|| SchemaError::invalid(ptr, format!("`{key}` must be an object")))
 }
-fn req_arr<'a>(v: &'a JVal, key: &str, ptr: &str) -> Result<&'a [Arc<JVal>], SchemaError> {
+fn req_arr<'a>(
+    v: &'a SchemaLiteral,
+    key: &str,
+    ptr: &str,
+) -> Result<&'a [SchemaLiteral], SchemaError> {
     v.as_array()
         .ok_or_else(|| SchemaError::invalid(ptr, format!("`{key}` must be an array")))
 }
 fn intern_str_arr(
     doc: &mut SchemaDoc,
-    arr: &[Arc<JVal>],
+    arr: &[SchemaLiteral],
     key: &str,
     ptr: &str,
 ) -> Result<Vec<super::SymbolId>, SchemaError> {
@@ -65,57 +69,17 @@ fn intern_str_arr(
         })
         .collect()
 }
-#[derive(Debug)]
-enum JVal {
-    Null,
-    Bool(bool),
-    Number(Decimal128),
-    String(String),
-    Array(Vec<Arc<JVal>>),
-    Object(Vec<(String, Arc<JVal>)>),
-}
-macro_rules! jval_as {
-    ($fn_name:ident, $pat:pat => $ret:expr, $ty:ty) => {
-        fn $fn_name(&self) -> Option<$ty> {
-            match self {
-                $pat => Some($ret),
-                _ => None,
-            }
-        }
-    };
-}
-
-impl JVal {
-    jval_as!(as_object, Self::Object(e) => e, &[(String, Arc<JVal>)]);
-    jval_as!(as_str, Self::String(s) => s.as_str(), &str);
-    jval_as!(as_bool, Self::Bool(b) => *b, bool);
-    jval_as!(as_decimal, Self::Number(d) => *d, Decimal128);
-    jval_as!(as_array, Self::Array(a) => a, &[Arc<JVal>]);
-    fn get(&self, key: &str) -> Option<&Arc<JVal>> {
-        self.as_object()?
-            .iter()
-            .rev()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v)
+fn follow_lit_path<'a>(mut cur: &'a SchemaLiteral, path: &[usize]) -> &'a SchemaLiteral {
+    for &idx in path {
+        cur = match cur {
+            SchemaLiteral::Object(es) => &es[idx].1,
+            SchemaLiteral::Array(a) => &a[idx],
+            _ => cur,
+        };
     }
-    fn as_u32_nonneg(&self) -> Option<u32> {
-        let d = self.as_decimal()?.normalize();
-        (d.scale == 0 && d.mantissa >= 0).then(|| u32::try_from(d.mantissa).ok())?
-    }
-    fn to_literal(&self) -> SchemaLiteral {
-        match self {
-            Self::Null => SchemaLiteral::Null,
-            Self::Bool(b) => SchemaLiteral::Bool(*b),
-            Self::Number(d) => SchemaLiteral::Number(d.normalize()),
-            Self::String(s) => SchemaLiteral::String(s.clone()),
-            Self::Array(a) => SchemaLiteral::Array(a.iter().map(|v| v.to_literal()).collect()),
-            Self::Object(e) => {
-                SchemaLiteral::object(e.iter().map(|(k, v)| (k.clone(), v.to_literal())).collect())
-            }
-        }
-    }
+    cur
 }
-fn parse_json_ast(src: &[u8], max_depth: usize) -> Result<Arc<JVal>, SchemaError> {
+fn parse_json_ast(src: &[u8], max_depth: usize) -> Result<Arc<SchemaLiteral>, SchemaError> {
     let tape = json::build(src).map_err(|e| SchemaError::Syntax {
         dialect: SchemaDialect::JsonDraft202012,
         offset: usize::try_from(e.offset).unwrap_or(usize::MAX),
@@ -129,15 +93,21 @@ fn parse_json_ast(src: &[u8], max_depth: usize) -> Result<Arc<JVal>, SchemaError
         });
     }
     let mut scratch = Vec::new();
-    tape_to_jval(&tape, 0, 0, max_depth, &mut scratch)
+    Ok(Arc::new(tape_to_schema_lit(
+        &tape,
+        0,
+        0,
+        max_depth,
+        &mut scratch,
+    )?))
 }
-fn tape_to_jval(
+fn tape_to_schema_lit(
     tape: &TreeTape<'_>,
     idx: usize,
     depth: usize,
     max_depth: usize,
     scratch: &mut Vec<u8>,
-) -> Result<Arc<JVal>, SchemaError> {
+) -> Result<SchemaLiteral, SchemaError> {
     if depth > max_depth {
         return Err(SchemaError::LimitExceeded {
             limit: "json schema nesting depth",
@@ -148,11 +118,11 @@ fn tape_to_jval(
         offset: 0,
         message: String::from("truncated JSON tape"),
     })?;
-    let val = match node.kind() {
-        Some(TapeKind::Null) => JVal::Null,
-        Some(TapeKind::False) => JVal::Bool(false),
-        Some(TapeKind::True) => JVal::Bool(true),
-        Some(TapeKind::String) => JVal::String(tape.decode_string_lossy(node, scratch)),
+    Ok(match node.kind() {
+        Some(TapeKind::Null) => SchemaLiteral::Null,
+        Some(TapeKind::False) => SchemaLiteral::Bool(false),
+        Some(TapeKind::True) => SchemaLiteral::Bool(true),
+        Some(TapeKind::String) => SchemaLiteral::String(tape.decode_string_lossy(node, scratch)),
         Some(TapeKind::Number) => {
             let s = core::str::from_utf8(tape.raw_bytes(node).unwrap_or(&[])).map_err(|_| {
                 SchemaError::Syntax {
@@ -167,25 +137,33 @@ fn tape_to_jval(
                     format!("numeric literal `{s}` out of Decimal128 range"),
                 )
             })?;
-            JVal::Number(d)
+            SchemaLiteral::Number(d)
         }
         Some(TapeKind::Array) => {
             let mut items = Vec::new();
             for cur in tape_children(tape, idx) {
-                items.push(tape_to_jval(tape, cur, depth + 1, max_depth, scratch)?);
+                items.push(tape_to_schema_lit(
+                    tape,
+                    cur,
+                    depth + 1,
+                    max_depth,
+                    scratch,
+                )?);
             }
-            JVal::Array(items)
+            SchemaLiteral::Array(items)
         }
         Some(TapeKind::Object) => {
             let mut entries = Vec::new();
             for (k, _, vi) in tape_obj_entries(tape, idx, scratch) {
-                entries.push((k, tape_to_jval(tape, vi, depth + 1, max_depth, scratch)?));
+                entries.push((
+                    k,
+                    tape_to_schema_lit(tape, vi, depth + 1, max_depth, scratch)?,
+                ));
             }
-            JVal::Object(entries)
+            SchemaLiteral::Object(entries)
         }
-        _ => JVal::Null,
-    };
-    Ok(Arc::new(val))
+        _ => SchemaLiteral::Null,
+    })
 }
 fn decode_json_pointer_token(raw: &str) -> String {
     let pct = percent_decode(raw);
@@ -242,9 +220,10 @@ struct IndexedNode {
     assert_format: bool,
     name_hint: Option<String>,
     pointer: String,
-    val: Arc<JVal>,
+    path: Vec<usize>,
 }
 struct LoadedDoc {
+    root: Arc<SchemaLiteral>,
     root_resource_id: u32,
     root_idx: usize,
     nodes: Vec<IndexedNode>,
@@ -276,6 +255,7 @@ struct JsonSchemaLoader<'a> {
     compiled_map: BTreeMap<(usize, usize), SchemaNodeId>,
     meta_cache: BTreeMap<String, (Option<SchemaDialect>, VocabSet)>,
     indexed_count: usize,
+    cur_path: Vec<usize>,
 }
 /// Parses and compiles a JSON Schema document (Draft-04, Draft-06, Draft-07, Draft 2019-09, or Draft 2020-12).
 pub fn parse_json_schema(
@@ -298,6 +278,7 @@ pub fn parse_json_schema(
         compiled_map: BTreeMap::new(),
         meta_cache: BTreeMap::new(),
         indexed_count: 0,
+        cur_path: Vec::new(),
     };
     let default_dialect = opts.dialect.unwrap_or(SchemaDialect::JsonDraft202012);
     let (detected_dialect, vocab, _) = loader.resolve_schema_header(
@@ -318,7 +299,7 @@ pub fn parse_json_schema(
 fn compute_assert_format(
     dialect: SchemaDialect,
     vocab: VocabSet,
-    val: &JVal,
+    val: &SchemaLiteral,
     opts: &SchemaLoadOptions,
 ) -> bool {
     let inline_vocab_fmt = val
@@ -408,7 +389,7 @@ impl JsonSchemaLoader<'_> {
     }
     fn resolve_schema_header(
         &mut self,
-        val: &JVal,
+        val: &SchemaLiteral,
         active_base: &str,
         fallback_dialect: SchemaDialect,
         fallback_vocab: VocabSet,
@@ -430,7 +411,7 @@ impl JsonSchemaLoader<'_> {
     }
     fn register_document(
         &mut self,
-        root_val: &Arc<JVal>,
+        root_val: &Arc<SchemaLiteral>,
         retrieval_uri: &str,
         dialect: SchemaDialect,
         vocab: VocabSet,
@@ -440,6 +421,7 @@ impl JsonSchemaLoader<'_> {
         let initial_base = String::from(strip_fragment(retrieval_uri).0);
         let root_res_id = self.alloc_resource(&initial_base, doc_idx, 0)?;
         self.loaded_docs.push(LoadedDoc {
+            root: Arc::clone(root_val),
             root_resource_id: root_res_id,
             root_idx: 0,
             nodes: Vec::new(),
@@ -453,6 +435,7 @@ impl JsonSchemaLoader<'_> {
             assert_format,
             depth: 0,
         };
+        self.cur_path.clear();
         let root_local = self.index_value(ctx, root_val, "", &initial_base, None, true)?;
         self.loaded_docs[doc_idx].root_idx = root_local;
         self.resource_meta[root_res_id as usize].root_local_idx = root_local;
@@ -487,7 +470,7 @@ impl JsonSchemaLoader<'_> {
     fn index_value(
         &mut self,
         mut ctx: CompileCtx,
-        val: &Arc<JVal>,
+        val: &SchemaLiteral,
         pointer: &str,
         cur_base: &str,
         name_hint: Option<String>,
@@ -602,7 +585,7 @@ impl JsonSchemaLoader<'_> {
             assert_format: ctx.assert_format,
             name_hint,
             pointer: String::from(pointer),
-            val: Arc::clone(val),
+            path: self.cur_path.clone(),
         });
         self.loaded_docs[ctx.doc_idx]
             .by_pointer
@@ -621,14 +604,12 @@ impl JsonSchemaLoader<'_> {
             depth: ctx.depth + 1,
             ..ctx
         };
-        match val.as_ref() {
-            JVal::Object(entries) => {
-                for (k, v) in entries {
+        match val {
+            SchemaLiteral::Object(entries) if is_schema_pos => {
+                for (ei, (k, v)) in entries.iter().enumerate() {
                     let cp = format!("{pointer}/{}", escape_json_pointer_seg(k));
                     let ks = k.as_str();
-                    if !is_schema_pos {
-                        continue;
-                    }
+                    self.cur_path.push(ei);
                     match ks {
                         "$defs" | "definitions" | "properties" | "patternProperties"
                         | "dependentSchemas" | "dependencies"
@@ -636,19 +617,22 @@ impl JsonSchemaLoader<'_> {
                         {
                             let _ =
                                 self.index_value(child_ctx, v, &cp, &active_base, None, false)?;
-                            for (mk, mv) in v.as_object().unwrap() {
+                            for (mi, (mk, mv)) in v.as_object().unwrap().iter().enumerate() {
                                 let ep = format!("{cp}/{}", escape_json_pointer_seg(mk));
                                 let is_s = !(ks == "dependencies" && mv.as_array().is_some());
                                 let hint =
                                     matches!(ks, "$defs" | "definitions").then(|| mk.clone());
+                                self.cur_path.push(mi);
                                 let _ =
                                     self.index_value(child_ctx, mv, &ep, &active_base, hint, is_s)?;
+                                self.cur_path.pop();
                             }
                         }
                         "allOf" | "anyOf" | "oneOf" | "prefixItems" | "items"
                             if v.as_array().is_some() =>
                         {
                             for (i, item) in v.as_array().unwrap().iter().enumerate() {
+                                self.cur_path.push(i);
                                 let _ = self.index_value(
                                     child_ctx,
                                     item,
@@ -657,6 +641,7 @@ impl JsonSchemaLoader<'_> {
                                     None,
                                     true,
                                 )?;
+                                self.cur_path.pop();
                             }
                         }
                         "additionalProperties"
@@ -680,16 +665,18 @@ impl JsonSchemaLoader<'_> {
                                 self.index_value(child_ctx, v, &cp, &active_base, None, true)?;
                         }
                         "const" | "enum" | "default" | "examples" => {}
-                        _ if matches!(v.as_ref(), JVal::Object(_) | JVal::Array(_)) => {
+                        _ if matches!(v, SchemaLiteral::Object(_) | SchemaLiteral::Array(_)) => {
                             let _ =
                                 self.index_value(child_ctx, v, &cp, &active_base, None, false)?;
                         }
                         _ => {}
                     }
+                    self.cur_path.pop();
                 }
             }
-            JVal::Array(items) if !is_schema_pos => {
+            SchemaLiteral::Array(items) if !is_schema_pos => {
                 for (i, item) in items.iter().enumerate() {
+                    self.cur_path.push(i);
                     let _ = self.index_value(
                         child_ctx,
                         item,
@@ -698,6 +685,7 @@ impl JsonSchemaLoader<'_> {
                         None,
                         false,
                     )?;
+                    self.cur_path.pop();
                 }
             }
             _ => {}
@@ -756,22 +744,34 @@ impl JsonSchemaLoader<'_> {
                 if let Some(&local) = self.loaded_docs[doc_idx].by_pointer.get(&target_ptr) {
                     local
                 } else {
-                    let found = {
-                        let mut cur = &self.loaded_docs[doc_idx].nodes[root_local].val;
-                        for s in &segs {
-                            cur = match cur.as_ref() {
-                                JVal::Object(_) => cur.get(s),
-                                JVal::Array(a) => s.parse::<usize>().ok().and_then(|i| a.get(i)),
-                                _ => None,
-                            }
-                            .ok_or_else(|| {
-                                SchemaError::UnresolvedRef {
-                                    uri: String::from(uri_ref),
+                    let (root, mut found_path) =
+                        {
+                            let doc = &self.loaded_docs[doc_idx];
+                            let root = Arc::clone(&doc.root);
+                            let mut cur_path = doc.nodes[root_local].path.clone();
+                            let mut cur = follow_lit_path(&root, &cur_path);
+                            for s in &segs {
+                                let (idx, next) = match cur {
+                                    SchemaLiteral::Object(es) => es
+                                        .iter()
+                                        .enumerate()
+                                        .rev()
+                                        .find(|(_, (k, _))| k == s)
+                                        .map(|(i, (_, v))| (i, v)),
+                                    SchemaLiteral::Array(a) => s
+                                        .parse::<usize>()
+                                        .ok()
+                                        .and_then(|i| a.get(i).map(|v| (i, v))),
+                                    _ => None,
                                 }
-                            })?;
-                        }
-                        Arc::clone(cur)
-                    };
+                                .ok_or_else(|| SchemaError::UnresolvedRef {
+                                    uri: String::from(uri_ref),
+                                })?;
+                                cur_path.push(idx);
+                                cur = next;
+                            }
+                            (root, cur_path)
+                        };
                     let rn = &self.loaded_docs[doc_idx].nodes[root_local];
                     let idx_ctx = CompileCtx {
                         doc_idx,
@@ -781,7 +781,12 @@ impl JsonSchemaLoader<'_> {
                         assert_format: rn.assert_format,
                         depth: 0,
                     };
-                    self.index_value(idx_ctx, &found, &target_ptr, target_base, None, true)?
+                    let target_val = follow_lit_path(&root, &found_path);
+                    core::mem::swap(&mut self.cur_path, &mut found_path);
+                    let res =
+                        self.index_value(idx_ctx, target_val, &target_ptr, target_base, None, true);
+                    core::mem::swap(&mut self.cur_path, &mut found_path);
+                    res?
                 }
             }
             Some(anchor) => {
@@ -816,8 +821,9 @@ impl JsonSchemaLoader<'_> {
         self.doc.check_node_budget(self.opts.max_nodes)?;
         let placeholder = self.doc.push_true()?;
         self.compiled_map.insert((doc_idx, local_idx), placeholder);
-        let (res_id, dialect, vocab, assert_format, pointer, name_hint, val) = {
-            let n = &self.loaded_docs[doc_idx].nodes[local_idx];
+        let (res_id, dialect, vocab, assert_format, pointer, name_hint, root, path) = {
+            let doc = &self.loaded_docs[doc_idx];
+            let n = &doc.nodes[local_idx];
             (
                 n.resource_id,
                 n.dialect,
@@ -825,9 +831,11 @@ impl JsonSchemaLoader<'_> {
                 n.assert_format,
                 n.pointer.clone(),
                 n.name_hint.clone(),
-                Arc::clone(&n.val),
+                Arc::clone(&doc.root),
+                n.path.clone(),
             )
         };
+        let val = follow_lit_path(&root, &path);
         let is_res_root = self.resource_meta[res_id as usize].root_local_idx == local_idx;
         if is_res_root {
             self.doc.resources[res_id as usize].root_node = placeholder;
@@ -853,7 +861,7 @@ impl JsonSchemaLoader<'_> {
             assert_format,
             depth: depth + 1,
         };
-        let mut compiled = self.compile_jval(ctx, &pointer, &val, name_hint.as_deref())?;
+        let mut compiled = self.compile_lit(ctx, &pointer, val, name_hint.as_deref())?;
         if is_res_root {
             compiled.flags |= node_flags::IS_RESOURCE_ROOT;
         }
@@ -876,17 +884,21 @@ impl JsonSchemaLoader<'_> {
         }
         Ok(placeholder)
     }
-    fn compile_jval(
+    fn compile_lit(
         &mut self,
         ctx: CompileCtx,
         pointer: &str,
-        val: &JVal,
+        val: &SchemaLiteral,
         name_hint: Option<&str>,
     ) -> Result<SchemaNode, SchemaError> {
         match val {
-            JVal::Bool(true) => Ok(SchemaNode::new(NodeKind::True, SchemaType::ANY_JSON, 0, 0)),
-            JVal::Bool(false) => Ok(SchemaNode::new(NodeKind::False, SchemaType::EMPTY, 0, 0)),
-            JVal::Object(_) => self.compile_schema_object(ctx, pointer, val, name_hint),
+            SchemaLiteral::Bool(true) => {
+                Ok(SchemaNode::new(NodeKind::True, SchemaType::ANY_JSON, 0, 0))
+            }
+            SchemaLiteral::Bool(false) => {
+                Ok(SchemaNode::new(NodeKind::False, SchemaType::EMPTY, 0, 0))
+            }
+            SchemaLiteral::Object(_) => self.compile_schema_object(ctx, pointer, val, name_hint),
             _ => Err(SchemaError::invalid(
                 pointer,
                 "JSON Schema must be an object or boolean",
@@ -897,7 +909,7 @@ impl JsonSchemaLoader<'_> {
         &mut self,
         ctx: CompileCtx,
         ptr: &str,
-        val: &JVal,
+        val: &SchemaLiteral,
         kw: &str,
     ) -> Result<Option<SchemaNodeId>, SchemaError> {
         val.get(kw)
@@ -908,12 +920,12 @@ impl JsonSchemaLoader<'_> {
         &mut self,
         ctx: CompileCtx,
         cp: &str,
-        val: &JVal,
+        val: &SchemaLiteral,
     ) -> Result<SchemaNodeId, SchemaError> {
         if let Some(&local_idx) = self.loaded_docs[ctx.doc_idx].by_pointer.get(cp) {
             return self.compile_ref_target(ctx.doc_idx, local_idx, ctx.depth);
         }
-        let node = self.compile_jval(
+        let node = self.compile_lit(
             CompileCtx {
                 depth: ctx.depth + 1,
                 ..ctx
@@ -928,7 +940,7 @@ impl JsonSchemaLoader<'_> {
         &mut self,
         ctx: CompileCtx,
         pointer: &str,
-        val: &JVal,
+        val: &SchemaLiteral,
         name_hint: Option<&str>,
     ) -> Result<SchemaNode, SchemaError> {
         let mut parts: Vec<SchemaNodeId> = Vec::new();
@@ -977,12 +989,12 @@ impl JsonSchemaLoader<'_> {
             && ctx.dialect != SchemaDialect::JsonDraft04
             && let Some(cv) = val.get("const")
         {
-            parts.push(self.doc.push_const(type_mask, cv.to_literal())?);
+            parts.push(self.doc.push_const(type_mask, cv.to_canonical())?);
         }
         if has_val && let Some(ev) = val.get("enum") {
             let lits = req_arr(ev, "enum", pointer)?
                 .iter()
-                .map(|v| v.to_literal())
+                .map(SchemaLiteral::to_canonical)
                 .collect();
             parts.push(self.doc.push_enum(type_mask, lits)?);
         }
@@ -1085,13 +1097,13 @@ impl JsonSchemaLoader<'_> {
     }
     fn extract_meta(
         &mut self,
-        val: &JVal,
+        val: &SchemaLiteral,
         name_hint: Option<&str>,
     ) -> Result<(NodeMeta, bool), SchemaError> {
         let default_literal = match val.get("default") {
             Some(d) => {
                 let id = to_u32(self.doc.literals.len(), "literals overflow")?;
-                self.doc.literals.push(d.to_literal());
+                self.doc.literals.push(d.to_canonical());
                 Some(id)
             }
             None => None,
@@ -1171,7 +1183,7 @@ impl JsonSchemaLoader<'_> {
         ctx: CompileCtx,
         ptr: &str,
         kw: &str,
-        items: &[Arc<JVal>],
+        items: &[SchemaLiteral],
     ) -> Result<Vec<SchemaNodeId>, SchemaError> {
         let mut ids = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
@@ -1181,7 +1193,7 @@ impl JsonSchemaLoader<'_> {
     }
     fn parse_str_spec(
         &mut self,
-        val: &JVal,
+        val: &SchemaLiteral,
         has_validation: bool,
         assert_format: bool,
         ptr: &str,
@@ -1234,7 +1246,7 @@ impl JsonSchemaLoader<'_> {
         &mut self,
         spec: &mut ObjectSpec,
         tk: &str,
-        arr: &[Arc<JVal>],
+        arr: &[SchemaLiteral],
         kw: &str,
         ptr: &str,
     ) -> Result<(), SchemaError> {
@@ -1251,7 +1263,7 @@ impl JsonSchemaLoader<'_> {
         ptr: &str,
         kw: &str,
         tk: &str,
-        v: &JVal,
+        v: &SchemaLiteral,
     ) -> Result<(), SchemaError> {
         let trigger = self.doc.intern(tk);
         let schema = self.compile_child(
@@ -1266,7 +1278,7 @@ impl JsonSchemaLoader<'_> {
         &mut self,
         ctx: CompileCtx,
         ptr: &str,
-        val: &JVal,
+        val: &SchemaLiteral,
     ) -> Result<Option<ObjectSpec>, SchemaError> {
         let (mut spec, mut active) = (ObjectSpec::default(), false);
         let is_2019_plus = matches!(
@@ -1379,7 +1391,7 @@ impl JsonSchemaLoader<'_> {
         &mut self,
         ctx: CompileCtx,
         ptr: &str,
-        val: &JVal,
+        val: &SchemaLiteral,
     ) -> Result<Option<(ArraySpec, u32)>, SchemaError> {
         let (mut spec, mut active, mut flags) = (ArraySpec::default(), false, 0u32);
         let is_2019_plus = matches!(
@@ -1459,7 +1471,7 @@ impl JsonSchemaLoader<'_> {
     }
 }
 fn parse_type_mask(
-    val: &JVal,
+    val: &SchemaLiteral,
     dialect: SchemaDialect,
     ptr: &str,
 ) -> Result<SchemaType, SchemaError> {
@@ -1498,7 +1510,7 @@ fn parse_type_mask(
     }
 }
 fn parse_num_spec(
-    val: &JVal,
+    val: &SchemaLiteral,
     dialect: SchemaDialect,
     ptr: &str,
 ) -> Result<Option<NumSpec>, SchemaError> {

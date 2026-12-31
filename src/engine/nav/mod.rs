@@ -15,7 +15,7 @@
 mod automata;
 mod display;
 mod eval;
-mod index;
+pub(crate) mod index;
 mod iregexp;
 mod pred;
 #[allow(unused_imports)]

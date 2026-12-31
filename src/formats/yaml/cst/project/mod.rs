@@ -1170,25 +1170,6 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
         charge_expanded: bool,
     ) -> Result<(), EE> {
         let tree = self.backend.tree();
-        match B::node_kind(tree, root)? {
-            ProjKind::Scalar => {
-                if charge_expanded {
-                    self.charge_expansion_node(0)?;
-                }
-                return self.validate_scalar_tag(root, charge_expanded);
-            }
-            ProjKind::Alias => {
-                if charge_expanded {
-                    self.charge_expansion_node(0)?;
-                }
-                let (_, target) = self.lookup_anchor_at(root)?;
-                if self.active_containers.contains(&target) || self.expanding.contains(&target) {
-                    return Err(EE::SyntaxError);
-                }
-                return Ok(());
-            }
-            ProjKind::Seq | ProjKind::Map => {}
-        }
         let saved_active = self.active_containers.len();
         let base_depth = self.depth;
         let mut stack = core::mem::take(&mut self.scratch_validate_stack);
@@ -1568,47 +1549,30 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
                                 {
                                     let (direct_keys, merged_seen) =
                                         self.merge_frames.last_mut().ok_or(EE::InvalidTarget)?;
-                                    if self.dup_policy == DuplicateKeyPolicy::All {
-                                        let out_start = out.len();
-                                        for entry in local.drain(..) {
-                                            let Some(rk) = entry.rk.as_ref() else {
-                                                continue;
-                                            };
-                                            if direct_keys.contains(rk, seed)
-                                                || merged_seen.contains(rk, seed)
-                                            {
-                                                if inline_direct {
-                                                    skipped_vals.push(entry.val);
-                                                }
-                                                continue;
+                                    let out_start = out.len();
+                                    for entry in local.drain(..) {
+                                        if !entry.keep {
+                                            if inline_direct {
+                                                skipped_vals.push(entry.val);
                                             }
-                                            out.push(entry);
+                                            continue;
                                         }
-                                        for entry in &mut out[out_start..] {
-                                            if let Some(rk) = entry.rk.take() {
-                                                merged_seen.insert(rk, seed);
+                                        let Some(rk) = entry.rk.as_ref() else {
+                                            continue;
+                                        };
+                                        if direct_keys.contains(rk, seed)
+                                            || merged_seen.contains(rk, seed)
+                                        {
+                                            if inline_direct {
+                                                skipped_vals.push(entry.val);
                                             }
+                                            continue;
                                         }
-                                    } else {
-                                        for mut entry in local.drain(..) {
-                                            if !entry.keep {
-                                                if inline_direct {
-                                                    skipped_vals.push(entry.val);
-                                                }
-                                                continue;
-                                            }
-                                            let Some(rk) = entry.rk.take() else {
-                                                continue;
-                                            };
-                                            if direct_keys.contains(&rk, seed)
-                                                || !merged_seen.insert(rk, seed)
-                                            {
-                                                if inline_direct {
-                                                    skipped_vals.push(entry.val);
-                                                }
-                                                continue;
-                                            }
-                                            out.push(entry);
+                                        out.push(entry);
+                                    }
+                                    for entry in &mut out[out_start..] {
+                                        if let Some(rk) = entry.rk.take() {
+                                            merged_seen.insert(rk, seed);
                                         }
                                     }
                                 }

@@ -28,8 +28,8 @@ use stury::ops::schema::codegen::{self, CodegenOptions, CodegenTarget, PythonSty
 use stury::ops::schema::{
     CompatMode, CompatVerdict, Decimal128, ExecTier, InferOptions, SchemaDialect, SchemaDoc,
     SchemaError, SchemaInferrer, SchemaLoadOptions, SchemaResolver, SubsumptionOptions,
-    SubsumptionVerdict, ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport,
-    ValidationStats, analyze_impact, analyze_json_schema_impact, load_schema, sniff_schema_dialect,
+    ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport, ValidationStats,
+    analyze_impact, analyze_json_schema_impact, load_schema, sniff_schema_dialect,
     validate_batch_named, validate_batch_named_with_cancel, validate_json_bytes,
     validate_json_bytes_with_cancel, validate_tape, validate_tape_with_cancel,
     validate_xml_bytes_with_cancel, validate_xml_internal_dtd_with_options_and_cancel,
@@ -894,10 +894,6 @@ impl SchemaResolver for FsResolver {
         self.used.set(used.saturating_add(buf.len() as u64));
         Some(Cow::Owned(buf))
     }
-}
-
-pub(crate) fn parse_schema_dialect_name(s: &str) -> Option<SchemaDialect> {
-    SchemaDialect::from_name(s)
 }
 
 pub(crate) fn detect_schema_dialect(
@@ -1863,21 +1859,30 @@ fn add_fail_paths(r: &ValidationReport, fails: &mut BTreeSet<String>) {
     }
 }
 
+fn parse_schema_output_target(raw: &str) -> Option<CodegenTarget> {
+    match CodegenTarget::from_name(raw)? {
+        t @ (CodegenTarget::JsonSchema202012
+        | CodegenTarget::SqlDdl
+        | CodegenTarget::Proto
+        | CodegenTarget::Avro) => Some(t),
+        _ => None,
+    }
+}
+
 fn run_infer(o: &CliOptions) -> Res {
     if o.files.is_empty() && io::stdin().is_terminal() {
         return Err(E::usage(
             "stury: schema infer requires input file(s) or piped stdin",
         ));
     }
-    let dl = o.schema_dialect.as_deref().map(str::to_ascii_lowercase);
-    let target = match dl.as_deref() {
-        None | Some("json-schema" | "json" | "json-schema-2020-12") => {
-            CodegenTarget::JsonSchema202012
-        }
-        Some("sql-ddl" | "sql" | "ddl") => CodegenTarget::SqlDdl,
-        Some("proto" | "protobuf") => CodegenTarget::Proto,
-        Some("avro" | "avsc") => CodegenTarget::Avro,
-        Some(x) => return Err(E::usage(format!("stury: --dialect: invalid '{x}'"))),
+    let target = match o.schema_dialect.as_deref() {
+        None => CodegenTarget::JsonSchema202012,
+        Some(raw) => parse_schema_output_target(raw).ok_or_else(|| {
+            E::usage(format!(
+                "stury: --dialect: invalid '{}'",
+                raw.to_ascii_lowercase()
+            ))
+        })?,
     };
     let mut io_opts = InferOptions::default();
     io_opts.two_pass = o.schema_two_pass;
@@ -2016,12 +2021,14 @@ fn require_two<'a>(o: &'a CliOptions, sub: &str) -> Result<(&'a str, &'a str), E
 
 fn run_impact(o: &CliOptions) -> Res {
     let (old_p, new_p) = require_two(o, "impact")?;
-    let mraw = o.schema_mode.as_deref().map(str::to_ascii_lowercase);
-    let (mode, ms) = match mraw.as_deref() {
-        None | Some("backward") => (CompatMode::Backward, "backward"),
-        Some("forward") => (CompatMode::Forward, "forward"),
-        Some("full") => (CompatMode::Full, "full"),
-        Some(x) => return Err(E::usage(format!("stury: --mode: invalid '{x}'"))),
+    let mode = match o.schema_mode.as_deref() {
+        None => CompatMode::Backward,
+        Some(raw) => CompatMode::from_name(raw).ok_or_else(|| {
+            E::usage(format!(
+                "stury: --mode: invalid '{}'",
+                raw.to_ascii_lowercase()
+            ))
+        })?,
     };
     let (old_s, new_s) = (load_schema_raw(old_p, o)?, load_schema_raw(new_p, o)?);
     let sub = SubsumptionOptions::default();
@@ -2037,35 +2044,13 @@ fn run_impact(o: &CliOptions) -> Res {
         analyze_impact(&old_s.doc, &new_s.doc, mode, &sub)
     };
     let res = if json_mode(o) {
-        let fs = rep
-            .findings
-            .iter()
-            .map(|f| {
-                let mut obj = Obj::new()
-                    .s("pointer", &f.pointer)
-                    .s("change_kind", &f.change_kind)
-                    .s("classification", f.classification.as_str())
-                    .s("summary", &f.summary);
-                if let SubsumptionVerdict::No(ce) = &f.verdict {
-                    obj = obj
-                        .s("witness", &ce.witness_json)
-                        .s("violated_rule", &ce.violated_rule)
-                        .s("failing_path", &ce.failing_path);
-                }
-                obj.build()
-            })
-            .collect();
-        write_json(
-            o,
-            &Obj::new()
-                .s("mode", ms)
-                .s("verdict", rep.verdict.as_str())
-                .list("findings", fs)
-                .b("requires_data_scan", rep.migration.requires_data_scan)
-                .build(),
-        )?
+        write_out(o, &format!("{}\n", rep.to_json_string(None)))?
     } else {
-        let mut buf = format!("mode: {ms}\nverdict: {}\n", rep.verdict.as_str());
+        let mut buf = format!(
+            "mode: {}\nverdict: {}\n",
+            mode.as_str(),
+            rep.verdict.as_str()
+        );
         for f in &rep.findings {
             let p = if f.pointer.is_empty() {
                 "<root>"
@@ -2161,16 +2146,12 @@ fn run_codegen(o: &CliOptions) -> Res {
         .schema_target
         .as_deref()
         .ok_or_else(|| E::usage("stury: schema codegen requires --target"))?;
-    let target = match raw.to_ascii_lowercase().as_str() {
-        "rust" | "rs" => CodegenTarget::Rust,
-        "ts" | "typescript" => CodegenTarget::TypeScript,
-        "python" | "py" => CodegenTarget::Python,
-        "sql" | "sql-ddl" | "ddl" => CodegenTarget::SqlDdl,
-        "json-schema" | "json" | "jsonschema" => CodegenTarget::JsonSchema202012,
-        "proto" | "protobuf" => CodegenTarget::Proto,
-        "avro" | "avsc" => CodegenTarget::Avro,
-        x => return Err(E::usage(format!("stury: --target: unknown '{x}'"))),
-    };
+    let target = CodegenTarget::from_name(raw).ok_or_else(|| {
+        E::usage(format!(
+            "stury: --target: unknown '{}'",
+            raw.to_ascii_lowercase()
+        ))
+    })?;
     emit_cg(o, &load_schema_doc(schema_path, o)?, target)
 }
 
@@ -2181,17 +2162,11 @@ fn run_convert(o: &CliOptions) -> Res {
         ));
     };
     let target = if let Some(raw) = o.schema_convert_to.as_deref() {
-        match SchemaDialect::from_name(raw) {
-            Some(SchemaDialect::JsonDraft202012) => CodegenTarget::JsonSchema202012,
-            Some(SchemaDialect::SqlDdl) => CodegenTarget::SqlDdl,
-            Some(SchemaDialect::Proto) => CodegenTarget::Proto,
-            Some(SchemaDialect::Avro) => CodegenTarget::Avro,
-            _ => {
-                return Err(E::usage(format!(
-                    "stury: --to: unsupported schema convert target '{raw}' (expected: json-schema, sql-ddl, proto, avro)"
-                )));
-            }
-        }
+        parse_schema_output_target(raw).ok_or_else(|| {
+            E::usage(format!(
+                "stury: --to: unsupported schema convert target '{raw}' (expected: json-schema, sql-ddl, proto, avro)"
+            ))
+        })?
     } else if let Some(to_fmt) = o.to {
         match to_fmt {
             OutputFormat::Format(F::Json) => CodegenTarget::JsonSchema202012,

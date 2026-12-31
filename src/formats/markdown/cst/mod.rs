@@ -19,7 +19,8 @@ use crate::host::NeverCancel;
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
     CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, InsertSpec, PatchPlan,
-    PatchReq, PatchStep, Position, ValueSpec, parse_canonical_index, patch_caps,
+    PatchReq, PatchStep, Position, ValueSpec, impl_driver_delegates, parse_canonical_index,
+    patch_caps,
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::layout::EditError;
@@ -204,16 +205,6 @@ pub(super) fn node_text_string(tree: &CstTree, nid: NodeId) -> String {
     String::from_utf8_lossy(&buf).into_owned()
 }
 
-pub(super) fn parent_and_slot(tree: &CstTree, nid: NodeId) -> Option<(NodeId, usize)> {
-    let parent = tree.parent_of(nid);
-    if parent.is_none() {
-        return None;
-    }
-    let target = ChildId::node(nid).ok()?;
-    let slot = tree.children_of(parent).iter().position(|&c| c == target)?;
-    Some((parent, slot))
-}
-
 /// Locates the live frontmatter node and body token in `tree`, if present.
 pub(crate) fn frontmatter_info(tree: &CstTree) -> Option<FrontmatterInfo> {
     let doc = doc_node(tree)?;
@@ -348,67 +339,23 @@ pub(crate) fn insert_new_frontmatter(
 // ---------------------------------------------------------------------------
 
 impl CstEditDriver for MarkdownCstAdapter {
-    fn parse(&self, src: SourceBuf) -> Result<CstTree, EditError> {
-        parse_markdown_cst(src)
-    }
-
-    fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EditError> {
-        super::validate_markdown(bytes, &MarkdownOptions::default(), &NeverCancel)
-            .map_err(map_md_err)
-    }
-
-    fn project_tape<'t>(
-        &self,
-        tree: &'t CstTree,
-    ) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
-        project_markdown_tape(tree)
-    }
-
-    fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> {
-        doc_node(tree).or_else(|| Some(tree.root()))
-    }
-
-    fn resolve_step(
-        &self,
-        tree: &mut CstTree,
-        cur: NodeId,
-        step: EditStep<'_>,
-    ) -> Result<NodeId, EditError> {
-        let target = path::resolve_single_node_step(tree, cur, step)?;
-        md_target_node(tree, target)
-    }
-
-    fn set(&self, tree: &mut CstTree, target: ChildId, value: ValueSpec) -> Result<(), EditError> {
-        let nid = target.as_node().ok_or(EditError::InvalidTarget)?;
-        edit::set_node_value(tree, nid, value)
-    }
-
-    fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EditError> {
-        let nid = target.as_node().ok_or(EditError::InvalidTarget)?;
-        edit::replace_node_raw(tree, nid, raw)
-    }
-
-    fn insert(
-        &self,
-        tree: &mut CstTree,
-        container: ChildId,
-        pos: Position,
-        spec: InsertSpec,
-    ) -> Result<NodeId, EditError> {
-        let nid = container.as_node().ok_or(EditError::InvalidTarget)?;
-        apply_md_insert(tree, MdTarget::Node(nid), pos, spec)
-    }
-
-    fn delete(
-        &self,
-        tree: &mut CstTree,
-        target: ChildId,
-        _policy: CommentPolicy,
-    ) -> Result<DeleteOutcome, EditError> {
-        let nid = target.as_node().ok_or(EditError::InvalidTarget)?;
-        edit::delete_node(tree, nid)?;
-        Ok(DeleteOutcome::default())
-    }
+    impl_driver_delegates!(
+        fn parse(&self, src: SourceBuf) -> Result<CstTree, EditError> = parse_markdown_cst(src);
+        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EditError> = super::validate_markdown(bytes, &MarkdownOptions::default(), &NeverCancel).map_err(map_md_err);
+        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> = project_markdown_tape(tree);
+        fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> = doc_node(tree).or_else(|| Some(tree.root()));
+        fn resolve_step(&self, tree: &mut CstTree, cur: NodeId, step: EditStep<'_>) -> Result<NodeId, EditError> = md_target_node(tree, path::resolve_single_node_step(tree, cur, step)?);
+        fn set(&self, tree: &mut CstTree, target: ChildId, value: ValueSpec) -> Result<(), EditError> = edit::set_node_value(tree, target.as_node().ok_or(EditError::InvalidTarget)?, value);
+        fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EditError> = edit::replace_node_raw(tree, target.as_node().ok_or(EditError::InvalidTarget)?, raw);
+        fn insert(&self, tree: &mut CstTree, container: ChildId, pos: Position, spec: InsertSpec) -> Result<NodeId, EditError> = apply_md_insert(tree, MdTarget::Node(container.as_node().ok_or(EditError::InvalidTarget)?), pos, spec);
+        fn delete(&self, tree: &mut CstTree, target: ChildId, _policy: CommentPolicy) -> Result<DeleteOutcome, EditError> = { edit::delete_node(tree, target.as_node().ok_or(EditError::InvalidTarget)?)?; Ok(DeleteOutcome::default()) };
+        fn reorder(&self, _tree: &mut CstTree, _container: ChildId, _new_order: &[usize]) -> Result<(), EditError> = Err(EditError::LayoutConflict);
+        fn set_fact(&self, tree: &mut CstTree, target: ChildId, fact: FactEdit) -> Result<(), EditError> = apply_md_set_fact(tree, MdTarget::Node(target.as_node().ok_or(EditError::InvalidTarget)?), fact);
+        fn delete_fact(&self, tree: &mut CstTree, target: ChildId, selector: FactSelector) -> Result<(), EditError> = apply_md_delete_fact(tree, MdTarget::Node(target.as_node().ok_or(EditError::InvalidTarget)?), selector);
+        fn flow_to_block(&self, _tree: &mut CstTree, _target: ChildId, _indent: usize, _tab: bool) -> Result<(), EditError> = Err(EditError::LayoutConflict);
+        fn patch_caps(&self) -> u8 = patch_caps::SPECIAL_SEG | patch_caps::MULTI_STEP;
+        fn is_virtual_leaf_seg(&self, seg: &str) -> bool = seg.starts_with('@') || seg == "#text";
+    );
 
     fn rename(&self, tree: &mut CstTree, target: ChildId, new_key: &str) -> Result<(), EditError> {
         let nid = target.as_node().ok_or(EditError::InvalidTarget)?;
@@ -417,57 +364,6 @@ impl CstEditDriver for MarkdownCstAdapter {
             return edit::set_node_value(tree, ht, ValueSpec::String(String::from(new_key)));
         }
         Err(EditError::InvalidTarget)
-    }
-
-    fn reorder(
-        &self,
-        _tree: &mut CstTree,
-        _container: ChildId,
-        _new_order: &[usize],
-    ) -> Result<(), EditError> {
-        Err(EditError::LayoutConflict)
-    }
-
-    fn set_fact(
-        &self,
-        tree: &mut CstTree,
-        target: ChildId,
-        fact: FactEdit,
-    ) -> Result<(), EditError> {
-        let nid = target.as_node().ok_or(EditError::InvalidTarget)?;
-        apply_md_set_fact(tree, MdTarget::Node(nid), fact)
-    }
-
-    fn delete_fact(
-        &self,
-        tree: &mut CstTree,
-        target: ChildId,
-        selector: FactSelector,
-    ) -> Result<(), EditError> {
-        let nid = target.as_node().ok_or(EditError::InvalidTarget)?;
-        apply_md_delete_fact(tree, MdTarget::Node(nid), selector)
-    }
-
-    fn flow_to_block(
-        &self,
-        _tree: &mut CstTree,
-        _target: ChildId,
-        _indent: usize,
-        _tab: bool,
-    ) -> Result<(), EditError> {
-        Err(EditError::LayoutConflict)
-    }
-
-    fn block_to_flow(&self, _tree: &mut CstTree, _target: ChildId) -> Result<(), EditError> {
-        Err(EditError::LayoutConflict)
-    }
-
-    fn patch_caps(&self) -> u8 {
-        patch_caps::SPECIAL_SEG | patch_caps::MULTI_STEP
-    }
-
-    fn is_virtual_leaf_seg(&self, seg: &str) -> bool {
-        seg.starts_with('@') || seg == "#text"
     }
 
     fn is_mutable_map_container(&self, tree: &CstTree, nid: NodeId) -> bool {
@@ -559,8 +455,8 @@ impl CstEditDriver for MarkdownCstAdapter {
 
     fn plan_patch(
         &self,
-        tree: &CstTree,
-        nid: NodeId,
+        _tree: &CstTree,
+        _nid: NodeId,
         req: PatchReq<'_>,
     ) -> Result<PatchPlan, EditError> {
         let PatchReq::Leaf { seg, value } = req else {
@@ -591,9 +487,6 @@ impl CstEditDriver for MarkdownCstAdapter {
                 )))),
             };
         }
-        if seg == "#text" && is_kind(tree, nid, SK_FRONTMATTER) {
-            return Ok(PatchPlan::Default);
-        }
         Ok(PatchPlan::Default)
     }
 }
@@ -608,6 +501,31 @@ mod tests {
     fn parse_tree(md: &str) -> CstTree {
         let src = SourceBuf::from_utf8(md.as_bytes().to_vec()).expect("utf8");
         parse_markdown_cst(src).expect("parse_markdown_cst")
+    }
+
+    fn md_resolve(tree: &CstTree, path: &str) -> Result<MdTarget, EditError> {
+        let steps: Vec<EditStep<'_>> = path
+            .split('/')
+            .map(|seg| {
+                if let Some(a) = seg.strip_prefix('@') {
+                    EditStep::Attr(a)
+                } else if let Ok(i) = seg.parse::<usize>() {
+                    EditStep::Index(i)
+                } else {
+                    EditStep::Key(seg)
+                }
+            })
+            .collect();
+        resolve_md_path(tree, &steps)
+    }
+
+    fn md_set_str(tree: &mut CstTree, path: &str, s: &str) -> Result<(), EditError> {
+        let tgt = md_resolve(tree, path)?;
+        apply_md_set(tree, tgt, ValueSpec::String(String::from(s)))
+    }
+
+    fn rendered(tree: &CstTree) -> String {
+        String::from_utf8(tree.render()).unwrap()
     }
 
     #[test]
@@ -646,32 +564,17 @@ mod tests {
             "Trailing prose untouched!\n",
         );
         let mut tree = parse_tree(md);
-        let target = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("tables"),
-                EditStep::Index(0),
-                EditStep::Key("rows"),
-                EditStep::Index(0),
-                EditStep::Key("Status"),
-            ],
-        )
-        .expect("resolve table cell");
-        apply_md_set(
-            &mut tree,
-            target,
-            ValueSpec::String(String::from("Shipped|v2")),
-        )
-        .unwrap();
+        md_set_str(&mut tree, "tables/0/rows/0/Status", "Shipped|v2").unwrap();
         let edits = tree.render_edits();
         assert_eq!(edits.len(), 1, "expected 1 minimal splice: {edits:?}");
         let out = apply_edits(md.as_bytes(), &edits);
-        let out_s = core::str::from_utf8(&out).unwrap();
-        let expected = md.replace(
-            "| Alpha | Pending | keep me |",
-            "| Alpha | Shipped\\|v2 | keep me |",
+        assert_eq!(
+            core::str::from_utf8(&out).unwrap(),
+            md.replace(
+                "| Alpha | Pending | keep me |",
+                "| Alpha | Shipped\\|v2 | keep me |",
+            )
         );
-        assert_eq!(out_s, expected);
     }
 
     #[test]
@@ -684,12 +587,11 @@ mod tests {
             "Keep this paragraph verbatim.\n",
         );
         let mut tree = parse_tree(md);
-        let t0 = resolve_md_path(&tree, &[EditStep::Key("tasks"), EditStep::Index(0)]).unwrap();
-        let t1 = resolve_md_path(&tree, &[EditStep::Key("tasks"), EditStep::Index(1)]).unwrap();
-        let t2 = resolve_md_path(&tree, &[EditStep::Key("tasks"), EditStep::Index(2)]).unwrap();
+        let t0 = md_resolve(&tree, "tasks/0").unwrap();
+        let t1 = md_resolve(&tree, "tasks/1").unwrap();
         apply_md_set(&mut tree, t0, ValueSpec::Bool(true)).unwrap();
         apply_md_set(&mut tree, t1, ValueSpec::Bool(false)).unwrap();
-        apply_md_set(&mut tree, t2, ValueSpec::String(String::from("checked"))).unwrap();
+        md_set_str(&mut tree, "tasks/2", "checked").unwrap();
         let edits = tree.render_edits();
         assert_eq!(
             edits.len(),
@@ -697,12 +599,10 @@ mod tests {
             "each checkbox should be a 1-byte edit: {edits:?}"
         );
         for e in &edits {
-            assert_eq!(e.end - e.start, 1);
-            assert_eq!(e.replacement.len(), 1);
+            assert_eq!((e.end - e.start, e.replacement.len()), (1, 1));
         }
-        let out = String::from_utf8(tree.render()).unwrap();
         assert_eq!(
-            out,
+            rendered(&tree),
             concat!(
                 "# Checklist\n\n",
                 "  * [x] First item with [link](https://a.example)\n",
@@ -717,45 +617,11 @@ mod tests {
     fn surgical_link_href_text_and_title_edits() {
         let md = "Prefix prose. Visit [Old Docs](https://old.example \"v1\") and [FAQ](https://faq.example). Suffix.\n";
         let mut tree = parse_tree(md);
-        let href = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("links"),
-                EditStep::Index(0),
-                EditStep::Key("href"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(
-            &mut tree,
-            href,
-            ValueSpec::String(String::from("https://new.example/v2")),
-        )
-        .unwrap();
-        let text = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("links"),
-                EditStep::Index(0),
-                EditStep::Key("text"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(&mut tree, text, ValueSpec::String(String::from("New Docs"))).unwrap();
-        let title = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("links"),
-                EditStep::Index(0),
-                EditStep::Key("title"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(&mut tree, title, ValueSpec::String(String::from("v2"))).unwrap();
-
-        let out = String::from_utf8(tree.render()).unwrap();
+        md_set_str(&mut tree, "links/0/href", "https://new.example/v2").unwrap();
+        md_set_str(&mut tree, "links/0/text", "New Docs").unwrap();
+        md_set_str(&mut tree, "links/0/title", "v2").unwrap();
         assert_eq!(
-            out,
+            rendered(&tree),
             "Prefix prose. Visit [New Docs](https://new.example/v2 \"v2\") and [FAQ](https://faq.example). Suffix.\n"
         );
     }
@@ -773,47 +639,16 @@ mod tests {
             "Untouched FAQ prose.\n",
         );
         let mut tree = parse_tree(md);
-        let body = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("sections"),
-                EditStep::Key("install"),
-                EditStep::Key("body"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(
+        md_set_str(
             &mut tree,
-            body,
-            ValueSpec::String(String::from("Run `cargo install stury`.")),
+            "sections/install/body",
+            "Run `cargo install stury`.",
         )
         .unwrap();
-
-        let faq_h = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("sections"),
-                EditStep::Key("faq"),
-                EditStep::Key("heading"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(
-            &mut tree,
-            faq_h,
-            ValueSpec::String(String::from("Questions")),
-        )
-        .unwrap();
-
-        let legacy =
-            resolve_md_path(&tree, &[EditStep::Key("sections"), EditStep::Key("legacy")]).unwrap();
+        md_set_str(&mut tree, "sections/faq/heading", "Questions").unwrap();
+        let legacy = md_resolve(&tree, "sections/legacy").unwrap();
         apply_md_delete(&mut tree, legacy).unwrap();
-
-        let overview = resolve_md_path(
-            &tree,
-            &[EditStep::Key("sections"), EditStep::Key("overview")],
-        )
-        .unwrap();
+        let overview = md_resolve(&tree, "sections/overview").unwrap();
         apply_md_insert(
             &mut tree,
             overview,
@@ -824,10 +659,8 @@ mod tests {
             },
         )
         .unwrap();
-
-        let out = String::from_utf8(tree.render()).unwrap();
         assert_eq!(
-            out,
+            rendered(&tree),
             concat!(
                 "# Overview\n\n",
                 "Untouched overview prose.\n\n",
@@ -850,50 +683,10 @@ mod tests {
             "```python\r\nprint(1)\r\n```\r\n",
         );
         let mut tree = parse_tree(md);
-
-        let h = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("sections"),
-                EditStep::Index(0),
-                EditStep::Key("heading"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(&mut tree, h, ValueSpec::String(String::from("Renamed"))).unwrap();
-
-        let notes2 = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("sections"),
-                EditStep::Key("notes-1"),
-                EditStep::Key("body"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(
-            &mut tree,
-            notes2,
-            ValueSpec::String(String::from("Updated second.")),
-        )
-        .unwrap();
-
-        let l0_href = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("links"),
-                EditStep::Index(0),
-                EditStep::Key("href"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(
-            &mut tree,
-            l0_href,
-            ValueSpec::String(String::from("https://example.com/my page")),
-        )
-        .unwrap();
-        let l0 = resolve_md_path(&tree, &[EditStep::Key("links"), EditStep::Index(0)]).unwrap();
+        md_set_str(&mut tree, "sections/0/heading", "Renamed").unwrap();
+        md_set_str(&mut tree, "sections/notes-1/body", "Updated second.").unwrap();
+        md_set_str(&mut tree, "links/0/href", "https://example.com/my page").unwrap();
+        let l0 = md_resolve(&tree, "links/0").unwrap();
         apply_md_set_fact(
             &mut tree,
             l0,
@@ -903,33 +696,10 @@ mod tests {
             },
         )
         .unwrap();
-        let l1_href = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("links"),
-                EditStep::Index(1),
-                EditStep::Key("href"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(
-            &mut tree,
-            l1_href,
-            ValueSpec::String(String::from("https://auto.new")),
-        )
-        .unwrap();
+        md_set_str(&mut tree, "links/1/href", "https://auto.new").unwrap();
+        assert!(md_resolve(&tree, "sections/notes-1/pre").is_err());
 
-        let lang = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("sections"),
-                EditStep::Key("notes-1"),
-                EditStep::Key("pre"),
-            ],
-        );
-        assert!(lang.is_err());
-
-        let out = String::from_utf8(tree.render()).unwrap();
+        let out = rendered(&tree);
         assert!(out.starts_with("Renamed\r\n=====\r\n\r\n"), "{out:?}");
         assert!(
             out.contains("[a](<https://example.com/my page> \"My Page\")"),
@@ -941,49 +711,20 @@ mod tests {
             "{out:?}"
         );
 
-        let l0_again =
-            resolve_md_path(&tree, &[EditStep::Key("links"), EditStep::Index(0)]).unwrap();
+        let l0_again = md_resolve(&tree, "links/0").unwrap();
         apply_md_delete_fact(
             &mut tree,
             l0_again,
             FactSelector::XmlAttr(String::from("title")),
         )
         .unwrap();
-        let out2 = String::from_utf8(tree.render()).unwrap();
-        assert!(
-            out2.contains("[a](<https://example.com/my page>)"),
-            "{out2:?}"
-        );
+        assert!(rendered(&tree).contains("[a](<https://example.com/my page>)"));
 
-        let code_md = "# Code\n\n```js\nconst x = 1;\n```\n\nFooter.\n";
-        let mut ctree = parse_tree(code_md);
-        let clang = resolve_md_path(
-            &ctree,
-            &[
-                EditStep::Key("section"),
-                EditStep::Key("pre"),
-                EditStep::Key("lang"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(&mut ctree, clang, ValueSpec::String(String::from("ts"))).unwrap();
-        let cbody = resolve_md_path(
-            &ctree,
-            &[
-                EditStep::Key("section"),
-                EditStep::Key("pre"),
-                EditStep::Key("body"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(
-            &mut ctree,
-            cbody,
-            ValueSpec::String(String::from("const x: number = 2;")),
-        )
-        .unwrap();
+        let mut ctree = parse_tree("# Code\n\n```js\nconst x = 1;\n```\n\nFooter.\n");
+        md_set_str(&mut ctree, "section/pre/lang", "ts").unwrap();
+        md_set_str(&mut ctree, "section/pre/body", "const x: number = 2;").unwrap();
         assert_eq!(
-            String::from_utf8(ctree.render()).unwrap(),
+            rendered(&ctree),
             "# Code\n\n```ts\nconst x: number = 2;\n```\n\nFooter.\n"
         );
     }
@@ -1002,27 +743,12 @@ mod tests {
         );
         let mut tree = parse_tree(md);
         assert_eq!(tree.render(), md.as_bytes());
-        // Only the 1 real link should be resolved under `links`.
-        let l0 = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("links"),
-                EditStep::Index(0),
-                EditStep::Key("href"),
-            ],
-        )
-        .expect("real link");
         assert!(
-            resolve_md_path(&tree, &[EditStep::Key("links"), EditStep::Index(1)]).is_err(),
+            md_resolve(&tree, "links/1").is_err(),
             "links inside fenced/indented code blocks in list items must not be SK_LINK"
         );
-        apply_md_set(
-            &mut tree,
-            l0,
-            ValueSpec::String(String::from("https://updated.example")),
-        )
-        .unwrap();
-        let out = String::from_utf8(tree.render()).unwrap();
+        md_set_str(&mut tree, "links/0/href", "https://updated.example").unwrap();
+        let out = rendered(&tree);
         assert!(out.contains("[real](https://updated.example)"), "{out}");
         assert!(out.contains("[fake_fenced](https://fake.example)"), "{out}");
         assert!(
@@ -1036,15 +762,13 @@ mod tests {
         let md = "- - [ ] Task\n- - [x] Done\n";
         let mut tree = parse_tree(md);
         assert_eq!(tree.render(), md.as_bytes());
-
-        let t0 = resolve_md_path(&tree, &[EditStep::Key("tasks"), EditStep::Index(0)]).unwrap();
-        let t1 = resolve_md_path(&tree, &[EditStep::Key("tasks"), EditStep::Index(1)]).unwrap();
+        let (t0, t1) = (
+            md_resolve(&tree, "tasks/0").unwrap(),
+            md_resolve(&tree, "tasks/1").unwrap(),
+        );
         apply_md_set(&mut tree, t0, ValueSpec::Bool(true)).unwrap();
         apply_md_set(&mut tree, t1, ValueSpec::Bool(false)).unwrap();
-        assert_eq!(
-            String::from_utf8(tree.render()).unwrap(),
-            "- - [x] Task\n- - [ ] Done\n"
-        );
+        assert_eq!(rendered(&tree), "- - [x] Task\n- - [ ] Done\n");
     }
 
     #[test]
@@ -1052,28 +776,10 @@ mod tests {
         let md = "#\n\nBody.\n";
         let mut tree = parse_tree(md);
         assert_eq!(tree.render(), md.as_bytes());
-
-        let h = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("sections"),
-                EditStep::Index(0),
-                EditStep::Key("heading"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(&mut tree, h, ValueSpec::String(String::from("Hello"))).unwrap();
-        assert_eq!(
-            String::from_utf8(tree.render()).unwrap(),
-            "# Hello\n\nBody.\n"
-        );
-
-        // Subsequent update remains `# World\n` without doubling spaces.
-        apply_md_set(&mut tree, h, ValueSpec::String(String::from("World"))).unwrap();
-        assert_eq!(
-            String::from_utf8(tree.render()).unwrap(),
-            "# World\n\nBody.\n"
-        );
+        md_set_str(&mut tree, "sections/0/heading", "Hello").unwrap();
+        assert_eq!(rendered(&tree), "# Hello\n\nBody.\n");
+        md_set_str(&mut tree, "sections/0/heading", "World").unwrap();
+        assert_eq!(rendered(&tree), "# World\n\nBody.\n");
     }
 
     #[test]
@@ -1081,154 +787,53 @@ mod tests {
         let md =
             "See [a](https://a.example) and [b](<https://b.example>) and <https://c.example>.\n";
         let mut tree = parse_tree(md);
-
-        let a_href = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("links"),
-                EditStep::Index(0),
-                EditStep::Key("href"),
-            ],
-        )
-        .unwrap();
-        let b_href = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("links"),
-                EditStep::Index(1),
-                EditStep::Key("href"),
-            ],
-        )
-        .unwrap();
-        let c_href = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("links"),
-                EditStep::Index(2),
-                EditStep::Key("href"),
-            ],
-        )
-        .unwrap();
-
-        // Reject CR/LF in inline and angle-bracketed links.
+        for (path, bad) in [
+            ("links/0/href", "https://a.example\nbad"),
+            ("links/1/href", "https://b.example\rbad"),
+            ("links/2/href", "https://c.example/has space"),
+            ("links/2/href", "https://c.example/\x01"),
+            ("links/2/href", ""),
+        ] {
+            assert_eq!(
+                md_set_str(&mut tree, path, bad),
+                Err(EditError::UnspellableValue)
+            );
+        }
+        md_set_str(&mut tree, "links/0/href", "https://a.example/dir\\").unwrap();
+        md_set_str(&mut tree, "links/1/href", "https://b.example/dir\\").unwrap();
         assert_eq!(
-            apply_md_set(
-                &mut tree,
-                a_href,
-                ValueSpec::String(String::from("https://a.example\nbad")),
-            ),
-            Err(EditError::UnspellableValue)
-        );
-        assert_eq!(
-            apply_md_set(
-                &mut tree,
-                b_href,
-                ValueSpec::String(String::from("https://b.example\rbad")),
-            ),
-            Err(EditError::UnspellableValue)
-        );
-        // Reject whitespace/controls/empty in autolinks.
-        assert_eq!(
-            apply_md_set(
-                &mut tree,
-                c_href,
-                ValueSpec::String(String::from("https://c.example/has space")),
-            ),
-            Err(EditError::UnspellableValue)
-        );
-        assert_eq!(
-            apply_md_set(
-                &mut tree,
-                c_href,
-                ValueSpec::String(String::from("https://c.example/\x01")),
-            ),
-            Err(EditError::UnspellableValue)
-        );
-        assert_eq!(
-            apply_md_set(&mut tree, c_href, ValueSpec::String(String::new())),
-            Err(EditError::UnspellableValue)
-        );
-
-        // Trailing backslash before `>` is escaped cleanly (and wraps bare link in `<...>`).
-        apply_md_set(
-            &mut tree,
-            a_href,
-            ValueSpec::String(String::from("https://a.example/dir\\")),
-        )
-        .unwrap();
-        apply_md_set(
-            &mut tree,
-            b_href,
-            ValueSpec::String(String::from("https://b.example/dir\\")),
-        )
-        .unwrap();
-        let out = String::from_utf8(tree.render()).unwrap();
-        assert_eq!(
-            out,
+            rendered(&tree),
             "See [a](<https://a.example/dir\\\\>) and [b](<https://b.example/dir\\\\>) and <https://c.example>.\n"
         );
     }
 
     #[test]
     fn set_list_item_text_preserves_nested_sublist() {
-        let md = concat!(
-            "- [ ] Parent item\n",
-            "  - Child one\n",
-            "  - Child two\n",
-            "- Second top\n",
-        );
+        let md = "- [ ] Parent item\n  - Child one\n  - Child two\n- Second top\n";
         let mut tree = parse_tree(md);
-        let txt = resolve_md_path(
-            &tree,
-            &[
-                EditStep::Key("tasks"),
-                EditStep::Index(0),
-                EditStep::Key("text"),
-            ],
-        )
-        .unwrap();
-        apply_md_set(
-            &mut tree,
-            txt,
-            ValueSpec::String(String::from("Updated parent")),
-        )
-        .unwrap();
+        md_set_str(&mut tree, "tasks/0/text", "Updated parent").unwrap();
         assert_eq!(
-            String::from_utf8(tree.render()).unwrap(),
-            concat!(
-                "- [ ] Updated parent\n",
-                "  - Child one\n",
-                "  - Child two\n",
-                "- Second top\n",
-            )
+            rendered(&tree),
+            "- [ ] Updated parent\n  - Child one\n  - Child two\n- Second top\n"
         );
     }
 
     #[test]
     fn frontmatter_lang_mutation_updates_delimiters_and_rejects_invalid() {
-        let md = "---\ntitle: Hi\n---\n\n# Body\n";
-        let mut tree = parse_tree(md);
-        let lang = resolve_md_path(
-            &tree,
-            &[EditStep::Key("frontmatter"), EditStep::Attr("lang")],
-        )
-        .unwrap();
+        let mut tree = parse_tree("---\ntitle: Hi\n---\n\n# Body\n");
         assert_eq!(
-            apply_md_set(&mut tree, lang, ValueSpec::String(String::from("xml"))),
+            md_set_str(&mut tree, "frontmatter/@lang", "xml"),
             Err(EditError::UnspellableValue)
         );
-        apply_md_set(&mut tree, lang, ValueSpec::String(String::from("toml"))).unwrap();
-        assert_eq!(
-            String::from_utf8(tree.render()).unwrap(),
-            "+++\ntitle: Hi\n+++\n\n# Body\n"
-        );
+        md_set_str(&mut tree, "frontmatter/@lang", "toml").unwrap();
+        assert_eq!(rendered(&tree), "+++\ntitle: Hi\n+++\n\n# Body\n");
         assert_eq!(frontmatter_info(&tree).unwrap().lang, "toml");
     }
 
     #[test]
     fn adversarial_100kib_inline_link_scans_run_in_linear_time() {
         let n = 100 * 1024;
-        let cases = [
+        for (idx, input) in [
             "[".repeat(n),
             format!("{}{}", "[".repeat(n / 2), "]".repeat(n / 2)),
             format!("{}[ok](https://ok.example)", "[".repeat(n)),
@@ -1237,8 +842,10 @@ mod tests {
             "` ".repeat(n / 2),
             "[a](".repeat(n / 4),
             "[a](u \"".repeat(n / 7),
-        ];
-        for (idx, input) in cases.iter().enumerate() {
+        ]
+        .iter()
+        .enumerate()
+        {
             let tree = parse_tree(input);
             assert_eq!(
                 tree.render(),
@@ -1246,11 +853,9 @@ mod tests {
                 "roundtrip mismatch on adversarial case {idx}"
             );
         }
-        // Verify the trailing valid link in `[[[...[ok](https://ok.example)` was still found!
-        let nested_with_valid = format!("{}[ok](https://ok.example)\n", "[".repeat(n));
-        let tree = parse_tree(&nested_with_valid);
+        let tree = parse_tree(&format!("{}[ok](https://ok.example)\n", "[".repeat(n)));
         assert!(
-            resolve_md_path(&tree, &[EditStep::Key("links"), EditStep::Index(0)]).is_ok(),
+            md_resolve(&tree, "links/0").is_ok(),
             "valid trailing link after 100 KiB unmatched `[` must still be indexed"
         );
     }
@@ -1260,171 +865,103 @@ mod tests {
         use crate::model::NodeKind as NK;
         use crate::model::cst::editor::TapeProvenance;
 
-        // 1. Heading inside blockquote must NOT steal the real top-level SK_HEADING.
-        let md_bq = "> # Quoted\n\n# Real\n";
-        let tree_bq = parse_tree(md_bq);
-        let (tape_bq, _, prov_bq) = parse::project_markdown_tape(&tree_bq).unwrap();
-        let mut h1_mapped = Vec::new();
-        for (i, n) in tape_bq.nodes().iter().enumerate() {
-            if n.kind() == Some(NK::Element)
-                && tape_bq
-                    .nodes()
-                    .get(i + 1)
-                    .and_then(|&t| tape_bq.raw_bytes(t))
-                    == Some(b"h1")
-                && let TapeProvenance::Direct(cid) = prov_bq[i]
-                && let Some(nid) = cid.as_node()
-            {
-                h1_mapped.push((tree_bq.kind_of(nid), node_text_string(&tree_bq, nid)));
-            }
-        }
-        assert_eq!(h1_mapped.len(), 2);
+        let collect_direct_mapped = |md: &str, tag: &[u8]| -> Vec<(Option<SK>, String)> {
+            let tree = parse_tree(md);
+            let (tape, _, prov) = parse::project_markdown_tape(&tree).unwrap();
+            tape.nodes()
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| {
+                    (n.kind() == Some(NK::Element)
+                        && tape.nodes().get(i + 1).and_then(|&t| tape.raw_bytes(t)) == Some(tag))
+                    .then(|| match prov[i] {
+                        TapeProvenance::Direct(cid) => cid
+                            .as_node()
+                            .map(|nid| (tree.kind_of(nid), node_text_string(&tree, nid))),
+                        _ => None,
+                    })
+                    .flatten()
+                })
+                .collect()
+        };
+
+        let h1 = collect_direct_mapped("> # Quoted\n\n# Real\n", b"h1");
+        assert_eq!(h1.len(), 2);
         assert_ne!(
-            h1_mapped[0].0,
+            h1[0].0,
             Some(SK_HEADING),
             "blockquote heading must not steal real SK_HEADING"
         );
-        assert_eq!(h1_mapped[1].0, Some(SK_HEADING));
-        assert!(h1_mapped[1].1.contains("Real"));
+        assert_eq!(h1[1].0, Some(SK_HEADING));
+        assert!(h1[1].1.contains("Real"));
 
-        // 2. `<p>` inside loose list items must NOT steal a later top-level SK_PARAGRAPH.
-        let md_list = "- one\n\n- two\n\nAfter list.\n";
-        let tree_list = parse_tree(md_list);
-        let (tape_list, _, prov_list) = parse::project_markdown_tape(&tree_list).unwrap();
-        let mut p_mapped = Vec::new();
-        for (i, n) in tape_list.nodes().iter().enumerate() {
-            if n.kind() == Some(NK::Element)
-                && tape_list
-                    .nodes()
-                    .get(i + 1)
-                    .and_then(|&t| tape_list.raw_bytes(t))
-                    == Some(b"p")
-                && let TapeProvenance::Direct(cid) = prov_list[i]
-                && let Some(nid) = cid.as_node()
-            {
-                p_mapped.push((tree_list.kind_of(nid), node_text_string(&tree_list, nid)));
-            }
-        }
-        assert_eq!(p_mapped.len(), 3);
-        assert_eq!(p_mapped[0].0, Some(SK_LIST_ITEM));
-        assert_eq!(p_mapped[1].0, Some(SK_LIST_ITEM));
-        assert_eq!(p_mapped[2].0, Some(SK_PARAGRAPH));
-        assert!(p_mapped[2].1.contains("After list."));
+        let ps = collect_direct_mapped("- one\n\n- two\n\nAfter list.\n", b"p");
+        assert_eq!(ps.len(), 3);
+        assert_eq!(
+            (ps[0].0, ps[1].0, ps[2].0),
+            (Some(SK_LIST_ITEM), Some(SK_LIST_ITEM), Some(SK_PARAGRAPH))
+        );
+        assert!(ps[2].1.contains("After list."));
 
-        // 3. Reference link before inline link must NOT steal the inline SK_LINK.
-        let md_ref = "See [r][ref] and [i](https://i.test).\n\n[ref]: https://r.test\n";
-        let tree_ref = parse_tree(md_ref);
-        let (tape_ref, _, prov_ref) = parse::project_markdown_tape(&tree_ref).unwrap();
-        let mut a_mapped = Vec::new();
-        for (i, n) in tape_ref.nodes().iter().enumerate() {
-            if n.kind() == Some(NK::Element)
-                && tape_ref
-                    .nodes()
-                    .get(i + 1)
-                    .and_then(|&t| tape_ref.raw_bytes(t))
-                    == Some(b"a")
-                && let TapeProvenance::Direct(cid) = prov_ref[i]
-                && let Some(nid) = cid.as_node()
-            {
-                a_mapped.push((tree_ref.kind_of(nid), node_text_string(&tree_ref, nid)));
-            }
-        }
-        assert_eq!(a_mapped.len(), 2);
+        let links = collect_direct_mapped(
+            "See [r][ref] and [i](https://i.test).\n\n[ref]: https://r.test\n",
+            b"a",
+        );
+        assert_eq!(links.len(), 2);
         assert_ne!(
-            a_mapped[0].0,
+            links[0].0,
             Some(SK_LINK),
             "ref-link must not steal inline SK_LINK"
         );
-        assert_eq!(a_mapped[1].0, Some(SK_LINK));
-        assert!(a_mapped[1].1.contains("https://i.test"));
+        assert_eq!(links[1].0, Some(SK_LINK));
+        assert!(links[1].1.contains("https://i.test"));
     }
 
     #[test]
     fn code_lang_code_body_and_link_text_breakout_guards() {
-        // 1. Backtick in SK_CODE_LANG rejected on backtick fences, allowed on tilde fences.
         let mut bt = parse_tree("```rust\nlet x = 1;\n```\n");
-        let lang_bt = resolve_md_path(&bt, &[EditStep::Key("pre"), EditStep::Key("lang")]).unwrap();
         assert_eq!(
-            apply_md_set(&mut bt, lang_bt, ValueSpec::String(String::from("rs`bad"))),
+            md_set_str(&mut bt, "pre/lang", "rs`bad"),
             Err(EditError::UnspellableValue)
         );
         let mut tilde = parse_tree("~~~rust\nlet x = 1;\n~~~\n");
-        let lang_t =
-            resolve_md_path(&tilde, &[EditStep::Key("pre"), EditStep::Key("lang")]).unwrap();
-        apply_md_set(&mut tilde, lang_t, ValueSpec::String(String::from("rs`ok"))).unwrap();
-        assert!(
-            String::from_utf8(tilde.render())
-                .unwrap()
-                .starts_with("~~~rs`ok\n")
-        );
+        md_set_str(&mut tilde, "pre/lang", "rs`ok").unwrap();
+        assert!(rendered(&tilde).starts_with("~~~rs`ok\n"));
 
-        // 2. SK_CODE_BODY on fenced block widens fences when body contains closing fence run.
-        let body_bt = resolve_md_path(&bt, &[EditStep::Key("pre"), EditStep::Key("body")]).unwrap();
-        apply_md_set(
-            &mut bt,
-            body_bt,
-            ValueSpec::String(String::from("before\n```\nafter")),
-        )
-        .unwrap();
-        let rendered_bt = String::from_utf8(bt.render()).unwrap();
+        md_set_str(&mut bt, "pre/body", "before\n```\nafter").unwrap();
+        let rendered_bt = rendered(&bt);
         assert!(rendered_bt.starts_with("````rust\n"), "{rendered_bt}");
         assert!(rendered_bt.ends_with("\n````\n"), "{rendered_bt}");
 
-        // 3. SK_CODE_BODY on indented code block indents every line by 4 spaces.
         let mut ind = parse_tree("    old()\n");
-        let body_ind =
-            resolve_md_path(&ind, &[EditStep::Key("pre"), EditStep::Key("body")]).unwrap();
-        apply_md_set(
-            &mut ind,
-            body_ind,
-            ValueSpec::String(String::from("line1\nline2")),
-        )
-        .unwrap();
-        assert_eq!(
-            String::from_utf8(ind.render()).unwrap(),
-            "    line1\n    line2\n"
-        );
+        md_set_str(&mut ind, "pre/body", "line1\nline2").unwrap();
+        assert_eq!(rendered(&ind), "    line1\n    line2\n");
 
-        // 4. SK_LINK_TEXT escapes `\`, `[`, `]`, trailing `\` and rejects `\n\n`.
         let mut lnk = parse_tree("[old](https://example.com)\n");
-        let txt_tgt = resolve_md_path(
-            &lnk,
-            &[
-                EditStep::Key("links"),
-                EditStep::Index(0),
-                EditStep::Key("text"),
-            ],
-        )
-        .unwrap();
         assert_eq!(
-            apply_md_set(&mut lnk, txt_tgt, ValueSpec::String(String::from("a\n\nb")),),
+            md_set_str(&mut lnk, "links/0/text", "a\n\nb"),
             Err(EditError::UnspellableValue)
         );
-        apply_md_set(
-            &mut lnk,
-            txt_tgt,
-            ValueSpec::String(String::from(r"a[b]c\]d\")),
-        )
-        .unwrap();
-        let out_lnk = String::from_utf8(lnk.render()).unwrap();
+        md_set_str(&mut lnk, "links/0/text", r"a[b]c\]d\").unwrap();
+        let out_lnk = rendered(&lnk);
         assert_eq!(
             out_lnk,
             r"[a\[b\]c\\\]d\\](https://example.com)".to_owned() + "\n"
         );
-        // Verify re-parsing preserves a single valid link whose text matches the literal string.
         let (reparsed, _) = super::super::parse_markdown(out_lnk.as_bytes()).unwrap();
-        let mut saw_a = 0usize;
-        for (i, n) in reparsed.nodes().iter().enumerate() {
-            if n.kind() == Some(crate::model::NodeKind::Element)
-                && reparsed
-                    .nodes()
-                    .get(i + 1)
-                    .and_then(|&t| reparsed.raw_bytes(t))
-                    == Some(b"a")
-            {
-                saw_a += 1;
-            }
-        }
+        let saw_a = reparsed
+            .nodes()
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| {
+                n.kind() == Some(crate::model::NodeKind::Element)
+                    && reparsed
+                        .nodes()
+                        .get(i + 1)
+                        .and_then(|&t| reparsed.raw_bytes(t))
+                        == Some(b"a")
+            })
+            .count();
         assert_eq!(saw_a, 1);
     }
 }

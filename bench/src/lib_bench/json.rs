@@ -11,10 +11,9 @@ use stury::formats::json::jcs;
 use stury::formats::json::partial::PartialJsonParser;
 use stury::formats::json::{self, Framing, StreamOptions};
 use stury::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
-use stury::model::columnar::ScalarValue;
 use stury::ops::query::{NdjsonTableSource, QueryEngine};
 
-use super::{push_case, push_case_note};
+use super::{push_case, push_case_note, read_fixture, scalar_to_u64, shared_read_at};
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
@@ -175,91 +174,85 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     }
 
     // 2. Typed Rust struct decode: #[derive(SturyDecode)], zero-DOM serde_bridge, sonic-rs, serde_json
+    let logs_data = read_fixture(fixtures_dir, "logs.json")?;
+    let logs_len = logs_data.len() as u64;
     {
-        let data =
-            fs::read(fixtures_dir.join("logs.json")).map_err(|e| format!("read logs.json: {e}"))?;
-        let len = data.len() as u64;
-        let mut entries = Vec::new();
-        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let doc: LogDoc = stury::from_json_slice(&data).expect("SturyDecode");
-            ProbeOutcome::checksum(digest_log_doc(&doc))
-        }));
-        entries.push(measure_lib(
-            "stury-serde-bridge",
-            Some(stury_ver),
-            len,
-            cfg,
-            || {
-                let doc: LogDoc =
-                    stury::serde_bridge::from_json_slice(&data).expect("stury serde_bridge");
+        let entries = vec![
+            measure_lib("stury", Some(stury_ver), logs_len, cfg, || {
+                let doc: LogDoc = stury::from_json_slice(&logs_data).expect("SturyDecode");
                 ProbeOutcome::checksum(digest_log_doc(&doc))
-            },
-        ));
-        entries.push(measure_lib("sonic-rs", Some("0.5"), len, cfg, || {
-            let doc: LogDoc = sonic_rs::from_slice(&data).expect("sonic-rs typed");
-            ProbeOutcome::checksum(digest_log_doc(&doc))
-        }));
-        entries.push(measure_lib("serde_json", Some("1"), len, cfg, || {
-            let doc: LogDoc = serde_json::from_slice(&data).expect("serde_json typed");
-            ProbeOutcome::checksum(digest_log_doc(&doc))
-        }));
+            }),
+            measure_lib("stury-serde-bridge", Some(stury_ver), logs_len, cfg, || {
+                let doc: LogDoc =
+                    stury::serde_bridge::from_json_slice(&logs_data).expect("stury serde_bridge");
+                ProbeOutcome::checksum(digest_log_doc(&doc))
+            }),
+            measure_lib("sonic-rs", Some("0.5"), logs_len, cfg, || {
+                let doc: LogDoc = sonic_rs::from_slice(&logs_data).expect("sonic-rs typed");
+                ProbeOutcome::checksum(digest_log_doc(&doc))
+            }),
+            measure_lib("serde_json", Some("1"), logs_len, cfg, || {
+                let doc: LogDoc = serde_json::from_slice(&logs_data).expect("serde_json typed");
+                ProbeOutcome::checksum(digest_log_doc(&doc))
+            }),
+        ];
         push_case(
             &mut cases,
             "json",
             "typed_decode_logs",
             "Typed struct decode of 8,000 log records (SturyDecode vs zero-DOM serde vs sonic-rs vs serde_json)",
-            len,
+            logs_len,
             entries,
         );
     }
 
     // 3. NDJSON stream validation (1t & mt) vs line-by-line sonic-rs & serde_json
     {
-        let data = fs::read(fixtures_dir.join("logs.ndjson"))
-            .map_err(|e| format!("read logs.ndjson: {e}"))?;
+        let data = read_fixture(fixtures_dir, "logs.ndjson")?;
         let len = data.len() as u64;
         let pool = ThreadPoolExecutor::available();
-        let mut entries = Vec::new();
-
-        entries.push(measure_lib("stury-1t", Some(stury_ver), len, cfg, || {
-            let stats = json::validate_stream(
-                &data,
-                Framing::Ndjson,
-                StreamOptions::default(),
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .expect("stury ndjson validate 1t");
-            ProbeOutcome::count(stats.emitted)
-        }));
-        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let stats = json::validate_stream(
-                &data,
-                Framing::Ndjson,
-                StreamOptions::default(),
-                &pool,
-                &NeverCancel,
-            )
-            .expect("stury ndjson validate mt");
-            ProbeOutcome::count(stats.emitted)
-        }));
-        entries.push(measure_lib("sonic-rs", Some("0.5"), len, cfg, || {
-            let mut n = 0u64;
-            for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                let _: serde::de::IgnoredAny = sonic_rs::from_slice(line).expect("sonic-rs line");
-                n += 1;
-            }
-            ProbeOutcome::count(n)
-        }));
-        entries.push(measure_lib("serde_json", Some("1"), len, cfg, || {
-            let mut n = 0u64;
-            for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                let _: serde::de::IgnoredAny =
-                    serde_json::from_slice(line).expect("serde_json line");
-                n += 1;
-            }
-            ProbeOutcome::count(n)
-        }));
+        let entries = vec![
+            measure_lib("stury-1t", Some(stury_ver), len, cfg, || {
+                let stats = json::validate_stream(
+                    &data,
+                    Framing::Ndjson,
+                    StreamOptions::default(),
+                    &InlineExecutor,
+                    &NeverCancel,
+                )
+                .expect("stury ndjson validate 1t");
+                ProbeOutcome::count(stats.emitted)
+            }),
+            measure_lib("stury", Some(stury_ver), len, cfg, || {
+                let stats = json::validate_stream(
+                    &data,
+                    Framing::Ndjson,
+                    StreamOptions::default(),
+                    &pool,
+                    &NeverCancel,
+                )
+                .expect("stury ndjson validate mt");
+                ProbeOutcome::count(stats.emitted)
+            }),
+            measure_lib("sonic-rs", Some("0.5"), len, cfg, || {
+                let mut n = 0u64;
+                for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                    let _: serde::de::IgnoredAny =
+                        sonic_rs::from_slice(line).expect("sonic-rs line");
+                    n += 1;
+                }
+                ProbeOutcome::count(n)
+            }),
+            measure_lib("serde_json", Some("1"), len, cfg, || {
+                let mut n = 0u64;
+                for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                    let _: serde::de::IgnoredAny =
+                        serde_json::from_slice(line).expect("serde_json line");
+                    n += 1;
+                }
+                ProbeOutcome::count(n)
+            }),
+        ];
         push_case(
             &mut cases,
             "json",
@@ -270,48 +263,38 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         );
 
         // 4. Columnar NDJSON aggregation (SUM(bytes) WHERE status = 503)
-        let ndjson_ra: Arc<dyn stury::host::ReadAt> =
-            Arc::new(stury::host::OwnedReadAt::new(Arc::from(data.as_slice())));
-        let mut entries = Vec::new();
-        entries.push(measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let src =
-                NdjsonTableSource::from_read_at(Arc::clone(&ndjson_ra)).expect("ndjson source");
-            let res = QueryEngine::new()
-                .with_primary(Arc::new(src))
-                .query_sql_serial("SELECT SUM(bytes) FROM input WHERE status = 503")
-                .expect("ndjson sql");
-            let sum = match res.rows().first().and_then(|r| r.first()) {
-                Some(ScalarValue::Int64(v)) => *v as u64,
-                Some(ScalarValue::Int128(v)) => *v as u64,
-                Some(ScalarValue::UInt64(v)) => *v,
-                Some(ScalarValue::Decimal128 {
-                    value, scale: 0, ..
-                }) => *value as u64,
-                Some(ScalarValue::Float64(v)) => v.round() as u64,
-                _ => 0,
-            };
-            ProbeOutcome::count(sum)
-        }));
-        entries.push(measure_lib("sonic-rs", Some("0.5"), len, cfg, || {
-            let mut sum = 0i64;
-            for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                let r: NdLogRecord = sonic_rs::from_slice(line).expect("sonic-rs nd");
-                if r.status == 503 {
-                    sum += r.bytes;
+        let ndjson_ra = shared_read_at(&data);
+        let entries = vec![
+            measure_lib("stury", Some(stury_ver), len, cfg, || {
+                let src =
+                    NdjsonTableSource::from_read_at(Arc::clone(&ndjson_ra)).expect("ndjson source");
+                let res = QueryEngine::new()
+                    .with_primary(Arc::new(src))
+                    .query_sql_serial("SELECT SUM(bytes) FROM input WHERE status = 503")
+                    .expect("ndjson sql");
+                ProbeOutcome::count(scalar_to_u64(res.rows().first().and_then(|r| r.first())))
+            }),
+            measure_lib("sonic-rs", Some("0.5"), len, cfg, || {
+                let mut sum = 0i64;
+                for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                    let r: NdLogRecord = sonic_rs::from_slice(line).expect("sonic-rs nd");
+                    if r.status == 503 {
+                        sum += r.bytes;
+                    }
                 }
-            }
-            ProbeOutcome::count(sum as u64)
-        }));
-        entries.push(measure_lib("serde_json", Some("1"), len, cfg, || {
-            let mut sum = 0i64;
-            for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                let r: NdLogRecord = serde_json::from_slice(line).expect("serde_json nd");
-                if r.status == 503 {
-                    sum += r.bytes;
+                ProbeOutcome::count(sum as u64)
+            }),
+            measure_lib("serde_json", Some("1"), len, cfg, || {
+                let mut sum = 0i64;
+                for line in data.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+                    let r: NdLogRecord = serde_json::from_slice(line).expect("serde_json nd");
+                    if r.status == 503 {
+                        sum += r.bytes;
+                    }
                 }
-            }
-            ProbeOutcome::count(sum as u64)
-        }));
+                ProbeOutcome::count(sum as u64)
+            }),
+        ];
         push_case(
             &mut cases,
             "json",
@@ -324,14 +307,11 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 5. RFC 8785 JCS canonicalization on logs.json (8,000 records)
     {
-        let data =
-            fs::read(fixtures_dir.join("logs.json")).map_err(|e| format!("read logs.json: {e}"))?;
-        let len = data.len() as u64;
-        let sample = jcs::canonicalize_json(&data).map_err(|e| format!("jcs sample: {e}"))?;
+        let sample = jcs::canonicalize_json(&logs_data).map_err(|e| format!("jcs sample: {e}"))?;
         jcs::validate_jcs(&sample).map_err(|e| format!("jcs validate sample: {e}"))?;
         let expected_len = sample.len() as u64;
-        let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
-            let out = jcs::canonicalize_json(&data).expect("stury jcs");
+        let entries = vec![measure_lib("stury", Some(stury_ver), logs_len, cfg, || {
+            let out = jcs::canonicalize_json(&logs_data).expect("stury jcs");
             debug_assert_eq!(out.len() as u64, expected_len);
             ProbeOutcome::count(out.len() as u64).with_bytes(out.len() as u64)
         })];
@@ -340,7 +320,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             "json",
             "json_jcs_canonicalize_logs",
             "RFC 8785 JCS canonicalization of logs.json (8,000 objects)",
-            len,
+            logs_len,
             Some("Output verified via jcs::validate_jcs"),
             entries,
         );
@@ -348,17 +328,14 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 6. Incremental Partial JSON streaming (64 B chunks) over logs.json
     {
-        let data =
-            fs::read(fixtures_dir.join("logs.json")).map_err(|e| format!("read logs.json: {e}"))?;
-        let len = data.len() as u64;
-        let entries = vec![measure_lib("stury", Some(stury_ver), len, cfg, || {
+        let entries = vec![measure_lib("stury", Some(stury_ver), logs_len, cfg, || {
             let mut parser = PartialJsonParser::new();
-            for chunk in data.chunks(64) {
+            for chunk in logs_data.chunks(64) {
                 parser.feed(chunk).expect("partial feed");
             }
             parser.finish().expect("partial finish");
             let snap = parser.snapshot_json().expect("partial snapshot");
-            debug_assert_eq!(snap.len() as u64, len);
+            debug_assert_eq!(snap.len() as u64, logs_len);
             ProbeOutcome::count(snap.len() as u64)
         })];
         push_case(
@@ -366,7 +343,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             "json",
             "json_partial_stream",
             "Incremental PartialJsonParser streaming logs.json in 64 B chunks + snapshot_json",
-            len,
+            logs_len,
             entries,
         );
     }

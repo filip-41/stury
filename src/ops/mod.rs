@@ -30,3 +30,90 @@ pub mod synth;
 pub(crate) fn push_json_str<S: crate::model::write::AsciiSink>(out: &mut S, s: &str) {
     crate::model::write::write_json_escaped_str_sink(s.as_bytes(), false, out);
 }
+
+#[cfg(feature = "__columnar")]
+#[allow(dead_code)]
+pub(crate) enum ReadAllError {
+    SizeLimitExceeded { actual: u64, limit: usize },
+    OutOfMemory,
+    Io(crate::host::IoError),
+}
+
+/// Materializes all bytes from `ra` with an optional `max_bytes` ceiling.
+#[cfg(feature = "__columnar")]
+#[allow(dead_code)]
+pub(crate) fn read_all_bounded(
+    ra: &dyn crate::host::ReadAt,
+    max_bytes: Option<usize>,
+) -> Result<alloc::vec::Vec<u8>, ReadAllError> {
+    let total = ra.len();
+    if let Some(limit) = max_bytes
+        && total > limit as u64
+    {
+        return Err(ReadAllError::SizeLimitExceeded {
+            actual: total,
+            limit,
+        });
+    }
+    if let Some(sl) = ra.as_slice() {
+        return Ok(sl.to_vec());
+    }
+    let len = usize::try_from(total).map_err(|_| ReadAllError::OutOfMemory)?;
+    let mut buf = alloc::vec![0u8; len];
+    if len > 0 {
+        ra.read_exact_at(0, &mut buf).map_err(ReadAllError::Io)?;
+    }
+    Ok(buf)
+}
+
+/// Formats a [`crate::model::columnar::LogicalType`] with bounded recursion depth.
+///
+/// `sql` selects uppercase SQL `DESCRIBE`/`typeof` labels; `verbose_struct` appends `" fields"`
+/// inside `struct(...)` for `ops::inspect`.
+#[cfg(feature = "__columnar")]
+pub(crate) fn format_logical_type(
+    ty: &crate::model::columnar::LogicalType,
+    sql: bool,
+    verbose_struct: bool,
+) -> alloc::string::String {
+    use crate::model::columnar::LogicalType as LT;
+    use alloc::format;
+    use alloc::string::String;
+
+    fn inner(t: &LT, depth: usize, sql: bool, verbose_struct: bool) -> String {
+        if depth >= 32 {
+            return String::from("...");
+        }
+        let t = if sql { t.unwrap_dict() } else { t };
+        let prim = |lo: &str, hi: &str| String::from(if sql { hi } else { lo });
+        match t {
+            LT::Null => prim("null", "NULL"),
+            LT::Bool => prim("bool", "BOOLEAN"),
+            LT::Int32 => prim("int32", "INTEGER"),
+            LT::Int64 => prim("int64", "BIGINT"),
+            LT::UInt64 => prim("uint64", "UBIGINT"),
+            LT::Float64 => prim("float64", "DOUBLE"),
+            LT::Date32 => prim("date32", "DATE"),
+            LT::Timestamp64 { .. } => prim("timestamp64", "TIMESTAMP"),
+            LT::Utf8 => prim("utf8", "VARCHAR"),
+            LT::Binary => prim("binary", "BLOB"),
+            LT::Variant => prim("variant", "VARIANT"),
+            LT::Decimal { precision, scale } => format!(
+                "{}({precision},{scale})",
+                if sql { "DECIMAL" } else { "decimal" }
+            ),
+            LT::Dict { value_type, .. } => {
+                format!(
+                    "dict({})",
+                    inner(value_type, depth + 1, false, verbose_struct)
+                )
+            }
+            LT::List(el) if sql => format!("{}[]", inner(el, depth + 1, true, false)),
+            LT::List(el) => format!("list({})", inner(el, depth + 1, false, verbose_struct)),
+            LT::Struct(_) if sql => String::from("STRUCT"),
+            LT::Struct(fs) if verbose_struct => format!("struct({} fields)", fs.len()),
+            LT::Struct(fs) => format!("struct({})", fs.len()),
+        }
+    }
+    inner(ty, 0, sql, verbose_struct)
+}

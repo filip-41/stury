@@ -2755,36 +2755,6 @@ mod bounds_and_budget_tests {
 
     #[test]
     fn arrow_file_source_new_enforces_budget() {
-        struct CappedBudget {
-            limit: usize,
-            used: AtomicUsize,
-        }
-        impl BudgetAccount for CappedBudget {
-            fn try_reserve(&self, bytes: usize) -> bool {
-                let mut cur = self.used.load(Ordering::Relaxed);
-                loop {
-                    let Some(next) = cur.checked_add(bytes) else {
-                        return false;
-                    };
-                    if next > self.limit {
-                        return false;
-                    }
-                    match self.used.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => return true,
-                        Err(actual) => cur = actual,
-                    }
-                }
-            }
-            fn release(&self, bytes: usize) {
-                self.used.fetch_sub(bytes, Ordering::AcqRel);
-            }
-        }
-
         let col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3]));
         let batch = VectorBatch::dense(vec![col], 3, 0);
         let bytes = write_arrow_file(
@@ -2797,35 +2767,29 @@ mod bounds_and_budget_tests {
         let file_len = bytes.len();
         let rd: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(Arc::from(bytes)));
 
-        let tiny = Arc::new(CappedBudget {
-            limit: 16,
-            used: AtomicUsize::new(0),
-        });
+        let tiny = crate::model::columnar::TestBudget::with_limit(16);
         let err = ArrowFileSource::new(
             Arc::clone(&rd),
             ArrowReadOptions {
-                budget: Some(Arc::clone(&tiny) as Arc<dyn BudgetAccount>),
+                budget: Some(tiny.as_account()),
                 ..ArrowReadOptions::default()
             },
         );
         assert!(matches!(err, Err(ArrowError::OutOfMemory)));
-        assert_eq!(tiny.used.load(Ordering::Acquire), 0);
+        assert_eq!(tiny.used(), 0);
 
-        let ample = Arc::new(CappedBudget {
-            limit: file_len * 2,
-            used: AtomicUsize::new(0),
-        });
+        let ample = crate::model::columnar::TestBudget::with_limit(file_len * 2);
         let src = ArrowFileSource::new(
             rd,
             ArrowReadOptions {
-                budget: Some(Arc::clone(&ample) as Arc<dyn BudgetAccount>),
+                budget: Some(ample.as_account()),
                 ..ArrowReadOptions::default()
             },
         )
         .unwrap();
-        assert_eq!(ample.used.load(Ordering::Acquire), file_len);
+        assert_eq!(ample.used(), file_len);
         drop(src);
-        assert_eq!(ample.used.load(Ordering::Acquire), 0);
+        assert_eq!(ample.used(), 0);
     }
 
     #[test]

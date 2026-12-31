@@ -62,13 +62,9 @@ pub use crate::model::columnar::{
     BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSource,
 };
 #[cfg(feature = "query-core")]
-#[allow(unused_imports)]
-pub(crate) use budget::{
-    BUDGET_CHUNK_BYTES, DEFAULT_SPILL_FLOOR_BYTES, MemoryReservation,
-    estimate_batch_untracked_bytes,
-};
-#[cfg(feature = "query-core")]
 pub use budget::{BudgetPool, StageCancel};
+#[cfg(feature = "query-core")]
+pub(crate) use budget::{MemoryReservation, estimate_batch_untracked_bytes};
 #[cfg(feature = "query-core")]
 pub(crate) use eval_ops::{OrdScalar, hash_batch_key_cols};
 #[cfg(feature = "query-core")]
@@ -86,10 +82,9 @@ pub use hash_join::{
     JoinTableKind, hash_join_batches,
 };
 #[cfg(feature = "query-core")]
-#[allow(unused_imports)]
 pub(crate) use hash_join::{
-    PERFECT_ARRAY_MAX_SPAN, asof_merge_join_batches_into_sink, hash_join_batches_into_sink,
-    join_output_schema, range_merge_join_batches_into_sink,
+    asof_merge_join_batches_into_sink, hash_join_batches_into_sink,
+    range_merge_join_batches_into_sink,
 };
 #[cfg(feature = "query-core")]
 pub use pipeline::{
@@ -98,29 +93,15 @@ pub use pipeline::{
     WorkerSink, WriterBatchSink,
 };
 #[cfg(feature = "query-core")]
-#[allow(unused_imports)]
-pub(crate) use pipeline::{BatchSpool, CollectBatchSink, FilterOp};
+pub(crate) use pipeline::{CollectBatchSink, FilterOp};
 #[cfg(feature = "query-core")]
 pub use profile::{OperatorProfile, QueryProfile};
 #[cfg(feature = "query-core")]
 pub use project::{apply_project_arena, project_schema_arena};
 #[cfg(feature = "query-core")]
-#[allow(unused_imports)]
 pub(crate) use radix_partition::{RadixBucket, RadixPartitionStore};
 #[cfg(feature = "query-core")]
-#[allow(unused_imports)]
-pub(crate) use row_store::{ROW_BLOCK_BYTES, RowBlockStore, RowId, RowLayout};
-#[cfg(feature = "query-core")]
-#[allow(unused_imports)]
-pub(crate) use sort::SortCollector;
-#[cfg(feature = "query-core")]
 pub use sort::{TopKCollector, sort_batches, topk_batches};
-#[cfg(feature = "query-core")]
-#[allow(unused_imports)]
-pub(crate) use spill::{
-    BufferedSpillReader, BufferedSpillWriter, SPILL_BLOCK_BYTES, SpillBatchReader,
-    SpillBatchWriter, SpillSegment,
-};
 #[cfg(feature = "query-core")]
 pub use window::eval_window;
 
@@ -361,7 +342,7 @@ pub(crate) mod test_util {
     use crate::host::{CancelToken, IoError, MemSpillIo, SpillFile, SpillIo};
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, OwnedBatch,
-        StringView,
+        StringView, VectorBatch,
     };
 
     use super::{BatchSink, EngineError};
@@ -395,6 +376,93 @@ pub(crate) mod test_util {
         fn is_cancelled(&self) -> bool {
             self.calls.fetch_add(1, Ordering::Relaxed) >= self.limit
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) struct OneShotCancel {
+        pub(crate) calls: AtomicUsize,
+        pub(crate) trigger_at: usize,
+    }
+
+    impl OneShotCancel {
+        #[allow(dead_code)]
+        pub(crate) const fn new(trigger_at: usize) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                trigger_at,
+            }
+        }
+    }
+
+    impl CancelToken for OneShotCancel {
+        fn is_cancelled(&self) -> bool {
+            self.calls.fetch_add(1, Ordering::Relaxed) == self.trigger_at
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) struct SeqSink {
+        pub(crate) next: u64,
+        pub(crate) batches: Vec<OwnedBatch>,
+    }
+
+    impl SeqSink {
+        #[allow(dead_code)]
+        pub(crate) const fn new() -> Self {
+            Self {
+                next: 0,
+                batches: Vec::new(),
+            }
+        }
+    }
+
+    impl BatchSink for SeqSink {
+        fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+            assert_eq!(
+                batch.batch_seq, self.next,
+                "streamed batch_seq must be strictly monotonic"
+            );
+            self.next += 1;
+            self.batches.push(batch);
+            Ok(())
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn col_i64(v: Vec<i64>) -> ColumnVector<'static> {
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn col_i32(v: Vec<i32>) -> ColumnVector<'static> {
+        ColumnVector::new(LogicalType::Int32, ColumnData::FlatI32(v))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn col_f64(v: Vec<f64>) -> ColumnVector<'static> {
+        ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(v))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn col_u64(v: Vec<u64>) -> ColumnVector<'static> {
+        ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(v))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn i64_batch(v: Vec<i64>) -> OwnedBatch {
+        let len = v.len();
+        VectorBatch::dense(alloc::vec![col_i64(v)], len, 0)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn i64_pair_batch(a: Vec<i64>, b: Vec<i64>) -> OwnedBatch {
+        let len = a.len();
+        VectorBatch::dense(alloc::vec![col_i64(a), col_i64(b)], len, 0)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn total_rows(batches: &[OwnedBatch]) -> usize {
+        batches.iter().map(VectorBatch::len).sum()
     }
 
     #[allow(dead_code)]

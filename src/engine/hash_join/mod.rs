@@ -26,6 +26,7 @@ use super::{EngineError, check_col, unwrap_dict_type};
 pub use probe::{HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource, JoinBuildArtifact};
 pub use spill::JoinStats;
 pub use table::JoinTableKind;
+#[allow(unused_imports)]
 pub(crate) use table::PERFECT_ARRAY_MAX_SPAN;
 
 /// Computes the output schema for a join over `left_schema` (probe) and `right_schema` (build).

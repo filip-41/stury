@@ -25,21 +25,13 @@ use stury::model::columnar::{
 };
 
 fn collect_rows(batches: &[VectorBatch<'_>]) -> Vec<Vec<ScalarValue>> {
-    let mut rows = Vec::new();
     for b in batches {
         assert!(
             b.sel.is_none(),
             "CsvSource should emit dense compacted batches"
         );
-        for r in 0..b.len() {
-            let mut row = Vec::with_capacity(b.columns.len());
-            for c in &b.columns {
-                row.push(c.slice_row_scalar(r));
-            }
-            rows.push(row);
-        }
     }
-    rows
+    crate::common::columnar::collect_rows(batches)
 }
 
 #[test]

@@ -6,6 +6,15 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(
+    feature = "__columnar",
+    any(
+        feature = "fmt-sheet",
+        feature = "fmt-logfmt",
+        feature = "fmt-markdown"
+    )
+))]
+use alloc::borrow::Cow;
 #[cfg(feature = "__columnar")]
 use alloc::boxed::Box;
 #[cfg(feature = "__columnar")]
@@ -20,15 +29,20 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::formats::detect::{CompressionKind, SniffResult};
 #[cfg(feature = "__columnar")]
-use crate::formats::detect::sniff_bytes;
-use crate::formats::detect::{CompressionKind, SniffConfidence, SniffResult, TextEncoding};
+use crate::formats::detect::{SniffConfidence, TextEncoding, sniff_bytes};
 use crate::formats::dispatch::ReadOptions;
 #[cfg(any(
     all(feature = "__columnar", feature = "fmt-arrow"),
     all(feature = "__columnar", feature = "fmt-avro")
 ))]
 use crate::host::ReadAtByteRead;
+#[cfg(all(
+    feature = "__columnar",
+    any(feature = "fmt-csv", feature = "fmt-sqlite")
+))]
+use crate::host::SliceReadAt;
 #[cfg(feature = "__columnar")]
 use crate::host::{CancelToken, OwnedReadAt, ReadAt};
 use crate::model::SourceError;
@@ -106,9 +120,8 @@ impl From<SourceError> for InspectError {
     }
 }
 
-/// Canonical lowercase name for a [`TextEncoding`].
-#[must_use]
-pub const fn encoding_name(enc: TextEncoding) -> &'static str {
+#[cfg(feature = "__columnar")]
+const fn encoding_name(enc: TextEncoding) -> &'static str {
     match enc {
         TextEncoding::Utf8 => "utf-8",
         TextEncoding::Utf8Bom => "utf-8-bom",
@@ -120,9 +133,8 @@ pub const fn encoding_name(enc: TextEncoding) -> &'static str {
     }
 }
 
-/// Canonical lowercase name for a [`SniffConfidence`].
-#[must_use]
-pub const fn confidence_name(conf: SniffConfidence) -> &'static str {
+#[cfg(feature = "__columnar")]
+const fn confidence_name(conf: SniffConfidence) -> &'static str {
     match conf {
         SniffConfidence::Unknown => "unknown",
         SniffConfidence::Low => "low",
@@ -162,37 +174,12 @@ pub enum InspectScalarStyle {
 #[cfg(feature = "__columnar")]
 #[must_use]
 pub fn format_logical_type_inspect(ty: &LogicalType) -> String {
-    fn inner(t: &LogicalType, depth: usize) -> String {
-        if depth >= 32 {
-            return String::from("...");
-        }
-        match t {
-            LogicalType::Null => String::from("null"),
-            LogicalType::Bool => String::from("bool"),
-            LogicalType::Int32 => String::from("int32"),
-            LogicalType::Int64 => String::from("int64"),
-            LogicalType::UInt64 => String::from("uint64"),
-            LogicalType::Float64 => String::from("float64"),
-            LogicalType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
-            LogicalType::Utf8 => String::from("utf8"),
-            LogicalType::Binary => String::from("binary"),
-            LogicalType::Date32 => String::from("date32"),
-            LogicalType::Timestamp64 { .. } => String::from("timestamp64"),
-            LogicalType::Dict { value_type, .. } => {
-                format!("dict({})", inner(value_type, depth + 1))
-            }
-            LogicalType::List(el) => format!("list({})", inner(el, depth + 1)),
-            LogicalType::Struct(fs) => format!("struct({} fields)", fs.len()),
-            LogicalType::Variant => String::from("variant"),
-        }
-    }
-    inner(ty, 0)
+    crate::ops::format_logical_type(ty, false, true)
 }
 
-/// Builds a column metadata [`ScalarValue::Struct`] (`{name, type[, nullable]}`).
 #[cfg(feature = "__columnar")]
-#[must_use]
-pub fn col_meta_scalar(
+#[allow(dead_code)]
+fn col_meta_scalar(
     name: impl Into<String>,
     ty: &LogicalType,
     nullable: Option<bool>,
@@ -266,6 +253,7 @@ fn su(k: &str, v: u64) -> (Box<str>, ScalarValue) {
     sf(k, ScalarValue::UInt64(v))
 }
 #[cfg(feature = "__columnar")]
+#[allow(dead_code)]
 #[inline]
 fn sb(k: &str, v: bool) -> (Box<str>, ScalarValue) {
     sf(k, ScalarValue::Bool(v))
@@ -294,41 +282,33 @@ const fn pq_codec_name(c: crate::formats::parquet::CompressionCodec) -> &'static
         feature = "fmt-markdown"
     )
 ))]
-fn read_all_bounded(
-    ra: &dyn ReadAt,
+fn load_bytes<'a>(
+    bytes: Option<&'a [u8]>,
+    ra: Option<&'a Arc<dyn ReadAt>>,
     format: FormatId,
     max_bytes: Option<usize>,
-) -> Result<Vec<u8>, InspectError> {
-    let total = ra.len();
-    if let Some(limit) = max_bytes
-        && total > limit as u64
-    {
-        return Err(InspectError::SizeLimitExceeded {
-            actual: total,
-            limit,
-        });
+) -> Result<Cow<'a, [u8]>, InspectError> {
+    if let Some(b) = bytes {
+        return Ok(Cow::Borrowed(b));
     }
-    if let Some(sl) = ra.as_slice() {
-        return Ok(sl.to_vec());
-    }
-    let len = usize::try_from(total).map_err(|_| {
-        InspectError::Source(SourceError::new(
-            format.name(),
-            SourceErrorKind::OutOfMemory,
-            "input length exceeds addressable memory",
-        ))
-    })?;
-    let mut buf = vec![0u8; len];
-    if len > 0 {
-        ra.read_exact_at(0, &mut buf).map_err(|e| {
-            InspectError::Source(SourceError::new(
+    let ra = ra.unwrap().as_ref();
+    crate::ops::read_all_bounded(ra, max_bytes)
+        .map(Cow::Owned)
+        .map_err(|e| match e {
+            crate::ops::ReadAllError::SizeLimitExceeded { actual, limit } => {
+                InspectError::SizeLimitExceeded { actual, limit }
+            }
+            crate::ops::ReadAllError::OutOfMemory => InspectError::Source(SourceError::new(
                 format.name(),
-                SourceErrorKind::Io(e),
-                format!("{e}"),
-            ))
-        })?;
-    }
-    Ok(buf)
+                SourceErrorKind::OutOfMemory,
+                "input length exceeds addressable memory",
+            )),
+            crate::ops::ReadAllError::Io(io) => InspectError::Source(SourceError::new(
+                format.name(),
+                SourceErrorKind::Io(io),
+                format!("{io}"),
+            )),
+        })
 }
 
 #[cfg(feature = "__columnar")]
@@ -460,35 +440,15 @@ pub fn inspect_read_at(
     style: InspectScalarStyle,
     cancel: &dyn CancelToken,
 ) -> Result<ScalarValue, InspectError> {
-    if cancel.is_cancelled() {
-        return Err(InspectError::Cancelled);
-    }
-    let total_len = ra.len();
-    let sniff = opts.sniff.clone().or_else(|| {
-        let mut head = [0u8; 4096];
-        let want = (total_len as usize).min(head.len());
-        if want > 0 && ra.read_exact_at(0, &mut head[..want]).is_ok() {
-            Some(sniff_bytes(&head[..want]))
-        } else {
-            Some(sniff_bytes(&[]))
-        }
-    });
-    let comp = opts.compression.unwrap_or_else(|| {
-        sniff
-            .as_ref()
-            .map_or(CompressionKind::None, |s| s.compression)
-    });
-    let full = style == InspectScalarStyle::Full;
-    let mut fields = build_header_fields(
+    inspect_common(
+        None,
+        Some(ra),
+        || unreachable!(),
         format,
-        (!opts.omit_bytes).then_some(total_len),
-        comp,
-        sniff.as_ref(),
-        opts.file_label.as_deref(),
-        full,
-    );
-    append_detail_read_at(&mut fields, ra, format, opts, full, cancel)?;
-    Ok(ScalarValue::Struct(fields))
+        opts,
+        style,
+        cancel,
+    )
 }
 
 /// Inspects raw in-memory `bytes` for `format`, returning a structured [`ScalarValue::Struct`].
@@ -516,44 +476,61 @@ pub fn inspect_bytes_with_read_at(
     cancel: &dyn CancelToken,
     make_read_at: impl FnOnce() -> Arc<dyn ReadAt>,
 ) -> Result<ScalarValue, InspectError> {
+    inspect_common(Some(bytes), None, make_read_at, format, opts, style, cancel)
+}
+
+#[cfg(feature = "__columnar")]
+fn inspect_common(
+    bytes: Option<&[u8]>,
+    ra: Option<Arc<dyn ReadAt>>,
+    make_read_at: impl FnOnce() -> Arc<dyn ReadAt>,
+    format: FormatId,
+    opts: &InspectOptions,
+    style: InspectScalarStyle,
+    cancel: &dyn CancelToken,
+) -> Result<ScalarValue, InspectError> {
     if cancel.is_cancelled() {
         return Err(InspectError::Cancelled);
     }
-    let sniff = opts.sniff.clone().unwrap_or_else(|| sniff_bytes(bytes));
+    let total_len = bytes.map_or_else(|| ra.as_ref().unwrap().len(), |b| b.len() as u64);
+    let sniff = opts.sniff.clone().unwrap_or_else(|| match bytes {
+        Some(b) => sniff_bytes(b),
+        None => {
+            let mut head = [0u8; 4096];
+            let want = (total_len as usize).min(head.len());
+            if want > 0
+                && ra
+                    .as_ref()
+                    .unwrap()
+                    .read_exact_at(0, &mut head[..want])
+                    .is_ok()
+            {
+                sniff_bytes(&head[..want])
+            } else {
+                sniff_bytes(&[])
+            }
+        }
+    });
     let comp = opts.compression.unwrap_or(sniff.compression);
     let full = style == InspectScalarStyle::Full;
     let mut fields = build_header_fields(
         format,
-        (!opts.omit_bytes).then_some(bytes.len() as u64),
+        (!opts.omit_bytes).then_some(total_len),
         comp,
         Some(&sniff),
         opts.file_label.as_deref(),
         full,
     );
-    match format {
-        #[cfg(feature = "fmt-sheet")]
-        FormatId::Xlsx | FormatId::Ods => append_sheet(&mut fields, bytes, format, full)?,
-        #[cfg(feature = "fmt-logfmt")]
-        FormatId::Logfmt => append_logfmt(&mut fields, bytes, opts)?,
-        #[cfg(feature = "fmt-markdown")]
-        FormatId::Markdown => append_markdown(&mut fields, bytes)?,
-        #[cfg(feature = "fmt-csv")]
-        FormatId::Csv | FormatId::Tsv => append_csv(
-            &mut fields,
-            &crate::host::SliceReadAt::new(bytes),
-            format,
-            opts,
-            full,
-        )?,
-        #[cfg(feature = "fmt-sqlite")]
-        FormatId::Sqlite => append_sqlite(
-            &mut fields,
-            crate::host::SliceReadAt::new(bytes),
-            format,
-            full,
-        )?,
-        _ => append_detail_read_at(&mut fields, make_read_at(), format, opts, full, cancel)?,
-    }
+    append_detail(
+        &mut fields,
+        bytes,
+        ra,
+        make_read_at,
+        format,
+        opts,
+        full,
+        cancel,
+    )?;
     Ok(ScalarValue::Struct(fields))
 }
 
@@ -794,29 +771,37 @@ fn append_markdown(
 }
 
 #[cfg(feature = "__columnar")]
-fn append_detail_read_at(
+#[allow(clippy::too_many_arguments)]
+fn append_detail(
     fields: &mut Vec<(Box<str>, ScalarValue)>,
-    ra: Arc<dyn ReadAt>,
+    bytes: Option<&[u8]>,
+    ra: Option<Arc<dyn ReadAt>>,
+    make_read_at: impl FnOnce() -> Arc<dyn ReadAt>,
     format: FormatId,
     opts: &InspectOptions,
     full: bool,
     cancel: &dyn CancelToken,
 ) -> Result<(), InspectError> {
-    let _ = (&fields, &ra, opts, full, cancel);
+    let _ = (&fields, bytes, &ra, &make_read_at, opts, full, cancel);
+    #[allow(unused_macros)]
+    macro_rules! owned_ra {
+        () => {
+            ra.unwrap_or_else(make_read_at)
+        };
+    }
     match format {
         #[cfg(feature = "fmt-orc")]
         FormatId::Orc => {
-            let orc = crate::formats::orc::OrcSource::new(ra, None, Vec::new(), None)
+            let orc = crate::formats::orc::OrcSource::new(owned_ra!(), None, Vec::new(), None)
                 .map_err(|e| map_fmt_err(format, e))?;
             let meta = orc.file_meta();
             if full {
-                let mut ver = String::new();
-                for (i, v) in meta.version().iter().enumerate() {
-                    if i > 0 {
-                        ver.push('.');
-                    }
-                    ver.push_str(&format!("{v}"));
-                }
+                let ver = meta
+                    .version()
+                    .iter()
+                    .map(|v| format!("{v}"))
+                    .collect::<Vec<_>>()
+                    .join(".");
                 fields.extend([ss("orc_version", ver), ss("orc_codec", meta.codec().name())]);
             }
             let cols = orc
@@ -837,6 +822,16 @@ fn append_detail_read_at(
                 sf("columns", ScalarValue::List(cols)),
             ]);
             if full {
+                macro_rules! push_mm {
+                    ($v:ident, $lo:expr, $hi:expr, $wrap:expr) => {
+                        if let Some(lo) = $lo {
+                            $v.push(sf("min", $wrap(lo)));
+                        }
+                        if let Some(hi) = $hi {
+                            $v.push(sf("max", $wrap(hi)));
+                        }
+                    };
+                }
                 let stats_list = orc
                     .file_schema()
                     .iter()
@@ -850,40 +845,20 @@ fn append_detail_read_at(
                             v.push(sb("has_null", hn));
                         }
                         if let Some(i) = st.int_stats {
-                            if let Some(lo) = i.minimum {
-                                v.push(sf("min", ScalarValue::Int64(lo)));
-                            }
-                            if let Some(hi) = i.maximum {
-                                v.push(sf("max", ScalarValue::Int64(hi)));
-                            }
+                            push_mm!(v, i.minimum, i.maximum, ScalarValue::Int64);
                         } else if let Some(d) = st.double_stats {
-                            if let Some(lo) = d.minimum {
-                                v.push(sf("min", ScalarValue::Float64(lo)));
-                            }
-                            if let Some(hi) = d.maximum {
-                                v.push(sf("max", ScalarValue::Float64(hi)));
-                            }
+                            push_mm!(v, d.minimum, d.maximum, ScalarValue::Float64);
                         } else if let Some(ref s) = st.string_stats {
-                            if let Some(ref lo) = s.minimum {
-                                v.push(ss("min", lo));
-                            }
-                            if let Some(ref hi) = s.maximum {
-                                v.push(ss("max", hi));
-                            }
+                            push_mm!(v, s.minimum.clone(), s.maximum.clone(), ScalarValue::Utf8);
                         } else if let Some(dt) = st.date_stats {
-                            if let Some(lo) = dt.minimum {
-                                v.push(sf("min", ScalarValue::Date32(lo)));
-                            }
-                            if let Some(hi) = dt.maximum {
-                                v.push(sf("max", ScalarValue::Date32(hi)));
-                            }
+                            push_mm!(v, dt.minimum, dt.maximum, ScalarValue::Date32);
                         } else if let Some(ref dec) = st.decimal_stats {
-                            if let Some(ref lo) = dec.minimum {
-                                v.push(ss("min", lo));
-                            }
-                            if let Some(ref hi) = dec.maximum {
-                                v.push(ss("max", hi));
-                            }
+                            push_mm!(
+                                v,
+                                dec.minimum.clone(),
+                                dec.maximum.clone(),
+                                ScalarValue::Utf8
+                            );
                         }
                         Some(ScalarValue::Struct(v))
                     })
@@ -893,8 +868,9 @@ fn append_detail_read_at(
         }
         #[cfg(feature = "fmt-parquet")]
         FormatId::Parquet => {
-            let pq = crate::formats::parquet::ParquetSource::new(ra, None, Vec::new(), None)
-                .map_err(|e| map_fmt_err(format, e))?;
+            let pq =
+                crate::formats::parquet::ParquetSource::new(owned_ra!(), None, Vec::new(), None)
+                    .map_err(|e| map_fmt_err(format, e))?;
             let cols = pq
                 .file_schema()
                 .iter()
@@ -946,6 +922,7 @@ fn append_detail_read_at(
         }
         #[cfg(feature = "fmt-arrow")]
         FormatId::ArrowIpc => {
+            let ra = owned_ra!();
             let mut head = [0u8; 6];
             let is_file =
                 ra.len() >= 6 && ra.read_exact_at(0, &mut head).is_ok() && &head == b"ARROW1";
@@ -960,15 +937,13 @@ fn append_detail_read_at(
                         .collect(),
                 )
             };
+            let arrow_opts = crate::formats::arrow::ArrowReadOptions::default();
+            if full {
+                fields.push(ss("arrow_framing", if is_file { "file" } else { "stream" }));
+            }
             if is_file {
-                let arrow = crate::formats::arrow::ArrowFileSource::new(
-                    ra,
-                    crate::formats::arrow::ArrowReadOptions::default(),
-                )
-                .map_err(|e| map_fmt_err(format, e))?;
-                if full {
-                    fields.push(ss("arrow_framing", "file"));
-                }
+                let arrow = crate::formats::arrow::ArrowFileSource::new(ra, arrow_opts)
+                    .map_err(|e| map_fmt_err(format, e))?;
                 fields.extend([
                     su("batches", arrow.num_batches() as u64),
                     sf("columns", cols_for(arrow.arrow_schema())),
@@ -976,19 +951,16 @@ fn append_detail_read_at(
             } else {
                 let stream = crate::formats::arrow::ArrowStreamReader::try_new(
                     ReadAtByteRead::new(ra),
-                    crate::formats::arrow::ArrowReadOptions::default(),
+                    arrow_opts,
                 )
                 .map_err(|e| map_fmt_err(format, e))?;
-                if full {
-                    fields.push(ss("arrow_framing", "stream"));
-                }
                 fields.push(sf("columns", cols_for(stream.schema())));
             }
         }
         #[cfg(feature = "fmt-avro")]
         FormatId::Avro => {
             let mut reader = crate::formats::avro::AvroStreamReader::try_new(
-                ReadAtByteRead::new(ra),
+                ReadAtByteRead::new(owned_ra!()),
                 crate::formats::avro::AvroReadOptions::default(),
             )
             .map_err(|e| map_fmt_err(format, e))?;
@@ -1031,7 +1003,7 @@ fn append_detail_read_at(
         #[cfg(feature = "fmt-sty")]
         FormatId::Sty => {
             let sty = crate::formats::sty::StyReader::open(
-                ra,
+                owned_ra!(),
                 &crate::formats::sty::StyReadOptions::default(),
             )
             .map_err(|e| map_fmt_err(format, e))?;
@@ -1055,22 +1027,28 @@ fn append_detail_read_at(
             fields.push(sf("columns", ScalarValue::List(cols)));
         }
         #[cfg(feature = "fmt-sqlite")]
-        FormatId::Sqlite => append_sqlite(fields, ra, format, full)?,
+        FormatId::Sqlite => match bytes {
+            Some(b) => append_sqlite(fields, SliceReadAt::new(b), format, full)?,
+            None => append_sqlite(fields, ra.unwrap(), format, full)?,
+        },
         #[cfg(feature = "fmt-sheet")]
         FormatId::Xlsx | FormatId::Ods => {
-            let raw = read_all_bounded(ra.as_ref(), format, opts.max_bytes)?;
+            let raw = load_bytes(bytes, ra.as_ref(), format, opts.max_bytes)?;
             append_sheet(fields, &raw, format, full)?;
         }
         #[cfg(feature = "fmt-csv")]
-        FormatId::Csv | FormatId::Tsv => append_csv(fields, ra.as_ref(), format, opts, full)?,
+        FormatId::Csv | FormatId::Tsv => match bytes {
+            Some(b) => append_csv(fields, &SliceReadAt::new(b), format, opts, full)?,
+            None => append_csv(fields, ra.unwrap().as_ref(), format, opts, full)?,
+        },
         #[cfg(feature = "fmt-logfmt")]
         FormatId::Logfmt => {
-            let raw = read_all_bounded(ra.as_ref(), format, opts.max_bytes)?;
+            let raw = load_bytes(bytes, ra.as_ref(), format, opts.max_bytes)?;
             append_logfmt(fields, &raw, opts)?;
         }
         #[cfg(feature = "fmt-markdown")]
         FormatId::Markdown => {
-            let raw = read_all_bounded(ra.as_ref(), format, opts.max_bytes)?;
+            let raw = load_bytes(bytes, ra.as_ref(), format, opts.max_bytes)?;
             append_markdown(fields, &raw)?;
         }
         _ => {}

@@ -801,8 +801,10 @@ impl NdjsonReadAtSource {
 mod tests {
     use super::*;
     use crate::host::{IoError, OwnedReadAt};
-    use crate::model::columnar::{ColSpec, Duplicates, NumericDriftMode};
-    use core::sync::atomic::AtomicUsize;
+    use crate::model::columnar::{
+        ColSpec, ColumnData, Duplicates, NumericDriftMode, ScalarValue, TestBudget, TimeUnit,
+        VariantArrayRef, VariantObjectRef, VariantRef,
+    };
 
     struct NonSliceReadAt(Vec<u8>);
     impl ReadAt for NonSliceReadAt {
@@ -817,43 +819,51 @@ mod tests {
         }
     }
 
-    struct TrackedBudget(AtomicUsize);
-    impl BudgetAccount for TrackedBudget {
-        fn try_reserve(&self, bytes: usize) -> bool {
-            self.0.fetch_add(bytes, Ordering::AcqRel);
-            true
+    fn plan_last(cols: &[(&[&str], ColSpec)]) -> ProjectionPlan {
+        ProjectionPlan::compile(cols, Duplicates::Last, NumericDriftMode::Sql3vl).unwrap()
+    }
+
+    fn drain_morsels<M>(
+        mut claim: impl FnMut() -> Option<M>,
+        mut next: impl FnMut(&mut M) -> Option<usize>,
+    ) -> usize {
+        let mut total = 0;
+        while let Some(mut m) = claim() {
+            while let Some(n) = next(&mut m) {
+                total += n;
+            }
         }
-        fn release(&self, bytes: usize) {
-            self.0.fetch_sub(bytes, Ordering::AcqRel);
-        }
+        total
     }
 
     fn drain_src(src: &NdjsonSource<'_>, cap: usize) -> usize {
-        let (mut ws, mut total) = (src.new_worker_state(), 0);
-        let mut batch = VectorBatch::new_with_schema(src.projected_types(), cap);
-        while let Some(mut m) = src.claim_morsel() {
-            while src
-                .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
-                .unwrap()
-            {
-                total += batch.raw_len;
-            }
-        }
-        total
+        let (mut ws, mut batch) = (
+            src.new_worker_state(),
+            VectorBatch::new_with_schema(src.projected_types(), cap),
+        );
+        drain_morsels(
+            || src.claim_morsel(),
+            |m| {
+                src.next_batch(m, &mut ws, &mut batch, &NeverCancel)
+                    .unwrap()
+                    .then_some(batch.raw_len)
+            },
+        )
     }
 
     fn drain_ra(ra: &NdjsonReadAtSource, cap: usize) -> usize {
-        let (mut ws, mut total) = (ra.new_worker_state(), 0);
-        let mut batch = VectorBatch::new_with_schema(ra.projected_types(), cap);
-        while let Some(mut m) = ra.claim_morsel() {
-            while ra
-                .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
-                .unwrap()
-            {
-                total += batch.raw_len;
-            }
-        }
-        total
+        let (mut ws, mut batch) = (
+            ra.new_worker_state(),
+            VectorBatch::new_with_schema(ra.projected_types(), cap),
+        );
+        drain_morsels(
+            || ra.claim_morsel(),
+            |m| {
+                ra.next_batch(m, &mut ws, &mut batch, &NeverCancel)
+                    .unwrap()
+                    .then_some(batch.raw_len)
+            },
+        )
     }
 
     fn interleave_pair<M>(
@@ -879,18 +889,27 @@ mod tests {
         total
     }
 
+    fn as_varr(v: Option<VariantRef<'_>>) -> VariantArrayRef<'_> {
+        let Some(VariantRef::Array(a)) = v else {
+            panic!("expected VariantRef::Array");
+        };
+        a
+    }
+
+    fn as_vobj(v: Option<VariantRef<'_>>) -> VariantObjectRef<'_> {
+        let Some(VariantRef::Object(o)) = v else {
+            panic!("expected VariantRef::Object");
+        };
+        o
+    }
+
     #[test]
     fn miri_ndjson_and_readat_sources_agree() {
         let data = b"{\"u\":{\"a\":1,\"b\":\"ok\"},\"u\":{\"a\":2}}\n{\"u\":{\"a\":3,\"b\":\"hi\\nthere\"}}\nnull\n[1,2]\n";
-        let plan = ProjectionPlan::compile(
-            &[
-                (&["u", "a"], ColSpec::AdaptiveNumeric),
-                (&["u", "b"], ColSpec::Utf8),
-            ],
-            Duplicates::Last,
-            NumericDriftMode::Sql3vl,
-        )
-        .unwrap();
+        let plan = plan_last(&[
+            (&["u", "a"], ColSpec::AdaptiveNumeric),
+            (&["u", "b"], ColSpec::Utf8),
+        ]);
         let src = NdjsonSource::new(data, plan.clone(), Default::default()).unwrap();
         let ra = NdjsonReadAtSource::new(
             Arc::new(OwnedReadAt::new(Arc::from(&data[..]))),
@@ -910,35 +929,24 @@ mod tests {
                 alloc::format!("{{\"id\":{i},\"msg\":\"long_payload_value_{i:05}\"}}\n").as_bytes(),
             );
         }
-        let plan = ProjectionPlan::compile(
-            &[
-                (&["id"], ColSpec::AdaptiveNumeric),
-                (&["msg"], ColSpec::Utf8),
-            ],
-            Duplicates::Last,
-            NumericDriftMode::Sql3vl,
-        )
-        .unwrap();
-        let budget = Arc::new(TrackedBudget(AtomicUsize::new(0)));
+        let plan = plan_last(&[
+            (&["id"], ColSpec::AdaptiveNumeric),
+            (&["msg"], ColSpec::Utf8),
+        ]);
+        let budget = TestBudget::unlimited();
         let opts = NdjsonScanOptions {
             chunk_size: 4096,
             ..Default::default()
         };
-        let readers: [Arc<dyn ReadAt>; 2] = [
-            Arc::new(NonSliceReadAt(payload.clone())),
+        for rd in [
+            Arc::new(NonSliceReadAt(payload.clone())) as Arc<dyn ReadAt>,
             Arc::new(OwnedReadAt::from_vec(payload)),
-        ];
-        for rd in readers {
-            let ra = NdjsonReadAtSource::new(
-                rd,
-                plan.clone(),
-                opts,
-                Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
-            )
-            .unwrap();
+        ] {
+            let ra =
+                NdjsonReadAtSource::new(rd, plan.clone(), opts, Some(budget.as_account())).unwrap();
             assert_eq!(drain_ra(&ra, 64), 400);
             drop(ra);
-            assert_eq!(budget.0.load(Ordering::Acquire), 0);
+            assert_eq!(budget.used(), 0);
         }
     }
 
@@ -958,18 +966,11 @@ mod tests {
 
     #[test]
     fn dynamic_column_streams_nested_objects_arrays_and_scalars_with_zero_outliers() {
-        use crate::model::columnar::{ColumnData, ScalarValue, VariantRef};
-
-        let plan = ProjectionPlan::compile(
-            &[
-                (&["id"], ColSpec::Int64),
-                (&["tags"], ColSpec::Dynamic),
-                (&["meta"], ColSpec::Dynamic),
-            ],
-            Duplicates::Last,
-            NumericDriftMode::Sql3vl,
-        )
-        .expect("compile plan");
+        let plan = plan_last(&[
+            (&["id"], ColSpec::Int64),
+            (&["tags"], ColSpec::Dynamic),
+            (&["meta"], ColSpec::Dynamic),
+        ]);
         let rows: &[&[u8]] = &[
             br#"{"id":1,"extra":{"skip":[1,2,3]},"tags":["rust","simd","columnar"],"meta":{"env":"prod","ver":2,"ok":true}}"#,
             br#"{"id":2,"tags":[10,20,{"k":"nested_long_string_payload"}],"meta":{"env":"stage","ver":3,"ok":false}}"#,
@@ -981,43 +982,37 @@ mod tests {
         let batch = run_ndjson_plan(&plan, rows);
         assert!(batch.raw_len == 5 && batch.outlier_mask.is_none() && batch.outlier_rows.is_none());
         assert_eq!(
-            batch.columns[0].slice_row_typed_scalar(0),
-            ScalarValue::Int64(1)
-        );
-        assert_eq!(
-            batch.columns[0].slice_row_typed_scalar(4),
-            ScalarValue::Int64(5)
+            (
+                batch.columns[0].slice_row_typed_scalar(0),
+                batch.columns[0].slice_row_typed_scalar(4),
+                batch.columns[1].slice_row_typed_scalar(3),
+            ),
+            (
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(5),
+                ScalarValue::Null
+            )
         );
 
-        let ColumnData::Variant(ref tags_vc) = batch.columns[1].data else {
-            panic!("expected Variant column for tags");
-        };
-        let ColumnData::Variant(ref meta_vc) = batch.columns[2].data else {
-            panic!("expected Variant column for meta");
+        let (ColumnData::Variant(tags_vc), ColumnData::Variant(meta_vc)) =
+            (&batch.columns[1].data, &batch.columns[2].data)
+        else {
+            panic!("expected Variant columns for tags/meta");
         };
 
-        let VariantRef::Array(arr0) = tags_vc.value_ref(0).unwrap() else {
-            panic!()
-        };
+        let arr0 = as_varr(tags_vc.value_ref(0));
         assert_eq!(arr0.len(), 3);
         assert!(matches!(arr0.get(0), Some(VariantRef::Str(b"rust"))));
         assert!(matches!(arr0.get(2), Some(VariantRef::Str(b"columnar"))));
-        let VariantRef::Object(obj0) = meta_vc.value_ref(0).unwrap() else {
-            panic!()
-        };
+        let obj0 = as_vobj(meta_vc.value_ref(0));
         assert!(matches!(obj0.get(b"env"), Some(VariantRef::Str(b"prod"))));
         assert!(matches!(obj0.get(b"ver"), Some(VariantRef::Int8(2))));
         assert!(matches!(obj0.get(b"ok"), Some(VariantRef::Bool(true))));
 
-        let VariantRef::Array(arr1) = tags_vc.value_ref(1).unwrap() else {
-            panic!()
-        };
+        let arr1 = as_varr(tags_vc.value_ref(1));
         assert!(matches!(arr1.get(0), Some(VariantRef::Int8(10))));
-        let VariantRef::Object(inner1) = arr1.get(2).unwrap() else {
-            panic!()
-        };
         assert!(matches!(
-            inner1.get(b"k"),
+            as_vobj(arr1.get(2)).get(b"k"),
             Some(VariantRef::Str(b"nested_long_string_payload"))
         ));
 
@@ -1026,24 +1021,15 @@ mod tests {
             Some(VariantRef::Str(b"scalar_string_longer_than_12_bytes"))
         ));
         assert!(!meta_vc.metadata.is_shared());
-        let VariantRef::Object(obj2) = meta_vc.value_ref(2).unwrap() else {
-            panic!()
-        };
+        let obj2 = as_vobj(meta_vc.value_ref(2));
         assert!(matches!(obj2.get(b"env"), Some(VariantRef::Str(b"dev"))));
         assert!(matches!(obj2.get(b"extra_key"), Some(VariantRef::Null)));
+        assert!(matches!(
+            as_vobj(meta_vc.value_ref(3)).get(b"a"),
+            Some(VariantRef::Int8(2))
+        ));
 
-        assert_eq!(
-            batch.columns[1].slice_row_typed_scalar(3),
-            ScalarValue::Null
-        );
-        let VariantRef::Object(obj3) = meta_vc.value_ref(3).unwrap() else {
-            panic!()
-        };
-        assert!(matches!(obj3.get(b"a"), Some(VariantRef::Int8(2))));
-
-        let VariantRef::Array(arr4) = tags_vc.value_ref(4).unwrap() else {
-            panic!()
-        };
+        let arr4 = as_varr(tags_vc.value_ref(4));
         assert_eq!(arr4.len(), 2);
         assert!(matches!(arr4.get(1), Some(VariantRef::Int8(8))));
         assert!(matches!(meta_vc.value_ref(4), Some(VariantRef::Int64(42))));
@@ -1066,60 +1052,57 @@ mod tests {
             panic!()
         };
         assert!(uvc.metadata.is_shared());
-        let VariantRef::Object(u0) = uvc.value_ref(0).unwrap() else {
-            panic!()
-        };
+        let u0 = as_vobj(uvc.value_ref(0));
         assert!(matches!(u0.get(b"a"), Some(VariantRef::Int8(2))));
         assert!(matches!(u0.get(b"b"), Some(VariantRef::Int8(1))));
     }
 
     #[test]
     fn native_date32_timestamp64_and_decimal128_projection() {
-        use crate::model::columnar::{ColumnData, ScalarValue, TimeUnit};
-
-        let plan = ProjectionPlan::compile(
-            &[
-                (&["d"], ColSpec::Date32),
-                (
-                    &["ts_us"],
-                    ColSpec::Timestamp64 {
-                        unit: TimeUnit::Microsecond,
-                        tz_id: 1,
-                    },
-                ),
-                (
-                    &["ts_naive"],
-                    ColSpec::Timestamp64 {
-                        unit: TimeUnit::Second,
-                        tz_id: 0,
-                    },
-                ),
-                (
-                    &["dec9"],
-                    ColSpec::Decimal128 {
-                        precision: 9,
-                        scale: 2,
-                    },
-                ),
-                (
-                    &["dec18"],
-                    ColSpec::Decimal128 {
-                        precision: 18,
-                        scale: 4,
-                    },
-                ),
-                (
-                    &["dec38"],
-                    ColSpec::Decimal128 {
-                        precision: 38,
-                        scale: 6,
-                    },
-                ),
-            ],
-            Duplicates::Last,
-            NumericDriftMode::Sql3vl,
-        )
-        .expect("compile temporal/decimal plan");
+        let ts = |ticks, unit, tz_id| ScalarValue::Timestamp64 { ticks, tz_id, unit };
+        let dec = |value, precision, scale| ScalarValue::Decimal128 {
+            value,
+            precision,
+            scale,
+        };
+        let plan = plan_last(&[
+            (&["d"], ColSpec::Date32),
+            (
+                &["ts_us"],
+                ColSpec::Timestamp64 {
+                    unit: TimeUnit::Microsecond,
+                    tz_id: 1,
+                },
+            ),
+            (
+                &["ts_naive"],
+                ColSpec::Timestamp64 {
+                    unit: TimeUnit::Second,
+                    tz_id: 0,
+                },
+            ),
+            (
+                &["dec9"],
+                ColSpec::Decimal128 {
+                    precision: 9,
+                    scale: 2,
+                },
+            ),
+            (
+                &["dec18"],
+                ColSpec::Decimal128 {
+                    precision: 18,
+                    scale: 4,
+                },
+            ),
+            (
+                &["dec38"],
+                ColSpec::Decimal128 {
+                    precision: 38,
+                    scale: 6,
+                },
+            ),
+        ]);
 
         let rows: &[&[u8]] = &[
             br#"{"d":"2024-02-29","ts_us":"2024-02-29T12:30:45.123456Z","ts_naive":"1970-01-01 00:01:00","dec9":12.34,"dec18":"-98765.4321","dec38":"12345678901234567890.123456"}"#,
@@ -1140,83 +1123,32 @@ mod tests {
             (
                 1,
                 0,
-                ScalarValue::Timestamp64 {
-                    ticks: (19782i64 * 86_400 + 12 * 3600 + 30 * 60 + 45) * 1_000_000 + 123_456,
-                    tz_id: 1,
-                    unit: TimeUnit::Microsecond,
-                },
+                ts(
+                    (19782i64 * 86_400 + 12 * 3600 + 30 * 60 + 45) * 1_000_000 + 123_456,
+                    TimeUnit::Microsecond,
+                    1,
+                ),
             ),
-            (
-                2,
-                0,
-                ScalarValue::Timestamp64 {
-                    ticks: 60,
-                    tz_id: 0,
-                    unit: TimeUnit::Second,
-                },
-            ),
-            (
-                3,
-                0,
-                ScalarValue::Decimal128 {
-                    value: 1234,
-                    precision: 9,
-                    scale: 2,
-                },
-            ),
-            (
-                4,
-                0,
-                ScalarValue::Decimal128 {
-                    value: -987_654_321,
-                    precision: 18,
-                    scale: 4,
-                },
-            ),
-            (
-                5,
-                0,
-                ScalarValue::Decimal128 {
-                    value: 12_345_678_901_234_567_890_123_456,
-                    precision: 38,
-                    scale: 6,
-                },
-            ),
+            (2, 0, ts(60, TimeUnit::Second, 0)),
+            (3, 0, dec(1234, 9, 2)),
+            (4, 0, dec(-987_654_321, 18, 4)),
+            (5, 0, dec(12_345_678_901_234_567_890_123_456, 38, 6)),
             (0, 1, ScalarValue::Null),
-            (
-                1,
-                1,
-                ScalarValue::Timestamp64 {
-                    ticks: -500_000,
-                    tz_id: 1,
-                    unit: TimeUnit::Microsecond,
-                },
-            ),
-            (
-                3,
-                1,
-                ScalarValue::Decimal128 {
-                    value: 50,
-                    precision: 9,
-                    scale: 2,
-                },
-            ),
-            (
-                4,
-                1,
-                ScalarValue::Decimal128 {
-                    value: 1_500_000,
-                    precision: 18,
-                    scale: 4,
-                },
-            ),
+            (1, 1, ts(-500_000, TimeUnit::Microsecond, 1)),
+            (3, 1, dec(50, 9, 2)),
+            (4, 1, dec(1_500_000, 18, 4)),
         ];
         for (col, row, want) in expected {
             assert_eq!(batch.columns[*col].slice_row_typed_scalar(*row), *want);
         }
-        assert_eq!(batch.outlier_raw_bytes(0), None);
-        assert_eq!(batch.outlier_raw_bytes(1), None);
-        assert_eq!(batch.outlier_raw_bytes(2), Some(rows[2]));
+        assert_eq!(
+            (
+                batch.outlier_raw_bytes(0),
+                batch.outlier_raw_bytes(1),
+                batch.outlier_raw_bytes(2),
+            ),
+            (None, None, Some(rows[2]))
+        );
     }
 
     #[test]
@@ -1238,12 +1170,7 @@ mod tests {
         combined.extend_from_slice(&big);
         combined.extend_from_slice(&small);
 
-        let plan = ProjectionPlan::compile(
-            &[(&["a"], ColSpec::Int64), (&["b"], ColSpec::Utf8)],
-            Duplicates::Last,
-            NumericDriftMode::Sql3vl,
-        )
-        .unwrap();
+        let plan = plan_last(&[(&["a"], ColSpec::Int64), (&["b"], ColSpec::Utf8)]);
         let opts = NdjsonScanOptions {
             chunk_size: big.len(),
             ..Default::default()
@@ -1254,16 +1181,17 @@ mod tests {
             src.new_worker_state(),
             VectorBatch::new_with_schema(src.projected_types(), 128),
         );
-        let total = interleave_pair(
-            src.claim_morsel().expect("morsel 1"),
-            src.claim_morsel().expect("morsel 2"),
-            |m| {
-                src.next_batch(m, &mut ws, &mut batch, &NeverCancel)
+        assert_eq!(
+            interleave_pair(
+                src.claim_morsel().expect("morsel 1"),
+                src.claim_morsel().expect("morsel 2"),
+                |m| src
+                    .next_batch(m, &mut ws, &mut batch, &NeverCancel)
                     .unwrap()
-                    .then_some(batch.raw_len)
-            },
+                    .then_some(batch.raw_len),
+            ),
+            n_rows * 2
         );
-        assert_eq!(total, n_rows * 2);
 
         let ra =
             NdjsonReadAtSource::new(Arc::new(OwnedReadAt::from_vec(combined)), plan, opts, None)
@@ -1272,16 +1200,17 @@ mod tests {
             ra.new_worker_state(),
             VectorBatch::new_with_schema(ra.projected_types(), 128),
         );
-        let rtotal = interleave_pair(
-            ra.claim_morsel().expect("readat morsel 1"),
-            ra.claim_morsel().expect("readat morsel 2"),
-            |m| {
-                ra.next_batch(m, &mut rws, &mut rbatch, &NeverCancel)
+        assert_eq!(
+            interleave_pair(
+                ra.claim_morsel().expect("readat morsel 1"),
+                ra.claim_morsel().expect("readat morsel 2"),
+                |m| ra
+                    .next_batch(m, &mut rws, &mut rbatch, &NeverCancel)
                     .unwrap()
-                    .then_some(rbatch.raw_len)
-            },
+                    .then_some(rbatch.raw_len),
+            ),
+            n_rows * 2
         );
-        assert_eq!(rtotal, n_rows * 2);
     }
 
     #[cfg(not(miri))]
@@ -1304,17 +1233,11 @@ mod tests {
             }
         }
 
-        let plan = ProjectionPlan::compile(
-            &[(&["a"], ColSpec::Int64)],
-            Duplicates::Last,
-            NumericDriftMode::Sql3vl,
-        )
-        .unwrap();
         let ra = NdjsonReadAtSource::new(
             Arc::new(GiantLineReadAt(
                 (MAX_STREAM_RECORD_BYTES + 1024 * 1024) as u64,
             )),
-            plan,
+            plan_last(&[(&["a"], ColSpec::Int64)]),
             NdjsonScanOptions {
                 chunk_size: 4096,
                 ..Default::default()

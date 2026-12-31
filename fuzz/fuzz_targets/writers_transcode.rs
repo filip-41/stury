@@ -13,10 +13,12 @@ use stury::formats::yaml::cst::{QuotingPolicy, parse_yaml_cst, project_yaml_tape
 use stury::formats::yaml::write::{FactsPolicy, YamlBatchWriter, YamlWriteOptions, YamlWriter};
 use stury::host::{ByteRead, InlineExecutor, IoError, NeverCancel, OwnedReadAt};
 use stury::io::stream::{ChunkTranscoder, TextEncoding, TranscodePolicy, TranscodingReader};
-use stury::model::columnar::VectorBatch;
 use stury::model::cst::SourceBuf;
-use stury::model::write::{FormatBatchWriter, FormatWriter, WriteOptions};
-use stury_fuzz::{ChunkedReader, FuzzBatchConfig, build_fuzz_batch, build_scalar};
+use stury::model::write::WriteOptions;
+use stury_fuzz::{
+    ChunkedReader, FuzzBatchConfig, batch_row_count, build_fuzz_batch, build_scalar,
+    write_and_finish_batches, write_and_finish_scalar, write_and_finish_tree,
+};
 
 const MAX_FUZZ_INPUT: usize = 16_384;
 
@@ -169,37 +171,25 @@ fuzz_target!(|data: &[u8]| {
         },
         ..YamlWriteOptions::default()
     };
-    if let Ok(mut yw) = YamlWriter::with_options(yaml_opts.clone()) {
-        let mut out = Vec::new();
-        if yw.write_scalar(&scalar, &mut out).is_ok()
-            && yw.finish(&mut out).is_ok()
-            && let Ok(src) = SourceBuf::from_utf8(out)
-        {
-            let _ = parse_yaml_cst(src);
-        }
+    if let Ok(mut yw) = YamlWriter::with_options(yaml_opts.clone())
+        && let Some(out) = write_and_finish_scalar(&mut yw, &scalar)
+        && let Ok(src) = SourceBuf::from_utf8(out)
+    {
+        let _ = parse_yaml_cst(src);
     }
     if let Ok(tape) = json::build(payload)
         && let Ok(mut yw) = YamlWriter::with_options(yaml_opts.clone())
     {
-        let mut out = Vec::new();
-        let _ = yw.write_tree(&tape, None, &mut out);
-        let _ = yw.finish(&mut out);
+        let _ = write_and_finish_tree(&mut yw, &tape, None);
     } else if let Ok(src) = SourceBuf::from_utf8(payload.to_vec())
         && let Ok(tree) = parse_yaml_cst(src)
         && let Ok((tape, facts, _)) = project_yaml_tape(&tree)
         && let Ok(mut yw) = YamlWriter::with_options(yaml_opts.clone())
     {
-        let mut out = Vec::new();
-        let _ = yw.write_tree(&tape, facts.as_ref(), &mut out);
-        let _ = yw.finish(&mut out);
+        let _ = write_and_finish_tree(&mut yw, &tape, facts.as_ref());
     }
     if let Ok(mut ybw) = YamlBatchWriter::with_options(yaml_opts) {
-        let mut out = Vec::new();
-        if ybw.begin(&col_names, &schema, &mut out).is_ok()
-            && ybw.write_batch(&batch, &mut out).is_ok()
-        {
-            let _ = ybw.finish(&mut out);
-        }
+        let _ = write_and_finish_batches(&mut ybw, &col_names, &schema, &[&batch]);
     }
 
     // 3. XmlWriter + XmlBatchWriter.
@@ -212,31 +202,21 @@ fuzz_target!(|data: &[u8]| {
         row_tag: String::from("row"),
         wrap_multi_root: false,
     };
-    if let Ok(mut xw) = XmlWriter::with_options(xml_opts.clone()) {
-        let mut out = Vec::new();
-        if xw.write_scalar(&scalar, &mut out).is_ok()
-            && xw.finish(&mut out).is_ok()
-            && let Ok(src) = SourceBuf::from_utf8(out)
-        {
-            let _ = parse_xml_cst(src);
-        }
+    if let Ok(mut xw) = XmlWriter::with_options(xml_opts.clone())
+        && let Some(out) = write_and_finish_scalar(&mut xw, &scalar)
+        && let Ok(src) = SourceBuf::from_utf8(out)
+    {
+        let _ = parse_xml_cst(src);
     }
     if let Ok(src) = SourceBuf::from_utf8(payload.to_vec())
         && let Ok(tree) = parse_xml_cst(src)
         && let Ok((tape, facts, _)) = project_xml_tape(&tree)
         && let Ok(mut xw) = XmlWriter::with_options(xml_opts.clone())
     {
-        let mut out = Vec::new();
-        let _ = xw.write_tree(&tape, facts.as_ref(), &mut out);
-        let _ = xw.finish(&mut out);
+        let _ = write_and_finish_tree(&mut xw, &tape, facts.as_ref());
     }
     if let Ok(mut xbw) = XmlBatchWriter::with_options(xml_opts) {
-        let mut out = Vec::new();
-        if xbw.begin(&col_names, &schema, &mut out).is_ok()
-            && xbw.write_batch(&batch, &mut out).is_ok()
-        {
-            let _ = xbw.finish(&mut out);
-        }
+        let _ = write_and_finish_batches(&mut xbw, &col_names, &schema, &[&batch]);
     }
 
     // 4. ParquetBatchWriter + ParquetReader read-back verification.
@@ -256,21 +236,17 @@ fuzz_target!(|data: &[u8]| {
         float32_columns: if (b2 & 1) != 0 { vec![3] } else { Vec::new() },
         ..ParquetWriteOptions::default()
     };
-    if let Ok(mut pw) = ParquetBatchWriter::with_options(pq_opts) {
-        let mut pq_bytes = Vec::new();
-        if pw.begin(&col_names, &schema, &mut pq_bytes).is_ok()
-            && pw.write_batch(&batch, &mut pq_bytes).is_ok()
-            && pw.finish(&mut pq_bytes).is_ok()
-        {
-            let reader = Arc::new(OwnedReadAt::from_vec(pq_bytes));
-            let read_back =
-                read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel)
-                    .expect("ParquetReader must read back valid ParquetBatchWriter output");
-            let read_rows: usize = read_back.iter().map(VectorBatch::len).sum();
-            assert_eq!(
-                read_rows, expected_rows,
-                "ParquetBatchWriter -> ParquetReader row count mismatch"
-            );
-        }
+    if let Ok(mut pw) = ParquetBatchWriter::with_options(pq_opts)
+        && let Some(pq_bytes) = write_and_finish_batches(&mut pw, &col_names, &schema, &[&batch])
+    {
+        let reader = Arc::new(OwnedReadAt::from_vec(pq_bytes));
+        let read_back =
+            read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel)
+                .expect("ParquetReader must read back valid ParquetBatchWriter output");
+        assert_eq!(
+            batch_row_count(&read_back),
+            expected_rows,
+            "ParquetBatchWriter -> ParquetReader row count mismatch"
+        );
     }
 });

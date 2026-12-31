@@ -432,18 +432,12 @@ fn find_module_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lang::MapModuleLoader;
     use crate::lang::jq::compile_jq_with_options;
-
-    struct SingleLoader(&'static str, &'static str);
-    impl ModuleLoader for SingleLoader {
-        fn load(&self, path: &str) -> Option<String> {
-            (path == self.0).then(|| String::from(self.1))
-        }
-    }
 
     #[test]
     fn windows_host_paths_normalize_while_import_backslashes_rejected() {
-        let loader = SingleLoader("C:/Users/dev/mods/foo.jq", "def answer: 42;");
+        let loader = MapModuleLoader::from_pairs([("C:/Users/dev/mods/foo.jq", "def answer: 42;")]);
         let opts = JqCompileOptions {
             search_paths: &[r"C:\Users\dev\mods"],
             loader: Some(&loader),
@@ -485,7 +479,7 @@ mod tests {
             );
         }
         assert!(validate_module_path("./foo/bar", "./foo/bar", "<test>", 0).is_ok());
-        let loader = SingleLoader("/etc/passwd.jq", "def pwn: 1;");
+        let loader = MapModuleLoader::from_pairs([("/etc/passwd.jq", "def pwn: 1;")]);
         let opts = JqCompileOptions {
             search_paths: &[""],
             loader: Some(&loader),

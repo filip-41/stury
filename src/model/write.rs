@@ -1224,27 +1224,11 @@ pub(crate) fn for_each_ns_decl<'a>(
     fallback_tape: bool,
     mut f: impl FnMut(Option<&'a [u8]>, bool, &'a [u8]) -> Result<(), WriteError>,
 ) -> Result<(), WriteError> {
-    if let Some(ns) = facts.map(TreeFacts::namespaces) {
-        if let Some(sc_id) = ns.scope_at(elem_idx).filter(|&id| {
-            ns.scopes()
-                .get(id as usize)
-                .is_some_and(|s| s.node == elem_idx)
-        }) {
-            for b in ns.scope_bindings(sc_id) {
-                let uri = ns.uri_bytes(b.uri).unwrap_or(&[]);
-                f(
-                    ns.prefix_bytes(b.prefix),
-                    b.prefix == PrefixId::DEFAULT,
-                    uri,
-                )?;
-            }
-            return Ok(());
-        }
-        if !fallback_tape {
-            return Ok(());
-        }
-    }
-    if let Some(ns) = tape.ns_scopes() {
+    let ns = match facts.map(TreeFacts::namespaces) {
+        Some(ns) if !ns.declared_bindings(elem_idx).is_empty() || !fallback_tape => Some(ns),
+        _ => tape.ns_scopes(),
+    };
+    if let Some(ns) = ns {
         for b in ns.declared_bindings(elem_idx) {
             let uri = ns.uri_bytes(b.uri).unwrap_or(&[]);
             f(
@@ -1265,11 +1249,9 @@ pub(crate) fn write_tape_num_bool(node: Node, allow_decimal: bool, buf: &mut Vec
         Some(NodeKind::False) => buf.extend_from_slice(b"false"),
         Some(NodeKind::Int) => write_i64_bytes(node.lo() as i64, buf),
         Some(NodeKind::Uint) => write_u64_bytes(node.lo(), buf),
-        Some(NodeKind::Decimal64) if allow_decimal => write_decimal128_bytes(
-            i128::from(node.lo() as i64),
-            ((node.n() >> 8) & 0xFF) as i8,
-            buf,
-        ),
+        Some(NodeKind::Decimal64) if allow_decimal => {
+            write_decimal128_bytes(i128::from(node.lo() as i64), node.decimal_scale(), buf)
+        }
         _ => return false,
     }
     true
@@ -1280,12 +1262,10 @@ pub(crate) fn write_tape_num_bool(node: Node, allow_decimal: bool, buf: &mut Vec
 pub(crate) fn write_tape_temporal(node: Node, preserve_tz: bool, buf: &mut Vec<u8>) -> bool {
     match node.kind() {
         Some(NodeKind::Date32) => write_date32_bytes(node.lo() as i32, buf),
-        Some(NodeKind::Timestamp64) => write_timestamp64_raw_bytes(
-            node.lo() as i64,
-            ((node.n() >> 16) & 3) as u8,
-            if preserve_tz { node.n() as u16 } else { 0 },
-            buf,
-        ),
+        Some(NodeKind::Timestamp64) => {
+            let (ticks, unit, tz) = node.timestamp_parts();
+            write_timestamp64_raw_bytes(ticks, unit, if preserve_tz { tz } else { 0 }, buf);
+        }
         _ => return false,
     }
     true
@@ -1297,13 +1277,11 @@ pub(crate) fn format_tape_date_ts_dec(node: Node) -> String {
     let mut s = String::new();
     match node.kind() {
         Some(NodeKind::Date32) => write_date32_bytes(node.lo() as i32, &mut s),
-        Some(NodeKind::Timestamp64) => write_timestamp64_raw_bytes(
-            node.lo() as i64,
-            ((node.n() >> 16) & 3) as u8,
-            node.n() as u16,
-            &mut s,
-        ),
-        _ => write_decimal128_bytes(i128::from(node.lo() as i64), (node.n() >> 8) as i8, &mut s),
+        Some(NodeKind::Timestamp64) => {
+            let (ticks, unit, tz) = node.timestamp_parts();
+            write_timestamp64_raw_bytes(ticks, unit, tz, &mut s);
+        }
+        _ => write_decimal128_bytes(i128::from(node.lo() as i64), node.decimal_scale(), &mut s),
     }
     s
 }
@@ -1597,7 +1575,6 @@ impl<'a> JsonSink<'a> {
         color: Option<&'a ColorPalette>,
         spaced: bool,
         mut buf: Vec<u8>,
-        _tmp: String,
     ) -> Self {
         if !spaced && buf.capacity() < JSON_FLUSH_THRESHOLD {
             buf.reserve(JSON_FLUSH_THRESHOLD - buf.capacity());
@@ -1621,8 +1598,8 @@ impl<'a> JsonSink<'a> {
         self.allow_non_finite = allow;
     }
 
-    pub(crate) fn into_buffers(self) -> (Vec<u8>, String) {
-        (self.inner.into_buf(), String::new())
+    pub(crate) fn into_buffers(self) -> Vec<u8> {
+        self.inner.into_buf()
     }
 
     pub(crate) fn new(
@@ -1631,7 +1608,7 @@ impl<'a> JsonSink<'a> {
         color: Option<&'a ColorPalette>,
         spaced: bool,
     ) -> Self {
-        Self::with_buffers(out, opts, color, spaced, Vec::new(), String::new())
+        Self::with_buffers(out, opts, color, spaced, Vec::new())
     }
 
     pub(crate) fn compact_to(out: &'a mut dyn ByteWrite, spaced: bool) -> Self {
@@ -1872,52 +1849,6 @@ pub(crate) fn emit_comments_with(
         }
     }
     wrote
-}
-
-#[cfg(feature = "fmt-yaml")]
-#[allow(clippy::type_complexity)]
-pub(crate) fn collect_markup_children<'a>(
-    tape: &'a TreeTape<'a>,
-    idx: usize,
-    is_doc: bool,
-    collect_attrs: bool,
-    fallback_tag: Option<&'a [u8]>,
-    scratch: &mut Vec<u8>,
-) -> (
-    Vec<(String, &'a [u8])>,
-    Vec<(&'a [u8], Vec<usize>)>,
-    Vec<u8>,
-    bool,
-) {
-    let nodes = tape.nodes();
-    match tape.resolve_markup_object(idx, is_doc, fallback_tag, true) {
-        (super::MarkupObject::Text(text), has_comment) => {
-            (Vec::new(), Vec::new(), text, has_comment)
-        }
-        (
-            super::MarkupObject::Object {
-                attrs,
-                text,
-                children,
-            },
-            has_comment,
-        ) => {
-            let attrs = if collect_attrs && !is_doc {
-                attrs
-                    .into_iter()
-                    .map(|(ki, vi)| {
-                        (
-                            alloc::format!("@{}", tape.decode_string_lossy(nodes[ki], scratch)),
-                            tape.raw_bytes(nodes[vi]).unwrap_or(&[]),
-                        )
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            (attrs, children, text.unwrap_or_default(), has_comment)
-        }
-    }
 }
 
 fn emit_checked_str(
@@ -2261,7 +2192,7 @@ fn emit_tape_scalar(
             })?;
         }
         Some(NodeKind::Decimal64) if !strict => {
-            sink.push_decimal128(i128::from(node.lo() as i64), ((node.n() >> 8) & 0xFF) as i8)?
+            sink.push_decimal128(i128::from(node.lo() as i64), node.decimal_scale())?
         }
         Some(NodeKind::Bytes) if !strict => {
             sink.push_binary(tape.raw_bytes(node).unwrap_or(&[]))?;
@@ -2506,32 +2437,27 @@ fn write_tape_json_iter(
     }
     let mut stack: Vec<TapeAct<'_>> = Vec::with_capacity(32);
     if strict && matches!(root.kind(), Some(NodeKind::Document | NodeKind::Element)) {
-        if root.kind() == Some(NodeKind::Document) {
+        let root_elem = if root.kind() == Some(NodeKind::Document) {
             match tape.doc_element_roots(root_idx) {
                 DocElemRoots::Empty => return Err(WriteError::BadOption("target")),
-                DocElemRoots::Single(root_elem) => {
-                    let name = nodes
-                        .get(root_elem + 1)
-                        .and_then(|n| tape.raw_bytes(*n))
-                        .ok_or(WriteError::BadOption("target"))?;
-                    sink.push_colored(C_OBJ, b"{")?;
-                    stack.extend([
-                        TapeAct::Close(C_OBJ, b"}", start_depth),
-                        TapeAct::Elem(root_elem, start_depth + 1),
-                        TapeAct::Key(Cow::Borrowed(name), start_depth + 1, true),
-                    ]);
+                DocElemRoots::Single(el) => Some(el),
+                DocElemRoots::Multi => {
+                    stack.push(TapeAct::DocMulti(root_idx, start_depth));
+                    None
                 }
-                DocElemRoots::Multi => stack.push(TapeAct::DocMulti(root_idx, start_depth)),
             }
         } else {
+            Some(root_idx)
+        };
+        if let Some(el) = root_elem {
             let name = nodes
-                .get(root_idx + 1)
+                .get(el + 1)
                 .and_then(|n| tape.raw_bytes(*n))
                 .ok_or(WriteError::BadOption("target"))?;
             sink.push_colored(C_OBJ, b"{")?;
             stack.extend([
                 TapeAct::Close(C_OBJ, b"}", start_depth),
-                TapeAct::Elem(root_idx, start_depth + 1),
+                TapeAct::Elem(el, start_depth + 1),
                 TapeAct::Key(Cow::Borrowed(name), start_depth + 1, true),
             ]);
         }
@@ -2587,6 +2513,32 @@ fn write_tape_json_iter(
         Ok(true)
     };
 
+    let emit_obj_key_prefix = |ki: usize,
+                               vi: usize,
+                               depth: usize,
+                               first: bool,
+                               strict_key: bool,
+                               sink: &mut JsonSink<'_>,
+                               scratch: &mut Vec<u8>|
+     -> Result<(), WriteError> {
+        if !first {
+            sink.push_colored(C_OBJ, sink.comma())?;
+        }
+        if let (Some(f), Some(cf)) = (facts, comment_fn) {
+            cf(tape, f, ki, depth, sink, true)?;
+            if vi != ki {
+                cf(tape, f, vi, depth, sink, true)?;
+            }
+        }
+        sink.push_indent(depth)?;
+        if strict_key {
+            emit_strict_key(tape, nodes[ki], sink, scratch)?;
+        } else {
+            sink.push_json_str(tape.decode_key_bytes(nodes[ki], scratch), C_FIELD)?;
+        }
+        sink.push_colored(C_OBJ, sink.colon())
+    };
+
     while let Some(act) = stack.pop() {
         match act {
             TapeAct::Open(slot, lit) => sink.push_colored(slot, lit)?,
@@ -2610,18 +2562,7 @@ fn write_tape_json_iter(
                 sink.push_colored(C_OBJ, sink.colon())?;
             }
             TapeAct::ObjKey(ki, vi, depth, first) => {
-                if !first {
-                    sink.push_colored(C_OBJ, sink.comma())?;
-                }
-                if let (Some(f), Some(cf)) = (facts, comment_fn) {
-                    cf(tape, f, ki, depth, sink, true)?;
-                    if vi != ki {
-                        cf(tape, f, vi, depth, sink, true)?;
-                    }
-                }
-                sink.push_indent(depth)?;
-                sink.push_json_str(tape.decode_key_bytes(nodes[ki], scratch), C_FIELD)?;
-                sink.push_colored(C_OBJ, sink.colon())?;
+                emit_obj_key_prefix(ki, vi, depth, first, false, sink, scratch)?;
             }
             TapeAct::Obj(mut ki, end, depth, mut first) => loop {
                 let vi = if ki >= end {
@@ -2636,23 +2577,8 @@ fn write_tape_json_iter(
                     sink.push_colored(C_OBJ, b"}")?;
                     break;
                 }
-                if !first {
-                    sink.push_colored(C_OBJ, sink.comma())?;
-                }
+                emit_obj_key_prefix(ki, vi, depth, first, strict, sink, scratch)?;
                 first = false;
-                if let (Some(f), Some(cf)) = (facts, comment_fn) {
-                    cf(tape, f, ki, depth, sink, true)?;
-                    if vi != ki {
-                        cf(tape, f, vi, depth, sink, true)?;
-                    }
-                }
-                sink.push_indent(depth)?;
-                if strict {
-                    emit_strict_key(tape, nodes[ki], sink, scratch)?;
-                } else {
-                    sink.push_json_str(tape.decode_key_bytes(nodes[ki], scratch), C_FIELD)?;
-                }
-                sink.push_colored(C_OBJ, sink.colon())?;
                 let next_ki = tape.next_sibling(vi);
                 if (sink.show_tags && facts.is_some())
                     || !emit_tape_scalar(tape, vi, strict, sink, scratch)?
@@ -2792,67 +2718,86 @@ fn write_tape_json_iter(
                 if nodes.get(idx).is_none() {
                     return Err(WriteError::BadOption("target"));
                 }
-                let (raw_attrs, mut children, mut text_runs, text_at) = if strict {
-                    let m = tape.collect_markup_entries(idx, is_doc, None);
-                    let mut runs: Vec<Vec<u8>> = Vec::new();
-                    let mut first_at = None;
-                    let mut prev_ti: Option<usize> = None;
-                    for ti in m.text_nodes {
-                        let n = nodes[ti];
-                        if is_doc && n.is_ws_only() {
-                            continue;
-                        }
-                        let raw = tape.raw_bytes(n).ok_or(WriteError::BadOption("target"))?;
-                        let separated = prev_ti.is_none_or(|p| {
-                            m.children
-                                .iter()
-                                .any(|(_, ls)| ls.iter().any(|&e| e > p && e < ti))
-                        });
-                        if separated {
-                            if runs.is_empty() {
-                                first_at = Some(
-                                    m.children
-                                        .iter()
-                                        .filter(|(_, ls)| ls.first().is_some_and(|&e| e < ti))
-                                        .count(),
-                                );
+                if !strict {
+                    match tape
+                        .collect_markup_fields(idx, is_doc, None, false, sink.sort_keys)
+                        .0
+                    {
+                        Err(t) => sink.push_json_str(&t, C_STR)?,
+                        Ok(fields) => {
+                            sink.push_colored(C_OBJ, b"{")?;
+                            stack.push(TapeAct::Close(C_OBJ, b"}", depth));
+                            for (i, f) in fields.into_iter().enumerate().rev() {
+                                let key = match f {
+                                    super::MarkupField::Attr { key, raw, .. } => {
+                                        stack.push(TapeAct::Str(Cow::Borrowed(raw)));
+                                        Cow::Owned(key.into_bytes())
+                                    }
+                                    super::MarkupField::Text(t) => {
+                                        stack.push(TapeAct::Str(Cow::Owned(t)));
+                                        Cow::Borrowed(b"#text".as_slice())
+                                    }
+                                    super::MarkupField::Child(tag, ci) => {
+                                        stack.push(TapeAct::Elem(ci, depth + 1));
+                                        Cow::Borrowed(tag)
+                                    }
+                                    super::MarkupField::Children(tag, list) => {
+                                        push_act_list(
+                                            &mut stack,
+                                            list.into_iter()
+                                                .map(|ci| TapeAct::Elem(ci, depth + 2))
+                                                .collect(),
+                                            depth + 1,
+                                        );
+                                        Cow::Borrowed(tag)
+                                    }
+                                };
+                                stack.push(TapeAct::Key(key, depth + 1, i == 0));
                             }
-                            runs.push(Vec::new());
                         }
-                        runs.last_mut().unwrap().extend_from_slice(raw);
-                        prev_ti = Some(ti);
                     }
-                    if m.children.is_empty() {
-                        match runs.first() {
-                            Some(first) => emit_checked_str(first, C_STR, true, sink)?,
-                            None => sink.push_colored(C_NULL, b"null")?,
-                        }
+                    continue;
+                }
+                let m = tape.collect_markup_entries(idx, is_doc, None);
+                let mut text_runs: Vec<Vec<u8>> = Vec::new();
+                let mut text_at = None;
+                let mut prev_ti: Option<usize> = None;
+                for ti in m.text_nodes {
+                    let n = nodes[ti];
+                    if is_doc && n.is_ws_only() {
                         continue;
                     }
-                    (Vec::new(), m.children, runs, first_at)
-                } else {
-                    match tape.resolve_markup_object(idx, is_doc, None, false).0 {
-                        super::MarkupObject::Text(t) => {
-                            sink.push_json_str(&t, C_STR)?;
-                            continue;
+                    let raw = tape.raw_bytes(n).ok_or(WriteError::BadOption("target"))?;
+                    let separated = prev_ti.is_none_or(|p| {
+                        m.children
+                            .iter()
+                            .any(|(_, ls)| ls.iter().any(|&e| e > p && e < ti))
+                    });
+                    if separated {
+                        if text_runs.is_empty() {
+                            text_at = Some(
+                                m.children
+                                    .iter()
+                                    .filter(|(_, ls)| ls.first().is_some_and(|&e| e < ti))
+                                    .count(),
+                            );
                         }
-                        super::MarkupObject::Object {
-                            attrs,
-                            text,
-                            mut children,
-                        } => {
-                            if sink.sort_keys {
-                                children.sort_by(|a, b| a.0.cmp(b.0));
-                            }
-                            let (runs, at) =
-                                text.map_or((Vec::new(), None), |t| (alloc::vec![t], Some(0)));
-                            (attrs, children, runs, at)
-                        }
+                        text_runs.push(Vec::new());
                     }
-                };
+                    text_runs.last_mut().unwrap().extend_from_slice(raw);
+                    prev_ti = Some(ti);
+                }
+                let mut children = m.children;
+                if children.is_empty() {
+                    match text_runs.first() {
+                        Some(first) => emit_checked_str(first, C_STR, true, sink)?,
+                        None => sink.push_colored(C_NULL, b"null")?,
+                    }
+                    continue;
+                }
                 sink.push_colored(C_OBJ, b"{")?;
                 stack.push(TapeAct::Close(C_OBJ, b"}", depth));
-                let mut rem = raw_attrs.len() + usize::from(text_at.is_some()) + children.len();
+                let mut rem = usize::from(text_at.is_some()) + children.len();
                 for ci in (0..=children.len()).rev() {
                     if text_at == Some(ci) {
                         rem -= 1;
@@ -2881,17 +2826,6 @@ fn write_tape_json_iter(
                         );
                         stack.push(TapeAct::Key(Cow::Borrowed(tag), depth + 1, rem == 0));
                     }
-                }
-                for (ki, vi) in raw_attrs.into_iter().rev() {
-                    rem -= 1;
-                    let k = alloc::format!("@{}", tape.decode_string_lossy(nodes[ki], scratch));
-                    let v = tape.raw_bytes(nodes[vi]).unwrap_or(&[]);
-                    stack.push(TapeAct::Str(Cow::Borrowed(v)));
-                    stack.push(TapeAct::Key(
-                        Cow::Owned(k.into_bytes()),
-                        depth + 1,
-                        rem == 0,
-                    ));
                 }
             }
         }

@@ -948,10 +948,11 @@ mod tests {
 
     #[test]
     fn string_view_packer_denies_oversized_before_allocating() {
+        use crate::model::columnar::TestBudget;
         use core::sync::atomic::{AtomicBool, Ordering};
 
-        let budget_impl = Arc::new(RecordingBudget::new(32));
-        let budget: Arc<dyn BudgetAccount> = budget_impl.clone();
+        let budget_impl = TestBudget::with_limit(32);
+        let budget = budget_impl.as_account();
 
         let mut packer = StringViewPacker::with_capacity(2, PackGrowth::fixed(16));
         packer
@@ -975,65 +976,11 @@ mod tests {
         assert_eq!(packer.views.len(), 1);
     }
 
-    struct RecordingBudget {
-        cap: usize,
-        used: core::sync::atomic::AtomicUsize,
-        denied: core::sync::atomic::AtomicBool,
-    }
-
-    impl RecordingBudget {
-        fn new(cap: usize) -> Self {
-            Self {
-                cap,
-                used: core::sync::atomic::AtomicUsize::new(0),
-                denied: core::sync::atomic::AtomicBool::new(false),
-            }
-        }
-
-        fn used(&self) -> usize {
-            self.used.load(core::sync::atomic::Ordering::Relaxed)
-        }
-
-        fn was_denied(&self) -> bool {
-            self.denied.load(core::sync::atomic::Ordering::Relaxed)
-        }
-    }
-
-    impl BudgetAccount for RecordingBudget {
-        fn try_reserve(&self, bytes: usize) -> bool {
-            use core::sync::atomic::Ordering;
-            let mut cur = self.used.load(Ordering::Relaxed);
-            loop {
-                let Some(next) = cur.checked_add(bytes) else {
-                    self.denied.store(true, Ordering::Relaxed);
-                    return false;
-                };
-                if next > self.cap {
-                    self.denied.store(true, Ordering::Relaxed);
-                    return false;
-                }
-                match self.used.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return true,
-                    Err(actual) => cur = actual,
-                }
-            }
-        }
-
-        fn release(&self, bytes: usize) {
-            self.used
-                .fetch_sub(bytes, core::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
     #[test]
     fn budget_guard_reconcile_shrink_grow_accept_and_deny() {
-        let budget_impl = Arc::new(RecordingBudget::new(64));
-        let budget: Arc<dyn BudgetAccount> = budget_impl.clone();
+        use crate::model::columnar::TestBudget;
+        let budget_impl = TestBudget::with_limit(64);
+        let budget = budget_impl.as_account();
 
         {
             let mut lease =
@@ -1062,8 +1009,9 @@ mod tests {
 
     #[test]
     fn push_long_encoded_rolls_back_when_flush_denied() {
-        let budget_impl = Arc::new(RecordingBudget::new(50));
-        let budget: Arc<dyn BudgetAccount> = budget_impl.clone();
+        use crate::model::columnar::TestBudget;
+        let budget_impl = TestBudget::with_limit(50);
+        let budget = budget_impl.as_account();
 
         let mut packer = StringViewPacker::with_capacity(4, PackGrowth::fixed(32));
         let in_flight = b"0123456789abcdefghij";
@@ -1180,7 +1128,7 @@ mod tests {
             let mut col = populate(is_utf8);
 
             // Deny promotion (flushing 20 B pack + 20 B variant payload fails against cap = 10).
-            let tight_budget: Arc<dyn BudgetAccount> = Arc::new(RecordingBudget::new(10));
+            let tight_budget = crate::model::columnar::TestBudget::with_limit(10).as_account();
             let err = col.promote_to_variant(4, growth, Some(&tight_budget));
             assert_eq!(err, Err(PackError::OutOfMemory));
 
@@ -1239,8 +1187,9 @@ mod tests {
 
     #[test]
     fn budget_guard_into_backing_transfers_and_releases_on_column_drop() {
-        let budget_impl = Arc::new(RecordingBudget::new(128));
-        let budget: Arc<dyn BudgetAccount> = budget_impl.clone();
+        use crate::model::columnar::TestBudget;
+        let budget_impl = TestBudget::with_limit(128);
+        let budget = budget_impl.as_account();
 
         let mut packer = StringViewPacker::with_capacity(2, PackGrowth::fixed(32));
         let s1 = b"0123456789abcdefghij";

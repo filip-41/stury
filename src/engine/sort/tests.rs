@@ -2,6 +2,7 @@ use super::super::budget::BudgetPool;
 use super::super::pipeline::CollectBatchSink;
 use super::merge::{kway_merge_spill_runs_into_sink, spill_batches_multiplexed};
 use super::*;
+use crate::engine::test_util::col_i64;
 use crate::host::{InlineExecutor, NeverCancel};
 use crate::model::columnar::{
     OwnedBatch, StringView, ValidityBitmap, VariantColumn, VariantMetadataBuilder, variant_enc,
@@ -14,26 +15,25 @@ use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 #[test]
 fn bit_skipping_radix_sort_and_topk_nulls_and_ties() {
-    let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Int64], 200);
     let mut bm = ValidityBitmap::all_valid(200);
-    // Populate 200 rows with ties, negative values, and nulls.
-    for i in 0..200i64 {
-        let k0 = if i % 25 == 0 {
-            bm.set_null(i as usize);
-            0
-        } else {
-            ((i * 37) % 19) - 9
-        };
-        if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
-            v.push(k0);
-        }
-        if let ColumnData::FlatI64(v) = &mut batch.columns[1].data {
-            v.push(i);
-        }
-    }
-    batch.columns[0].set_arrow_validity(Some(bm));
-    batch.raw_len = 200;
-
+    let ks: Vec<i64> = (0..200i64)
+        .map(|i| {
+            if i % 25 == 0 {
+                bm.set_null(i as usize);
+                0
+            } else {
+                ((i * 37) % 19) - 9
+            }
+        })
+        .collect();
+    let batch = VectorBatch::dense(
+        vec![
+            ColumnVector::with_validity(LogicalType::Int64, ColumnData::FlatI64(ks), Some(bm)),
+            col_i64((0..200i64).collect()),
+        ],
+        200,
+        0,
+    );
     let keys = [
         SortKey {
             col: 0,
@@ -42,9 +42,8 @@ fn bit_skipping_radix_sort_and_topk_nulls_and_ties() {
         },
         SortKey::asc(1),
     ];
-
     let sorted = sort_batches(
-        &[batch.clone()],
+        core::slice::from_ref(&batch),
         &keys,
         CmpMode::Sql3vl,
         &InlineExecutor,
@@ -52,118 +51,57 @@ fn bit_skipping_radix_sort_and_topk_nulls_and_ties() {
     )
     .unwrap();
     let top15 = topk_batches(&[batch], &keys, 15, CmpMode::Sql3vl).unwrap();
-
-    let mut all_rows = Vec::new();
-    for b in &sorted {
-        for r in 0..b.len() {
-            all_rows.push((
-                b.columns[0].slice_row_scalar(r),
-                b.columns[1].slice_row_scalar(r),
-            ));
-        }
-    }
+    let collect = |bs: &[OwnedBatch]| -> Vec<_> {
+        bs.iter()
+            .flat_map(|b| {
+                (0..b.len()).map(move |r| {
+                    (
+                        b.columns[0].slice_row_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                    )
+                })
+            })
+            .collect()
+    };
+    let all_rows = collect(&sorted);
     assert_eq!(all_rows.len(), 200);
-    // Last 8 rows must be NULL (nulls_first == false) ordered ascending by col 1.
-    for r in &all_rows[192..] {
-        assert_eq!(r.0, ScalarValue::Null);
-    }
-    // First 15 rows of full sort must match topk(15) exactly!
-    let mut top_rows = Vec::new();
-    for b in &top15 {
-        for r in 0..b.len() {
-            top_rows.push((
-                b.columns[0].slice_row_scalar(r),
-                b.columns[1].slice_row_scalar(r),
-            ));
-        }
-    }
-    assert_eq!(top_rows, all_rows[..15]);
+    assert!(all_rows[192..].iter().all(|r| r.0 == ScalarValue::Null));
+    assert_eq!(collect(&top15), all_rows[..15]);
 }
 
 #[test]
 fn cmp_scalars_cross_type_numerics_are_exact() {
     let asc = SortKey::asc(0);
-    assert_eq!(
-        cmp_scalars(
-            &ScalarValue::Int64(2),
-            &ScalarValue::Float64(1.5),
-            &asc,
-            CmpMode::JqTotalOrder
+    let f = ScalarValue::Float64;
+    let i = ScalarValue::Int64;
+    for (a, b, mode, exp) in [
+        (i(2), f(1.5), CmpMode::JqTotalOrder, Ordering::Greater),
+        (i(1), f(1.5), CmpMode::JqTotalOrder, Ordering::Less),
+        (i(-1), f(-1.5), CmpMode::JqTotalOrder, Ordering::Greater),
+        (i(-2), f(-1.5), CmpMode::JqTotalOrder, Ordering::Less),
+        (
+            i((1i64 << 54) + 1),
+            f((1i64 << 54) as f64),
+            CmpMode::JqTotalOrder,
+            Ordering::Greater,
         ),
-        Ordering::Greater
-    );
-    assert_eq!(
-        cmp_scalars(
-            &ScalarValue::Int64(1),
-            &ScalarValue::Float64(1.5),
-            &asc,
-            CmpMode::JqTotalOrder
+        (
+            ScalarValue::Int32(42),
+            i(42),
+            CmpMode::Sql3vl,
+            Ordering::Equal,
         ),
-        Ordering::Less
-    );
-    assert_eq!(
-        cmp_scalars(
-            &ScalarValue::Int64(-1),
-            &ScalarValue::Float64(-1.5),
-            &asc,
-            CmpMode::JqTotalOrder
+        (
+            ScalarValue::Int128(i128::MAX),
+            f(170_141_183_460_469_231_731_687_303_715_884_105_728.0),
+            CmpMode::Sql3vl,
+            Ordering::Less,
         ),
-        Ordering::Greater
-    );
-    assert_eq!(
-        cmp_scalars(
-            &ScalarValue::Int64(-2),
-            &ScalarValue::Float64(-1.5),
-            &asc,
-            CmpMode::JqTotalOrder
-        ),
-        Ordering::Less
-    );
-    assert_eq!(
-        cmp_scalars(
-            &ScalarValue::Int64((1i64 << 54) + 1),
-            &ScalarValue::Float64((1i64 << 54) as f64),
-            &asc,
-            CmpMode::JqTotalOrder
-        ),
-        Ordering::Greater
-    );
-    assert_eq!(
-        cmp_scalars(
-            &ScalarValue::Int32(42),
-            &ScalarValue::Int64(42),
-            &asc,
-            CmpMode::Sql3vl
-        ),
-        Ordering::Equal
-    );
-    assert_eq!(
-        cmp_scalars(
-            &ScalarValue::Int128(i128::MAX),
-            &ScalarValue::Float64(170_141_183_460_469_231_731_687_303_715_884_105_728.0),
-            &asc,
-            CmpMode::Sql3vl
-        ),
-        Ordering::Less
-    );
-    assert_eq!(
-        cmp_scalars(
-            &ScalarValue::Int64(0),
-            &ScalarValue::Float64(f64::NAN),
-            &asc,
-            CmpMode::Sql3vl
-        ),
-        Ordering::Less
-    );
-    assert_eq!(
-        cmp_scalars(
-            &ScalarValue::Int64(0),
-            &ScalarValue::Float64(f64::NAN),
-            &asc,
-            CmpMode::JqTotalOrder
-        ),
-        Ordering::Greater
-    );
+        (i(0), f(f64::NAN), CmpMode::Sql3vl, Ordering::Less),
+        (i(0), f(f64::NAN), CmpMode::JqTotalOrder, Ordering::Greater),
+    ] {
+        assert_eq!(cmp_scalars(&a, &b, &asc, mode), exp);
+    }
 }
 
 #[test]
@@ -600,19 +538,12 @@ fn gather_sorted_into_sink_cancels_mid_wave() {
     use crate::host::NoopClock;
     use crate::model::columnar::BatchSliceSource;
 
-    let n = if cfg!(miri) {
+    if cfg!(miri) {
         return;
-    } else {
-        16_384 + 2_048
-    };
-    let vals: Vec<i64> = (0..n).map(|i| ((i * 7_919 + 13) % n) as i64).collect();
-    let batch = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vals),
-        )],
-        n,
-        0,
+    }
+    let n = 16_384 + 2_048;
+    let batch = crate::engine::test_util::i64_batch(
+        (0..n).map(|i| ((i * 7_919 + 13) % n) as i64).collect(),
     );
     let exec = crate::host::ThreadPoolExecutor::new(4);
     let src = BatchSliceSource::from_batches(core::slice::from_ref(&batch));
@@ -632,30 +563,9 @@ fn gather_sorted_into_sink_latches_one_shot_cancel_and_early_aborts_on_error() {
     if cfg!(miri) {
         return;
     }
-
-    struct OneShotCancel {
-        calls: AtomicUsize,
-        trigger_at: usize,
-    }
-    impl crate::host::CancelToken for OneShotCancel {
-        fn is_cancelled(&self) -> bool {
-            self.calls.fetch_add(1, AtomicOrdering::Relaxed) == self.trigger_at
-        }
-    }
-
-    // 1. Non-monotonic one-shot CancelToken triggers once inside `gather_sorted_into_sink`'s
-    // worker loop (call 0 is the pre-wave check, call 1 is the first worker check) and returns
-    // `false` thereafter. `worker_cancelled` must latch it so `gather_sorted_into_sink` returns
-    // `Cancelled` even when another worker could otherwise finish the remaining wave chunks.
     let n = 16_384 + 2_048;
-    let vals: Vec<i64> = (0..n).map(|i| ((i * 7_919 + 13) % n) as i64).collect();
-    let batch = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vals),
-        )],
-        n,
-        0,
+    let batch = crate::engine::test_util::i64_batch(
+        (0..n).map(|i| ((i * 7_919 + 13) % n) as i64).collect(),
     );
     let schema = [LogicalType::Int64];
     let keys = [SortKey::asc(0)];
@@ -673,10 +583,7 @@ fn gather_sorted_into_sink_latches_one_shot_cancel_and_early_aborts_on_error() {
     )
     .expect("sort");
 
-    let cancel = OneShotCancel {
-        calls: AtomicUsize::new(0),
-        trigger_at: 1,
-    };
+    let cancel = crate::engine::test_util::OneShotCancel::new(1);
     let mut sink = CollectBatchSink::new();
     let err = super::merge::gather_sorted_into_sink(
         core::slice::from_ref(&batch),
@@ -691,12 +598,8 @@ fn gather_sorted_into_sink_latches_one_shot_cancel_and_early_aborts_on_error() {
     )
     .unwrap_err();
     assert_eq!(err, EngineError::Cancelled);
-    assert!(
-        !cancel.is_cancelled(),
-        "one-shot cancel token must already have returned to false"
-    );
+    assert!(!cancel.is_cancelled());
 
-    // 2. Worker error early-aborts remaining chunks in the wave rather than running all 64.
     let ran_inline = AtomicUsize::new(0);
     let err = super::merge::run_gather_wave(64, 1, &InlineExecutor, &NeverCancel, |i| {
         ran_inline.fetch_add(1, AtomicOrdering::Relaxed);
@@ -707,23 +610,20 @@ fn gather_sorted_into_sink_latches_one_shot_cancel_and_early_aborts_on_error() {
         }
     })
     .unwrap_err();
-    assert_eq!(err, EngineError::OutOfMemory);
-    assert_eq!(ran_inline.load(AtomicOrdering::Relaxed), 3);
+    assert_eq!(
+        (err, ran_inline.load(AtomicOrdering::Relaxed)),
+        (EngineError::OutOfMemory, 3)
+    );
 
     let ran_par = AtomicUsize::new(0);
-    let err = super::merge::run_gather_wave(64, 2, &exec, &NeverCancel, |_i| {
+    let err = super::merge::run_gather_wave(64, 2, &exec, &NeverCancel, |_| {
         ran_par.fetch_add(1, AtomicOrdering::Relaxed);
         Err::<usize, _>(EngineError::OutOfMemory)
     })
     .unwrap_err();
     assert_eq!(err, EngineError::OutOfMemory);
-    assert!(
-        ran_par.load(AtomicOrdering::Relaxed) <= 2,
-        "each worker must break immediately on error (ran {})",
-        ran_par.load(AtomicOrdering::Relaxed)
-    );
+    assert!(ran_par.load(AtomicOrdering::Relaxed) <= 2);
 
-    // 3. If a chunk error occurs alongside cancellation, the error is surfaced ahead of `Cancelled`.
     let flag = Arc::new(AtomicBool::new(false));
     let cancel_after_err = crate::engine::test_util::FlagCancel(Arc::clone(&flag));
     let err = super::merge::run_gather_wave(64, 2, &exec, &cancel_after_err, |i| {

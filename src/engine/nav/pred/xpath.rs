@@ -210,26 +210,6 @@ pub(crate) fn eval_xpath_expr(
     }
 }
 
-#[cfg(feature = "__columnar")]
-fn xpath_node_to_embed_scalar(
-    idx: &TapeIndex<'_, '_>,
-    h: u32,
-    lang: &str,
-) -> crate::model::columnar::ScalarValue {
-    use crate::model::columnar::ScalarValue;
-    let tape = idx.tape();
-    let kind = tape.nodes().get(h as usize).and_then(|nd| nd.kind());
-    match kind {
-        Some(NodeKind::Element) if super::is_markup_embed_lang(lang) => {
-            ScalarValue::Utf8(super::super::display::node_html(tape, h as usize))
-        }
-        Some(
-            NodeKind::Element | NodeKind::Text | NodeKind::Attr | NodeKind::Comment | NodeKind::Pi,
-        ) => ScalarValue::Utf8(idx.xpath_string_value(h)),
-        _ => tape.to_scalar(h as usize),
-    }
-}
-
 fn eval_xpath_embed(
     c: &mut EvalCtx<'_, '_, '_>,
     n: u32,
@@ -241,9 +221,7 @@ fn eval_xpath_embed(
     #[cfg(not(feature = "__columnar"))]
     {
         let _ = (c, n, p, l, target, spec);
-        Err(NavError::Embed(String::from(
-            "embedded query requires columnar runtime support",
-        )))
+        Err(super::no_columnar_embed_err())
     }
     #[cfg(feature = "__columnar")]
     {
@@ -251,13 +229,13 @@ fn eval_xpath_embed(
         let input_sv = match target {
             Some(t) => match eval_xpath_expr(c, n, p, l, t)? {
                 XPathVal::NodeSet(ns) => super::nodes_to_embed_scalar(&ns, |h| {
-                    xpath_node_to_embed_scalar(c.idx, h, &spec.lang)
+                    super::node_to_embed_scalar(c.idx, h, &spec.lang, true)
                 }),
                 XPathVal::Bool(b) => ScalarValue::Bool(b),
                 XPathVal::Num(x) => ScalarValue::Float64(x),
                 XPathVal::Str(s) => ScalarValue::Utf8(s),
             },
-            None => xpath_node_to_embed_scalar(c.idx, n, &spec.lang),
+            None => super::node_to_embed_scalar(c.idx, n, &spec.lang, true),
         };
         Ok(
             match super::invoke_embed_scalar(c.embed_hook.as_deref_mut(), spec, &input_sv)? {

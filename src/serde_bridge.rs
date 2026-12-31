@@ -25,7 +25,7 @@ use crate::model::write::{FormatWriter, WriteReport, format_tape_date_ts_dec};
 #[cfg(feature = "__columnar")]
 use crate::model::write::{write_date32_bytes, write_decimal128_bytes};
 use crate::model::{
-    DocElemRoots, MarkupObject, Node, NodeKind, ParseError, ParseErrorKind, TreeTape, node_flags,
+    DocElemRoots, MarkupField, Node, NodeKind, ParseError, ParseErrorKind, TreeTape, node_flags,
 };
 
 /// Default maximum container nesting depth for recursive [`TapeDeserializer`] calls.
@@ -812,42 +812,27 @@ impl<'de> MapAccess<'de> for TapeElementMap<'de> {
 
 impl<'de> TapeElementMap<'de> {
     fn build_inner(de: TapeDeserializer<'de>, idx: usize, is_doc: bool) -> Result<Self, String> {
-        let tape = de.tape;
-        let nodes = tape.nodes();
-        let (attrs, text, children) =
-            match tape.resolve_markup_object(idx, is_doc, Some(&[]), false).0 {
-                MarkupObject::Text(t) => return Err(String::from_utf8_lossy(&t).into_owned()),
-                MarkupObject::Object {
-                    attrs,
-                    text,
-                    children,
-                } => (attrs, text, children),
-            };
-        let mut entries =
-            Vec::with_capacity(attrs.len() + children.len() + usize::from(text.is_some()));
-        let mut buf = Vec::new();
-        for (ki, vi) in attrs {
-            entries.push((
-                alloc::format!("@{}", tape.decode_string_lossy(nodes[ki], &mut buf)),
-                ElemVal::Node(vi),
-            ));
-        }
-        if let Some(t) = text {
-            entries.push((
-                String::from("#text"),
-                ElemVal::Text(String::from_utf8_lossy(&t).into_owned()),
-            ));
-        }
-        entries.extend(children.into_iter().map(|(t, l)| {
-            (
-                String::from_utf8_lossy(t).into_owned(),
-                if l.len() == 1 {
-                    ElemVal::Node(l[0])
-                } else {
-                    ElemVal::Seq(l)
-                },
-            )
-        }));
+        let fields = de
+            .tape
+            .collect_markup_fields(idx, is_doc, Some(&[]), false, false)
+            .0
+            .map_err(|t| String::from_utf8_lossy(&t).into_owned())?;
+        let entries: Vec<_> = fields
+            .into_iter()
+            .map(|f| match f {
+                MarkupField::Attr { key, val_idx, .. } => (key, ElemVal::Node(val_idx)),
+                MarkupField::Text(t) => (
+                    String::from("#text"),
+                    ElemVal::Text(String::from_utf8_lossy(&t).into_owned()),
+                ),
+                MarkupField::Child(tag, ci) => {
+                    (String::from_utf8_lossy(tag).into_owned(), ElemVal::Node(ci))
+                }
+                MarkupField::Children(tag, ls) => {
+                    (String::from_utf8_lossy(tag).into_owned(), ElemVal::Seq(ls))
+                }
+            })
+            .collect();
         Ok(Self {
             de,
             entries: entries.into_iter(),

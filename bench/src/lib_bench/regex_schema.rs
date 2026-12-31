@@ -1,7 +1,6 @@
 //! Regex / PEG log extraction (`stury` PEG vs `regex` crate) and JSON Schema validation
 //! (Tier 1 streaming + Tier 2 complex: `stury` vs `boon` vs `jsonschema` crate).
 
-use std::fs;
 use std::path::Path;
 
 use stury::engine::auto::{PegEngine, PegLimits, PegScratch};
@@ -12,7 +11,7 @@ use stury::ops::schema::{
     validate_xml_bytes,
 };
 
-use super::push_case;
+use super::{push_case, read_fixture};
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
@@ -22,8 +21,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
 
     // 1. Regex / PEG log extraction over 35,000 HTTP access log lines
     {
-        let data = fs::read(fixtures_dir.join("access.log"))
-            .map_err(|e| format!("read access.log: {e}"))?;
+        let data = read_fixture(fixtures_dir, "access.log")?;
         let text = std::str::from_utf8(&data).map_err(|e| format!("utf8 access.log: {e}"))?;
         let len = data.len() as u64;
 
@@ -106,9 +104,8 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         );
     }
 
-    // 2. JSON Schema Validation: Tier 1 (streaming) & Tier 2 (oneOf/pattern/uniqueItems)
-    let inst_raw = fs::read(fixtures_dir.join("schema/events_valid.ndjson"))
-        .map_err(|e| format!("read events_valid.ndjson: {e}"))?;
+    // 2 & 3. JSON Schema Validation: Tier 1 (streaming), Tier 2 (oneOf/pattern/uniqueItems), and Draft-06
+    let inst_raw = read_fixture(fixtures_dir, "schema/events_valid.ndjson")?;
     let inst_lines: Vec<&[u8]> = inst_raw
         .split(|&b| b == b'\n')
         .filter(|l| !l.is_empty())
@@ -116,64 +113,67 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     let inst_len = inst_raw.len() as u64;
 
     // Pre-parsed serde_json values for peers that require DOM input (and also measure end-to-end bytes!)
-    for (case_id, schema_file, desc) in [
+    for (case_id, schema_file, include_boon, desc) in [
         (
             "schema_tier1_4000",
             "schema/events.schema.json",
+            true,
             "JSON Schema Draft 2020-12 Tier 1 validation over 4,000 JSON docs (end-to-end bytes)",
         ),
         (
             "schema_tier2_4000",
             "schema/events_tier2.schema.json",
+            true,
             "JSON Schema Draft 2020-12 Tier 2 (oneOf/pattern/uniqueItems) over 4,000 JSON docs",
         ),
+        (
+            "schema_validate_draft06",
+            "schema/events_draft06.schema.json",
+            false,
+            "JSON Schema Draft-06 validation (exclusiveMinimum, const, contains, propertyNames) over 4,000 JSON docs (stury vs jsonschema)",
+        ),
     ] {
-        let schema_bytes = fs::read(fixtures_dir.join(schema_file))
-            .map_err(|e| format!("read {schema_file}: {e}"))?;
+        let schema_bytes = read_fixture(fixtures_dir, schema_file)?;
         let stury_doc =
             parse_json_schema(&schema_bytes, &SchemaLoadOptions::default(), &EmptyResolver)
                 .map_err(|e| format!("stury parse_json_schema: {e}"))?;
-
         let schema_val: serde_json::Value =
             serde_json::from_slice(&schema_bytes).map_err(|e| format!("serde_json schema: {e}"))?;
-
-        // Compile boon schema
-        let mut boon_schemas = boon::Schemas::new();
-        let mut boon_compiler = boon::Compiler::new();
-        boon_compiler
-            .add_resource("events.schema.json", schema_val.clone())
-            .map_err(|e| format!("boon add_resource: {e}"))?;
-        let boon_idx = boon_compiler
-            .compile("events.schema.json", &mut boon_schemas)
-            .map_err(|e| format!("boon compile: {e}"))?;
-
-        // Compile jsonschema validator
         let js_validator = jsonschema::validator_for(&schema_val)
             .map_err(|e| format!("jsonschema compile: {e}"))?;
 
-        let mut entries = Vec::new();
-        entries.push(measure_lib("stury", Some(stury_ver), inst_len, cfg, || {
+        let mut entries = vec![measure_lib("stury", Some(stury_ver), inst_len, cfg, || {
             let mut sc = ValidateScratch::new();
             let opts = ValidateOptions::fail_fast();
             let mut valid = 0u64;
             for line in &inst_lines {
-                let rep = validate_json_bytes(&stury_doc, line, &opts, &mut sc);
-                if rep.valid {
+                if validate_json_bytes(&stury_doc, line, &opts, &mut sc).valid {
                     valid += 1;
                 }
             }
             ProbeOutcome::count(valid)
-        }));
-        entries.push(measure_lib("boon", Some("0.6"), inst_len, cfg, || {
-            let mut valid = 0u64;
-            for line in &inst_lines {
-                let val: serde_json::Value = serde_json::from_slice(line).expect("serde_json inst");
-                if boon_schemas.validate(&val, boon_idx).is_ok() {
-                    valid += 1;
+        })];
+        if include_boon {
+            let mut boon_schemas = boon::Schemas::new();
+            let mut boon_compiler = boon::Compiler::new();
+            boon_compiler
+                .add_resource("events.schema.json", schema_val.clone())
+                .map_err(|e| format!("boon add_resource: {e}"))?;
+            let boon_idx = boon_compiler
+                .compile("events.schema.json", &mut boon_schemas)
+                .map_err(|e| format!("boon compile: {e}"))?;
+            entries.push(measure_lib("boon", Some("0.6"), inst_len, cfg, || {
+                let mut valid = 0u64;
+                for line in &inst_lines {
+                    let val: serde_json::Value =
+                        serde_json::from_slice(line).expect("serde_json inst");
+                    if boon_schemas.validate(&val, boon_idx).is_ok() {
+                        valid += 1;
+                    }
                 }
-            }
-            ProbeOutcome::count(valid)
-        }));
+                ProbeOutcome::count(valid)
+            }));
+        }
         entries.push(measure_lib(
             "jsonschema",
             Some("0.61"),
@@ -195,61 +195,9 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
         push_case(&mut cases, "regex_schema", case_id, desc, inst_len, entries);
     }
 
-    // 3. JSON Schema Draft-06 validation: stury vs jsonschema (0.61)
-    {
-        let schema_bytes = fs::read(fixtures_dir.join("schema/events_draft06.schema.json"))
-            .map_err(|e| format!("read events_draft06.schema.json: {e}"))?;
-        let stury_doc =
-            parse_json_schema(&schema_bytes, &SchemaLoadOptions::default(), &EmptyResolver)
-                .map_err(|e| format!("stury parse draft06: {e}"))?;
-        let schema_val: serde_json::Value =
-            serde_json::from_slice(&schema_bytes).map_err(|e| format!("serde_json d6: {e}"))?;
-        let js_validator = jsonschema::validator_for(&schema_val)
-            .map_err(|e| format!("jsonschema draft06 compile: {e}"))?;
-
-        let mut entries = Vec::new();
-        entries.push(measure_lib("stury", Some(stury_ver), inst_len, cfg, || {
-            let mut sc = ValidateScratch::new();
-            let opts = ValidateOptions::fail_fast();
-            let mut valid = 0u64;
-            for line in &inst_lines {
-                if validate_json_bytes(&stury_doc, line, &opts, &mut sc).valid {
-                    valid += 1;
-                }
-            }
-            ProbeOutcome::count(valid)
-        }));
-        entries.push(measure_lib(
-            "jsonschema",
-            Some("0.61"),
-            inst_len,
-            cfg,
-            || {
-                let mut valid = 0u64;
-                for line in &inst_lines {
-                    let val: serde_json::Value =
-                        serde_json::from_slice(line).expect("serde_json inst d6");
-                    if js_validator.is_valid(&val) {
-                        valid += 1;
-                    }
-                }
-                ProbeOutcome::count(valid)
-            },
-        ));
-        push_case(
-            &mut cases,
-            "regex_schema",
-            "schema_validate_draft06",
-            "JSON Schema Draft-06 validation (exclusiveMinimum, const, contains, propertyNames) over 4,000 JSON docs (stury vs jsonschema)",
-            inst_len,
-            entries,
-        );
-    }
-
     // 4. XML 1.0 Internal DTD validation
     {
-        let xml_bytes = fs::read(fixtures_dir.join("schema/catalog_dtd.xml"))
-            .map_err(|e| format!("read catalog_dtd.xml: {e}"))?;
+        let xml_bytes = read_fixture(fixtures_dir, "schema/catalog_dtd.xml")?;
         let len = xml_bytes.len() as u64;
         let subset = extract_internal_dtd_subset(&xml_bytes)
             .ok_or_else(|| "catalog_dtd.xml missing internal DTD subset".to_owned())?;

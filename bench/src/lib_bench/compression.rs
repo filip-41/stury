@@ -1,7 +1,6 @@
 //! Pure-Rust streaming compression & decompression codec benchmarks (`bz2`, `xz`, `gzip`,
 //! `zstd`, `lz4` via `stury::io`).
 
-use std::fs;
 use std::path::Path;
 
 use stury::io::{
@@ -9,7 +8,7 @@ use stury::io::{
     decompress_xz,
 };
 
-use super::{fnv1a, push_case_note};
+use super::{fnv1a, push_case_note, read_fixture};
 use crate::model::CaseRecord;
 use crate::timing::{BenchConfig, ProbeOutcome, measure_lib};
 
@@ -17,81 +16,40 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     let mut cases = Vec::new();
     let stury_ver = stury::VERSION;
 
-    let raw =
-        fs::read(fixtures_dir.join("config.yaml")).map_err(|e| format!("read config.yaml: {e}"))?;
+    let raw = read_fixture(fixtures_dir, "config.yaml")?;
     let raw_len = raw.len() as u64;
-    let bz2 = fs::read(fixtures_dir.join("config.yaml.bz2"))
-        .map_err(|e| format!("read config.yaml.bz2: {e}"))?;
-    let xz = fs::read(fixtures_dir.join("config.yaml.xz"))
-        .map_err(|e| format!("read config.yaml.xz: {e}"))?;
-    let gz = fs::read(fixtures_dir.join("config.yaml.gz"))
-        .map_err(|e| format!("read config.yaml.gz: {e}"))?;
-    let zst = fs::read(fixtures_dir.join("config.yaml.zst"))
-        .map_err(|e| format!("read config.yaml.zst: {e}"))?;
-    let lz4 = fs::read(fixtures_dir.join("config.yaml.lz4"))
-        .map_err(|e| format!("read config.yaml.lz4: {e}"))?;
+    let bz2 = read_fixture(fixtures_dir, "config.yaml.bz2")?;
+    let xz = read_fixture(fixtures_dir, "config.yaml.xz")?;
+    let gz = read_fixture(fixtures_dir, "config.yaml.gz")?;
+    let zst = read_fixture(fixtures_dir, "config.yaml.zst")?;
+    let lz4 = read_fixture(fixtures_dir, "config.yaml.lz4")?;
     let max_out = raw.len() * 2 + 1024;
 
     // 1. Streaming decompression across bz2, xz, gzip, zstd, lz4
     {
-        let mut entries = Vec::new();
-        entries.push(measure_lib(
-            "stury-bz2",
-            Some(stury_ver),
-            raw_len,
-            cfg,
-            || {
+        let mut entries = vec![
+            measure_lib("stury-bz2", Some(stury_ver), raw_len, cfg, || {
                 let mut out = Vec::with_capacity(raw.len());
                 decompress_bz2(&bz2, &mut out, max_out).expect("decompress_bz2");
                 ProbeOutcome::checksum(fnv1a(&out)).with_bytes(bz2.len() as u64)
-            },
-        ));
-        entries.push(measure_lib(
-            "stury-xz",
-            Some(stury_ver),
-            raw_len,
-            cfg,
-            || {
+            }),
+            measure_lib("stury-xz", Some(stury_ver), raw_len, cfg, || {
                 let mut out = Vec::with_capacity(raw.len());
                 decompress_xz(&xz, &mut out, max_out).expect("decompress_xz");
                 ProbeOutcome::checksum(fnv1a(&out)).with_bytes(xz.len() as u64)
-            },
-        ));
-        entries.push(measure_lib(
-            "stury-gzip",
-            Some(stury_ver),
-            raw_len,
-            cfg,
-            || {
+            }),
+        ];
+        for (tool, codec, src) in [
+            ("stury-gzip", Compression::Gzip, &gz),
+            ("stury-zstd", Compression::Zstd, &zst),
+            ("stury-lz4", Compression::Lz4, &lz4),
+        ] {
+            entries.push(measure_lib(tool, Some(stury_ver), raw_len, cfg, || {
                 let mut out = Vec::with_capacity(raw.len());
-                decompress_with(Compression::Gzip, &gz, &mut out, max_out)
-                    .expect("decompress_gzip");
-                ProbeOutcome::checksum(fnv1a(&out)).with_bytes(gz.len() as u64)
-            },
-        ));
-        entries.push(measure_lib(
-            "stury-zstd",
-            Some(stury_ver),
-            raw_len,
-            cfg,
-            || {
-                let mut out = Vec::with_capacity(raw.len());
-                decompress_with(Compression::Zstd, &zst, &mut out, max_out)
-                    .expect("decompress_zstd");
-                ProbeOutcome::checksum(fnv1a(&out)).with_bytes(zst.len() as u64)
-            },
-        ));
-        entries.push(measure_lib(
-            "stury-lz4",
-            Some(stury_ver),
-            raw_len,
-            cfg,
-            || {
-                let mut out = Vec::with_capacity(raw.len());
-                decompress_with(Compression::Lz4, &lz4, &mut out, max_out).expect("decompress_lz4");
-                ProbeOutcome::checksum(fnv1a(&out)).with_bytes(lz4.len() as u64)
-            },
-        ));
+                decompress_with(codec, src, &mut out, max_out).expect("decompress");
+                ProbeOutcome::checksum(fnv1a(&out)).with_bytes(src.len() as u64)
+            }));
+        }
         push_case_note(
             &mut cases,
             "compression",

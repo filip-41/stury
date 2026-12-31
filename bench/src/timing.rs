@@ -152,6 +152,21 @@ where
     }
 }
 
+pub fn median_f64(vals: &[f64]) -> f64 {
+    let mut sorted = vals.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    median_sorted(&sorted)
+}
+
+fn median_sorted(sorted: &[f64]) -> f64 {
+    let n = sorted.len();
+    if n % 2 == 1 {
+        sorted[n / 2]
+    } else {
+        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
+    }
+}
+
 /// Compute `(median, min, p95)` from a non-empty slice of nanosecond durations.
 ///
 /// Note: for sample counts `n < 20` (such as default 5- or 7-round runs), the empirical
@@ -162,17 +177,12 @@ pub fn summarize_ns(samples: &[f64]) -> (f64, f64, f64) {
     let mut sorted = samples.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let n = sorted.len();
-    let median = if n % 2 == 1 {
-        sorted[n / 2]
-    } else {
-        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
-    };
+    let median = median_sorted(&sorted);
     let min = sorted[0];
     let p95_idx = (((n as f64) * 0.95).ceil() as usize)
         .saturating_sub(1)
         .min(n - 1);
-    let p95 = sorted[p95_idx];
-    (median, min, p95)
+    (median, min, sorted[p95_idx])
 }
 
 fn summarize_counter(samples: &[f64]) -> (Option<f64>, Option<f64>) {
@@ -181,14 +191,9 @@ fn summarize_counter(samples: &[f64]) -> (Option<f64>, Option<f64>) {
     }
     let mut sorted = samples.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let n = sorted.len();
-    let med = if n % 2 == 1 {
-        sorted[n / 2]
-    } else {
-        0.5 * (sorted[n / 2 - 1] + sorted[n / 2])
-    };
+    let med = median_sorted(&sorted);
     let spread = if med > 0.0 {
-        (sorted[n - 1] - sorted[0]) / med
+        (sorted[sorted.len() - 1] - sorted[0]) / med
     } else {
         0.0
     };

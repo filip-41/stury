@@ -348,6 +348,27 @@ pub(crate) fn write_handle_json_with_work(
     write_handle_json_out(root, store, out, max_out_bytes, work, work_limit, cancel)
 }
 
+pub(crate) fn handle_to_json_checked(
+    val: VH,
+    store: &VmStore<'_>,
+    limits: super::EvalLimits<'_>,
+) -> Result<String, String> {
+    let mut out = String::new();
+    let mut work = 0usize;
+    let res = write_handle_json_with_work(
+        val,
+        store,
+        &mut out,
+        limits.str_limit(),
+        &mut work,
+        limits.max_work,
+        limits.cancel,
+    );
+    limits.charge_work(work);
+    res?;
+    Ok(out)
+}
+
 #[inline]
 fn check_json_out_lim(
     out: &impl JsonOut,

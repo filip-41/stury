@@ -12,11 +12,11 @@ use crate::ir::{Op, SqSpecs};
 use crate::model::columnar::ScalarValue;
 use crate::model::columnar::hash::{hash_bytes, mix64};
 
-use super::super::exec::{mix_shallow_hash, shallow_value_hash};
+use super::super::exec::{mix_shallow_hash, shallow_value_hash, try_add_numbers};
 use super::super::jq::{EvalLimits, cmp_jq_checked, flatten_array_into, jq_equal, type_name_of};
 use super::super::jq_exec::JqRuntimeHooks;
 use super::super::store::VmStore;
-use super::super::value::{ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT};
+use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as VT};
 use super::{
     Cx, SqBuiltinOut, SqHostHook, as_i64, check_sq_mem, find_entry, make_obj, obj, raw_f64,
     sq_cmp_sort, unwrap_val, upsert_entry, vh_display, vh_obj_get, vh_str, vh_to_arr, vh_to_obj,
@@ -41,56 +41,26 @@ pub(super) fn sum_step(acc: VH, raw_item: VH, st: &mut VmStore<'_>) -> Result<VH
     if matches!(item.tag(), VT::Null | VT::Absent) {
         return Ok(acc);
     }
-    let acc_bi = |st: &VmStore<'_>| {
-        acc.arena_slot()
-            .and_then(|s| st.arena.slot(s))
-            .and_then(|sl| match &sl.kind {
-                ASK::BigInt(bi) => Some(bi.clone()),
-                _ => None,
-            })
+    let num = if let Some(i) = as_i64(item, st) {
+        VH::from_i64(i)
+    } else if let Some(f) = raw_f64(item, st) {
+        VH::from_f64(f)
+    } else {
+        return Err(alloc::format!(
+            "sum() expects numbers, got {}",
+            type_name_of(item, st)
+        ));
     };
-    if let Some(i) = as_i64(item, st) {
-        if acc.tag() == VT::Absent {
-            return Ok(VH::from_i64(i));
-        }
-        if let Some(cur) = acc.as_i64() {
-            return Ok(match cur.checked_add(i) {
-                Some(s) => VH::from_i64(s),
-                None => st.alloc_bigint(BigIntVal::from_i128(i128::from(cur) + i128::from(i))),
-            });
-        }
-        if let Some(bi) = acc_bi(st) {
-            if let Some(cur128) = bi.to_i128()
-                && let Some(sum128) = cur128.checked_add(i128::from(i))
-            {
-                return Ok(match i64::try_from(sum128) {
-                    Ok(v) => VH::from_i64(v),
-                    Err(_) => st.alloc_bigint(BigIntVal::from_i128(sum128)),
-                });
-            }
-            return Ok(VH::from_f64(bi.to_f64() + i as f64));
-        }
-        if let Some(f) = acc.as_f64() {
-            return Ok(VH::from_f64(f + i as f64));
-        }
-        return Err(String::from("sum() internal state error"));
+    if acc.tag() == VT::Absent {
+        return Ok(num);
     }
-    if let Some(f) = raw_f64(item, st) {
-        let base = if acc.tag() == VT::Absent {
-            0.0
-        } else if let Some(cur) = acc.as_i64() {
-            cur as f64
-        } else if let Some(bi) = acc_bi(st) {
-            bi.to_f64()
-        } else {
-            acc.as_f64().unwrap_or(0.0)
-        };
-        return Ok(VH::from_f64(base + f));
+    match try_add_numbers(acc, num, st, true) {
+        Ok(Some(sum)) => Ok(sum),
+        Ok(None) => Err(String::from("sum() internal state error")),
+        Err(_) => Ok(VH::from_f64(
+            raw_f64(acc, st).unwrap_or(0.0) + raw_f64(num, st).unwrap_or(0.0),
+        )),
     }
-    Err(alloc::format!(
-        "sum() expects numbers, got {}",
-        type_name_of(item, st)
-    ))
 }
 
 #[inline]
@@ -133,19 +103,52 @@ pub(super) fn bool_elem(raw_item: VH, st: &mut VmStore<'_>) -> Result<bool, Stri
     }
 }
 
-struct HashValSet {
-    vals: Vec<VH>,
+struct BucketIndex {
     index: Vec<Vec<usize>>,
     mask: usize,
 }
 
-impl HashValSet {
+impl BucketIndex {
     fn with_capacity(est: usize) -> Self {
         let nbuckets = est.next_power_of_two().max(16);
         Self {
-            vals: Vec::new(),
             index: vec![Vec::new(); nbuckets],
             mask: nbuckets - 1,
+        }
+    }
+
+    fn find(
+        &self,
+        hash: u64,
+        work: &mut usize,
+        lim: EvalLimits<'_>,
+        mut eq: impl FnMut(usize) -> Result<bool, String>,
+    ) -> Result<Option<usize>, String> {
+        let slot = (hash as usize) & self.mask;
+        for &idx in &self.index[slot] {
+            lim.check_work(work, "step budget exceeded")?;
+            if eq(idx)? {
+                return Ok(Some(idx));
+            }
+        }
+        Ok(None)
+    }
+
+    fn push(&mut self, hash: u64, idx: usize) {
+        self.index[(hash as usize) & self.mask].push(idx);
+    }
+}
+
+struct HashValSet {
+    vals: Vec<VH>,
+    buckets: BucketIndex,
+}
+
+impl HashValSet {
+    fn with_capacity(est: usize) -> Self {
+        Self {
+            vals: Vec::new(),
+            buckets: BucketIndex::with_capacity(est),
         }
     }
 
@@ -156,14 +159,13 @@ impl HashValSet {
         work: &mut usize,
         lim: EvalLimits<'_>,
     ) -> Result<bool, String> {
-        let slot = (shallow_value_hash(val, st) as usize) & self.mask;
-        for &idx in &self.index[slot] {
-            lim.check_work(work, "step budget exceeded")?;
-            if sq_group_key_eq(self.vals[idx], val, st, lim.cancel)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        let h = shallow_value_hash(val, st);
+        Ok(self
+            .buckets
+            .find(h, work, lim, |idx| {
+                sq_group_key_eq(self.vals[idx], val, st, lim.cancel)
+            })?
+            .is_some())
     }
 
     fn insert(
@@ -173,16 +175,19 @@ impl HashValSet {
         work: &mut usize,
         lim: EvalLimits<'_>,
     ) -> Result<bool, String> {
-        let slot = (shallow_value_hash(val, st) as usize) & self.mask;
-        for &idx in &self.index[slot] {
-            lim.check_work(work, "step budget exceeded")?;
-            if sq_group_key_eq(self.vals[idx], val, st, lim.cancel)? {
-                return Ok(false);
-            }
+        let h = shallow_value_hash(val, st);
+        if self
+            .buckets
+            .find(h, work, lim, |idx| {
+                sq_group_key_eq(self.vals[idx], val, st, lim.cancel)
+            })?
+            .is_some()
+        {
+            return Ok(false);
         }
         let pos = self.vals.len();
         self.vals.push(val);
-        self.index[slot].push(pos);
+        self.buckets.push(h, pos);
         Ok(true)
     }
 }
@@ -649,11 +654,10 @@ pub(super) fn eval_group_by_keys(
         }
         row_keys.push(tup);
     }
-    let (mut out, nbuckets) = (Vec::new(), rows.len().next_power_of_two().max(16));
-    let mask = nbuckets - 1;
+    let mut out = Vec::new();
     for active in sets {
         let mut buckets: Vec<GroupBucket> = Vec::new();
-        let mut index: Vec<Vec<usize>> = vec![Vec::new(); nbuckets];
+        let mut index = BucketIndex::with_capacity(rows.len());
         for (ri, &row) in rows.iter().enumerate() {
             lim.check_work(&mut work, "step budget exceeded")?;
             let kv: Vec<VH> = (0..knames.len())
@@ -669,26 +673,19 @@ pub(super) fn eval_group_by_keys(
                     }
                 })
                 .collect();
-            let slot = (hash_group_key(&kv, st) as usize) & mask;
-            let mut found = None;
-            for &bi in &index[slot] {
-                lim.check_work(&mut work, "step budget exceeded")?;
-                let mut eq = true;
+            let h = hash_group_key(&kv, st);
+            let found = index.find(h, &mut work, lim, |bi| {
                 for (&a, &b) in buckets[bi].0.iter().zip(&kv) {
                     if !sq_group_key_eq(a, b, st, lim.cancel)? {
-                        eq = false;
-                        break;
+                        return Ok(false);
                     }
                 }
-                if eq {
-                    found = Some(bi);
-                    break;
-                }
-            }
+                Ok(true)
+            })?;
             if let Some(p) = found {
                 buckets[p].1.push(row);
             } else {
-                index[slot].push(buckets.len());
+                index.push(h, buckets.len());
                 buckets.push((kv, vec![row]));
             }
         }

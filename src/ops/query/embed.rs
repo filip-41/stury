@@ -27,7 +27,7 @@ use crate::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
 
 use super::jq_wire::{
     compile_jq_vars, default_json_parse_hook, eval_jq_program_on_batches_at_depth,
-    push_checked_str, wire_limits,
+    params_map_to_vars, push_checked_str, wire_limits,
 };
 use super::sources::{BatchTableSource, TableSource, table_schema_from_batches};
 use super::sq_wire::SqRunOptions;
@@ -358,10 +358,65 @@ fn eval_builtin_embed_batches(
     }
 }
 
-fn compile_peg_engine(body: &str) -> Result<crate::engine::auto::PegEngine, QueryError> {
-    let prog =
-        crate::lang::peg::compile(body).map_err(|e| QueryError::Embed(alloc::format!("{e}")))?;
-    crate::engine::auto::PegEngine::new(prog).map_err(|e| QueryError::Embed(alloc::format!("{e}")))
+/// Shared compiled-PEG cache + reusable scratch shared between `sq` and `~peg{...}` embeds.
+#[derive(Default)]
+pub(super) struct CachedPegRunner {
+    cache: BTreeMap<String, Arc<crate::engine::auto::PegEngine>>,
+    scratch: Option<crate::engine::auto::PegScratch>,
+}
+
+impl CachedPegRunner {
+    pub(super) const fn new() -> Self {
+        Self {
+            cache: BTreeMap::new(),
+            scratch: None,
+        }
+    }
+
+    pub(super) fn get_or_compile(
+        &mut self,
+        src: &str,
+        max_entries: usize,
+    ) -> Result<Arc<crate::engine::auto::PegEngine>, String> {
+        if let Some(eng) = self.cache.get(src) {
+            return Ok(Arc::clone(eng));
+        }
+        if self.cache.len() >= max_entries {
+            self.cache.clear();
+        }
+        let prog =
+            crate::lang::peg::compile(src).map_err(|e| alloc::format!("PEG compile error: {e}"))?;
+        let eng = Arc::new(
+            crate::engine::auto::PegEngine::new(prog)
+                .map_err(|e| alloc::format!("PEG engine error: {e}"))?,
+        );
+        self.cache.insert(String::from(src), Arc::clone(&eng));
+        Ok(eng)
+    }
+
+    pub(super) fn eval_to_handle(
+        &mut self,
+        src: &str,
+        input: &[u8],
+        rule: Option<&str>,
+        partial: bool,
+        lim: &crate::engine::auto::PegLimits,
+        store: &mut VmStore<'_>,
+    ) -> Result<Option<(VH, usize)>, String> {
+        let eng = self.get_or_compile(src, 16)?;
+        let sc = self.scratch.get_or_insert_default();
+        let tr = match rule {
+            Some(r) => eng.parse_to_tape_with_rule(input, r, partial, lim, sc),
+            None => eng.parse_to_tape(input, partial, lim, sc),
+        };
+        let Ok(tr) = tr else { return Ok(None) };
+        let vh = if !tr.tape.nodes().is_empty() {
+            store.from_scalar(&tr.tape.to_scalar(0))
+        } else {
+            store.alloc_owned_str(&input[..tr.end_pos])
+        };
+        Ok(Some((vh, tr.end_pos)))
+    }
 }
 
 fn eval_peg_str(
@@ -374,7 +429,7 @@ fn eval_peg_str(
         max_steps: hook.cfg.max_steps,
         ..crate::engine::auto::PegLimits::default()
     };
-    let mut sc = hook.peg_scratch.take().unwrap_or_default();
+    let mut sc = hook.peg.scratch.take().unwrap_or_default();
     let res = eval_peg_bytes_diag(
         eng,
         s.as_bytes(),
@@ -384,7 +439,7 @@ fn eval_peg_str(
         true,
         hook,
     );
-    hook.peg_scratch = Some(sc);
+    hook.peg.scratch = Some(sc);
     if let Ok(vals) = res? {
         out.extend(vals);
     }
@@ -428,7 +483,6 @@ fn eval_peg_on_batches(
     cancel: Option<&dyn CancelToken>,
     embed_depth: usize,
 ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-    let eng = compile_peg_engine(body)?;
     let builtin_reg = EmbedRegistry::with_builtins();
     let mut hook = match engine {
         Some(e) => RegistryEmbedHook::from_engine(e),
@@ -436,6 +490,10 @@ fn eval_peg_on_batches(
     }
     .with_runtime(DEFAULT_WIRE_CFG, clock, cancel)
     .with_embed_depth(embed_depth);
+    let eng = hook
+        .peg
+        .get_or_compile(body, MAX_EMBED_CACHE_ENTRIES)
+        .map_err(QueryError::Embed)?;
     eval_str_batches(input, "", "match", cancel, |s, out| {
         eval_peg_str(&eng, &mut hook, s, out)
     })
@@ -1176,12 +1234,11 @@ enum CachedEmbed {
     Jq(Arc<CompiledJq>),
     Sq(Arc<CompiledSq>),
     Nav(Arc<NavPlan>),
-    Peg(Arc<crate::engine::auto::PegEngine>),
 }
 
 /// Bridges `JqEmbedHook` inside `engine::vm` to [`EmbedRegistry`] with 3-mode materialization,
 /// per-session compiled-embed caching keyed by `(lang, body, param_names)`, and reusable
-/// [`VmStore`] / `PegScratch` across rows.
+/// [`VmStore`] / [`CachedPegRunner`] across rows.
 #[doc(hidden)]
 pub struct RegistryEmbedHook<'a> {
     registry: &'a EmbedRegistry,
@@ -1194,7 +1251,7 @@ pub struct RegistryEmbedHook<'a> {
     cache: BTreeMap<EmbedCacheKey, CachedEmbed>,
     sq_store: Option<(Box<VmStore<'static>>, VmConstWatermark)>,
     hook_store: Option<(Box<VmStore<'static>>, VmConstWatermark)>,
-    peg_scratch: Option<crate::engine::auto::PegScratch>,
+    peg: CachedPegRunner,
 }
 
 const DEFAULT_WIRE_CFG: JqRunConfig = JqRunConfig {
@@ -1236,8 +1293,14 @@ impl<'a> RegistryEmbedHook<'a> {
             cache: BTreeMap::new(),
             sq_store: None,
             hook_store: None,
-            peg_scratch: None,
+            peg: CachedPegRunner::new(),
         }
+    }
+    fn with_next_depth<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.embed_depth += 1;
+        let r = f(self);
+        self.embed_depth -= 1;
+        r
     }
     fn with_hook_store<R>(
         &mut self,
@@ -1327,15 +1390,6 @@ impl<'a> RegistryEmbedHook<'a> {
             .unwrap_or(&[]);
         cached_embed!(self, lang, body, Vec::new(), None, Nav, |_| {
             compile_nav_plan(lang, body, ns).map_err(|e| alloc::format!("{e}"))
-        })
-    }
-
-    fn get_or_compile_peg(
-        &mut self,
-        body: &str,
-    ) -> Result<Arc<crate::engine::auto::PegEngine>, String> {
-        cached_embed!(self, "peg", body, Vec::new(), None, Peg, |_| {
-            compile_peg_engine(body).map_err(|e| alloc::format!("{e}"))
         })
     }
 }
@@ -1570,22 +1624,19 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
         if lang == "jq" && use_builtin {
             let param_names: Vec<String> = params.keys().cloned().collect();
             let compiled = self.get_or_compile_jq(&spec.body, param_names)?;
-            let vars = params
-                .iter()
-                .map(|(k, v)| (k.clone(), store.from_scalar(v)))
-                .collect();
+            let vars = params_map_to_vars(&params, store);
             let (cfg, clock, cancel) = (self.cfg, self.clock, self.cancel);
-            self.embed_depth += 1;
-            let mut hooks = JqRuntimeHooks {
-                vars,
-                clock,
-                cancel,
-                embed_hook: Some(self),
-                json_parse: default_json_parse_hook(),
-                ..JqRuntimeHooks::default()
-            };
-            let out = eval_jq_program(&compiled.program, input, store, cfg, &mut hooks);
-            self.embed_depth -= 1;
+            let out = self.with_next_depth(|this| {
+                let mut hooks = JqRuntimeHooks {
+                    vars,
+                    clock,
+                    cancel,
+                    embed_hook: Some(this),
+                    json_parse: default_json_parse_hook(),
+                    ..JqRuntimeHooks::default()
+                };
+                eval_jq_program(&compiled.program, input, store, cfg, &mut hooks)
+            });
             if let Some(err) = out.error {
                 return Err(err.message);
             }
@@ -1595,17 +1646,15 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
             let text = handle_as_embed_text(input, store, self.cfg, self.cancel)?;
             let mut results = Vec::new();
             let res = if lang == "peg" {
-                let eng = self.get_or_compile_peg(&spec.body)?;
-                self.embed_depth += 1;
-                let r = eval_peg_str(&eng, self, &text, &mut results);
-                self.embed_depth -= 1;
-                r
+                let eng = self
+                    .peg
+                    .get_or_compile(&spec.body, MAX_EMBED_CACHE_ENTRIES)?;
+                self.with_next_depth(|this| eval_peg_str(&eng, this, &text, &mut results))
             } else {
                 let plan = self.get_or_compile_nav(&lang, &spec.body)?;
-                self.embed_depth += 1;
-                let r = eval_nav_doc_bytes(&lang, &plan, text.as_bytes(), self, &mut results);
-                self.embed_depth -= 1;
-                r
+                self.with_next_depth(|this| {
+                    eval_nav_doc_bytes(&lang, &plan, text.as_bytes(), this, &mut results)
+                })
             };
             res.map_err(|e| alloc::format!("{e}"))?;
             let outs: Vec<VH> = results

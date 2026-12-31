@@ -1,7 +1,10 @@
 use super::*;
 use crate::engine::budget::{BudgetPool, estimate_batch_untracked_bytes};
 use crate::engine::pipeline::{BatchSpool, CollectBatchSink, LockedSeqSink, SpoolBatchSink};
-use crate::engine::test_util::{CountingSpillIo, make_outline_utf8_col};
+use crate::engine::test_util::{
+    CountingSpillIo, col_f64, col_i64, col_u64, i64_batch, i64_pair_batch, make_outline_utf8_col,
+    total_rows,
+};
 use crate::host::{InlineExecutor, NeverCancel, SyncLock};
 use crate::ir::{FrameBound, WindowFrame};
 use crate::model::columnar::hash::{f64_to_sortable_u64, hash_i64};
@@ -9,30 +12,61 @@ use crate::model::columnar::{ColumnVector, ScalarValue, ValidityBitmap, VariantR
 use alloc::boxed::Box;
 use core::sync::atomic::AtomicU64;
 
-fn rn_spec_unbounded() -> WindowSpec {
+fn wspec(
+    part: Vec<usize>,
+    ord: Vec<SortKey>,
+    kind: FrameKind,
+    start: FrameBound,
+    end: FrameBound,
+    funcs: Vec<WindowOp>,
+) -> WindowSpec {
     WindowSpec::new(
-        vec![0],
-        Vec::new(),
+        part,
+        ord,
         WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::UnboundedFollowing,
+            kind,
+            start,
+            end,
             exclude: crate::ir::FrameExclude::NoOthers,
         },
+        funcs,
+    )
+}
+
+fn eval_sql(batches: &[OwnedBatch], spec: &WindowSpec) -> Result<Vec<OwnedBatch>, EngineError> {
+    eval_window(
+        batches,
+        spec,
+        CmpMode::Sql3vl,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+}
+
+fn col_scalars(b: &OwnedBatch, c: usize) -> Vec<ScalarValue> {
+    (0..b.len())
+        .map(|r| b.columns[c].slice_row_scalar(r))
+        .collect()
+}
+
+fn rn_spec_unbounded() -> WindowSpec {
+    wspec(
+        vec![0],
+        Vec::new(),
+        FrameKind::Rows,
+        FrameBound::UnboundedPreceding,
+        FrameBound::UnboundedFollowing,
         vec![WindowOp::RowNumber],
     )
 }
 
 fn rn_spec_ordered() -> WindowSpec {
-    WindowSpec::new(
+    wspec(
         vec![0],
         vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::UnboundedPreceding,
+        FrameBound::CurrentRow,
         vec![WindowOp::RowNumber],
     )
 }
@@ -45,7 +79,7 @@ fn make_wide_batch(
 ) -> OwnedBatch {
     VectorBatch::dense(
         vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys.to_vec())),
+            col_i64(keys.to_vec()),
             make_outline_utf8_col((0..keys.len()).map(|i| vec![fill(i); str_len])),
         ],
         keys.len(),
@@ -63,8 +97,8 @@ fn make_wide_ord_batch(
     let n = keys.len();
     VectorBatch::dense(
         vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys)),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
+            col_i64(keys),
+            col_i64(ords),
             make_outline_utf8_col((0..n).map(|i| vec![fill(i); str_len])),
         ],
         n,
@@ -200,24 +234,20 @@ fn mk_sctx<'a, 's>(
 
 #[test]
 fn swag_float_sum_has_zero_catastrophic_cancellation() {
-    let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Float64], 8);
-    if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
-        v.extend_from_slice(&[1, 2, 3, 4, 5]);
-    }
-    if let ColumnData::FlatF64(v) = &mut batch.columns[1].data {
-        v.extend_from_slice(&[1e16, 1.0, 2.0, 3.0, 4.0]);
-    }
-    batch.raw_len = 5;
-
-    let spec = WindowSpec::new(
+    let batch = VectorBatch::dense(
+        vec![
+            col_i64(vec![1, 2, 3, 4, 5]),
+            col_f64(vec![1e16, 1.0, 2.0, 3.0, 4.0]),
+        ],
+        5,
+        0,
+    );
+    let spec = wspec(
         Vec::new(),
         vec![SortKey::asc(0)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::Preceding(2),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::Preceding(2),
+        FrameBound::CurrentRow,
         vec![
             WindowOp::Sum(1),
             WindowOp::Avg(1),
@@ -225,15 +255,7 @@ fn swag_float_sum_has_zero_catastrophic_cancellation() {
             WindowOp::Max(1),
         ],
     );
-
-    let out = eval_window(
-        &[batch],
-        &spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let out = eval_sql(&[batch], &spec).unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(
         out[0].columns[2].slice_row_scalar(3),
@@ -259,24 +281,13 @@ fn swag_float_sum_has_zero_catastrophic_cancellation() {
 
 #[test]
 fn range_frame_and_ranking_and_lag_lead() {
-    let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Int64], 8);
-    if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
-        v.extend_from_slice(&[1, 1, 1, 1, 2, 2]);
-    }
-    if let ColumnData::FlatI64(v) = &mut batch.columns[1].data {
-        v.extend_from_slice(&[10, 10, 12, 20, 5, 8]);
-    }
-    batch.raw_len = 6;
-
-    let spec = WindowSpec::new(
+    let batch = i64_pair_batch(vec![1, 1, 1, 1, 2, 2], vec![10, 10, 12, 20, 5, 8]);
+    let spec = wspec(
         vec![0],
         vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Range,
-            start: FrameBound::Preceding(2),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Range,
+        FrameBound::Preceding(2),
+        FrameBound::CurrentRow,
         vec![
             WindowOp::RowNumber,
             WindowOp::Rank,
@@ -296,47 +307,42 @@ fn range_frame_and_ranking_and_lag_lead() {
             },
         ],
     );
-
-    let out = eval_window(
-        &[batch],
-        &spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let mut rows = Vec::new();
-    for b in &out {
-        for r in 0..b.len() {
-            rows.push((
-                b.columns[0].slice_row_scalar(r),
-                b.columns[1].slice_row_scalar(r),
-                b.columns[2].slice_row_scalar(r),
-                b.columns[3].slice_row_scalar(r),
-                b.columns[4].slice_row_scalar(r),
-                b.columns[5].slice_row_scalar(r),
-                b.columns[6].slice_row_scalar(r),
-                b.columns[7].slice_row_scalar(r),
-            ));
-        }
-    }
-    rows.sort_by_key(|r| match (&r.0, &r.2) {
+    let out = eval_sql(&[batch], &spec).unwrap();
+    let mut rows: Vec<[ScalarValue; 8]> = out
+        .iter()
+        .flat_map(|b| {
+            (0..b.len()).map(move |r| core::array::from_fn(|c| b.columns[c].slice_row_scalar(r)))
+        })
+        .collect();
+    rows.sort_by_key(|r| match (&r[0], &r[2]) {
         (ScalarValue::Int64(p), ScalarValue::Int64(rn)) => (*p, *rn),
         _ => (0, 0),
     });
     assert_eq!(rows.len(), 6);
-    assert_eq!(rows[0].2, ScalarValue::Int64(1));
-    assert_eq!(rows[0].3, ScalarValue::Int64(1));
-    assert_eq!(rows[0].4, ScalarValue::Int64(1));
-    assert_eq!(rows[0].5, ScalarValue::Int128(20));
-    assert_eq!(rows[0].6, ScalarValue::Int64(-1));
-    assert_eq!(rows[0].7, ScalarValue::Int64(10));
-    assert_eq!(rows[2].2, ScalarValue::Int64(3));
-    assert_eq!(rows[2].3, ScalarValue::Int64(3));
-    assert_eq!(rows[2].4, ScalarValue::Int64(2));
-    assert_eq!(rows[2].5, ScalarValue::Int128(32));
-    assert_eq!(rows[3].5, ScalarValue::Int128(20));
-    assert_eq!(rows[3].7, ScalarValue::Null);
+    assert_eq!(
+        &rows[0][2..8],
+        &[
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(1),
+            ScalarValue::Int128(20),
+            ScalarValue::Int64(-1),
+            ScalarValue::Int64(10)
+        ]
+    );
+    assert_eq!(
+        &rows[2][2..6],
+        &[
+            ScalarValue::Int64(3),
+            ScalarValue::Int64(3),
+            ScalarValue::Int64(2),
+            ScalarValue::Int128(32)
+        ]
+    );
+    assert_eq!(
+        (&rows[3][5], &rows[3][7]),
+        (&ScalarValue::Int128(20), &ScalarValue::Null)
+    );
 }
 
 #[test]
@@ -347,74 +353,34 @@ fn bounded_rows_f64_minmax_nan_parity_with_general() {
         vec![f64::NAN, f64::NAN],
     ] {
         let n = vals.len();
-        let mut batch =
-            VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Float64], n);
-        if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
-            v.extend(0..n as i64);
-        }
-        if let ColumnData::FlatF64(v) = &mut batch.columns[1].data {
-            v.extend_from_slice(&vals);
-        }
-        batch.raw_len = n;
-
-        let direct_spec = WindowSpec::new(
+        let batch = VectorBatch::dense(vec![col_i64((0..n as i64).collect()), col_f64(vals)], n, 0);
+        let direct_spec = wspec(
             Vec::new(),
             vec![SortKey::asc(0)],
-            WindowFrame {
-                kind: FrameKind::Rows,
-                start: FrameBound::Preceding(1),
-                end: FrameBound::CurrentRow,
-                exclude: crate::ir::FrameExclude::NoOthers,
-            },
+            FrameKind::Rows,
+            FrameBound::Preceding(1),
+            FrameBound::CurrentRow,
             vec![WindowOp::Min(1), WindowOp::Max(1)],
         );
-        // Including `WindowOp::Rank` forces the general `eval_framed_minmax` path.
         let general_spec = WindowSpec {
             funcs: vec![WindowOp::Rank, WindowOp::Min(1), WindowOp::Max(1)],
             ..direct_spec.clone()
         };
-
-        let direct = eval_window(
-            &[batch.clone()],
-            &direct_spec,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        let general = eval_window(
-            &[batch],
-            &general_spec,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-
+        let direct = eval_sql(core::slice::from_ref(&batch), &direct_spec).unwrap();
+        let general = eval_sql(&[batch], &general_spec).unwrap();
         for i in 0..n {
-            let d_min = direct[0].columns[2].slice_row_scalar(i);
-            let g_min = general[0].columns[3].slice_row_scalar(i);
-            let d_max = direct[0].columns[3].slice_row_scalar(i);
-            let g_max = general[0].columns[4].slice_row_scalar(i);
-            match (d_min, g_min) {
-                (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
-                    assert_eq!(
+            for (dc, gc, lbl) in [(2, 3, "min"), (3, 4, "max")] {
+                match (
+                    direct[0].columns[dc].slice_row_scalar(i),
+                    general[0].columns[gc].slice_row_scalar(i),
+                ) {
+                    (ScalarValue::Float64(a), ScalarValue::Float64(b)) => assert_eq!(
                         f64_to_sortable_u64(a),
                         f64_to_sortable_u64(b),
-                        "min row {i}"
-                    );
+                        "{lbl} row {i}"
+                    ),
+                    other => panic!("unexpected {lbl}: {other:?}"),
                 }
-                other => panic!("unexpected min: {other:?}"),
-            }
-            match (d_max, g_max) {
-                (ScalarValue::Float64(a), ScalarValue::Float64(b)) => {
-                    assert_eq!(
-                        f64_to_sortable_u64(a),
-                        f64_to_sortable_u64(b),
-                        "max row {i}"
-                    );
-                }
-                other => panic!("unexpected max: {other:?}"),
             }
         }
     }
@@ -422,53 +388,43 @@ fn bounded_rows_f64_minmax_nan_parity_with_general() {
 
 #[test]
 fn range_offset_frame_with_nan_in_order_by_asc_and_desc() {
-    let mut batch = VectorBatch::new_with_schema(&[LogicalType::Float64, LogicalType::Int64], 8);
-    if let ColumnData::FlatF64(v) = &mut batch.columns[0].data {
-        v.extend_from_slice(&[f64::NAN, f64::NAN, 1.0, 2.0, 3.0]);
-    }
-    if let ColumnData::FlatI64(v) = &mut batch.columns[1].data {
-        v.extend_from_slice(&[10, 20, 1, 2, 3]);
-    }
-    batch.raw_len = 5;
-
+    let batch = VectorBatch::dense(
+        vec![
+            col_f64(vec![f64::NAN, f64::NAN, 1.0, 2.0, 3.0]),
+            col_i64(vec![10, 20, 1, 2, 3]),
+        ],
+        5,
+        0,
+    );
     for descending in [false, true] {
-        let spec = WindowSpec::new(
+        let spec = wspec(
             Vec::new(),
             vec![SortKey {
                 col: 0,
                 descending,
                 nulls_first: false,
             }],
-            WindowFrame {
-                kind: FrameKind::Range,
-                start: FrameBound::Preceding(1),
-                end: FrameBound::Following(1),
-                exclude: crate::ir::FrameExclude::NoOthers,
-            },
+            FrameKind::Range,
+            FrameBound::Preceding(1),
+            FrameBound::Following(1),
             vec![WindowOp::CountStar, WindowOp::Sum(1)],
         );
-        let out = eval_window(
-            core::slice::from_ref(&batch),
-            &spec,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        let out = eval_sql(core::slice::from_ref(&batch), &spec).unwrap();
         let b = &out[0];
-        let mut got = Vec::new();
-        for r in 0..b.len() {
-            let ScalarValue::Float64(x) = b.columns[0].slice_row_scalar(r) else {
-                panic!("expected f64");
-            };
-            let ScalarValue::Int64(cnt) = b.columns[2].slice_row_scalar(r) else {
-                panic!("expected count");
-            };
-            let ScalarValue::Int128(sum) = b.columns[3].slice_row_scalar(r) else {
-                panic!("expected sum");
-            };
-            got.push((x.is_nan(), if x.is_nan() { 0 } else { x as i64 }, cnt, sum));
-        }
+        let mut got: Vec<_> = (0..b.len())
+            .map(|r| {
+                match (
+                    b.columns[0].slice_row_scalar(r),
+                    b.columns[2].slice_row_scalar(r),
+                    b.columns[3].slice_row_scalar(r),
+                ) {
+                    (ScalarValue::Float64(x), ScalarValue::Int64(c), ScalarValue::Int128(s)) => {
+                        (x.is_nan(), if x.is_nan() { 0 } else { x as i64 }, c, s)
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            })
+            .collect();
         got.sort_by_key(|&(is_nan, v, _, _)| (is_nan, v));
         assert_eq!(
             got,
@@ -477,7 +433,7 @@ fn range_offset_frame_with_nan_in_order_by_asc_and_desc() {
                 (false, 2, 3, 6),
                 (false, 3, 2, 5),
                 (true, 0, 2, 30),
-                (true, 0, 2, 30),
+                (true, 0, 2, 30)
             ],
             "descending={descending}"
         );
@@ -486,62 +442,37 @@ fn range_offset_frame_with_nan_in_order_by_asc_and_desc() {
 
 #[test]
 fn frame_bounds_reject_negative_and_handle_i64_max_safely() {
-    let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64], 4);
-    if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
-        v.extend_from_slice(&[10, 20, 30]);
-    }
-    batch.raw_len = 3;
-
-    // Negative Preceding(-1) must fail cleanly with InvalidPlan.
-    let neg_spec = WindowSpec::new(
+    let batch = i64_batch(vec![10, 20, 30]);
+    let neg_spec = wspec(
         Vec::new(),
         vec![SortKey::asc(0)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::Preceding(-1),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::Preceding(-1),
+        FrameBound::CurrentRow,
         vec![WindowOp::CountStar],
     );
     assert!(matches!(
-        eval_window(
-            &[batch.clone()],
-            &neg_spec,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel
-        ),
+        eval_sql(core::slice::from_ref(&batch), &neg_spec),
         Err(EngineError::InvalidPlan(_))
     ));
 
-    // Following(i64::MAX) must saturate cleanly without overflow or truncation.
-    let max_spec = WindowSpec::new(
+    let max_spec = wspec(
         Vec::new(),
         vec![SortKey::asc(0)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::CurrentRow,
-            end: FrameBound::Following(i64::MAX),
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::CurrentRow,
+        FrameBound::Following(i64::MAX),
         vec![WindowOp::CountStar, WindowOp::Sum(0)],
     );
-    let out = eval_window(
-        &[batch],
-        &max_spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(out[0].columns[1].slice_row_scalar(0), ScalarValue::Int64(3));
+    let out = eval_sql(&[batch], &max_spec).unwrap();
     assert_eq!(
-        out[0].columns[2].slice_row_scalar(0),
-        ScalarValue::Int128(60)
+        (
+            out[0].columns[1].slice_row_scalar(0),
+            out[0].columns[2].slice_row_scalar(0)
+        ),
+        (ScalarValue::Int64(3), ScalarValue::Int128(60))
     );
 
-    // Window SUM(Date32) must be rejected by schema validation.
     let date_spec = WindowSpec::new(
         Vec::new(),
         Vec::new(),
@@ -557,61 +488,41 @@ fn frame_bounds_reject_negative_and_handle_i64_max_safely() {
 #[test]
 fn streaming_window_partition_collector_nulls_strings_and_high_card_parity() {
     use alloc::format;
-
-    let n_rows = if cfg!(miri) { 32usize } else { 128usize };
+    let n = if cfg!(miri) { 32usize } else { 128usize };
     let schema = [LogicalType::Utf8, LogicalType::Int64, LogicalType::Float64];
-    let mut batch = VectorBatch::new_with_schema(&schema, n_rows);
-    let mut arena = Vec::new();
-    let mut val_bm = ValidityBitmap::all_valid(n_rows);
-    for i in 0..n_rows {
-        let key = format!("partition_key_long_{:03}", i % 40);
-        if let ColumnData::StringView { views: v, .. } = &mut batch.columns[0].data {
-            let off = arena.len() as u32;
-            arena.extend_from_slice(key.as_bytes());
-            v.push(crate::model::columnar::StringView::new_outline(
-                key.as_bytes(),
-                0,
-                off,
-            ));
-        }
-        if let ColumnData::FlatI64(v) = &mut batch.columns[1].data {
-            v.push((n_rows - i) as i64);
-        }
-        if let ColumnData::FlatF64(v) = &mut batch.columns[2].data {
+    let mut val_bm = ValidityBitmap::all_valid(n);
+    let fvals: Vec<f64> = (0..n)
+        .map(|i| {
             if i % 9 == 0 {
                 val_bm.set_null(i);
-                v.push(0.0);
+                0.0
             } else {
-                v.push((i as f64) * 1.5);
+                (i as f64) * 1.5
             }
-        }
-    }
-    batch.columns[2].set_arrow_validity(Some(val_bm));
-    if let ColumnData::StringView { buffers, .. } = &mut batch.columns[0].data {
-        let _ = buffers.push(crate::model::columnar::BufferBacking::from_vec(arena));
-    }
-    batch.raw_len = n_rows;
-
-    let spec = WindowSpec::new(
+        })
+        .collect();
+    let batch = VectorBatch::dense(
+        vec![
+            make_outline_utf8_col((0..n).map(|i| format!("partition_key_long_{:03}", i % 40))),
+            col_i64((0..n).map(|i| (n - i) as i64).collect()),
+            ColumnVector::with_validity(
+                LogicalType::Float64,
+                ColumnData::FlatF64(fvals),
+                Some(val_bm),
+            ),
+        ],
+        n,
+        0,
+    );
+    let spec = wspec(
         vec![0],
         vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::Preceding(2),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::Preceding(2),
+        FrameBound::CurrentRow,
         vec![WindowOp::Sum(2), WindowOp::Min(2), WindowOp::RowNumber],
     );
-
-    let ref_out = eval_window(
-        &[batch.clone()],
-        &spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let ref_out = eval_sql(core::slice::from_ref(&batch), &spec).unwrap();
 
     let budget = BudgetPool::new(usize::MAX, None);
     let mut col = WindowPartitionCollector::new(
@@ -621,7 +532,7 @@ fn streaming_window_partition_collector_nulls_strings_and_high_card_parity() {
         budget.register_reservation(256 * 1024),
     );
     col.push_batch(&batch, None).unwrap();
-    let mut sink = crate::engine::CollectBatchSink::new();
+    let mut sink = CollectBatchSink::new();
     eval_window_partitioned_into_sink(
         vec![col],
         &spec,
@@ -633,85 +544,65 @@ fn streaming_window_partition_collector_nulls_strings_and_high_card_parity() {
         &mut sink,
     )
     .unwrap();
-    let streamed_out = sink.into_batches();
 
     let collect = |bs: &[OwnedBatch]| {
-        let mut rows = Vec::new();
-        for b in bs {
-            for r in 0..b.len() {
-                rows.push((
-                    b.columns[0].slice_row_scalar(r),
-                    b.columns[1].slice_row_scalar(r),
-                    b.columns[2].slice_row_scalar(r),
-                    b.columns[3].slice_row_scalar(r),
-                    b.columns[4].slice_row_scalar(r),
-                    b.columns[5].slice_row_scalar(r),
-                ));
-            }
-        }
+        let mut rows: Vec<[ScalarValue; 6]> = bs
+            .iter()
+            .flat_map(|b| {
+                (0..b.len())
+                    .map(move |r| core::array::from_fn(|c| b.columns[c].slice_row_scalar(r)))
+            })
+            .collect();
         rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         rows
     };
-    assert_eq!(collect(&streamed_out), collect(&ref_out));
+    assert_eq!(collect(&sink.into_batches()), collect(&ref_out));
 }
 
 #[test]
 fn mixed_batch_stream_window_partition_hash_parity_via_pipeline() {
     use crate::engine::{BatchSliceSource, PipelineGraph, Sink};
     use crate::host::NoopClock;
-    use alloc::boxed::Box;
     use alloc::format;
 
     let schema = [LogicalType::Int64, LogicalType::Int64, LogicalType::Float64];
-
-    // Batch 0: flat non-null unfiltered Int64 partition key (fast path).
-    let mut b0 = VectorBatch::new_with_schema(&schema, 4);
-    if let ColumnData::FlatI64(v) = &mut b0.columns[0].data {
-        v.extend_from_slice(&[10, 20, 30, 10]);
-    }
-    if let ColumnData::FlatI64(v) = &mut b0.columns[1].data {
-        v.extend_from_slice(&[1, 1, 1, 2]);
-    }
-    if let ColumnData::FlatF64(v) = &mut b0.columns[2].data {
-        v.extend_from_slice(&[1.0, 2.0, 3.0, 4.0]);
-    }
-    b0.raw_len = 4;
-
-    // Batch 1: nullable Int64 partition key with `validity: Some` (fallback path).
-    let mut b1 = VectorBatch::new_with_schema(&schema, 4);
-    if let ColumnData::FlatI64(v) = &mut b1.columns[0].data {
-        v.extend_from_slice(&[10, 0, 20, 0]);
-    }
+    let b0 = VectorBatch::dense(
+        vec![
+            col_i64(vec![10, 20, 30, 10]),
+            col_i64(vec![1, 1, 1, 2]),
+            col_f64(vec![1.0, 2.0, 3.0, 4.0]),
+        ],
+        4,
+        0,
+    );
     let mut bm1 = ValidityBitmap::all_valid(4);
     bm1.set_null(1);
     bm1.set_null(3);
-    b1.columns[0].set_arrow_validity(Some(bm1));
-    if let ColumnData::FlatI64(v) = &mut b1.columns[1].data {
-        v.extend_from_slice(&[3, 1, 2, 2]);
-    }
-    if let ColumnData::FlatF64(v) = &mut b1.columns[2].data {
-        v.extend_from_slice(&[5.0, 6.0, 7.0, 8.0]);
-    }
-    b1.raw_len = 4;
-
-    // Batch 2: filtered batch with `sel: Some` (fallback path).
-    let mut b2 = VectorBatch::new_with_schema(&schema, 4);
-    if let ColumnData::FlatI64(v) = &mut b2.columns[0].data {
-        v.extend_from_slice(&[99, 20, 30, 99]);
-    }
-    if let ColumnData::FlatI64(v) = &mut b2.columns[1].data {
-        v.extend_from_slice(&[99, 3, 2, 99]);
-    }
-    if let ColumnData::FlatF64(v) = &mut b2.columns[2].data {
-        v.extend_from_slice(&[99.0, 9.0, 10.0, 99.0]);
-    }
-    b2.raw_len = 4;
+    let b1 = VectorBatch::dense(
+        vec![
+            ColumnVector::with_validity(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vec![10, 0, 20, 0]),
+                Some(bm1),
+            ),
+            col_i64(vec![3, 1, 2, 2]),
+            col_f64(vec![5.0, 6.0, 7.0, 8.0]),
+        ],
+        4,
+        1,
+    );
+    let mut b2 = VectorBatch::dense(
+        vec![
+            col_i64(vec![99, 20, 30, 99]),
+            col_i64(vec![99, 3, 2, 99]),
+            col_f64(vec![99.0, 9.0, 10.0, 99.0]),
+        ],
+        4,
+        2,
+    );
     b2.sel = Some(vec![1, 2]);
-
-    // Batch 3: Dictionary-encoded Int64 partition key (fallback path).
-    let dict_vals = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30]));
-    let b3 = VectorBatch {
-        columns: vec![
+    let b3 = VectorBatch::dense(
+        vec![
             ColumnVector::new(
                 LogicalType::Dict {
                     key_bits: 32,
@@ -719,33 +610,22 @@ fn mixed_batch_stream_window_partition_hash_parity_via_pipeline() {
                 },
                 ColumnData::Dictionary {
                     keys: crate::model::columnar::DictKeys::U32(vec![0, 2, 1]),
-                    values: alloc::sync::Arc::new(dict_vals),
+                    values: alloc::sync::Arc::new(col_i64(vec![10, 20, 30])),
                 },
             ),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![4, 3, 4])),
-            ColumnVector::new(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vec![11.0, 12.0, 13.0]),
-            ),
+            col_i64(vec![4, 3, 4]),
+            col_f64(vec![11.0, 12.0, 13.0]),
         ],
-        sel: None,
-        raw_len: 3,
-        batch_seq: 3,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
-
+        3,
+        3,
+    );
     let batches = vec![b0, b1, b2, b3];
-    let spec = WindowSpec::new(
+    let spec = wspec(
         vec![0],
         vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::Preceding(2),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::Preceding(2),
+        FrameBound::CurrentRow,
         vec![
             WindowOp::RowNumber,
             WindowOp::Sum(2),
@@ -757,40 +637,23 @@ fn mixed_batch_stream_window_partition_hash_parity_via_pipeline() {
             },
         ],
     );
-
-    let ref_out = eval_window(
-        &batches,
-        &spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-
+    let ref_out = eval_sql(&batches, &spec).unwrap();
     let source = BatchSliceSource::new(schema.to_vec(), &batches);
-    let pipe = PipelineGraph::new().with_sink(Sink::Window(spec));
-    let (pipe_out, _) = pipe
+    let (pipe_out, _) = PipelineGraph::new()
+        .with_sink(Sink::Window(spec))
         .execute(&source, &InlineExecutor, &NeverCancel, &NoopClock)
         .unwrap();
-
     for (seq, b) in pipe_out.iter().enumerate() {
         assert_eq!(b.batch_seq, seq as u64);
     }
-
     let collect = |bs: &[OwnedBatch]| {
-        let mut rows = Vec::new();
-        for b in bs {
-            for r in 0..b.len() {
-                rows.push((
-                    b.columns[0].slice_row_scalar(r),
-                    b.columns[1].slice_row_scalar(r),
-                    b.columns[2].slice_row_scalar(r),
-                    b.columns[3].slice_row_scalar(r),
-                    b.columns[4].slice_row_scalar(r),
-                    b.columns[5].slice_row_scalar(r),
-                ));
-            }
-        }
+        let mut rows: Vec<[ScalarValue; 6]> = bs
+            .iter()
+            .flat_map(|b| {
+                (0..b.len())
+                    .map(move |r| core::array::from_fn(|c| b.columns[c].slice_row_scalar(r)))
+            })
+            .collect();
         rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         rows
     };
@@ -800,25 +663,18 @@ fn mixed_batch_stream_window_partition_hash_parity_via_pipeline() {
 #[test]
 fn huge_bounded_rows_offsets_linear_and_monotonic_batch_seq() {
     let n = if cfg!(miri) { 128usize } else { 70_000usize };
-    let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Float64], n);
-    if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
-        v.extend(0..n as i64);
-    }
-    if let ColumnData::FlatF64(v) = &mut batch.columns[1].data {
-        v.extend((0..n).map(|_| 1.0));
-    }
-    batch.raw_len = n;
+    let batch = VectorBatch::dense(
+        vec![col_i64((0..n as i64).collect()), col_f64(vec![1.0; n])],
+        n,
+        0,
+    );
 
-    // `ROWS BETWEEN 10000000 PRECEDING AND CURRENT ROW` (exceeds BOUNDED_BLOCK_ROWS).
-    let spec_prec = WindowSpec::new(
+    let spec_prec = wspec(
         Vec::new(),
         vec![SortKey::asc(0)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::Preceding(10_000_000),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::Preceding(10_000_000),
+        FrameBound::CurrentRow,
         vec![
             WindowOp::Sum(1),
             WindowOp::Lag {
@@ -829,62 +685,45 @@ fn huge_bounded_rows_offsets_linear_and_monotonic_batch_seq() {
             },
         ],
     );
-    let out_prec = eval_window(
-        &[batch.clone()],
-        &spec_prec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let out_prec = eval_sql(core::slice::from_ref(&batch), &spec_prec).unwrap();
     let mut seen = 0usize;
     for (seq, b) in out_prec.iter().enumerate() {
-        assert_eq!(b.batch_seq, seq as u64, "batch_seq must be monotonic");
+        assert_eq!(b.batch_seq, seq as u64);
         for r in 0..b.len() {
-            let row_idx = seen + r;
+            let idx = seen + r;
             assert_eq!(
                 b.columns[2].slice_row_scalar(r),
-                ScalarValue::Float64((row_idx + 1) as f64)
+                ScalarValue::Float64((idx + 1) as f64)
             );
-            let expected_lag = if row_idx == 0 {
-                ScalarValue::Null
-            } else {
-                ScalarValue::Float64(1.0)
-            };
-            assert_eq!(b.columns[3].slice_row_scalar(r), expected_lag);
+            assert_eq!(
+                b.columns[3].slice_row_scalar(r),
+                if idx == 0 {
+                    ScalarValue::Null
+                } else {
+                    ScalarValue::Float64(1.0)
+                }
+            );
         }
         seen += b.len();
     }
     assert_eq!(seen, n);
 
-    // `ROWS BETWEEN CURRENT ROW AND i64::MAX FOLLOWING`.
-    let spec_foll = WindowSpec::new(
+    let spec_foll = wspec(
         Vec::new(),
         vec![SortKey::asc(0)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::CurrentRow,
-            end: FrameBound::Following(i64::MAX),
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::CurrentRow,
+        FrameBound::Following(i64::MAX),
         vec![WindowOp::Sum(1)],
     );
-    let out_foll = eval_window(
-        &[batch],
-        &spec_foll,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let out_foll = eval_sql(&[batch], &spec_foll).unwrap();
     let mut seen_f = 0usize;
     for (seq, b) in out_foll.iter().enumerate() {
-        assert_eq!(b.batch_seq, seq as u64, "batch_seq must be monotonic");
+        assert_eq!(b.batch_seq, seq as u64);
         for r in 0..b.len() {
-            let row_idx = seen_f + r;
             assert_eq!(
                 b.columns[2].slice_row_scalar(r),
-                ScalarValue::Float64((n - row_idx) as f64)
+                ScalarValue::Float64((n - seen_f - r) as f64)
             );
         }
         seen_f += b.len();
@@ -895,115 +734,57 @@ fn huge_bounded_rows_offsets_linear_and_monotonic_batch_seq() {
 #[test]
 fn range_i64_past_2_pow_53_is_exact_and_non_numeric_range_rejected() {
     let base = 1i64 << 54;
-    let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64], 4);
-    if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
-        v.extend_from_slice(&[base, base + 1, base + 2, base + 4]);
-    }
-    batch.raw_len = 4;
-
-    // `RANGE BETWEEN 1 PRECEDING AND CURRENT ROW` must distinguish `base+1` from `base+2`.
-    let spec = WindowSpec::new(
+    let batch = i64_batch(vec![base, base + 1, base + 2, base + 4]);
+    let spec = wspec(
         Vec::new(),
         vec![SortKey::asc(0)],
-        WindowFrame {
-            kind: FrameKind::Range,
-            start: FrameBound::Preceding(1),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Range,
+        FrameBound::Preceding(1),
+        FrameBound::CurrentRow,
         vec![WindowOp::CountStar],
     );
-    let out = eval_window(
-        &[batch],
-        &spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let counts: Vec<ScalarValue> = (0..4)
-        .map(|r| out[0].columns[1].slice_row_scalar(r))
-        .collect();
+    let out = eval_sql(&[batch], &spec).unwrap();
     assert_eq!(
-        counts,
+        col_scalars(&out[0], 1),
         vec![
-            ScalarValue::Int64(1), // {base}
-            ScalarValue::Int64(2), // {base, base+1}
-            ScalarValue::Int64(2), // {base+1, base+2}
-            ScalarValue::Int64(1), // {base+4}
+            ScalarValue::Int64(1),
+            ScalarValue::Int64(2),
+            ScalarValue::Int64(2),
+            ScalarValue::Int64(1)
         ]
     );
 
-    // Non-numeric Utf8 ORDER BY with RANGE numeric offset must fail with InvalidPlan.
-    let mut str_batch = VectorBatch::new_with_schema(&[LogicalType::Utf8], 2);
-    if let ColumnData::StringView { views: v, .. } = &mut str_batch.columns[0].data {
-        v.push(crate::model::columnar::StringView::new_inline(b"a"));
-        v.push(crate::model::columnar::StringView::new_inline(b"b"));
-    }
-    str_batch.raw_len = 2;
+    let str_batch = VectorBatch::dense(vec![make_outline_utf8_col(["a", "b"])], 2, 0);
     assert!(matches!(
-        eval_window(
-            &[str_batch],
-            &spec,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel
-        ),
+        eval_sql(&[str_batch], &spec),
         Err(EngineError::InvalidPlan(_))
     ));
 }
 
 #[test]
 fn lag_lead_default_type_validation_and_coercion() {
-    let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64], 3);
-    if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
-        v.extend_from_slice(&[10, 20, 30]);
-    }
-    batch.raw_len = 3;
-
-    // Incompatible Utf8 default on Int64 column must return TypeMismatch.
-    let bad_spec = WindowSpec::new(
-        Vec::new(),
-        vec![SortKey::asc(0)],
-        WindowFrame::default(),
-        vec![WindowOp::Lag {
-            col: 0,
-            offset: 1,
-            default: Some(ScalarValue::Utf8(alloc::string::String::from("bad"))),
-            null_treatment: crate::ir::NullTreatment::RespectNulls,
-        }],
-    );
+    let batch = i64_batch(vec![10, 20, 30]);
+    let mk_lag = |def: ScalarValue| {
+        WindowSpec::new(
+            Vec::new(),
+            vec![SortKey::asc(0)],
+            WindowFrame::default(),
+            vec![WindowOp::Lag {
+                col: 0,
+                offset: 1,
+                default: Some(def),
+                null_treatment: crate::ir::NullTreatment::RespectNulls,
+            }],
+        )
+    };
     assert!(matches!(
-        eval_window(
-            &[batch.clone()],
-            &bad_spec,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel
+        eval_sql(
+            core::slice::from_ref(&batch),
+            &mk_lag(ScalarValue::Utf8("bad".into()))
         ),
         Err(EngineError::TypeMismatch(_))
     ));
-
-    // Widening Int32 default on Int64 column coerces cleanly instead of pushing 0.
-    let ok_spec = WindowSpec::new(
-        Vec::new(),
-        vec![SortKey::asc(0)],
-        WindowFrame::default(),
-        vec![WindowOp::Lag {
-            col: 0,
-            offset: 1,
-            default: Some(ScalarValue::Int32(-7)),
-            null_treatment: crate::ir::NullTreatment::RespectNulls,
-        }],
-    );
-    let out = eval_window(
-        &[batch],
-        &ok_spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let out = eval_sql(&[batch], &mk_lag(ScalarValue::Int32(-7))).unwrap();
     assert_eq!(
         out[0].columns[1].slice_row_scalar(0),
         ScalarValue::Int64(-7)
@@ -1016,12 +797,7 @@ fn nan_minmax_consistent_between_hash_agg_and_window_matching_duckdb() {
     use crate::host::NoopClock;
     use crate::ir::{AggOp, AggregateSpec};
 
-    let mut batch = VectorBatch::new_with_schema(&[LogicalType::Float64], 3);
-    if let ColumnData::FlatF64(v) = &mut batch.columns[0].data {
-        v.extend_from_slice(&[1.0, f64::NAN, 5.0]);
-    }
-    batch.raw_len = 3;
-
+    let batch = VectorBatch::dense(vec![col_f64(vec![1.0, f64::NAN, 5.0])], 3, 0);
     let src = BatchSliceSource::from_batches(core::slice::from_ref(&batch));
     let (agg_out, _) = PipelineGraph::new()
         .with_sink(Sink::HashAggregate(AggregateSpec {
@@ -1035,38 +811,26 @@ fn nan_minmax_consistent_between_hash_agg_and_window_matching_duckdb() {
         agg_out[0].columns[0].slice_row_scalar(0),
         ScalarValue::Float64(1.0)
     );
-    assert!(matches!(
-        agg_out[0].columns[1].slice_row_scalar(0),
-        ScalarValue::Float64(v) if v.is_nan()
-    ));
+    assert!(
+        matches!(agg_out[0].columns[1].slice_row_scalar(0), ScalarValue::Float64(v) if v.is_nan())
+    );
 
-    let win_spec = WindowSpec::new(
+    let win_spec = wspec(
         Vec::new(),
         Vec::new(),
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::UnboundedFollowing,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::UnboundedPreceding,
+        FrameBound::UnboundedFollowing,
         vec![WindowOp::Min(0), WindowOp::Max(0)],
     );
-    let win_out = eval_window(
-        &[batch],
-        &win_spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let win_out = eval_sql(&[batch], &win_spec).unwrap();
     assert_eq!(
         win_out[0].columns[1].slice_row_scalar(0),
         ScalarValue::Float64(1.0)
     );
-    assert!(matches!(
-        win_out[0].columns[2].slice_row_scalar(0),
-        ScalarValue::Float64(v) if v.is_nan()
-    ));
+    assert!(
+        matches!(win_out[0].columns[2].slice_row_scalar(0), ScalarValue::Float64(v) if v.is_nan())
+    );
 }
 
 #[test]
@@ -1251,90 +1015,91 @@ fn window_partition_bucket_spill_under_tight_budget_matches_unspilled() {
     use crate::host::{MemSpillIo, NoopClock, SpillIo};
     use alloc::sync::Arc;
 
-    let n_batches = if cfg!(miri) { 4usize } else { 12usize };
-    let per_batch = if cfg!(miri) { 32usize } else { 256usize };
-    let mut batches = Vec::with_capacity(n_batches);
-    for bi in 0..n_batches {
-        let mut b = VectorBatch::new_with_schema(
-            &[LogicalType::Int64, LogicalType::Int64, LogicalType::Float64],
-            per_batch,
-        );
-        for i in 0..per_batch {
-            let row = (bi * per_batch + i) as i64;
-            if let ColumnData::FlatI64(p) = &mut b.columns[0].data {
-                p.push(row % 17);
-            }
-            if let ColumnData::FlatI64(o) = &mut b.columns[1].data {
-                o.push(row);
-            }
-            if let ColumnData::FlatF64(v) = &mut b.columns[2].data {
-                v.push((row % 50) as f64 * 1.25);
-            }
-        }
-        b.raw_len = per_batch;
-        b.batch_seq = bi as u64;
-        batches.push(b);
-    }
-
-    let spec = WindowSpec::new(
+    let (n_batches, per_batch) = if cfg!(miri) {
+        (4usize, 32usize)
+    } else {
+        (12usize, 256usize)
+    };
+    let batches: Vec<_> = (0..n_batches)
+        .map(|bi| {
+            let base = (bi * per_batch) as i64;
+            VectorBatch::dense(
+                vec![
+                    col_i64((0..per_batch as i64).map(|i| (base + i) % 17).collect()),
+                    col_i64((0..per_batch as i64).map(|i| base + i).collect()),
+                    col_f64(
+                        (0..per_batch as i64)
+                            .map(|i| ((base + i) % 50) as f64 * 1.25)
+                            .collect(),
+                    ),
+                ],
+                per_batch,
+                bi as u64,
+            )
+        })
+        .collect();
+    let spec = wspec(
         vec![0],
         vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::Preceding(5),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::Preceding(5),
+        FrameBound::CurrentRow,
         vec![WindowOp::Sum(2), WindowOp::Min(2), WindowOp::RowNumber],
     );
 
-    let src_ref = BatchSliceSource::from_batches(&batches);
     let (ref_out, _) = PipelineGraph::new()
         .with_sink(Sink::Window(spec.clone()))
-        .execute(&src_ref, &InlineExecutor, &NeverCancel, &NoopClock)
+        .execute(
+            &BatchSliceSource::from_batches(&batches),
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock,
+        )
         .unwrap();
-
     let spill = Arc::new(MemSpillIo::new(32 << 20));
-    let tight_limit = if cfg!(miri) { 2 * 1024 } else { 16 * 1024 };
-    let pool = Arc::new(BudgetPool::new(tight_limit, Some(Arc::clone(&spill) as _)));
-    let cfg = EngineConfig {
+    let pool = Arc::new(BudgetPool::new(
+        if cfg!(miri) { 2 * 1024 } else { 16 * 1024 },
+        Some(Arc::clone(&spill) as _),
+    ));
+    let (spill_out, prof) = PipelineGraph::with_config(EngineConfig {
         budget_pool: Some(Arc::clone(&pool)),
         ..EngineConfig::default()
-    };
-    let src_spill = BatchSliceSource::from_batches(&batches);
-    let (spill_out, prof) = PipelineGraph::with_config(cfg)
-        .with_sink(Sink::Window(spec))
-        .execute(&src_spill, &InlineExecutor, &NeverCancel, &NoopClock)
-        .unwrap();
-    assert!(
-        prof.ops.last().unwrap().spilled_bytes > 0,
-        "expected tight budget window to spill staging buckets"
-    );
-    assert_eq!(spill.spill_bytes(), 0);
-    assert_eq!(pool.used(), 0);
+    })
+    .with_sink(Sink::Window(spec))
+    .execute(
+        &BatchSliceSource::from_batches(&batches),
+        &InlineExecutor,
+        &NeverCancel,
+        &NoopClock,
+    )
+    .unwrap();
+    assert!(prof.ops.last().unwrap().spilled_bytes > 0);
+    assert_eq!((spill.spill_bytes(), pool.used()), (0, 0));
 
     let extract = |bs: &[OwnedBatch]| -> Vec<(i64, i64, u64, u64, i64)> {
-        let mut rows = Vec::new();
-        for b in bs {
-            for r in 0..b.len() {
-                let ScalarValue::Int64(p) = b.columns[0].slice_row_scalar(r) else {
-                    panic!("p");
-                };
-                let ScalarValue::Int64(o) = b.columns[1].slice_row_scalar(r) else {
-                    panic!("o");
-                };
-                let ScalarValue::Float64(s) = b.columns[3].slice_row_scalar(r) else {
-                    panic!("s");
-                };
-                let ScalarValue::Float64(m) = b.columns[4].slice_row_scalar(r) else {
-                    panic!("m");
-                };
-                let ScalarValue::Int64(rn) = b.columns[5].slice_row_scalar(r) else {
-                    panic!("rn");
-                };
-                rows.push((p, o, s.to_bits(), m.to_bits(), rn));
-            }
-        }
+        let mut rows: Vec<_> = bs
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(move |r| {
+                    match (
+                        b.columns[0].slice_row_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                        b.columns[3].slice_row_scalar(r),
+                        b.columns[4].slice_row_scalar(r),
+                        b.columns[5].slice_row_scalar(r),
+                    ) {
+                        (
+                            ScalarValue::Int64(p),
+                            ScalarValue::Int64(o),
+                            ScalarValue::Float64(s),
+                            ScalarValue::Float64(m),
+                            ScalarValue::Int64(rn),
+                        ) => (p, o, s.to_bits(), m.to_bits(), rn),
+                        other => panic!("unexpected {other:?}"),
+                    }
+                })
+            })
+            .collect();
         rows.sort_unstable();
         rows
     };
@@ -1343,48 +1108,22 @@ fn window_partition_bucket_spill_under_tight_budget_matches_unspilled() {
 
 #[test]
 fn segment_tree_range_frame_matches_general_bounds_with_floats_and_nans() {
-    let mut batch = VectorBatch::new_with_schema(
-        &[LogicalType::Int64, LogicalType::Float64, LogicalType::Utf8],
-        10,
-    );
-    let orders = [1i64, 2, 2, 5, 6, 10, 11];
-    let vals = [1e16, 1.0, 2.0, -5.0, 3.0, f64::NAN, 7.0];
+    let orders = vec![1i64, 2, 2, 5, 6, 10, 11];
+    let vals = vec![1e16, 1.0, 2.0, -5.0, 3.0, f64::NAN, 7.0];
     let strs = [
         "delta", "bravo", "charlie", "alpha", "echo", "golf", "foxtrot",
     ];
-    let mut arena = Vec::new();
-    if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
-        v.extend_from_slice(&orders);
-    }
-    if let ColumnData::FlatF64(v) = &mut batch.columns[1].data {
-        v.extend_from_slice(&vals);
-    }
-    if let ColumnData::StringView { views: v, buffers } = &mut batch.columns[2].data {
-        for s in strs {
-            let b = s.as_bytes();
-            if let Some(inl) = crate::model::columnar::StringView::try_new_inline(b) {
-                v.push(inl);
-            } else {
-                let off = arena.len() as u32;
-                arena.extend_from_slice(b);
-                v.push(crate::model::columnar::StringView::new_outline(b, 0, off));
-            }
-        }
-        if !arena.is_empty() {
-            let _ = buffers.push(crate::model::columnar::BufferBacking::from_vec(arena));
-        }
-    }
-    batch.raw_len = orders.len();
-
-    let spec = WindowSpec::new(
+    let batch = VectorBatch::dense(
+        vec![col_i64(orders), col_f64(vals), make_outline_utf8_col(strs)],
+        7,
+        0,
+    );
+    let spec = wspec(
         Vec::new(),
         vec![SortKey::asc(0)],
-        WindowFrame {
-            kind: FrameKind::Range,
-            start: FrameBound::Preceding(3),
-            end: FrameBound::Following(1),
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Range,
+        FrameBound::Preceding(3),
+        FrameBound::Following(1),
         vec![
             WindowOp::Sum(1),
             WindowOp::Avg(1),
@@ -1394,37 +1133,33 @@ fn segment_tree_range_frame_matches_general_bounds_with_floats_and_nans() {
             WindowOp::Max(2),
         ],
     );
-    let out = eval_window(
-        &[batch],
-        &spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let b = &out[0];
-    // Row 3 (order=5, range [2, 6] -> indices 1..=4: vals [1.0, 2.0, -5.0, 3.0]):
-    // sum = 1.0 (no 1e16 cancellation!), avg = 0.25, min = -5.0, max = 3.0,
-    // min_str = "alpha", max_str = "echo".
-    assert_eq!(b.columns[3].slice_row_scalar(3), ScalarValue::Float64(1.0));
-    assert_eq!(b.columns[4].slice_row_scalar(3), ScalarValue::Float64(0.25));
-    assert_eq!(b.columns[5].slice_row_scalar(3), ScalarValue::Float64(-5.0));
-    assert_eq!(b.columns[6].slice_row_scalar(3), ScalarValue::Float64(3.0));
+    let b = &eval_sql(&[batch], &spec).unwrap()[0];
     assert_eq!(
-        b.columns[7].slice_row_scalar(3),
-        ScalarValue::Utf8(alloc::string::String::from("alpha"))
+        (
+            b.columns[3].slice_row_scalar(3),
+            b.columns[4].slice_row_scalar(3),
+            b.columns[5].slice_row_scalar(3),
+            b.columns[6].slice_row_scalar(3)
+        ),
+        (
+            ScalarValue::Float64(1.0),
+            ScalarValue::Float64(0.25),
+            ScalarValue::Float64(-5.0),
+            ScalarValue::Float64(3.0)
+        )
     );
     assert_eq!(
-        b.columns[8].slice_row_scalar(3),
-        ScalarValue::Utf8(alloc::string::String::from("echo"))
+        (
+            b.columns[7].slice_row_scalar(3),
+            b.columns[8].slice_row_scalar(3)
+        ),
+        (
+            ScalarValue::Utf8("alpha".into()),
+            ScalarValue::Utf8("echo".into())
+        )
     );
-    // Row 6 (order=11, range [8, 12] -> indices 5..=6: [NaN, 7.0]):
-    // min = 7.0, max = NaN (DuckDB order).
     assert_eq!(b.columns[5].slice_row_scalar(6), ScalarValue::Float64(7.0));
-    assert!(matches!(
-        b.columns[6].slice_row_scalar(6),
-        ScalarValue::Float64(v) if v.is_nan()
-    ));
+    assert!(matches!(b.columns[6].slice_row_scalar(6), ScalarValue::Float64(v) if v.is_nan()));
 }
 
 #[test]
@@ -2035,41 +1770,36 @@ fn window_budget_64kib_multi_partition_spills_bit_exact_and_fails_without_spill(
     use crate::host::{IoError, MemSpillIo, NoopClock, SpillIo};
     use alloc::sync::Arc;
 
-    // 11 uneven batches so residual in-memory chunks remain after auto-spill during ingestion.
-    let n_batches = if cfg!(miri) { 5usize } else { 11usize };
-    let per_batch = if cfg!(miri) { 32usize } else { 400usize };
-    let mut batches = Vec::with_capacity(n_batches);
-    for bi in 0..n_batches {
-        let mut b = VectorBatch::new_with_schema(
-            &[LogicalType::Int64, LogicalType::Int64, LogicalType::Float64],
-            per_batch,
-        );
-        for i in 0..per_batch {
-            let row = (bi * per_batch + i) as i64;
-            if let ColumnData::FlatI64(p) = &mut b.columns[0].data {
-                p.push(row % 37);
-            }
-            if let ColumnData::FlatI64(o) = &mut b.columns[1].data {
-                o.push((n_batches * per_batch) as i64 - row);
-            }
-            if let ColumnData::FlatF64(v) = &mut b.columns[2].data {
-                v.push(((row * 13) % 97) as f64 * 0.5 - 10.0);
-            }
-        }
-        b.raw_len = per_batch;
-        b.batch_seq = bi as u64;
-        batches.push(b);
-    }
-
-    let spec = WindowSpec::new(
+    let (n_batches, per_batch) = if cfg!(miri) {
+        (5usize, 32usize)
+    } else {
+        (11usize, 400usize)
+    };
+    let total = (n_batches * per_batch) as i64;
+    let batches: Vec<_> = (0..n_batches)
+        .map(|bi| {
+            let base = (bi * per_batch) as i64;
+            VectorBatch::dense(
+                vec![
+                    col_i64((0..per_batch as i64).map(|i| (base + i) % 37).collect()),
+                    col_i64((0..per_batch as i64).map(|i| total - (base + i)).collect()),
+                    col_f64(
+                        (0..per_batch as i64)
+                            .map(|i| (((base + i) * 13) % 97) as f64 * 0.5 - 10.0)
+                            .collect(),
+                    ),
+                ],
+                per_batch,
+                bi as u64,
+            )
+        })
+        .collect();
+    let spec = wspec(
         vec![0],
         vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::Preceding(3),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::Preceding(3),
+        FrameBound::CurrentRow,
         vec![
             WindowOp::RowNumber,
             WindowOp::Sum(2),
@@ -2084,71 +1814,56 @@ fn window_budget_64kib_multi_partition_spills_bit_exact_and_fails_without_spill(
             },
         ],
     );
-
     type WinRow = (i64, i64, i64, u64, u64, u64, u64, u64);
     let extract = |bs: &[OwnedBatch]| -> Vec<WinRow> {
-        let mut rows = Vec::new();
-        for b in bs {
-            for r in 0..b.len() {
-                let ScalarValue::Int64(p) = b.columns[0].slice_row_scalar(r) else {
-                    panic!("p");
-                };
-                let ScalarValue::Int64(o) = b.columns[1].slice_row_scalar(r) else {
-                    panic!("o");
-                };
-                let ScalarValue::Int64(rn) = b.columns[3].slice_row_scalar(r) else {
-                    panic!("rn");
-                };
-                let bits = |col_i: usize| match b.columns[col_i].slice_row_scalar(r) {
-                    ScalarValue::Float64(v) => v.to_bits(),
-                    other => panic!("expected f64 at col {col_i}, got {other:?}"),
-                };
-                rows.push((p, o, rn, bits(4), bits(5), bits(6), bits(7), bits(8)));
-            }
-        }
+        let mut rows: Vec<_> = bs
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(move |r| {
+                    let bits = |c: usize| match b.columns[c].slice_row_scalar(r) {
+                        ScalarValue::Float64(v) => v.to_bits(),
+                        other => panic!("f64 at {c}: {other:?}"),
+                    };
+                    match (
+                        b.columns[0].slice_row_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                        b.columns[3].slice_row_scalar(r),
+                    ) {
+                        (ScalarValue::Int64(p), ScalarValue::Int64(o), ScalarValue::Int64(rn)) => {
+                            (p, o, rn, bits(4), bits(5), bits(6), bits(7), bits(8))
+                        }
+                        other => panic!("unexpected {other:?}"),
+                    }
+                })
+            })
+            .collect();
         rows.sort_unstable();
         rows
     };
 
-    let ref_out = eval_window(
-        &batches,
-        &spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let ref_rows = extract(&ref_out);
+    let ref_rows = extract(&eval_sql(&batches, &spec).unwrap());
+    let limit = if cfg!(miri) { 4 * 1024 } else { 64 * 1024 };
 
-    let tight_limit = if cfg!(miri) { 4 * 1024 } else { 64 * 1024 };
-
-    // 1. Tight 64 KiB budget WITH MemSpillIo via PipelineGraph: spills, stays <= limit, bit-exact.
     let spill = Arc::new(MemSpillIo::new(32 << 20));
-    let pool = Arc::new(BudgetPool::new(tight_limit, Some(Arc::clone(&spill) as _)));
-    let cfg = EngineConfig {
+    let pool = Arc::new(BudgetPool::new(limit, Some(Arc::clone(&spill) as _)));
+    let (pipe_out, prof) = PipelineGraph::with_config(EngineConfig {
         budget_pool: Some(Arc::clone(&pool)),
         ..EngineConfig::default()
-    };
-    let src = BatchSliceSource::from_batches(&batches);
-    let (pipe_out, prof) = PipelineGraph::with_config(cfg)
-        .with_sink(Sink::Window(spec.clone()))
-        .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
-        .unwrap();
-    assert!(
-        prof.ops.last().unwrap().spilled_bytes > 0,
-        "expected window operator to spill under 64 KiB budget"
+    })
+    .with_sink(Sink::Window(spec.clone()))
+    .execute(
+        &BatchSliceSource::from_batches(&batches),
+        &InlineExecutor,
+        &NeverCancel,
+        &NoopClock,
+    )
+    .unwrap();
+    assert!(prof.ops.last().unwrap().spilled_bytes > 0 && pool.peak() <= limit);
+    assert_eq!(
+        (pool.used(), spill.spill_bytes(), extract(&pipe_out)),
+        (0, 0, ref_rows.clone())
     );
-    assert!(
-        pool.peak() <= tight_limit,
-        "budget peak {} exceeded limit {}",
-        pool.peak(),
-        tight_limit
-    );
-    assert_eq!(pool.used(), 0);
-    assert_eq!(spill.spill_bytes(), 0);
-    assert_eq!(extract(&pipe_out), ref_rows);
 
-    // 2. Direct eval_window_with_budget under same 64 KiB cap WITH MemSpillIo.
     let direct_out = eval_window_with_budget(
         &batches,
         &spec,
@@ -2158,152 +1873,134 @@ fn window_budget_64kib_multi_partition_spills_bit_exact_and_fails_without_spill(
         &NeverCancel,
     )
     .unwrap();
-    assert!(pool.peak() <= tight_limit);
-    assert_eq!(pool.used(), 0);
-    assert_eq!(spill.spill_bytes(), 0);
-    assert_eq!(extract(&direct_out), ref_rows);
+    assert!(pool.peak() <= limit);
+    assert_eq!(
+        (pool.used(), spill.spill_bytes(), extract(&direct_out)),
+        (0, 0, ref_rows)
+    );
 
-    // 3. Same tight budget WITHOUT SpillIo must deterministically fail with OutOfMemory.
-    let no_spill_pool = Arc::new(BudgetPool::new(tight_limit, None));
+    let no_spill = Arc::new(BudgetPool::new(limit, None));
     assert_eq!(
         eval_window_with_budget(
             &batches,
             &spec,
             CmpMode::Sql3vl,
-            Some(&no_spill_pool),
+            Some(&no_spill),
             &InlineExecutor,
-            &NeverCancel,
+            &NeverCancel
         )
         .unwrap_err(),
         EngineError::OutOfMemory
     );
-    assert_eq!(no_spill_pool.used(), 0);
-
-    let cfg_no_spill = EngineConfig {
-        budget_pool: Some(Arc::clone(&no_spill_pool)),
-        ..EngineConfig::default()
-    };
-    let src_no_spill = BatchSliceSource::from_batches(&batches);
+    assert_eq!(no_spill.used(), 0);
     assert_eq!(
-        PipelineGraph::with_config(cfg_no_spill)
-            .with_sink(Sink::Window(spec.clone()))
-            .execute(&src_no_spill, &InlineExecutor, &NeverCancel, &NoopClock)
-            .unwrap_err(),
+        PipelineGraph::with_config(EngineConfig {
+            budget_pool: Some(Arc::clone(&no_spill)),
+            ..EngineConfig::default()
+        })
+        .with_sink(Sink::Window(spec.clone()))
+        .execute(
+            &BatchSliceSource::from_batches(&batches),
+            &InlineExecutor,
+            &NeverCancel,
+            &NoopClock
+        )
+        .unwrap_err(),
         EngineError::OutOfMemory
     );
-    assert_eq!(no_spill_pool.used(), 0);
+    assert_eq!(no_spill.used(), 0);
 
-    // 4. Exceeding max_spill_bytes fails deterministically with SpillLimitExceeded.
     let tiny_spill = Arc::new(MemSpillIo::new(2 * 1024));
-    let tiny_spill_pool = BudgetPool::new(tight_limit, Some(Arc::clone(&tiny_spill) as _));
+    let tiny_pool = BudgetPool::new(limit, Some(Arc::clone(&tiny_spill) as _));
     assert_eq!(
         eval_window_with_budget(
             &batches,
             &spec,
             CmpMode::Sql3vl,
-            Some(&tiny_spill_pool),
+            Some(&tiny_pool),
             &InlineExecutor,
-            &NeverCancel,
+            &NeverCancel
         )
         .unwrap_err(),
         EngineError::Io(IoError::SpillLimitExceeded)
     );
-    assert_eq!(tiny_spill_pool.used(), 0);
-    assert_eq!(tiny_spill.spill_bytes(), 0);
+    assert_eq!((tiny_pool.used(), tiny_spill.spill_bytes()), (0, 0));
 }
 
 #[test]
 fn window_phase_b_repartitions_colliding_bucket_and_enforces_eval_budget() {
     use crate::host::{MemSpillIo, SpillIo};
-    use crate::model::columnar::hash::hash_i64;
     use alloc::sync::Arc;
 
     let seed = 0x517c_c1b7_2722_0a95u64;
-    let target_bucket = (hash_i64(0, seed) >> 56) as usize;
-    let mut colliding_keys = vec![0i64];
-    for k in 1i64..200_000 {
-        if (hash_i64(k, seed) >> 56) as usize == target_bucket {
-            colliding_keys.push(k);
-            if colliding_keys.len() == 4 {
-                break;
-            }
-        }
-    }
-    assert_eq!(colliding_keys.len(), 4);
+    let target = (hash_i64(0, seed) >> 56) as usize;
+    let keys: Vec<i64> = core::iter::once(0i64)
+        .chain((1..200_000).filter(|&k| (hash_i64(k, seed) >> 56) as usize == target))
+        .take(4)
+        .collect();
+    assert_eq!(keys.len(), 4);
 
-    // Each of the 4 colliding partitions has 250 rows (~6 KiB in + ~12 KiB out = ~18 KiB <= 28 KiB),
-    // while their combined bucket (1000 rows = ~24 KiB in + ~48 KiB out) exceeds the 28 KiB cap.
-    let per_part = if cfg!(miri) { 24usize } else { 250usize };
-    let total = colliding_keys.len() * per_part;
-    let mut pkeys = Vec::with_capacity(total);
-    let mut ords = Vec::with_capacity(total);
-    let mut vals = Vec::with_capacity(total);
-    for (ki, &k) in colliding_keys.iter().enumerate() {
-        for i in 0..per_part {
-            pkeys.push(k);
-            ords.push((per_part - i) as i64);
-            vals.push((ki * 1000 + i) as f64 * 0.25);
-        }
-    }
+    let per = if cfg!(miri) { 24usize } else { 250usize };
+    let total = keys.len() * per;
     let batch = VectorBatch::dense(
         vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(pkeys)),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ords)),
-            ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals)),
+            col_i64(
+                keys.iter()
+                    .flat_map(|&k| core::iter::repeat_n(k, per))
+                    .collect(),
+            ),
+            col_i64(
+                keys.iter()
+                    .flat_map(|_| (0..per).map(|i| (per - i) as i64))
+                    .collect(),
+            ),
+            col_f64(
+                keys.iter()
+                    .enumerate()
+                    .flat_map(|(ki, _)| (0..per).map(move |i| (ki * 1000 + i) as f64 * 0.25))
+                    .collect(),
+            ),
         ],
         total,
         0,
     );
-    let spec = WindowSpec::new(
+    let spec = wspec(
         vec![0],
         vec![SortKey::asc(1)],
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::Preceding(2),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::Preceding(2),
+        FrameBound::CurrentRow,
         vec![WindowOp::RowNumber, WindowOp::Sum(2), WindowOp::Max(2)],
     );
-
     let extract = |bs: &[OwnedBatch]| -> Vec<(i64, i64, i64, u64, u64)> {
-        let mut out = Vec::new();
-        for b in bs {
-            for r in 0..b.len() {
-                let ScalarValue::Int64(p) = b.columns[0].slice_row_scalar(r) else {
-                    panic!("p");
-                };
-                let ScalarValue::Int64(o) = b.columns[1].slice_row_scalar(r) else {
-                    panic!("o");
-                };
-                let ScalarValue::Int64(rn) = b.columns[3].slice_row_scalar(r) else {
-                    panic!("rn");
-                };
-                let ScalarValue::Float64(s) = b.columns[4].slice_row_scalar(r) else {
-                    panic!("s");
-                };
-                let ScalarValue::Float64(m) = b.columns[5].slice_row_scalar(r) else {
-                    panic!("m");
-                };
-                out.push((p, o, rn, s.to_bits(), m.to_bits()));
-            }
-        }
+        let mut out: Vec<_> = bs
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(move |r| {
+                    match (
+                        b.columns[0].slice_row_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                        b.columns[3].slice_row_scalar(r),
+                        b.columns[4].slice_row_scalar(r),
+                        b.columns[5].slice_row_scalar(r),
+                    ) {
+                        (
+                            ScalarValue::Int64(p),
+                            ScalarValue::Int64(o),
+                            ScalarValue::Int64(rn),
+                            ScalarValue::Float64(s),
+                            ScalarValue::Float64(m),
+                        ) => (p, o, rn, s.to_bits(), m.to_bits()),
+                        other => panic!("unexpected {other:?}"),
+                    }
+                })
+            })
+            .collect();
         out.sort_unstable();
         out
     };
+    let ref_rows = extract(&eval_sql(core::slice::from_ref(&batch), &spec).unwrap());
 
-    let ref_rows = extract(
-        &eval_window(
-            core::slice::from_ref(&batch),
-            &spec,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap(),
-    );
-
-    // 1. Phase-B re-partitions the colliding bucket cleanly inside 28 KiB (or 4 KiB on Miri).
     let limit = if cfg!(miri) { 4 * 1024 } else { 28 * 1024 };
     let spill = Arc::new(MemSpillIo::new(16 << 20));
     let pool = BudgetPool::new(limit, Some(Arc::clone(&spill) as _));
@@ -2317,14 +2014,12 @@ fn window_phase_b_repartitions_colliding_bucket_and_enforces_eval_budget() {
     )
     .unwrap();
     assert!(pool.peak() <= limit);
-    assert_eq!(pool.used(), 0);
-    assert_eq!(spill.spill_bytes(), 0);
-    assert_eq!(extract(&got), ref_rows);
+    assert_eq!(
+        (pool.used(), spill.spill_bytes(), extract(&got)),
+        (0, 0, ref_rows)
+    );
 
-    // 2. When staged input fits (e.g. 24 KiB <= 30 KiB) but evaluation output exceeds 30 KiB:
-    //    without SpillIo it MUST fail with OutOfMemory (proving eval-phase budget enforcement).
-    let eval_tight = if cfg!(miri) { 3 * 1024 } else { 30 * 1024 };
-    let no_spill = BudgetPool::new(eval_tight, None);
+    let no_spill = BudgetPool::new(if cfg!(miri) { 3 * 1024 } else { 30 * 1024 }, None);
     assert_eq!(
         eval_window_with_budget(
             core::slice::from_ref(&batch),
@@ -2332,7 +2027,7 @@ fn window_phase_b_repartitions_colliding_bucket_and_enforces_eval_budget() {
             CmpMode::Sql3vl,
             Some(&no_spill),
             &InlineExecutor,
-            &NeverCancel,
+            &NeverCancel
         )
         .unwrap_err(),
         EngineError::OutOfMemory
@@ -2500,41 +2195,21 @@ fn window_parallel_and_serial_decimal_sum_overflow_match() {
 
 #[test]
 fn window_uint64_numeric_range_frame() {
-    let vals = vec![10u64, 12, 15, 25, u64::MAX - 2, u64::MAX];
     let batch = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::UInt64,
-            ColumnData::FlatU64(vals),
-        )],
+        vec![col_u64(vec![10, 12, 15, 25, u64::MAX - 2, u64::MAX])],
         6,
         0,
     );
-    let spec = WindowSpec::new(
+    let spec = wspec(
         Vec::new(),
         vec![SortKey::asc(0)],
-        WindowFrame {
-            kind: FrameKind::Range,
-            start: FrameBound::Preceding(3),
-            end: FrameBound::Following(2),
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Range,
+        FrameBound::Preceding(3),
+        FrameBound::Following(2),
         vec![WindowOp::CountStar],
     );
-    let out = eval_window(
-        core::slice::from_ref(&batch),
-        &spec,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let got: Vec<i64> = (0..6)
-        .map(|r| match out[0].columns[1].slice_row_scalar(r) {
-            ScalarValue::Int64(c) => c,
-            other => panic!("unexpected {other:?}"),
-        })
-        .collect();
-    assert_eq!(got, vec![2, 2, 2, 1, 2, 2]);
+    let out = eval_sql(&[batch], &spec).unwrap();
+    assert_eq!(extract_i64_col(&out, 1), vec![2, 2, 2, 1, 2, 2]);
 }
 
 #[test]
@@ -2545,15 +2220,7 @@ fn window_range_zero_preceding_following_validates_order_by() {
         end: FrameBound::Following(0),
         exclude: crate::ir::FrameExclude::NoOthers,
     };
-    let batch = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![3, 4])),
-        ],
-        2,
-        0,
-    );
-    // Multiple ORDER BY columns must be rejected even with 0 offset.
+    let batch = i64_pair_batch(vec![1, 2], vec![3, 4]);
     let spec_multi = WindowSpec::new(
         Vec::new(),
         vec![SortKey::asc(0), SortKey::asc(1)],
@@ -2561,16 +2228,10 @@ fn window_range_zero_preceding_following_validates_order_by() {
         vec![WindowOp::CountStar],
     );
     assert!(matches!(
-        eval_window(
-            core::slice::from_ref(&batch),
-            &spec_multi,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel,
-        ),
+        eval_sql(&[batch], &spec_multi),
         Err(EngineError::InvalidPlan(_))
     ));
-    // Non-numeric ORDER BY column must also be rejected.
+
     let str_batch = VectorBatch::dense(
         vec![ColumnVector::new(
             LogicalType::Utf8,
@@ -2589,13 +2250,7 @@ fn window_range_zero_preceding_following_validates_order_by() {
         vec![WindowOp::CountStar],
     );
     assert!(matches!(
-        eval_window(
-            core::slice::from_ref(&str_batch),
-            &spec_str,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel,
-        ),
+        eval_sql(&[str_batch], &spec_str),
         Err(EngineError::InvalidPlan(_))
     ));
 }
@@ -2606,13 +2261,11 @@ fn window_bounded_halo_rows_do_not_cause_spurious_overflow() {
         precision: 38,
         scale: 0,
     };
-    // With range (2, 6) and span (2, 0), halo is [0..6] and local output window is [2..6].
-    // Halo row 1 sits genuinely inside the halo and its window [0..=1] sums to
-    // i128::MAX + i128::MAX (overflowing if evaluated), while every output row's window stays
-    // strictly inside i128: [MAX, 1, -MAX + 2, 3].
-    let vals = vec![i128::MAX, i128::MAX, -i128::MAX, 1i128, 1i128, 1i128];
     let batch = VectorBatch::dense(
-        vec![ColumnVector::new(ty, ColumnData::FlatI128(vals))],
+        vec![ColumnVector::new(
+            ty,
+            ColumnData::FlatI128(vec![i128::MAX, i128::MAX, -i128::MAX, 1, 1, 1]),
+        )],
         6,
         0,
     );
@@ -2626,17 +2279,14 @@ fn window_bounded_halo_rows_do_not_cause_spurious_overflow() {
         None,
     )
     .unwrap();
-    let got: Vec<ScalarValue> = out
-        .iter()
-        .flat_map(|b| (0..b.len()).map(|r| b.columns[1].slice_row_scalar(r)))
-        .collect();
+    let got: Vec<ScalarValue> = out.iter().flat_map(|b| col_scalars(b, 1)).collect();
     assert_eq!(
         got,
         vec![
             ScalarValue::Int128(i128::MAX),
             ScalarValue::Int128(1),
             ScalarValue::Int128(-i128::MAX + 2),
-            ScalarValue::Int128(3),
+            ScalarValue::Int128(3)
         ]
     );
 }
@@ -2647,9 +2297,7 @@ fn window_sum_i192_exact_associative_cancellation() {
         precision: 38,
         scale: 0,
     };
-    // Intermediate overflow in [i128::MAX, 1] genuinely overflows i128, while every 3-row window
-    // ([i128::MAX, 1, -1], [1, -1, i128::MAX], [-1, i128::MAX, 1]) cancels back to i128::MAX.
-    let vals1 = vec![i128::MAX, 1i128, -1i128, i128::MAX, 1i128];
+    let vals1 = vec![i128::MAX, 1, -1, i128::MAX, 1];
     let batch1 = VectorBatch::dense(
         vec![ColumnVector::new(
             ty.clone(),
@@ -2658,69 +2306,48 @@ fn window_sum_i192_exact_associative_cancellation() {
         vals1.len(),
         0,
     );
-    let spec_2prec = WindowSpec::new(
+    let spec_2 = wspec(
         Vec::new(),
         Vec::new(),
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::Preceding(2),
-            end: FrameBound::CurrentRow,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::Preceding(2),
+        FrameBound::CurrentRow,
         vec![WindowOp::Sum(0)],
     );
     assert_eq!(
-        eval_window(
-            core::slice::from_ref(&batch1),
-            &spec_2prec,
-            CmpMode::Sql3vl,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap_err(),
+        eval_sql(&[batch1], &spec_2).unwrap_err(),
         EngineError::Overflow
     );
 
-    // Verify exact I192 SegmentTree cancellation on every non-overflowing 3-row window above.
     let tree1 = super::segtree::SegmentTree::build(
         super::segtree::SumI128Monoid,
         vals1.iter().map(|&v| (super::segtree::I192::from(v), 1u64)),
     );
-    assert_eq!(tree1.query(0, 2).0.try_to_i128(), Some(i128::MAX));
-    assert_eq!(tree1.query(1, 3).0.try_to_i128(), Some(i128::MAX));
-    assert_eq!(tree1.query(2, 4).0.try_to_i128(), Some(i128::MAX));
+    for (l, r) in [(0, 2), (1, 3), (2, 4)] {
+        assert_eq!(tree1.query(l, r).0.try_to_i128(), Some(i128::MAX));
+    }
 
-    // Full-partition sum where 10^38 + 10^38 exceeds i128::MAX cancels exactly back to 0.
     let p38 = 10i128.pow(38);
-    let vals2 = vec![p38, p38, -p38, -p38];
     let batch2 = VectorBatch::dense(
-        vec![ColumnVector::new(ty, ColumnData::FlatI128(vals2))],
+        vec![ColumnVector::new(
+            ty,
+            ColumnData::FlatI128(vec![p38, p38, -p38, -p38]),
+        )],
         4,
         0,
     );
-    let spec_all = WindowSpec::new(
+    let spec_all = wspec(
         Vec::new(),
         Vec::new(),
-        WindowFrame {
-            kind: FrameKind::Rows,
-            start: FrameBound::UnboundedPreceding,
-            end: FrameBound::UnboundedFollowing,
-            exclude: crate::ir::FrameExclude::NoOthers,
-        },
+        FrameKind::Rows,
+        FrameBound::UnboundedPreceding,
+        FrameBound::UnboundedFollowing,
         vec![WindowOp::Sum(0)],
     );
-    let out2 = eval_window(
-        core::slice::from_ref(&batch2),
-        &spec_all,
-        CmpMode::Sql3vl,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let got2: Vec<ScalarValue> = (0..4)
-        .map(|r| out2[0].columns[1].slice_row_scalar(r))
-        .collect();
-    assert_eq!(got2, vec![ScalarValue::Int128(0); 4]);
+    assert_eq!(
+        col_scalars(&eval_sql(&[batch2], &spec_all).unwrap()[0], 1),
+        vec![ScalarValue::Int128(0); 4]
+    );
 }
 
 #[test]
@@ -2772,7 +2399,7 @@ fn window_unspilled_wide_string_bucket_budgets_concat_and_output_copy() {
             &NeverCancel,
             &mut sink,
         )
-        .map(|()| sink.batches().iter().map(VectorBatch::len).sum::<usize>())
+        .map(|()| total_rows(sink.batches()))
     };
 
     let no_spill_pool = BudgetPool::new(limit, None);

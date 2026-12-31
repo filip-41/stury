@@ -8,6 +8,7 @@ mod compile;
 mod lex;
 mod modules;
 mod parse;
+#[allow(unused_imports)]
 pub(crate) use parse::write_json_escaped;
 mod prelude;
 mod split;

@@ -617,6 +617,7 @@ impl DbEngine {
                 nonce,
                 slot.generation,
                 slot.logical_clock_watermark,
+                true,
             )?;
         }
 
@@ -893,7 +894,7 @@ impl DbEngine {
             live_rows: 0,
         };
         let cur = bootstrap_current_file_opt_sync(vfs.as_ref(), &slot, sync)?;
-        write_lock_frame_opt_sync(
+        write_lock_frame(
             lock.as_ref(),
             db_uuid,
             opts.init_seed ^ 0x4442_5354_5901_0001,

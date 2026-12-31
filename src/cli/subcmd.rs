@@ -16,9 +16,7 @@ use stury::model::format::{CapFlags as C, FormatId as F};
 use stury::ops::diff::{ConflictKind, DiffOp, DiffValue};
 
 use super::RunExit;
-use super::args::{
-    CliDupsPolicy, CliFactsPolicy as FP, CliOptions, MergeStrategyArg as MS, OutputFormat,
-};
+use super::args::{CliDupsPolicy, CliFactsPolicy as FP, CliOptions, OutputFormat};
 use super::baseline::CiSession;
 use super::cancel;
 use super::config::{ProjectConfig, resolve_opt_for_file};
@@ -1263,12 +1261,10 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
     } else if o.in_place {
         refuse_compressed_in_place(&so, o)?;
     }
-    let strategy = match o.merge_strategy {
-        MS::Strict if o.merge_git => CS::Markers,
-        MS::Strict => CS::Fail,
-        MS::Ours => CS::Ours,
-        MS::Theirs => CS::Theirs,
-        MS::ConflictMarkers => CS::Markers,
+    let strategy = if o.merge_git && o.merge_strategy == CS::Fail {
+        CS::Markers
+    } else {
+        o.merge_strategy
     };
     #[cfg(not(target_family = "wasm"))]
     let explicit_or_ext = o.from.or_else(|| detect_format_from_path(Some(po)));

@@ -16,13 +16,11 @@ use crate::host::ByteWrite;
 use crate::kern::utf8::scan_ascii_shufti;
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{ColumnData, LogicalType, ScalarValue, VectorBatch};
-#[cfg(feature = "__columnar")]
-use crate::model::facts::FactMask;
 use crate::model::facts::TreeFacts;
 use crate::model::format::FormatId;
 #[cfg(feature = "__columnar")]
 use crate::model::write::{
-    BatchColLayout, FormatBatchWriter, format_scalar_json, write_date32_bytes,
+    BatchColLayout, FormatBatchWriter, format_scalar_json, scalar_to_tape, write_date32_bytes,
     write_decimal128_bytes, write_i64_bytes, write_i128_bytes, write_timestamp64_bytes,
     write_u64_bytes,
 };
@@ -254,54 +252,6 @@ fn emit_object_pairs(
 }
 
 #[cfg(feature = "__columnar")]
-fn emit_scalar_pairs(
-    val: &ScalarValue,
-    prefix: &str,
-    depth: usize,
-    ascii: bool,
-    binary_format: BinaryFormat,
-    val_buf: &mut Vec<u8>,
-    sink: &mut OutSink<'_>,
-) -> Result<(), WriteError> {
-    if depth > DEFAULT_MAX_DEPTH {
-        return Err(WriteError::UnsupportedValue(
-            "logfmt nesting depth limit exceeded",
-        ));
-    }
-    match val {
-        ScalarValue::Struct(fields) if fields.is_empty() => Ok(()),
-        ScalarValue::Struct(fields) => {
-            let mut fk_buf = String::new();
-            for (k, v) in fields {
-                let fk: &str = if prefix.is_empty() {
-                    k.as_ref()
-                } else {
-                    fk_buf.clear();
-                    fk_buf.reserve(prefix.len() + 1 + k.len());
-                    fk_buf.push_str(prefix);
-                    fk_buf.push('.');
-                    fk_buf.push_str(k.as_ref());
-                    &fk_buf
-                };
-                if let ScalarValue::Struct(inner) = v
-                    && !inner.is_empty()
-                {
-                    emit_scalar_pairs(v, fk, depth + 1, ascii, binary_format, val_buf, sink)?;
-                } else {
-                    val_buf.clear();
-                    format_scalar_logfmt(v, ascii, binary_format, val_buf);
-                    sink.emit(fk, val_buf)?;
-                }
-            }
-            Ok(())
-        }
-        _ => Err(WriteError::UnsupportedValue(
-            "logfmt writer requires object/struct records",
-        )),
-    }
-}
-
-#[cfg(feature = "__columnar")]
 fn format_scalar_logfmt(
     val: &ScalarValue,
     ascii: bool,
@@ -417,19 +367,6 @@ impl LogfmtWriter {
             emit_object_pairs(tape, obj_idx, "", 0, ascii, binary_format, ks, vs, vb, sink)
         })
     }
-
-    #[cfg(feature = "__columnar")]
-    fn write_one_scalar_obj(
-        &mut self,
-        val: &ScalarValue,
-        out: &mut dyn ByteWrite,
-    ) -> Result<u64, WriteError> {
-        let (ascii, binary_format) = (self.opts.ascii, self.opts.binary_format);
-        let vb = &mut self.val_buf;
-        emit_one_record(self.opts.sort_keys, &mut self.buf, out, |sink| {
-            emit_scalar_pairs(val, "", 0, ascii, binary_format, vb, sink)
-        })
-    }
 }
 
 impl FormatWriter for LogfmtWriter {
@@ -488,26 +425,18 @@ impl FormatWriter for LogfmtWriter {
         value: &ScalarValue,
         out: &mut dyn ByteWrite,
     ) -> Result<WriteReport, WriteError> {
-        let written = match value {
-            ScalarValue::List(items) => {
-                let mut total = 0u64;
-                for item in items {
-                    total += self.write_one_scalar_obj(item, out)?;
-                }
-                total
-            }
-            ScalarValue::Struct(_) => self.write_one_scalar_obj(value, out)?,
-            _ => {
-                return Err(WriteError::UnsupportedValue(
-                    "logfmt writer requires object/struct records",
-                ));
-            }
+        let valid_root = match value {
+            ScalarValue::Struct(_) => true,
+            ScalarValue::List(items) => items.iter().all(|v| matches!(v, ScalarValue::Struct(_))),
+            _ => false,
         };
-        self.bytes_written += written;
-        Ok(WriteReport {
-            bytes_written: written,
-            dropped_facts: FactMask::NONE,
-        })
+        if !valid_root {
+            return Err(WriteError::UnsupportedValue(
+                "logfmt writer requires object/struct records",
+            ));
+        }
+        let tape = scalar_to_tape(value, true)?;
+        self.write_tree(&tape, None, out)
     }
 
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {

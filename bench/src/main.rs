@@ -68,6 +68,28 @@ CLI SUITES: {}",
     );
 }
 
+fn next_arg<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, i32> {
+    *i += 1;
+    args.get(*i).map(String::as_str).ok_or_else(|| {
+        eprintln!("{flag} requires a value");
+        2
+    })
+}
+
+fn push_suites(suites: &mut Vec<String>, arg: &str) {
+    suites.extend(arg.split(',').filter(|s| !s.is_empty()).map(str::to_owned));
+}
+
+fn read_run_report(path: &Path, label: &str) -> Result<RunReport, i32> {
+    fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+        .map_err(|e| {
+            eprintln!("failed to read {label} {}: {e}", path.display());
+            2
+        })
+}
+
 fn cmd_fixtures(args: &[String]) -> i32 {
     let mut opts = FixtureOpts::default();
     let mut dir = default_fixtures_dir();
@@ -81,22 +103,14 @@ fn cmd_fixtures(args: &[String]) -> i32 {
             "--force" => opts.force = true,
             "--print-hashes" => opts.print_hashes = true,
             "--require-downloads" => opts.require_downloads = true,
-            "--dir" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--dir requires a value");
-                    return 2;
-                }
-                dir = PathBuf::from(&args[i]);
-            }
-            "--manifest" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--manifest requires a value");
-                    return 2;
-                }
-                manifest = PathBuf::from(&args[i]);
-            }
+            "--dir" => match next_arg(args, &mut i, "--dir") {
+                Ok(v) => dir = PathBuf::from(v),
+                Err(c) => return c,
+            },
+            "--manifest" => match next_arg(args, &mut i, "--manifest") {
+                Ok(v) => manifest = PathBuf::from(v),
+                Err(c) => return c,
+            },
             other => {
                 eprintln!("unknown flag `{other}`");
                 return 2;
@@ -124,51 +138,27 @@ fn cmd_lib(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--suite" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--suite requires a value");
-                    return 2;
-                }
-                for s in args[i].split(',') {
-                    if !s.is_empty() {
-                        suites.push(s.to_owned());
-                    }
-                }
-            }
-            "--json" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--json requires a path");
-                    return 2;
-                }
-                json_out = Some(PathBuf::from(&args[i]));
-            }
-            "--md" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--md requires a path");
-                    return 2;
-                }
-                md_out = Some(PathBuf::from(&args[i]));
-            }
-            "--dir" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--dir requires a path");
-                    return 2;
-                }
-                dir = PathBuf::from(&args[i]);
-            }
+            "--suite" => match next_arg(args, &mut i, "--suite") {
+                Ok(v) => push_suites(&mut suites, v),
+                Err(c) => return c,
+            },
+            "--json" => match next_arg(args, &mut i, "--json") {
+                Ok(v) => json_out = Some(PathBuf::from(v)),
+                Err(c) => return c,
+            },
+            "--md" => match next_arg(args, &mut i, "--md") {
+                Ok(v) => md_out = Some(PathBuf::from(v)),
+                Err(c) => return c,
+            },
+            "--dir" => match next_arg(args, &mut i, "--dir") {
+                Ok(v) => dir = PathBuf::from(v),
+                Err(c) => return c,
+            },
             "--quick" => cfg = BenchConfig::quick(),
-            "--rounds" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--rounds requires a number");
-                    return 2;
-                }
-                cfg.rounds = args[i].parse().unwrap_or(cfg.rounds).max(1);
-            }
+            "--rounds" => match next_arg(args, &mut i, "--rounds") {
+                Ok(v) => cfg.rounds = v.parse().unwrap_or(cfg.rounds).max(1),
+                Err(c) => return c,
+            },
             other => {
                 eprintln!("unknown flag `{other}`");
                 return 2;
@@ -201,62 +191,34 @@ fn cmd_cli(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--suite" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--suite requires a value");
-                    return 2;
-                }
-                for s in args[i].split(',') {
-                    if !s.is_empty() {
-                        suites.push(s.to_owned());
-                    }
-                }
-            }
-            "--stury" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--stury requires a path");
-                    return 2;
-                }
-                stury_bin = PathBuf::from(&args[i]);
-            }
-            "--json" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--json requires a path");
-                    return 2;
-                }
-                json_out = Some(PathBuf::from(&args[i]));
-            }
-            "--md" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--md requires a path");
-                    return 2;
-                }
-                md_out = Some(PathBuf::from(&args[i]));
-            }
-            "--dir" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--dir requires a path");
-                    return 2;
-                }
-                dir = PathBuf::from(&args[i]);
-            }
+            "--suite" => match next_arg(args, &mut i, "--suite") {
+                Ok(v) => push_suites(&mut suites, v),
+                Err(c) => return c,
+            },
+            "--stury" => match next_arg(args, &mut i, "--stury") {
+                Ok(v) => stury_bin = PathBuf::from(v),
+                Err(c) => return c,
+            },
+            "--json" => match next_arg(args, &mut i, "--json") {
+                Ok(v) => json_out = Some(PathBuf::from(v)),
+                Err(c) => return c,
+            },
+            "--md" => match next_arg(args, &mut i, "--md") {
+                Ok(v) => md_out = Some(PathBuf::from(v)),
+                Err(c) => return c,
+            },
+            "--dir" => match next_arg(args, &mut i, "--dir") {
+                Ok(v) => dir = PathBuf::from(v),
+                Err(c) => return c,
+            },
             "--quick" => {
                 rounds = 3;
                 warmups = 1;
             }
-            "--rounds" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--rounds requires a number");
-                    return 2;
-                }
-                rounds = args[i].parse().unwrap_or(rounds).max(1);
-            }
+            "--rounds" => match next_arg(args, &mut i, "--rounds") {
+                Ok(v) => rounds = v.parse().unwrap_or(rounds).max(1),
+                Err(c) => return c,
+            },
             other => {
                 eprintln!("unknown flag `{other}`");
                 return 2;
@@ -291,30 +253,18 @@ fn cmd_ab(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--base" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--base requires a path");
-                    return 2;
-                }
-                base_path = Some(PathBuf::from(&args[i]));
-            }
-            "--cand" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--cand requires a path");
-                    return 2;
-                }
-                cand_path = Some(PathBuf::from(&args[i]));
-            }
-            "--md" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--md requires a path");
-                    return 2;
-                }
-                md_out = Some(PathBuf::from(&args[i]));
-            }
+            "--base" => match next_arg(args, &mut i, "--base") {
+                Ok(v) => base_path = Some(PathBuf::from(v)),
+                Err(c) => return c,
+            },
+            "--cand" => match next_arg(args, &mut i, "--cand") {
+                Ok(v) => cand_path = Some(PathBuf::from(v)),
+                Err(c) => return c,
+            },
+            "--md" => match next_arg(args, &mut i, "--md") {
+                Ok(v) => md_out = Some(PathBuf::from(v)),
+                Err(c) => return c,
+            },
             other => {
                 eprintln!("unknown flag `{other}`");
                 return 2;
@@ -327,26 +277,8 @@ fn cmd_ab(args: &[String]) -> i32 {
         eprintln!("ab requires --base BASE.json and --cand CAND.json");
         return 2;
     };
-
-    let base: RunReport = match fs::read_to_string(&bp)
-        .map_err(|e| e.to_string())
-        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
-    {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("failed to read base {}: {e}", bp.display());
-            return 2;
-        }
-    };
-    let cand: RunReport = match fs::read_to_string(&cp)
-        .map_err(|e| e.to_string())
-        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
-    {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("failed to read cand {}: {e}", cp.display());
-            return 2;
-        }
+    let (Ok(base), Ok(cand)) = (read_run_report(&bp, "base"), read_run_report(&cp, "cand")) else {
+        return 2;
     };
 
     let verdicts = ab::compare_reports(&base, &cand);
@@ -368,22 +300,14 @@ fn cmd_report(args: &[String]) -> i32 {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--in" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--in requires a path");
-                    return 2;
-                }
-                in_path = Some(PathBuf::from(&args[i]));
-            }
-            "--md" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("--md requires a path");
-                    return 2;
-                }
-                md_out = Some(PathBuf::from(&args[i]));
-            }
+            "--in" => match next_arg(args, &mut i, "--in") {
+                Ok(v) => in_path = Some(PathBuf::from(v)),
+                Err(c) => return c,
+            },
+            "--md" => match next_arg(args, &mut i, "--md") {
+                Ok(v) => md_out = Some(PathBuf::from(v)),
+                Err(c) => return c,
+            },
             other => {
                 eprintln!("unknown flag `{other}`");
                 return 2;
@@ -396,15 +320,8 @@ fn cmd_report(args: &[String]) -> i32 {
         eprintln!("report requires --in RUN.json");
         return 2;
     };
-    let rep: RunReport = match fs::read_to_string(&inp)
-        .map_err(|e| e.to_string())
-        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
-    {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("failed to read {}: {e}", inp.display());
-            return 2;
-        }
+    let Ok(rep) = read_run_report(&inp, "report") else {
+        return 2;
     };
     let md = report::render_markdown(&rep);
     if let Some(out) = md_out {

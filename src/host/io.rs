@@ -133,19 +133,14 @@ impl ByteRead for &[u8] {
     }
 }
 
-impl<R: ByteRead + ?Sized> ByteRead for &mut R {
-    #[inline]
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        (**self).read(buf)
-    }
+macro_rules! impl_byte_read_deref {
+    ($R:ident => $($ty:ty),+ $(,)?) => {
+        $(impl<$R: ByteRead + ?Sized> ByteRead for $ty {
+            #[inline] fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> { (**self).read(buf) }
+        })+
+    };
 }
-
-impl ByteRead for Box<dyn ByteRead> {
-    #[inline]
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        (**self).read(buf)
-    }
-}
+impl_byte_read_deref!(R => &mut R, Box<R>);
 
 impl ByteWrite for Vec<u8> {
     #[inline]
@@ -162,39 +157,16 @@ impl ByteWrite for Vec<u8> {
     }
 }
 
-impl<W: ByteWrite + ?Sized> ByteWrite for &mut W {
-    #[inline]
-    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-        (**self).write(buf)
-    }
-
-    #[inline]
-    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
-        (**self).write_all(buf)
-    }
-
-    #[inline]
-    fn flush(&mut self) -> Result<(), IoError> {
-        (**self).flush()
-    }
+macro_rules! impl_byte_write_deref {
+    ($W:ident => $($ty:ty),+ $(,)?) => {
+        $(impl<$W: ByteWrite + ?Sized> ByteWrite for $ty {
+            #[inline] fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> { (**self).write(buf) }
+            #[inline] fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> { (**self).write_all(buf) }
+            #[inline] fn flush(&mut self) -> Result<(), IoError> { (**self).flush() }
+        })+
+    };
 }
-
-impl ByteWrite for Box<dyn ByteWrite> {
-    #[inline]
-    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-        (**self).write(buf)
-    }
-
-    #[inline]
-    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
-        (**self).write_all(buf)
-    }
-
-    #[inline]
-    fn flush(&mut self) -> Result<(), IoError> {
-        (**self).flush()
-    }
-}
+impl_byte_write_deref!(W => &mut W, Box<W>);
 
 /// Sequential [`ByteRead`] cursor over any random-access [`ReadAt`] reader.
 #[derive(Debug, Clone)]
@@ -330,52 +302,53 @@ macro_rules! impl_read_at_deref {
 }
 impl_read_at_deref!(R => &R, Arc<R>);
 
+#[cfg(feature = "std")]
+macro_rules! impl_std_io_accessors {
+    ($ty:ident, $T:ident, $trait_doc:literal, $item_doc:literal) => {
+        impl<$T> $ty<$T> {
+            #[doc = concat!("Wraps `inner` as a ", $trait_doc, ".")]
+            #[inline]
+            #[must_use]
+            pub const fn new(inner: $T) -> Self {
+                Self(inner)
+            }
+
+            #[doc = concat!("Returns a shared reference to the wrapped ", $item_doc, ".")]
+            #[inline]
+            #[must_use]
+            pub const fn get_ref(&self) -> &$T {
+                &self.0
+            }
+
+            #[doc = concat!("Returns a mutable reference to the wrapped ", $item_doc, ".")]
+            #[inline]
+            #[must_use]
+            pub const fn get_mut(&mut self) -> &mut $T {
+                &mut self.0
+            }
+
+            #[doc = concat!("Consumes this adapter and returns the wrapped ", $item_doc, ".")]
+            #[inline]
+            #[must_use]
+            pub fn into_inner(self) -> $T {
+                self.0
+            }
+        }
+    };
+}
+
 /// Adapter bridging any [`std::io::Read`] into [`ByteRead`] with automatic `EINTR` retry.
 #[cfg(feature = "std")]
 #[derive(Debug)]
 pub struct StdRead<R>(pub R);
 
 #[cfg(feature = "std")]
-impl<R> StdRead<R> {
-    /// Wraps `inner` as a [`ByteRead`].
-    #[inline]
-    #[must_use]
-    pub const fn new(inner: R) -> Self {
-        Self(inner)
-    }
-
-    /// Returns a shared reference to the wrapped reader.
-    #[inline]
-    #[must_use]
-    pub const fn get_ref(&self) -> &R {
-        &self.0
-    }
-
-    /// Returns a mutable reference to the wrapped reader.
-    #[inline]
-    #[must_use]
-    pub const fn get_mut(&mut self) -> &mut R {
-        &mut self.0
-    }
-
-    /// Consumes this adapter and returns the wrapped reader.
-    #[inline]
-    #[must_use]
-    pub fn into_inner(self) -> R {
-        self.0
-    }
-}
+impl_std_io_accessors!(StdRead, R, "[`ByteRead`]", "reader");
 
 #[cfg(feature = "std")]
 impl<R: std::io::Read + Send> ByteRead for StdRead<R> {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
-        loop {
-            match self.0.read(buf) {
-                Ok(n) => return Ok(n),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(IoError::from(e)),
-            }
-        }
+        retry_eintr(|| self.0.read(buf))
     }
 }
 
@@ -386,56 +359,16 @@ impl<R: std::io::Read + Send> ByteRead for StdRead<R> {
 pub struct StdWrite<W>(pub W);
 
 #[cfg(feature = "std")]
-impl<W> StdWrite<W> {
-    /// Wraps `inner` as a [`ByteWrite`].
-    #[inline]
-    #[must_use]
-    pub const fn new(inner: W) -> Self {
-        Self(inner)
-    }
-
-    /// Returns a shared reference to the wrapped writer.
-    #[inline]
-    #[must_use]
-    pub const fn get_ref(&self) -> &W {
-        &self.0
-    }
-
-    /// Returns a mutable reference to the wrapped writer.
-    #[inline]
-    #[must_use]
-    pub const fn get_mut(&mut self) -> &mut W {
-        &mut self.0
-    }
-
-    /// Consumes this adapter and returns the wrapped writer.
-    #[inline]
-    #[must_use]
-    pub fn into_inner(self) -> W {
-        self.0
-    }
-}
+impl_std_io_accessors!(StdWrite, W, "[`ByteWrite`]", "writer");
 
 #[cfg(feature = "std")]
 impl<W: std::io::Write + Send> ByteWrite for StdWrite<W> {
     fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
-        loop {
-            match self.0.write(buf) {
-                Ok(n) => return Ok(n),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(IoError::from(e)),
-            }
-        }
+        retry_eintr(|| self.0.write(buf))
     }
 
     fn flush(&mut self) -> Result<(), IoError> {
-        loop {
-            match self.0.flush() {
-                Ok(()) => return Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(IoError::from(e)),
-            }
-        }
+        retry_eintr(|| self.0.flush())
     }
 }
 
@@ -983,41 +916,15 @@ pub trait WriteAt: Send + Sync {
     }
 }
 
-impl<W: WriteAt + ?Sized> WriteAt for Arc<W> {
-    #[inline]
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
-        (**self).write_at(offset, buf)
-    }
-
-    #[inline]
-    fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
-        (**self).write_all_at(offset, buf)
-    }
+macro_rules! impl_write_at_deref {
+    ($W:ident => $($ty:ty),+ $(,)?) => {
+        $(impl<$W: WriteAt + ?Sized> WriteAt for $ty {
+            #[inline] fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> { (**self).write_at(offset, buf) }
+            #[inline] fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<(), IoError> { (**self).write_all_at(offset, buf) }
+        })+
+    };
 }
-
-impl<W: WriteAt + ?Sized> WriteAt for Box<W> {
-    #[inline]
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
-        (**self).write_at(offset, buf)
-    }
-
-    #[inline]
-    fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
-        (**self).write_all_at(offset, buf)
-    }
-}
-
-impl<W: WriteAt + ?Sized> WriteAt for &W {
-    #[inline]
-    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
-        (**self).write_at(offset, buf)
-    }
-
-    #[inline]
-    fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
-        (**self).write_all_at(offset, buf)
-    }
-}
+impl_write_at_deref!(W => &W, Arc<W>, Box<W>);
 
 /// Durable random-access storage file handle (`no_std + alloc` compatible).
 ///

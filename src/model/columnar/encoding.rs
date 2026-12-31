@@ -1139,6 +1139,128 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
     }
 }
 
+/// Signed integer width supported by Parquet `DELTA_BINARY_PACKED` encoding (`i32` or `i64`).
+#[allow(dead_code)]
+pub(crate) trait DeltaPackInt: Copy {
+    const ZERO: Self;
+    const MAX_VAL: Self;
+    fn to_i64(self) -> i64;
+    fn wrapping_sub_int(self, other: Self) -> Self;
+    fn lt_int(self, other: Self) -> bool;
+    fn adjusted_u64(self, min_delta: Self) -> u64;
+    fn pack_miniblock(adj: &[u64; 32], bw: u8, packed: &mut [u8]);
+}
+
+impl DeltaPackInt for i32 {
+    const ZERO: Self = 0;
+    const MAX_VAL: Self = i32::MAX;
+    #[inline(always)]
+    fn to_i64(self) -> i64 {
+        i64::from(self)
+    }
+    #[inline(always)]
+    fn wrapping_sub_int(self, other: Self) -> Self {
+        self.wrapping_sub(other)
+    }
+    #[inline(always)]
+    fn lt_int(self, other: Self) -> bool {
+        self < other
+    }
+    #[inline(always)]
+    fn adjusted_u64(self, min_delta: Self) -> u64 {
+        u64::from(self.wrapping_sub(min_delta) as u32)
+    }
+    #[inline(always)]
+    fn pack_miniblock(adj: &[u64; 32], bw: u8, packed: &mut [u8]) {
+        let tmp = core::array::from_fn(|i| adj[i] as u32);
+        pack32_u32(&tmp, bw, packed);
+    }
+}
+
+impl DeltaPackInt for i64 {
+    const ZERO: Self = 0;
+    const MAX_VAL: Self = i64::MAX;
+    #[inline(always)]
+    fn to_i64(self) -> i64 {
+        self
+    }
+    #[inline(always)]
+    fn wrapping_sub_int(self, other: Self) -> Self {
+        self.wrapping_sub(other)
+    }
+    #[inline(always)]
+    fn lt_int(self, other: Self) -> bool {
+        self < other
+    }
+    #[inline(always)]
+    fn adjusted_u64(self, min_delta: Self) -> u64 {
+        self.wrapping_sub(min_delta) as u64
+    }
+    #[inline(always)]
+    fn pack_miniblock(adj: &[u64; 32], bw: u8, packed: &mut [u8]) {
+        pack32_u64(adj, bw, packed);
+    }
+}
+
+/// Encodes signed integers (`i32` or `i64`) using Parquet `DELTA_BINARY_PACKED` (block size 128,
+/// 4 miniblocks of 32 values each, strictly preserving native wrapping deltas and bit-widths) and
+/// appends the encoded bytes to `out`.
+#[allow(dead_code)]
+pub(crate) fn encode_delta_binary_packed<T: DeltaPackInt>(values: &[T], out: &mut Vec<u8>) {
+    const BLOCK_SIZE: usize = 128;
+    const MINIBLOCKS: usize = 4;
+    const MINI_SIZE: usize = 32;
+
+    write_uleb128(BLOCK_SIZE as u64, out);
+    write_uleb128(MINIBLOCKS as u64, out);
+    write_uleb128(values.len() as u64, out);
+    write_zigzag_i64(values.first().copied().unwrap_or(T::ZERO).to_i64(), out);
+    if values.len() <= 1 {
+        return;
+    }
+
+    let mut deltas = [T::ZERO; BLOCK_SIZE];
+    let mut adj = [0u64; MINI_SIZE];
+    let mut packed = [0u8; 256];
+    let mut prev = values[0];
+    for chunk in values[1..].chunks(BLOCK_SIZE) {
+        let count = chunk.len();
+        let mut min_delta = T::MAX_VAL;
+        for (i, &v) in chunk.iter().enumerate() {
+            let d = v.wrapping_sub_int(prev);
+            prev = v;
+            deltas[i] = d;
+            if d.lt_int(min_delta) {
+                min_delta = d;
+            }
+        }
+        write_zigzag_i64(min_delta.to_i64(), out);
+        let used_minis = count.div_ceil(MINI_SIZE);
+        let mut bws = [0u8; MINIBLOCKS];
+        for (m, bw_slot) in bws.iter_mut().enumerate().take(used_minis) {
+            let start = m * MINI_SIZE;
+            let end = (start + MINI_SIZE).min(count);
+            let mut max_adj = 0u64;
+            for &d in &deltas[start..end] {
+                max_adj |= d.adjusted_u64(min_delta);
+            }
+            *bw_slot = bit_width(max_adj);
+        }
+        out.extend_from_slice(&bws);
+        for (m, &bw) in bws.iter().enumerate().take(used_minis) {
+            let start = m * MINI_SIZE;
+            let end = (start + MINI_SIZE).min(count);
+            adj.fill(0);
+            for (j, &d) in deltas[start..end].iter().enumerate() {
+                adj[j] = d.adjusted_u64(min_delta);
+            }
+            let bytes = usize::from(bw) * 4;
+            T::pack_miniblock(&adj, bw, &mut packed[..bytes]);
+            out.extend_from_slice(&packed[..bytes]);
+        }
+    }
+}
+
 /// Maximum byte prefix retained for variable-length min/max zone-map statistics (`64` bytes).
 pub(crate) const MAX_BOUND_PREFIX: usize = 64;
 
@@ -1283,61 +1405,6 @@ impl ByteBounds {
 mod tests {
     use super::*;
     use alloc::vec;
-
-    fn encode_delta_binary_packed(values: &[i64], out: &mut Vec<u8>) {
-        const BLOCK_SIZE: usize = 128;
-        const MINIBLOCKS: usize = 4;
-        const MINI_SIZE: usize = 32;
-
-        write_uleb128(BLOCK_SIZE as u64, out);
-        write_uleb128(MINIBLOCKS as u64, out);
-        write_uleb128(values.len() as u64, out);
-        write_zigzag_i64(values.first().copied().unwrap_or(0), out);
-        if values.len() <= 1 {
-            return;
-        }
-
-        let mut deltas = [0i64; BLOCK_SIZE];
-        let mut adj = [0u64; MINI_SIZE];
-        let mut packed = [0u8; 256];
-        let mut prev = values[0];
-        for chunk in values[1..].chunks(BLOCK_SIZE) {
-            let count = chunk.len();
-            let mut min_delta = i64::MAX;
-            for (i, &v) in chunk.iter().enumerate() {
-                let d = v.wrapping_sub(prev);
-                prev = v;
-                deltas[i] = d;
-                if d < min_delta {
-                    min_delta = d;
-                }
-            }
-            write_zigzag_i64(min_delta, out);
-            let used_minis = count.div_ceil(MINI_SIZE);
-            let mut bws = [0u8; MINIBLOCKS];
-            for (m, bw_slot) in bws.iter_mut().enumerate().take(used_minis) {
-                let start = m * MINI_SIZE;
-                let end = (start + MINI_SIZE).min(count);
-                let mut max_adj = 0u64;
-                for &d in &deltas[start..end] {
-                    max_adj |= d.wrapping_sub(min_delta) as u64;
-                }
-                *bw_slot = bit_width(max_adj);
-            }
-            out.extend_from_slice(&bws);
-            for (m, &bw) in bws.iter().enumerate().take(used_minis) {
-                let start = m * MINI_SIZE;
-                let end = (start + MINI_SIZE).min(count);
-                adj.fill(0);
-                for (j, &d) in deltas[start..end].iter().enumerate() {
-                    adj[j] = d.wrapping_sub(min_delta) as u64;
-                }
-                let bytes = usize::from(bw) * 4;
-                pack32_u64(&adj, bw, &mut packed[..bytes]);
-                out.extend_from_slice(&packed[..bytes]);
-            }
-        }
-    }
 
     #[test]
     fn bit_width_uleb128_and_zigzag_roundtrips() {

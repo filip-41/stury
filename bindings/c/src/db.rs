@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use stury::engine::vm::JqRunConfig;
-use stury::host::OsStoreVfs;
-use stury::model::columnar::{LogicalType, ScalarValue, TimeUnit};
+use stury::host::{AtomicCancelToken, OsStoreVfs};
+use stury::model::columnar::{LogicalType, ScalarValue, TimeUnit, TimezoneTable};
 use stury::ops::query::{QueryEngine, QueryPlan, SqRunOptions};
 use stury::ops::store::{
     ColumnSpec, DbEngine, DbOptions, IndexDef, IndexKind, ReadTx, SearchOptions, TableDef, TxError,
@@ -18,7 +18,7 @@ use stury::ops::store::{
 };
 
 use crate::arrow::ArrowArrayStream;
-use crate::arrow::stream::stream_from_query_plan;
+use crate::arrow::stream::stream_from_query_plan_with_cancel_with_tz;
 use crate::bytes::{
     SturyBytes, check_out_ptr, opt_bytes, req_bytes, req_str, write_json_out, write_out,
 };
@@ -611,7 +611,12 @@ pub unsafe extern "C" fn stury_db_query_stream_params(
                 .collect()
         };
         let (eng, plan) = compile_sql_with_params(eng, sql_str, params)?;
-        let stream = stream_from_query_plan(eng, plan)?;
+        let stream = stream_from_query_plan_with_cancel_with_tz(
+            eng,
+            plan,
+            Arc::new(AtomicCancelToken::new()),
+            TimezoneTable::new(),
+        )?;
         // SAFETY: `out_stream` was validated non-NULL above.
         unsafe { write_out(out_stream, stream, "out_stream") }
     })

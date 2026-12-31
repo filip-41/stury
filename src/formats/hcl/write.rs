@@ -12,12 +12,12 @@ use crate::model::cst::helpers::{
     collect_tape_members, decode_tape_key, decode_tape_raw_or_alloc, define_config_writer,
     finish_buf_write, push_write_indent, tape_style_of,
 };
-use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
+use crate::model::facts::{FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    WriteError as WE, WriteOptions, WriteReport, collect_tape_member_vals, for_each_obj_pair,
-    present_facts, write_f64_display_bytes, write_single_doc, write_tape_num_bool,
-    write_tape_temporal,
+    WriteError as WE, WriteOptions, WriteReport, collect_tape_member_vals, emit_comments_with,
+    for_each_obj_pair, present_facts, write_f64_display_bytes, write_single_doc,
+    write_tape_num_bool, write_tape_temporal,
 };
 use crate::model::{NodeKind as NK, TreeTape};
 
@@ -91,34 +91,17 @@ impl<'a> HclEmitCtx<'a> {
     }
 
     fn emit_comments(&mut self, i: usize, d: usize) {
-        let Some(f) = self.facts else { return };
-        let src = self.tape.src();
-        for e in f.facts_for(i as u32) {
-            if let FactKind::Comment(sp) = e.kind
-                && let Some(raw) = f.resolve_span(sp, src)
-                && !raw.is_empty()
-            {
-                let is_single_bc = raw.len() >= 4
-                    && raw.starts_with(b"/*")
-                    && raw.ends_with(b"*/")
-                    && !raw[2..raw.len() - 2].windows(2).any(|w| w == b"*/");
-                if is_single_bc {
-                    push_write_indent(self.out, d, self.opts, 2);
-                    self.out.extend_from_slice(raw);
-                    self.out.push(b'\n');
-                } else {
-                    for line in raw.split(|&b| b == b'\n') {
-                        let line = line.strip_suffix(b"\r").unwrap_or(line);
-                        push_write_indent(self.out, d, self.opts, 2);
-                        if !line.starts_with(b"#") && !line.starts_with(b"//") {
-                            self.out.extend_from_slice(b"# ");
-                        }
-                        self.out.extend_from_slice(line);
-                        self.out.push(b'\n');
-                    }
-                }
-            }
-        }
+        let opts = self.opts;
+        emit_comments_with(
+            self.tape,
+            self.facts,
+            i,
+            b"# ",
+            &[b"#", b"//"],
+            false,
+            |o| push_write_indent(o, d, opts, 2),
+            self.out,
+        );
     }
 
     fn all_body_keys_valid(&mut self, idx: usize) -> bool {

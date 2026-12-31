@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -498,6 +498,170 @@ impl SchemaLiteral {
         crate::model::sort_by_cold(&mut entries, &mut |a, b| a.0.cmp(&b.0));
         Self::Object(entries)
     }
+
+    pub(crate) fn as_object(&self) -> Option<&[(String, Self)]> {
+        if let Self::Object(e) = self {
+            Some(e)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn as_array(&self) -> Option<&[Self]> {
+        if let Self::Array(a) = self {
+            Some(a)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        if let Self::String(s) = self {
+            Some(s.as_str())
+        } else {
+            None
+        }
+    }
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        if let Self::Bool(b) = self {
+            Some(*b)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn as_decimal(&self) -> Option<Decimal128> {
+        if let Self::Number(d) = self {
+            Some(*d)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn get(&self, key: &str) -> Option<&Self> {
+        self.as_object()?
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+    pub(crate) fn as_u32_nonneg(&self) -> Option<u32> {
+        let d = self.as_decimal()?.normalize();
+        (d.scale == 0 && d.mantissa >= 0).then(|| u32::try_from(d.mantissa).ok())?
+    }
+
+    /// Recursively normalizes numbers and sorts object keys for canonical equality/hashing.
+    pub(crate) fn to_canonical(&self) -> Self {
+        match self {
+            Self::Null => Self::Null,
+            Self::Bool(b) => Self::Bool(*b),
+            Self::Number(d) => Self::Number(d.normalize()),
+            Self::String(s) => Self::String(s.clone()),
+            Self::Binary(b) => Self::Binary(b.clone()),
+            Self::Array(a) => Self::Array(a.iter().map(Self::to_canonical).collect()),
+            Self::Object(e) => Self::object(
+                e.iter()
+                    .map(|(k, v)| (k.clone(), v.to_canonical()))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Converts this schema literal into a columnar [`crate::model::columnar::ScalarValue`].
+    #[cfg(feature = "__columnar")]
+    #[must_use]
+    pub fn to_scalar(&self) -> crate::model::columnar::ScalarValue {
+        use crate::model::columnar::ScalarValue as SV;
+        use alloc::boxed::Box;
+        match self {
+            Self::Null => SV::Null,
+            Self::Bool(b) => SV::Bool(*b),
+            Self::Number(d) => {
+                let n = d.normalize();
+                if n.scale == 0
+                    && let Ok(i) = i64::try_from(n.mantissa)
+                {
+                    SV::Int64(i)
+                } else {
+                    SV::Float64(n.to_f64_lossy())
+                }
+            }
+            Self::String(s) => SV::Utf8(s.clone()),
+            Self::Binary(b) => SV::Binary(b.clone()),
+            Self::Array(a) => SV::List(a.iter().map(Self::to_scalar).collect()),
+            Self::Object(e) => SV::Struct(
+                e.iter()
+                    .map(|(k, v)| (Box::from(k.as_str()), v.to_scalar()))
+                    .collect(),
+            ),
+        }
+    }
+}
+
+/// One navigation step along a schema path for [`SchemaDoc::inspect_path`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum SchemaPathStep<'a> {
+    /// Descend into an object property by key name.
+    Prop(&'a str),
+    /// Descend into an array item schema.
+    Elem,
+}
+
+/// Read-only resolved schema metadata and constraints at a path inside a [`SchemaDoc`].
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct SchemaPathInfo {
+    /// Whether this property is required by its enclosing object schema (`None` at root or array elements).
+    pub required: Option<bool>,
+    /// `true` when the resolved schema is an explicit `false` (reject-all) schema.
+    pub is_false: bool,
+    /// Allowed JSON Schema type names (`"null"`, `"boolean"`, `"integer"`, `"number"`, `"string"`, `"array"`, `"object"`).
+    pub types: Vec<String>,
+    /// Optional human-readable `title` annotation.
+    pub title: Option<String>,
+    /// Optional human-readable `description` annotation.
+    pub description: Option<String>,
+    /// Optional `default` literal value.
+    pub default: Option<SchemaLiteral>,
+    /// Optional `const` literal value.
+    pub const_val: Option<SchemaLiteral>,
+    /// Bounded list (up to 64 entries) of `enum` literal values.
+    pub enum_vals: Vec<SchemaLiteral>,
+    /// Direct child property summaries for object schemas (non-recursive beyond direct children).
+    pub properties: BTreeMap<String, SchemaPathInfo>,
+    /// Set of required child property names on this object schema.
+    pub required_keys: BTreeSet<String>,
+    /// Whether `additionalProperties` is explicitly allowed (`Some(true)`) or forbidden (`Some(false)`).
+    pub additional_properties_allowed: Option<bool>,
+    /// Inclusive numeric lower bound (`minimum`).
+    pub minimum: Option<String>,
+    /// Exclusive numeric lower bound (`exclusiveMinimum`).
+    pub exclusive_minimum: Option<String>,
+    /// Inclusive numeric upper bound (`maximum`).
+    pub maximum: Option<String>,
+    /// Exclusive numeric upper bound (`exclusiveMaximum`).
+    pub exclusive_maximum: Option<String>,
+    /// Numeric divisibility constraint (`multipleOf`).
+    pub multiple_of: Option<String>,
+    /// Minimum string length in Unicode scalar values (`minLength`).
+    pub min_length: Option<u64>,
+    /// Maximum string length in Unicode scalar values (`maxLength`).
+    pub max_length: Option<u64>,
+    /// Regular expression constraint (`pattern`).
+    pub pattern: Option<String>,
+    /// String format identifier (`format`, e.g. `"email"`, `"date-time"`).
+    pub format: Option<String>,
+    /// Minimum array length (`minItems`).
+    pub min_items: Option<u64>,
+    /// Maximum array length (`maxItems`).
+    pub max_items: Option<u64>,
+    /// Whether array elements must be unique (`uniqueItems`).
+    pub unique_items: bool,
+    /// Minimum object property count (`minProperties`).
+    pub min_properties: Option<u64>,
+    /// Maximum object property count (`maxProperties`).
+    pub max_properties: Option<u64>,
+    /// JSON Schema `deprecated` annotation.
+    pub deprecated: bool,
+    /// JSON Schema `readOnly` annotation.
+    pub read_only: bool,
+    /// JSON Schema `writeOnly` annotation.
+    pub write_only: bool,
 }
 
 #[inline]
@@ -2030,6 +2194,315 @@ impl SchemaDoc {
         self.build_fast_tables();
         self.compiled = true;
         Ok(())
+    }
+
+    /// Resolves cycle-safe schema metadata, types, child properties, and constraints at `path`.
+    #[must_use]
+    pub fn inspect_path(&self, path: &[SchemaPathStep<'_>]) -> Option<SchemaPathInfo> {
+        if self.root.is_none() || self.nodes.is_empty() {
+            return None;
+        }
+        let mut nodes = vec![self.root];
+        let mut req_parent = None;
+        for &step in path {
+            let (mut next, mut is_req, mut saw_obj) = (Vec::new(), false, false);
+            for node_id in nodes {
+                let (mut expanded, mut seen) = (Vec::new(), Vec::new());
+                self.expand_inspect(node_id, 0, &mut seen, &mut expanded);
+                for sub_id in expanded {
+                    let Some(node) = self.node(sub_id) else {
+                        continue;
+                    };
+                    match (step, node.kind) {
+                        (SchemaPathStep::Prop(k), NodeKind::Object) => {
+                            let spec = &self.obj_specs[node.payload_a as usize];
+                            saw_obj |= !spec.required.is_empty() || !spec.props.is_empty();
+                            if let Some(sym) = self.symbols.lookup(k) {
+                                is_req |= spec.required.contains(&sym);
+                                if let Some(pe) = spec.props.iter().find(|p| p.name == sym) {
+                                    next.push(pe.schema);
+                                    continue;
+                                }
+                            }
+                            if let Some(aid) = spec.additional_props
+                                && self
+                                    .node(self.deref_static(aid))
+                                    .is_some_and(|n| n.kind != NodeKind::False)
+                            {
+                                next.push(aid);
+                            }
+                        }
+                        (SchemaPathStep::Elem, NodeKind::Array) => {
+                            let spec = &self.arr_specs[node.payload_a as usize];
+                            next.extend_from_slice(slice_range(
+                                &self.node_lists,
+                                spec.prefix_items_start,
+                                spec.prefix_items_len as usize,
+                            ));
+                            if let Some(it) = spec.items {
+                                next.push(it);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if next.is_empty() {
+                return None;
+            }
+            nodes = next;
+            req_parent = matches!(step, SchemaPathStep::Prop(_))
+                .then_some(is_req)
+                .filter(|_| saw_obj);
+        }
+        let mut info = SchemaPathInfo {
+            required: req_parent,
+            ..SchemaPathInfo::default()
+        };
+        let mut visited = Vec::new();
+        for id in nodes {
+            self.merge_inspect(id, &mut info, true, 0, &mut visited);
+        }
+        Some(info)
+    }
+
+    fn expand_inspect(
+        &self,
+        id: SchemaNodeId,
+        depth: usize,
+        seen: &mut Vec<SchemaNodeId>,
+        out: &mut Vec<SchemaNodeId>,
+    ) {
+        if depth >= 32 || out.len() >= 64 || id.is_none() {
+            return;
+        }
+        let rid = self.deref_static(id);
+        if seen.contains(&rid) {
+            return;
+        }
+        seen.push(rid);
+        out.push(rid);
+        let Some(node) = self.node(rid) else { return };
+        match node.kind {
+            NodeKind::AllOf | NodeKind::AnyOf | NodeKind::OneOf => {
+                for &c in slice_range(&self.node_lists, node.payload_a, node.payload_b as usize)
+                    .iter()
+                    .take(16)
+                {
+                    self.expand_inspect(c, depth + 1, seen, out);
+                }
+            }
+            NodeKind::DynamicRef => {
+                if let Some(dr) = self.dyn_refs.get(node.payload_a as usize) {
+                    self.expand_inspect(dr.fallback, depth + 1, seen, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn merge_inspect(
+        &self,
+        raw_id: SchemaNodeId,
+        info: &mut SchemaPathInfo,
+        collect_props: bool,
+        depth: usize,
+        visited: &mut Vec<SchemaNodeId>,
+    ) {
+        if depth >= 32 || raw_id.is_none() {
+            return;
+        }
+        let apply_meta = |id: SchemaNodeId, info: &mut SchemaPathInfo| {
+            let Some(m) = self.meta.get(&id) else { return };
+            if info.title.is_none() {
+                info.title = m.title.and_then(|s| self.sym(s)).map(String::from);
+            }
+            if info.description.is_none() {
+                info.description = m.description.and_then(|s| self.sym(s)).map(String::from);
+            }
+            if info.default.is_none() {
+                info.default = m
+                    .default_literal
+                    .and_then(|i| self.literals.get(i as usize))
+                    .cloned();
+            }
+            info.deprecated |= m.deprecated;
+            info.read_only |= m.read_only;
+            info.write_only |= m.write_only;
+        };
+        apply_meta(raw_id, info);
+        let id = self.deref_static(raw_id);
+        if visited.contains(&id) {
+            return;
+        }
+        visited.push(id);
+        if id != raw_id {
+            apply_meta(id, info);
+        }
+        let Some(node) = self.node(id) else { return };
+        if !node.types.is_empty()
+            && node.types != SchemaType::ANY_JSON
+            && node.types != SchemaType::ANY
+        {
+            let mut push_ty = |s: &str| {
+                if !info.types.iter().any(|x| x == s) {
+                    info.types.push(String::from(s));
+                }
+            };
+            for (mask, name) in [
+                (SchemaType::NULL, "null"),
+                (SchemaType::BOOL, "boolean"),
+                (SchemaType::NUMBER, "number"),
+                (SchemaType::STRING, "string"),
+                (SchemaType::ARRAY, "array"),
+                (SchemaType::OBJECT, "object"),
+            ] {
+                if node.types.intersects(mask) {
+                    push_ty(name);
+                } else if mask == SchemaType::NUMBER
+                    && node.types.intersects(SchemaType::SEMANTIC_INT)
+                {
+                    push_ty("integer");
+                }
+            }
+        }
+        match node.kind {
+            NodeKind::False => info.is_false = true,
+            NodeKind::Const if info.const_val.is_none() => {
+                info.const_val = self.literals.get(node.payload_a as usize).cloned();
+            }
+            NodeKind::Enum => {
+                if let Some(&(s, l)) = self.literal_sets.get(node.payload_a as usize) {
+                    for lit in slice_range(&self.literals, s, l as usize).iter().take(64) {
+                        if info.enum_vals.len() < 64 && !info.enum_vals.contains(lit) {
+                            info.enum_vals.push(lit.clone());
+                        }
+                    }
+                }
+            }
+            NodeKind::Numeric => {
+                if let Some(ns) = self.num_specs.get(node.payload_a as usize) {
+                    if let Some(lo) = ns.min {
+                        let slot = if ns.min_exclusive {
+                            &mut info.exclusive_minimum
+                        } else {
+                            &mut info.minimum
+                        };
+                        slot.get_or_insert_with(|| format!("{lo}"));
+                    }
+                    if let Some(hi) = ns.max {
+                        let slot = if ns.max_exclusive {
+                            &mut info.exclusive_maximum
+                        } else {
+                            &mut info.maximum
+                        };
+                        slot.get_or_insert_with(|| format!("{hi}"));
+                    }
+                    if info.multiple_of.is_none() {
+                        info.multiple_of = ns.multiple_of.map(|m| format!("{m}"));
+                    }
+                }
+            }
+            NodeKind::String => {
+                if let Some(ss) = self.str_specs.get(node.payload_a as usize) {
+                    if info.min_length.is_none() && ss.min_len_chars > 0 {
+                        info.min_length = Some(u64::from(ss.min_len_chars));
+                    }
+                    if info.max_length.is_none() {
+                        info.max_length = ss.max_len_chars.map(u64::from);
+                    }
+                    if info.pattern.is_none() {
+                        info.pattern = ss
+                            .regex_id
+                            .and_then(|r| self.regex_specs.get(r as usize))
+                            .map(|p| p.raw.clone());
+                    }
+                    if info.format.is_none() {
+                        info.format = ss
+                            .format
+                            .and_then(StringFormat::from_u16)
+                            .and_then(StringFormat::as_json_name)
+                            .map(String::from);
+                    }
+                }
+            }
+            NodeKind::Array => {
+                if let Some(arr) = self.arr_specs.get(node.payload_a as usize) {
+                    if info.min_items.is_none() && arr.min_items > 0 {
+                        info.min_items = Some(u64::from(arr.min_items));
+                    }
+                    if info.max_items.is_none() {
+                        info.max_items = arr.max_items.map(u64::from);
+                    }
+                    info.unique_items |= arr.unique_items;
+                }
+            }
+            NodeKind::Object => {
+                if let Some(obj) = self.obj_specs.get(node.payload_a as usize) {
+                    if info.min_properties.is_none() && obj.min_props > 0 {
+                        info.min_properties = Some(u64::from(obj.min_props));
+                    }
+                    if info.max_properties.is_none() {
+                        info.max_properties = obj.max_props.map(u64::from);
+                    }
+                    if let Some(aid) = obj.additional_props
+                        && let Some(an) = self.node(self.deref_static(aid))
+                    {
+                        let allow = match an.kind {
+                            NodeKind::False => Some(false),
+                            NodeKind::True => Some(true),
+                            _ => None,
+                        };
+                        if let Some(b) = allow {
+                            info.additional_properties_allowed =
+                                Some(if info.additional_properties_allowed == Some(false) {
+                                    false
+                                } else {
+                                    b
+                                });
+                        }
+                    }
+                    for &sym in &obj.required {
+                        if let Some(name) = self.sym(sym) {
+                            info.required_keys.insert(String::from(name));
+                        }
+                    }
+                    if collect_props {
+                        for pe in &obj.props {
+                            if let Some(name) = self.sym(pe.name) {
+                                let entry = info.properties.entry(String::from(name)).or_default();
+                                self.merge_inspect(
+                                    pe.schema,
+                                    entry,
+                                    false,
+                                    depth + 1,
+                                    &mut Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            NodeKind::AllOf | NodeKind::AnyOf | NodeKind::OneOf => {
+                for &c in slice_range(&self.node_lists, node.payload_a, node.payload_b as usize)
+                    .iter()
+                    .take(16)
+                {
+                    self.merge_inspect(c, info, collect_props, depth + 1, visited);
+                }
+            }
+            NodeKind::DynamicRef => {
+                if let Some(dr) = self.dyn_refs.get(node.payload_a as usize) {
+                    self.merge_inspect(dr.fallback, info, collect_props, depth + 1, visited);
+                }
+            }
+            _ => {}
+        }
+        if collect_props {
+            for req in &info.required_keys {
+                info.properties.entry(req.clone()).or_default().required = Some(true);
+            }
+        }
     }
     fn can_stream_scalar_node(&self, id: SchemaNodeId) -> bool {
         let deref_id = self.deref_static(id);

@@ -330,31 +330,8 @@ impl<R: ReadAt> SqliteReader<R> {
         table: &'a SqliteTableInfo,
         projection: Option<&[usize]>,
     ) -> Result<SqliteRowCursor<'a, R>, SqliteError> {
-        if table.is_virtual {
-            return Err(SqliteError::Unsupported(format!(
-                "SQLite virtual table '{}' cannot be scanned without its module",
-                table.name
-            )));
-        }
-        let btree = if table.root_page == 0 {
-            None
-        } else {
-            Some(BtreeCursor::open(
-                &self.reader,
-                self.header,
-                self.max_pages,
-                table.root_page,
-                table.without_rowid,
-            )?)
-        };
         let proj = Arc::new(RowProjection::new(table, projection));
-        Ok(SqliteRowCursorBase {
-            btree,
-            table,
-            encoding: self.header.text_encoding,
-            proj,
-            entries_scratch: Vec::new(),
-        })
+        SqliteRowCursorBase::open_table(&self.reader, self.header, self.max_pages, table, proj)
     }
 
     /// Scans `table` invoking `f(row)` for up to `max_rows` rows.
@@ -398,61 +375,58 @@ impl<R: ReadAt> SqliteReader<R> {
         columnar::read_table_batches_projected_impl(self, table, projection, exec, cancel)
     }
 
-    /// Validates page 1, all non-virtual tables, all non-zero-root indexes, and the freelist using
-    /// shared dense bitsets to catch cross-table/index page reuse, shared overflow bombs, and
-    /// corrupt freelist chains with zero per-value heap allocations.
-    pub fn validate(&self, cancel: &dyn CancelToken) -> Result<(), SqliteError> {
-        let mut p1 = BtreeCursor::open(&self.reader, self.header, self.max_pages, 1, false)?;
-        while let Some(cell) = p1.next_cell_ref()? {
+    fn validate_btree_root(
+        &self,
+        root_page: u32,
+        is_index: bool,
+        seen_btree: PageBitset,
+        seen_overflow: PageBitset,
+        cancel: &dyn CancelToken,
+    ) -> Result<(PageBitset, PageBitset), SqliteError> {
+        let mut btree = BtreeCursor::open_with_sets(
+            &self.reader,
+            self.header,
+            self.max_pages,
+            root_page,
+            is_index,
+            seen_btree,
+            seen_overflow,
+        )?;
+        while let Some(cell) = btree.next_cell_ref()? {
             if cancel.is_cancelled() {
                 return Err(SqliteError::Cancelled);
             }
             record::validate_record(cell.payload, self.header.text_encoding)?;
         }
-        let (mut seen_btree, mut seen_overflow) = p1.into_sets();
+        Ok(btree.into_sets())
+    }
+
+    /// Validates page 1, all non-virtual tables, all non-zero-root indexes, and the freelist using
+    /// shared dense bitsets to catch cross-table/index page reuse, shared overflow bombs, and
+    /// corrupt freelist chains with zero per-value heap allocations.
+    pub fn validate(&self, cancel: &dyn CancelToken) -> Result<(), SqliteError> {
+        let (mut seen_btree, mut seen_overflow) =
+            self.validate_btree_root(1, false, PageBitset::new(), PageBitset::new(), cancel)?;
 
         for table in &self.catalog.tables {
             if table.root_page == 0 || table.is_virtual {
                 continue;
             }
-            let mut btree = BtreeCursor::open_with_sets(
-                &self.reader,
-                self.header,
-                self.max_pages,
+            (seen_btree, seen_overflow) = self.validate_btree_root(
                 table.root_page,
                 table.without_rowid,
                 seen_btree,
                 seen_overflow,
+                cancel,
             )?;
-            while let Some(cell) = btree.next_cell_ref()? {
-                if cancel.is_cancelled() {
-                    return Err(SqliteError::Cancelled);
-                }
-                record::validate_record(cell.payload, self.header.text_encoding)?;
-            }
-            (seen_btree, seen_overflow) = btree.into_sets();
         }
 
         for index in &self.catalog.indexes {
             if index.root_page == 0 {
                 continue;
             }
-            let mut btree = BtreeCursor::open_with_sets(
-                &self.reader,
-                self.header,
-                self.max_pages,
-                index.root_page,
-                true,
-                seen_btree,
-                seen_overflow,
-            )?;
-            while let Some(cell) = btree.next_cell_ref()? {
-                if cancel.is_cancelled() {
-                    return Err(SqliteError::Cancelled);
-                }
-                record::validate_record(cell.payload, self.header.text_encoding)?;
-            }
-            (seen_btree, seen_overflow) = btree.into_sets();
+            (seen_btree, seen_overflow) =
+                self.validate_btree_root(index.root_page, true, seen_btree, seen_overflow, cancel)?;
         }
 
         validate_freelist(
@@ -492,90 +466,63 @@ impl RowProjection {
             Some(p) => p.to_vec(),
             None => (0..table.columns.len()).collect(),
         };
-        if table.columns.is_empty() {
-            let slot_count = out_cols
+        let has_ddl = !table.columns.is_empty();
+        let (slot_count, ddl_to_storage) = if has_ddl {
+            let mut map = vec![u32::MAX; table.columns.len()];
+            for (slot, &ddl_idx) in table.storage_to_ddl.iter().enumerate() {
+                if ddl_idx < map.len() {
+                    map[ddl_idx] = slot as u32;
+                }
+            }
+            (table.storage_to_ddl.len(), map)
+        } else {
+            let count = out_cols
                 .iter()
                 .copied()
                 .filter(|&s| s < record::MAX_RECORD_COLUMNS)
                 .max()
                 .map_or(0, |m| m + 1);
-            let mut single_out = vec![u32::MAX; slot_count];
-            let mut multi_out: Vec<(usize, Vec<usize>)> = Vec::new();
-            let mut need_storage = vec![false; slot_count];
-            let mut out_storage_slot = Vec::with_capacity(out_cols.len());
-            let mut has_non_storage_out = false;
-            for (out_pos, &slot) in out_cols.iter().enumerate() {
-                if slot >= record::MAX_RECORD_COLUMNS {
-                    out_storage_slot.push(u32::MAX);
-                    has_non_storage_out = true;
-                    continue;
-                }
-                need_storage[slot] = true;
-                out_storage_slot.push(slot as u32);
-                if single_out[slot] == u32::MAX {
-                    single_out[slot] = out_pos as u32;
-                } else if let Some((_, list)) = multi_out.iter_mut().find(|(s, _)| *s == slot) {
-                    list.push(out_pos);
-                } else {
-                    multi_out.push((slot, vec![single_out[slot] as usize, out_pos]));
-                }
-            }
-            let has_dups = !multi_out.is_empty();
-            let max_needed_slot = need_storage.iter().rposition(|&b| b);
-            let is_real_out = vec![false; out_cols.len()];
-            return Self {
-                out_cols,
-                single_out,
-                multi_out,
-                has_dups,
-                need_storage,
-                max_needed_slot,
-                is_real_out,
-                out_storage_slot,
-                has_non_storage_out,
-                has_projection: projection.is_some(),
-            };
-        }
-        let slot_count = table.storage_to_ddl.len();
-        let mut ddl_to_storage = vec![u32::MAX; table.columns.len()];
-        for (slot, &ddl_idx) in table.storage_to_ddl.iter().enumerate() {
-            if ddl_idx < ddl_to_storage.len() {
-                ddl_to_storage[ddl_idx] = slot as u32;
-            }
-        }
+            (count, Vec::new())
+        };
+
         let mut single_out = vec![u32::MAX; slot_count];
         let mut multi_out: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut need_storage = vec![false; slot_count];
         let mut is_real_out = Vec::with_capacity(out_cols.len());
         let mut out_storage_slot = Vec::with_capacity(out_cols.len());
         let mut has_non_storage_out = false;
-        for (out_pos, &ddl_idx) in out_cols.iter().enumerate() {
-            let is_real = table
-                .columns
-                .get(ddl_idx)
-                .is_some_and(|c| c.affinity == SqliteAffinity::Real && !c.is_rowid_alias);
+
+        for (out_pos, &idx) in out_cols.iter().enumerate() {
+            let is_real = has_ddl
+                && table
+                    .columns
+                    .get(idx)
+                    .is_some_and(|c| c.affinity == SqliteAffinity::Real && !c.is_rowid_alias);
             is_real_out.push(is_real);
-            if table.rowid_alias_col == Some(ddl_idx) {
+            let slot_opt = if !has_ddl {
+                (idx < record::MAX_RECORD_COLUMNS).then_some(idx)
+            } else if table.rowid_alias_col == Some(idx) {
+                None
+            } else {
+                ddl_to_storage
+                    .get(idx)
+                    .copied()
+                    .filter(|&s| s != u32::MAX)
+                    .map(|s| s as usize)
+            };
+            let Some(slot) = slot_opt else {
                 out_storage_slot.push(u32::MAX);
                 has_non_storage_out = true;
                 continue;
-            }
-            if let Some(&slot_u32) = ddl_to_storage.get(ddl_idx)
-                && slot_u32 != u32::MAX
-            {
-                let slot = slot_u32 as usize;
-                out_storage_slot.push(slot_u32);
-                need_storage[slot] = true;
-                if single_out[slot] == u32::MAX {
-                    single_out[slot] = out_pos as u32;
-                } else if let Some((_, list)) = multi_out.iter_mut().find(|(s, _)| *s == slot) {
-                    list.push(out_pos);
-                } else {
-                    multi_out.push((slot, vec![single_out[slot] as usize, out_pos]));
-                }
+            };
+            out_storage_slot.push(slot as u32);
+            need_storage[slot] = true;
+            if single_out[slot] == u32::MAX {
+                single_out[slot] = out_pos as u32;
+            } else if let Some((_, list)) = multi_out.iter_mut().find(|(s, _)| *s == slot) {
+                list.push(out_pos);
             } else {
-                out_storage_slot.push(u32::MAX);
-                has_non_storage_out = true;
+                multi_out.push((slot, vec![single_out[slot] as usize, out_pos]));
             }
         }
         let has_dups = !multi_out.is_empty();
@@ -629,6 +576,40 @@ pub type SqliteRowCursor<'a, R> = SqliteRowCursorBase<&'a R, &'a SqliteTableInfo
 pub type OwnedSqliteRowCursor<R> = SqliteRowCursorBase<R, Arc<SqliteTableInfo>>;
 
 impl<R: ReadAt, T: core::borrow::Borrow<SqliteTableInfo>> SqliteRowCursorBase<R, T> {
+    pub(crate) fn open_table(
+        reader: R,
+        header: SqliteHeader,
+        max_pages: u32,
+        table: T,
+        proj: Arc<RowProjection>,
+    ) -> Result<Self, SqliteError> {
+        let info = table.borrow();
+        if info.is_virtual {
+            return Err(SqliteError::Unsupported(format!(
+                "SQLite virtual table '{}' cannot be scanned without its module",
+                info.name
+            )));
+        }
+        let btree = if info.root_page == 0 {
+            None
+        } else {
+            Some(BtreeCursor::open(
+                reader,
+                header,
+                max_pages,
+                info.root_page,
+                info.without_rowid,
+            )?)
+        };
+        Ok(Self {
+            btree,
+            table,
+            encoding: header.text_encoding,
+            proj,
+            entries_scratch: Vec::new(),
+        })
+    }
+
     /// Decodes and returns the next row in table order, or `Ok(None)` at EOF.
     pub fn next_row(
         &mut self,
@@ -729,30 +710,7 @@ impl<R: ReadAt> OwnedSqliteRowCursor<R> {
         table: Arc<SqliteTableInfo>,
         proj: Arc<RowProjection>,
     ) -> Result<Self, SqliteError> {
-        if table.is_virtual {
-            return Err(SqliteError::Unsupported(format!(
-                "SQLite virtual table '{}' cannot be scanned without its module",
-                table.name
-            )));
-        }
-        let btree = if table.root_page == 0 {
-            None
-        } else {
-            Some(BtreeCursor::open(
-                reader,
-                header,
-                max_pages,
-                table.root_page,
-                table.without_rowid,
-            )?)
-        };
-        Ok(Self {
-            btree,
-            table,
-            encoding: header.text_encoding,
-            proj,
-            entries_scratch: Vec::new(),
-        })
+        Self::open_table(reader, header, max_pages, table, proj)
     }
 
     /// Opens an owned streaming row cursor rooted at an explicit `root_page` (used for parallel

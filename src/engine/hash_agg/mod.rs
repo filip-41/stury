@@ -1683,169 +1683,141 @@ fn aggregate_batches_with_distinct(
 #[cfg(test)]
 mod scaling_tests {
     use super::*;
+    use crate::engine::test_util::{col_f64, i64_pair_batch};
     use crate::host::{InlineExecutor, NeverCancel};
     use crate::model::columnar::ScalarValue;
 
-    fn make_i64_i64_batch(keys: Vec<i64>, vals: Vec<i64>) -> OwnedBatch {
-        let n = keys.len();
-        VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys)),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
-            ],
-            n,
-            0,
-        )
+    const S_II: [LogicalType; 2] = [LogicalType::Int64, LogicalType::Int64];
+
+    fn count_sum_spec() -> AggregateSpec {
+        AggregateSpec {
+            group_by: vec![0],
+            aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
+            grouping_sets: Vec::new(),
+        }
     }
 
     fn collect_kv(batches: &[OwnedBatch]) -> Vec<(i64, i64, i128)> {
-        let mut rows = Vec::new();
-        for b in batches {
-            for r in 0..b.len() {
-                let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
-                    panic!("expected i64 key");
-                };
-                let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r) else {
-                    panic!("expected i64 count");
-                };
-                let ScalarValue::Int128(s) = b.columns[2].slice_row_scalar(r) else {
-                    panic!("expected i128 sum");
-                };
-                rows.push((k, c, s));
-            }
-        }
+        let mut rows: Vec<_> = batches
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(|r| {
+                    match (
+                        b.columns[0].slice_row_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                        b.columns[2].slice_row_scalar(r),
+                    ) {
+                        (ScalarValue::Int64(k), ScalarValue::Int64(c), ScalarValue::Int128(s)) => {
+                            (k, c, s)
+                        }
+                        other => panic!("unexpected row {other:?}"),
+                    }
+                })
+            })
+            .collect();
         rows.sort_unstable();
         rows
     }
 
-    #[test]
-    fn periodic_local_preagg_flushes_bound_table_and_match_reference() {
-        let schema = [LogicalType::Int64, LogicalType::Int64];
-        let spec = AggregateSpec {
-            group_by: vec![0],
-            aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
-            grouping_sets: Vec::new(),
-        };
-        let out_schema = aggregate_output_schema(&schema, &spec).unwrap();
-        let n_batches = if cfg!(miri) { 4usize } else { 12usize };
-        let per_batch = if cfg!(miri) { 96usize } else { 256usize };
-        let mut batches = Vec::with_capacity(n_batches);
-        for bi in 0..n_batches {
-            let mut ks = Vec::with_capacity(per_batch);
-            let mut vs = Vec::with_capacity(per_batch);
-            for i in 0..per_batch {
-                // 75% hot keys (0..20) + 25% rotating keys -> high local reduction (> 2x).
-                let k = if i % 4 != 0 {
-                    (i % 20) as i64
-                } else {
-                    20 + ((bi * 31 + i) % 140) as i64
-                };
-                ks.push(k);
-                vs.push((i % 7 + 1) as i64);
-            }
-            batches.push(make_i64_i64_batch(ks, vs));
-        }
-
-        let budget = BudgetPool::new(64 << 20, None);
-        let (ref_out, _) = aggregate_batches(
-            &batches,
-            &schema,
-            &spec,
-            &budget,
-            42,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-
-        let spilled = AtomicU64::new(0);
-        let mut w = WorkerGroupedState::new(
-            &spec,
-            &schema,
-            42,
-            64,
-            budget.register_default_reservation(),
-        )
-        .unwrap();
-        for b in &batches {
-            w.consume_batch(b, &spec, 42, &spilled).unwrap();
-        }
-        assert!(w.partitioned);
-        assert!(w.partial_partitions.is_some());
-        assert!(
-            w.raw_partitions.is_none(),
-            "high-reduction skewed input must stay in periodic local pre-agg"
-        );
-        assert!(w.local.is_some());
-
+    fn merge_inline(
+        workers: Vec<WorkerGroupedState>,
+        spec: &AggregateSpec,
+        schema: &[LogicalType],
+        seed: u64,
+        budget: &BudgetPool,
+        spilled: &AtomicU64,
+    ) -> Vec<OwnedBatch> {
+        let out_schema = aggregate_output_schema(schema, spec).unwrap();
         let mut sink = CollectBatchSink::new();
         merge_grouped_workers_into_sink(
-            vec![w],
-            &spec,
-            &schema,
+            workers,
+            spec,
+            schema,
             &out_schema,
-            42,
-            &budget,
-            &spilled,
+            seed,
+            budget,
+            spilled,
             &InlineExecutor,
             &NeverCancel,
             &mut sink,
         )
         .unwrap();
-        assert_eq!(collect_kv(sink.batches()), collect_kv(&ref_out));
+        sink.into_batches()
+    }
+
+    #[test]
+    fn periodic_local_preagg_flushes_bound_table_and_match_reference() {
+        let spec = count_sum_spec();
+        let (n_batches, per_batch) = if cfg!(miri) { (4, 96) } else { (12, 256) };
+        let batches: Vec<_> = (0..n_batches)
+            .map(|bi| {
+                i64_pair_batch(
+                    (0..per_batch)
+                        .map(|i| {
+                            if i % 4 != 0 {
+                                (i % 20) as i64
+                            } else {
+                                20 + ((bi * 31 + i) % 140) as i64
+                            }
+                        })
+                        .collect(),
+                    (0..per_batch).map(|i| (i % 7 + 1) as i64).collect(),
+                )
+            })
+            .collect();
+
+        let budget = BudgetPool::new(64 << 20, None);
+        let (ref_out, _) = aggregate_batches(
+            &batches,
+            &S_II,
+            &spec,
+            &budget,
+            42,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        let spilled = AtomicU64::new(0);
+        let mut w =
+            WorkerGroupedState::new(&spec, &S_II, 42, 64, budget.register_default_reservation())
+                .unwrap();
+        for b in &batches {
+            w.consume_batch(b, &spec, 42, &spilled).unwrap();
+        }
+        assert!(
+            w.partitioned
+                && w.partial_partitions.is_some()
+                && w.raw_partitions.is_none()
+                && w.local.is_some()
+        );
+        let out = merge_inline(vec![w], &spec, &S_II, 42, &budget, &spilled);
+        assert_eq!(collect_kv(&out), collect_kv(&ref_out));
         assert_eq!(budget.used(), 0);
     }
 
     #[test]
     fn low_reduction_unique_keys_fallback_to_raw_partitions_with_parity() {
-        let schema = [LogicalType::Int64, LogicalType::Int64];
-        let spec = AggregateSpec {
-            group_by: vec![0],
-            aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
-            grouping_sets: Vec::new(),
-        };
-        let out_schema = aggregate_output_schema(&schema, &spec).unwrap();
-        let n_batches = 4usize;
-        let per_batch = 80usize;
-        let mut batches = Vec::with_capacity(n_batches);
-        for bi in 0..n_batches {
-            let base = (bi * per_batch) as i64;
-            let ks: Vec<i64> = (base..base + per_batch as i64).collect();
-            let vs = vec![3i64; per_batch];
-            batches.push(make_i64_i64_batch(ks, vs));
-        }
-
+        let spec = count_sum_spec();
+        let (n_batches, per_batch) = (4usize, 80usize);
+        let batches: Vec<_> = (0..n_batches)
+            .map(|bi| {
+                let base = (bi * per_batch) as i64;
+                i64_pair_batch(
+                    (base..base + per_batch as i64).collect(),
+                    vec![3i64; per_batch],
+                )
+            })
+            .collect();
         let budget = BudgetPool::new(64 << 20, None);
         let spilled = AtomicU64::new(0);
-        let mut w = WorkerGroupedState::new(
-            &spec,
-            &schema,
-            17,
-            64,
-            budget.register_default_reservation(),
-        )
-        .unwrap();
+        let mut w =
+            WorkerGroupedState::new(&spec, &S_II, 17, 64, budget.register_default_reservation())
+                .unwrap();
         for b in &batches {
             w.consume_batch(b, &spec, 17, &spilled).unwrap();
         }
-        assert!(w.raw_partitions.is_some());
-        assert!(w.local.is_none());
-
-        let mut sink = CollectBatchSink::new();
-        merge_grouped_workers_into_sink(
-            vec![w],
-            &spec,
-            &schema,
-            &out_schema,
-            17,
-            &budget,
-            &spilled,
-            &InlineExecutor,
-            &NeverCancel,
-            &mut sink,
-        )
-        .unwrap();
-        let rows = collect_kv(sink.batches());
+        assert!(w.raw_partitions.is_some() && w.local.is_none());
+        let rows = collect_kv(&merge_inline(vec![w], &spec, &S_II, 17, &budget, &spilled));
         assert_eq!(rows.len(), n_batches * per_batch);
         assert!(rows.iter().all(|&(_, c, s)| c == 1 && s == 3));
         assert_eq!(budget.used(), 0);
@@ -1856,43 +1828,21 @@ mod scaling_tests {
     fn parallel_streaming_sink_and_bounded_parallel_partial_spill_parity() {
         use crate::host::{MemSpillIo, SpillIo};
 
-        struct SeqCheckingSink {
-            expected_seq: u64,
-            batches: Vec<OwnedBatch>,
-        }
-        impl BatchSink for SeqCheckingSink {
-            fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
-                assert_eq!(
-                    batch.batch_seq, self.expected_seq,
-                    "streamed hash_agg batch_seq must be strictly monotonic"
-                );
-                self.expected_seq += 1;
-                self.batches.push(batch);
-                Ok(())
-            }
-        }
-
-        let schema = [LogicalType::Int64, LogicalType::Int64];
-        let spec = AggregateSpec {
-            group_by: vec![0],
-            aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
-            grouping_sets: Vec::new(),
-        };
-        let out_schema = aggregate_output_schema(&schema, &spec).unwrap();
+        let spec = count_sum_spec();
+        let out_schema = aggregate_output_schema(&S_II, &spec).unwrap();
         let n_rows = if cfg!(miri) { 160usize } else { 2048usize };
-        let b0 = make_i64_i64_batch(
+        let b0 = i64_pair_batch(
             (0..n_rows as i64).map(|i| i % 200).collect(),
             (0..n_rows as i64).map(|i| (i % 11) + 1).collect(),
         );
-        let b1 = make_i64_i64_batch(
+        let b1 = i64_pair_batch(
             (0..n_rows as i64).map(|i| (i % 200) + 100).collect(),
             (0..n_rows as i64).map(|i| (i % 13) + 1).collect(),
         );
-
         let ref_budget = BudgetPool::new(64 << 20, None);
         let (ref_out, _) = aggregate_batches(
             &[b0.clone(), b1.clone()],
-            &schema,
+            &S_II,
             &spec,
             &ref_budget,
             71,
@@ -1902,35 +1852,19 @@ mod scaling_tests {
         .unwrap();
 
         let spill = Arc::new(MemSpillIo::new(32 << 20));
-        // 4 MiB budget allows bounded-parallel merge (> 1 worker) even when some partitions spill.
         let budget = BudgetPool::new(4 << 20, Some(Arc::clone(&spill) as _));
         let spilled = AtomicU64::new(0);
-        let mut w0 = WorkerGroupedState::new(
-            &spec,
-            &schema,
-            71,
-            32,
-            budget.register_default_reservation(),
-        )
-        .unwrap();
-        let mut w1 = WorkerGroupedState::new(
-            &spec,
-            &schema,
-            71,
-            32,
-            budget.register_default_reservation(),
-        )
-        .unwrap();
+        let mut w0 =
+            WorkerGroupedState::new(&spec, &S_II, 71, 32, budget.register_default_reservation())
+                .unwrap();
+        let mut w1 =
+            WorkerGroupedState::new(&spec, &S_II, 71, 32, budget.register_default_reservation())
+                .unwrap();
         w0.consume_batch(&b0, &spec, 71, &spilled).unwrap();
         w1.consume_batch(&b1, &spec, 71, &spilled).unwrap();
 
-        // Force only a subset of partitions (even buckets of w0) to spill so Wave 1 (in-memory)
-        // and Wave 2 (spilled, bounded-parallel) both execute concurrently on ThreadPoolExecutor.
         if let Some(pstore) = w0.partial_partitions.as_mut() {
-            let mut mask = [false; NUM_PARTITIONS];
-            for (i, slot) in mask.iter_mut().enumerate() {
-                *slot = i % 2 == 0;
-            }
+            let mask: [bool; NUM_PARTITIONS] = core::array::from_fn(|i| i % 2 == 0);
             pstore
                 .flush_selected_to_spill(Some(&mask), Some(&spilled))
                 .unwrap();
@@ -1938,14 +1872,11 @@ mod scaling_tests {
         assert!(spilled.load(AtomicOrdering::Relaxed) > 0);
 
         let exec = crate::host::ThreadPoolExecutor::new(4);
-        let mut sink = SeqCheckingSink {
-            expected_seq: 0,
-            batches: Vec::new(),
-        };
+        let mut sink = crate::engine::test_util::SeqSink::new();
         merge_grouped_workers_into_sink(
             vec![w0, w1],
             &spec,
-            &schema,
+            &S_II,
             &out_schema,
             71,
             &budget,
@@ -1956,8 +1887,7 @@ mod scaling_tests {
         )
         .unwrap();
         assert_eq!(collect_kv(&sink.batches), collect_kv(&ref_out));
-        assert_eq!(spill.spill_bytes(), 0);
-        assert_eq!(budget.used(), 0);
+        assert_eq!((spill.spill_bytes(), budget.used()), (0, 0));
     }
 
     #[test]
@@ -1966,35 +1896,53 @@ mod scaling_tests {
             BufferBacking, BufferBackingList, StringView, ValidityBitmap,
         };
 
-        // 1. Int64 compact raw partitions mixing i32-range keys, >i32::MAX keys, NULL keys, and NULL values.
-        let int_schema = [LogicalType::Int64, LogicalType::Float64];
-        let int_spec = AggregateSpec {
-            group_by: vec![0],
-            aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
-            grouping_sets: Vec::new(),
-        };
-        let int_out_schema = aggregate_output_schema(&int_schema, &int_spec).unwrap();
+        let spec = count_sum_spec();
         let n_rows = if cfg!(miri) { 96usize } else { 320usize };
-        let mut ks = Vec::with_capacity(n_rows);
-        let mut vs = Vec::with_capacity(n_rows);
-        let mut kbm = ValidityBitmap::all_valid(n_rows);
-        let mut vbm = ValidityBitmap::all_valid(n_rows);
-        for i in 0..n_rows {
-            if i % 19 == 0 {
-                kbm.set_null(i);
-                ks.push(0);
-            } else if i % 7 == 0 {
-                ks.push(i64::from(i32::MAX) + 100 + (i as i64 % 40));
-            } else {
-                ks.push(i as i64);
-            }
-            if i % 13 == 0 {
-                vbm.set_null(i);
-                vs.push(0.0);
-            } else {
-                vs.push((i % 17) as f64 + 0.5);
-            }
-        }
+        let collect_rows = |bs: &[OwnedBatch]| {
+            let mut r: Vec<_> = bs
+                .iter()
+                .flat_map(|b| {
+                    (0..b.len()).map(move |row| {
+                        (
+                            alloc::format!("{:?}", b.columns[0].slice_row_typed_scalar(row)),
+                            alloc::format!("{:?}", b.columns[1].slice_row_typed_scalar(row)),
+                            alloc::format!("{:?}", b.columns[2].slice_row_typed_scalar(row)),
+                        )
+                    })
+                })
+                .collect();
+            r.sort();
+            r
+        };
+
+        // 1. Int64 compact raw partitions mixing i32-range, >i32::MAX, NULL keys, and NULL values.
+        let int_schema = [LogicalType::Int64, LogicalType::Float64];
+        let (mut kbm, mut vbm) = (
+            ValidityBitmap::all_valid(n_rows),
+            ValidityBitmap::all_valid(n_rows),
+        );
+        let ks: Vec<i64> = (0..n_rows)
+            .map(|i| {
+                if i % 19 == 0 {
+                    kbm.set_null(i);
+                    0
+                } else if i % 7 == 0 {
+                    i64::from(i32::MAX) + 100 + (i as i64 % 40)
+                } else {
+                    i as i64
+                }
+            })
+            .collect();
+        let vs: Vec<f64> = (0..n_rows)
+            .map(|i| {
+                if i % 13 == 0 {
+                    vbm.set_null(i);
+                    0.0
+                } else {
+                    (i % 17) as f64 + 0.5
+                }
+            })
+            .collect();
         let b_int = VectorBatch::dense(
             vec![
                 ColumnVector::with_validity(LogicalType::Int64, ColumnData::FlatI64(ks), Some(kbm)),
@@ -2011,7 +1959,7 @@ mod scaling_tests {
         let (ref_int, _) = aggregate_batches(
             core::slice::from_ref(&b_int),
             &int_schema,
-            &int_spec,
+            &spec,
             &budget,
             55,
             &InlineExecutor,
@@ -2020,66 +1968,48 @@ mod scaling_tests {
         .unwrap();
         let spilled = AtomicU64::new(0);
         let mut wi = WorkerGroupedState::new(
-            &int_spec,
+            &spec,
             &int_schema,
             55,
             32,
             budget.register_default_reservation(),
         )
         .unwrap();
-        wi.consume_batch(&b_int, &int_spec, 55, &spilled).unwrap();
-        wi.consume_batch(&b_int, &int_spec, 55, &spilled).unwrap();
+        wi.consume_batch(&b_int, &spec, 55, &spilled).unwrap();
+        wi.consume_batch(&b_int, &spec, 55, &spilled).unwrap();
         assert!(wi.compact_raw.is_some());
-        let mut sink_i = CollectBatchSink::new();
-        merge_grouped_workers_into_sink(
-            vec![wi],
-            &int_spec,
-            &int_schema,
-            &int_out_schema,
-            55,
-            &budget,
-            &spilled,
-            &InlineExecutor,
-            &NeverCancel,
-            &mut sink_i,
-        )
-        .unwrap();
+        let out_i = merge_inline(vec![wi], &spec, &int_schema, 55, &budget, &spilled);
         let (ref_int2, _) = aggregate_batches(
             &[b_int.clone(), b_int],
             &int_schema,
-            &int_spec,
+            &spec,
             &budget,
             55,
             &InlineExecutor,
             &NeverCancel,
         )
         .unwrap();
-        let collect_rows = |bs: &[OwnedBatch]| {
-            let mut r = Vec::new();
-            for b in bs {
-                for row in 0..b.len() {
-                    r.push((
-                        alloc::format!("{:?}", b.columns[0].slice_row_typed_scalar(row)),
-                        alloc::format!("{:?}", b.columns[1].slice_row_typed_scalar(row)),
-                        alloc::format!("{:?}", b.columns[2].slice_row_typed_scalar(row)),
-                    ));
-                }
-            }
-            r.sort();
-            r
-        };
-        assert_eq!(collect_rows(sink_i.batches()), collect_rows(&ref_int2));
+        assert_eq!(collect_rows(&out_i), collect_rows(&ref_int2));
         assert!(!ref_int.is_empty());
         assert_eq!(budget.used(), 0);
 
         // 2. String compact raw partitions mixing inline, outline (>12B), long (>126B), NULL key, NULL val.
         let str_schema = [LogicalType::Utf8, LogicalType::Float64];
-        let str_out_schema = aggregate_output_schema(&str_schema, &int_spec).unwrap();
-        let mut arena = Vec::new();
-        let mut views = Vec::with_capacity(n_rows);
-        let mut svals = Vec::with_capacity(n_rows);
-        let mut skbm = ValidityBitmap::all_valid(n_rows);
-        let mut svbm = ValidityBitmap::all_valid(n_rows);
+        let (mut arena, mut views) = (Vec::new(), Vec::with_capacity(n_rows));
+        let (mut skbm, mut svbm) = (
+            ValidityBitmap::all_valid(n_rows),
+            ValidityBitmap::all_valid(n_rows),
+        );
+        let svals: Vec<f64> = (0..n_rows)
+            .map(|i| {
+                if i % 11 == 0 {
+                    svbm.set_null(i);
+                    0.0
+                } else {
+                    (i % 9) as f64 + 0.25
+                }
+            })
+            .collect();
         for i in 0..n_rows {
             if i % 23 == 0 {
                 skbm.set_null(i);
@@ -2098,12 +2028,6 @@ mod scaling_tests {
                     arena.extend_from_slice(s.as_bytes());
                     views.push(StringView::new_outline(s.as_bytes(), 0, off));
                 }
-            }
-            if i % 11 == 0 {
-                svbm.set_null(i);
-                svals.push(0.0);
-            } else {
-                svals.push((i % 9) as f64 + 0.25);
             }
         }
         let b_str = VectorBatch::dense(
@@ -2126,41 +2050,28 @@ mod scaling_tests {
             0,
         );
         let mut ws = WorkerGroupedState::new(
-            &int_spec,
+            &spec,
             &str_schema,
             91,
             32,
             budget.register_default_reservation(),
         )
         .unwrap();
-        ws.consume_batch(&b_str, &int_spec, 91, &spilled).unwrap();
-        ws.consume_batch(&b_str, &int_spec, 91, &spilled).unwrap();
+        ws.consume_batch(&b_str, &spec, 91, &spilled).unwrap();
+        ws.consume_batch(&b_str, &spec, 91, &spilled).unwrap();
         assert!(ws.compact_raw.is_some());
-        let mut sink_s = CollectBatchSink::new();
-        merge_grouped_workers_into_sink(
-            vec![ws],
-            &int_spec,
-            &str_schema,
-            &str_out_schema,
-            91,
-            &budget,
-            &spilled,
-            &InlineExecutor,
-            &NeverCancel,
-            &mut sink_s,
-        )
-        .unwrap();
+        let out_s = merge_inline(vec![ws], &spec, &str_schema, 91, &budget, &spilled);
         let (ref_str2, _) = aggregate_batches(
             &[b_str.clone(), b_str],
             &str_schema,
-            &int_spec,
+            &spec,
             &budget,
             91,
             &InlineExecutor,
             &NeverCancel,
         )
         .unwrap();
-        assert_eq!(collect_rows(sink_s.batches()), collect_rows(&ref_str2));
+        assert_eq!(collect_rows(&out_s), collect_rows(&ref_str2));
         assert_eq!(budget.used(), 0);
     }
 
@@ -2168,12 +2079,13 @@ mod scaling_tests {
     fn compact_raw_str_tight_budget_enforces_oom_before_slab_alloc() {
         use crate::model::columnar::{BufferBacking, BufferBackingList, StringView};
 
-        let limit = 1 << 20; // 1 MiB strict budget
+        let limit = 1 << 20;
         let budget = BudgetPool::new(limit, None);
-        let n_rows = if cfg!(miri) { 32usize } else { 256usize };
-        let payload_len = 64 * 1024; // 64 KiB per string (~16 MiB total if unbounded)
-        let mut arena = Vec::with_capacity(n_rows * payload_len);
-        let mut views = Vec::with_capacity(n_rows);
+        let (n_rows, payload_len) = (if cfg!(miri) { 32usize } else { 256usize }, 64 * 1024usize);
+        let (mut arena, mut views) = (
+            Vec::with_capacity(n_rows * payload_len),
+            Vec::with_capacity(n_rows),
+        );
         for i in 0..n_rows {
             let off = arena.len() as u32;
             let prefix = alloc::format!("big_key_{i:05}_");
@@ -2194,12 +2106,11 @@ mod scaling_tests {
                         buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
                     },
                 ),
-                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vec![1.0; n_rows])),
+                col_f64(vec![1.0; n_rows]),
             ],
             n_rows,
             0,
         );
-
         let mut compact = CompactRawPartitions::new(
             CompactRawKind::Str {
                 key_col: 0,
@@ -2207,19 +2118,17 @@ mod scaling_tests {
             },
             budget.register_default_reservation(),
         );
-        let err = compact.push_batch(&batch, 123).unwrap_err();
-        assert!(matches!(err, EngineError::OutOfMemory));
+        assert!(matches!(
+            compact.push_batch(&batch, 123).unwrap_err(),
+            EngineError::OutOfMemory
+        ));
         let alloc_bytes: usize = compact
             .buckets
             .iter()
             .map(CompactBucket::in_memory_bytes)
             .sum();
         assert_eq!(alloc_bytes, compact.budget.staged_bytes);
-        assert!(
-            alloc_bytes <= limit,
-            "slab allocation ({alloc_bytes}) must stay within 1 MiB budget ({limit})"
-        );
-        assert!(budget.used() <= limit);
+        assert!(alloc_bytes <= limit && budget.used() <= limit);
         drop(compact);
         assert_eq!(budget.used(), 0);
     }

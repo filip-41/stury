@@ -13,7 +13,7 @@ use stury::model::{Node, NodeKind, NodeRole, SourceError, TreeTape, node_flags};
 use stury::ops::query::{BatchTableSource, TableSource};
 use stury::{CapFlags, FormatId, WriteOptions};
 
-use crate::arrow::export::export_batch;
+use crate::arrow::export::export_batch_with_tz;
 use crate::arrow::import::import_batch_with_tz;
 use crate::arrow::stream::stream_from_batches;
 use crate::arrow::{ArrowArray, ArrowArrayStream, ArrowSchema};
@@ -350,7 +350,7 @@ doc_arrow_fns! {
             }).collect::<Result<Vec<_>, _>>()?;
             OwnedBatch::dense(cols, total, 0)
         };
-        let (schema, array) = export_batch(&names, batch)?;
+        let (schema, array) = export_batch_with_tz(&names, batch, &TimezoneTable::new())?;
         // SAFETY: `out_schema` and `out_array` validated non-NULL above.
         unsafe { write_out(out_schema, schema, "out_schema")?; write_out(out_array, array, "out_array") }
     };

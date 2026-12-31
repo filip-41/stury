@@ -41,8 +41,7 @@ use stury::ops::schema::{
 
 use self::position::prov_byte_span;
 use self::schema_ctx::{
-    LoadedSchema, extract_schema_ref_string, head_slice_4k, resolve_jailed_schema_path,
-    uri_to_local_path,
+    extract_schema_ref_string, head_slice_4k, resolve_jailed_schema_path, uri_to_local_path,
 };
 use super::RunExit;
 use super::args::CliOptions;
@@ -263,8 +262,52 @@ enum ReaderEvent {
 }
 
 struct CachedSchema {
-    loaded: LoadedSchema,
+    doc: SchemaDoc,
     stamp: Option<(SystemTime, u64)>,
+}
+
+fn param_doc_uri(params: Option<&SV>) -> Option<&str> {
+    params
+        .and_then(|p| s_get(p, "textDocument"))
+        .and_then(|td| s_str(td, "uri"))
+}
+
+fn parse_range_offsets(doc: &DocEntry, range: &SV, enc: PosEncoding) -> Option<(usize, usize)> {
+    let (sp, ep) = (s_get(range, "start")?, s_get(range, "end")?);
+    let (sl, sc, el, ec) = (
+        s_usize(sp, "line")?,
+        s_usize(sp, "character")?,
+        s_usize(ep, "line")?,
+        s_usize(ep, "character")?,
+    );
+    let s_off = doc.line_index.to_byte_offset(&doc.text, sl, sc, enc).ok()?;
+    let e_off = doc.line_index.to_byte_offset(&doc.text, el, ec, enc).ok()?;
+    Some((s_off, e_off))
+}
+
+fn lookup_doc_schema<'a>(
+    global: Option<&'a SchemaDoc>,
+    doc_schemas: &'a HashMap<PathBuf, CachedSchema>,
+    doc: &DocEntry,
+) -> Option<&'a SchemaDoc> {
+    global.or_else(|| {
+        doc.schema_key
+            .as_ref()
+            .and_then(|p| doc_schemas.get(p))
+            .map(|c| &c.doc)
+    })
+}
+
+fn lookup_cached_session<'a>(
+    cache: &'a VecDeque<ParsedCacheEntry>,
+    uri: &str,
+    doc: &DocEntry,
+) -> Option<&'a EditSession> {
+    cache
+        .iter()
+        .rev()
+        .find(|e| e.uri == uri && e.version == doc.version && e.format == doc.format)
+        .and_then(|e| e.session.as_ref())
 }
 
 fn schema_file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
@@ -285,7 +328,7 @@ struct LspState {
     default_format: Option<F>,
     formatting_enabled: bool,
     pos_encoding: PosEncoding,
-    schema: Option<LoadedSchema>,
+    schema: Option<SchemaDoc>,
     doc_schemas: HashMap<PathBuf, CachedSchema>,
     doc_schema_order: VecDeque<PathBuf>,
     schema_scratch: ValidateScratch,
@@ -310,7 +353,7 @@ impl LspState {
             default_format: o.from,
             formatting_enabled: !o.lsp_no_formatting,
             pos_encoding: PosEncoding::Utf16,
-            schema: schema.map(LoadedSchema::from_doc),
+            schema,
             doc_schemas: HashMap::new(),
             doc_schema_order: VecDeque::new(),
             schema_scratch: ValidateScratch::new(),
@@ -362,11 +405,7 @@ impl LspState {
     }
 
     fn cached_session(&self, uri: &str, doc: &DocEntry) -> Option<&EditSession> {
-        self.parsed_cache
-            .iter()
-            .rev()
-            .find(|e| e.uri == uri && e.version == doc.version && e.format == doc.format)
-            .and_then(|e| e.session.as_ref())
+        lookup_cached_session(&self.parsed_cache, uri, doc)
     }
 
     fn insert_cancelled_id(&mut self, id: String) {
@@ -468,7 +507,7 @@ impl LspState {
                     self.doc_schemas.insert(
                         sp.clone(),
                         CachedSchema {
-                            loaded: LoadedSchema::from_doc(doc),
+                            doc,
                             stamp: cur_stamp,
                         },
                     );
@@ -510,13 +549,8 @@ impl LspState {
         }
     }
 
-    fn schema_for_doc(&self, doc: &DocEntry) -> Option<&LoadedSchema> {
-        self.schema.as_ref().or_else(|| {
-            doc.schema_key
-                .as_ref()
-                .and_then(|p| self.doc_schemas.get(p))
-                .map(|c| &c.loaded)
-        })
+    fn schema_for_doc(&self, doc: &DocEntry) -> Option<&SchemaDoc> {
+        lookup_doc_schema(self.schema.as_ref(), &self.doc_schemas, doc)
     }
 
     fn should_debounce(&self, doc: &DocEntry) -> bool {
@@ -618,44 +652,35 @@ impl LspState {
             let (sl, sc) = idx.to_position(text, off, enc);
             let (el, ec) = idx.to_position(text, end_off, enc);
             diags.push(lsp_diag(sl, sc, el, ec.max(sc), 1, "stury", &e.message));
-        } else {
-            let active_schema = self.schema.as_ref().or_else(|| {
-                doc.schema_key
-                    .as_ref()
-                    .and_then(|p| self.doc_schemas.get(p))
-                    .map(|c| &c.loaded)
-            });
-            if let Some(loaded) = active_schema {
-                let mut opts = ValidateOptions::default();
-                opts.max_errors = MAX_DIAGS;
-                let rep = super::schema::validate_doc_bytes(
-                    &loaded.doc,
-                    fmt,
-                    text.as_bytes(),
-                    &opts,
-                    &ReadOptions::default(),
-                    &mut self.schema_scratch,
-                    Some(cancel_tok),
-                );
-                if rep.cancelled {
-                    return None;
-                }
-                for (f, detail) in rep.result.findings.iter().zip(&rep.details).take(MAX_DIAGS) {
-                    let off = f.loc.as_ref().map_or(0, |l| l.offset);
-                    let len = f.loc.as_ref().map_or(1, |l| l.length.max(1));
-                    let (sl, sc) = idx.to_position(text, off, enc);
-                    let (el, ec) =
-                        idx.to_position(text, off.saturating_add(len).min(text.len()), enc);
-                    let msg = if detail.instance_path.is_empty() {
-                        format!("[{}] {}", detail.rule_id, f.message)
-                    } else {
-                        format!(
-                            "[{}] {} ({})",
-                            detail.rule_id, f.message, detail.instance_path
-                        )
-                    };
-                    diags.push(lsp_diag(sl, sc, el, ec, 1, "stury-schema", &msg));
-                }
+        } else if let Some(sdoc) = lookup_doc_schema(self.schema.as_ref(), &self.doc_schemas, doc) {
+            let mut opts = ValidateOptions::default();
+            opts.max_errors = MAX_DIAGS;
+            let rep = super::schema::validate_doc_bytes(
+                sdoc,
+                fmt,
+                text.as_bytes(),
+                &opts,
+                &ReadOptions::default(),
+                &mut self.schema_scratch,
+                Some(cancel_tok),
+            );
+            if rep.cancelled {
+                return None;
+            }
+            for (f, detail) in rep.result.findings.iter().zip(&rep.details).take(MAX_DIAGS) {
+                let off = f.loc.as_ref().map_or(0, |l| l.offset);
+                let len = f.loc.as_ref().map_or(1, |l| l.length.max(1));
+                let (sl, sc) = idx.to_position(text, off, enc);
+                let (el, ec) = idx.to_position(text, off.saturating_add(len).min(text.len()), enc);
+                let msg = if detail.instance_path.is_empty() {
+                    format!("[{}] {}", detail.rule_id, f.message)
+                } else {
+                    format!(
+                        "[{}] {} ({})",
+                        detail.rule_id, f.message, detail.instance_path
+                    )
+                };
+                diags.push(lsp_diag(sl, sc, el, ec, 1, "stury-schema", &msg));
             }
         }
         Some(publish_diags(uri, version, diags))
@@ -813,23 +838,7 @@ impl LspState {
                             doc.line_index = LineIndex::new(&doc.text);
                             line_index_dirty = false;
                         }
-                        let (Some(start_pos), Some(end_pos)) =
-                            (s_get(range, "start"), s_get(range, "end"))
-                        else {
-                            continue;
-                        };
-                        let (Some(sl), Some(sc), Some(el), Some(ec)) = (
-                            s_usize(start_pos, "line"),
-                            s_usize(start_pos, "character"),
-                            s_usize(end_pos, "line"),
-                            s_usize(end_pos, "character"),
-                        ) else {
-                            continue;
-                        };
-                        let (Ok(s_off), Ok(e_off)) = (
-                            doc.line_index.to_byte_offset(&doc.text, sl, sc, enc),
-                            doc.line_index.to_byte_offset(&doc.text, el, ec, enc),
-                        ) else {
+                        let Some((s_off, e_off)) = parse_range_offsets(doc, range, enc) else {
                             continue;
                         };
                         if s_off > e_off {
@@ -907,10 +916,7 @@ impl LspState {
                 self.schedule_diagnostics(uri, false, out);
             }
             "textDocument/didClose" => {
-                if let Some(uri) = params
-                    .and_then(|p| s_get(p, "textDocument"))
-                    .and_then(|td| s_str(td, "uri"))
-                {
+                if let Some(uri) = param_doc_uri(params) {
                     self.evict_parsed_cache(uri);
                     if let Some(old) = self.docs.remove(uri) {
                         self.total_bytes = self.total_bytes.saturating_sub(old.text.len());
@@ -920,10 +926,7 @@ impl LspState {
                 }
             }
             "textDocument/didSave" => {
-                if let Some(uri) = params
-                    .and_then(|p| s_get(p, "textDocument"))
-                    .and_then(|td| s_str(td, "uri"))
-                {
+                if let Some(uri) = param_doc_uri(params) {
                     self.evict_saved_schema(uri, out);
                     self.refresh_doc_schema(uri, true);
                     self.schedule_diagnostics(uri, true, out);
@@ -974,16 +977,10 @@ impl LspState {
             sf("change", SV::Int64(2)),
             sf("save", s_obj(vec![sb("includeText", false)])),
         ]);
-        let triggers = vec![
-            SV::Utf8("\"".into()),
-            SV::Utf8(":".into()),
-            SV::Utf8(".".into()),
-            SV::Utf8("=".into()),
-            SV::Utf8(" ".into()),
-            SV::Utf8("<".into()),
-            SV::Utf8("#".into()),
-            SV::Utf8("*".into()),
-        ];
+        let triggers: Vec<SV> = ["\"", ":", ".", "=", " ", "<", "#", "*"]
+            .into_iter()
+            .map(|s| SV::Utf8(s.into()))
+            .collect();
         let caps = s_obj(vec![
             ss("positionEncoding", self.pos_encoding.as_str()),
             sf("textDocumentSync", sync),
@@ -1043,39 +1040,51 @@ impl LspState {
         Ok(Some((uri, byte_off)))
     }
 
-    fn handle_hover(&mut self, id: SV, params: Option<&SV>) -> String {
-        let (uri, byte_off) = match self.resolve_doc_pos(&id, params, "Invalid hover params") {
+    fn with_doc_pos(
+        &mut self,
+        id: SV,
+        params: Option<&SV>,
+        invalid_msg: &str,
+        empty_val: SV,
+        f: impl FnOnce(&Self, &str, &DocEntry, Option<&EditSession>, usize) -> Result<SV, &'static str>,
+    ) -> String {
+        let (uri, byte_off) = match self.resolve_doc_pos(&id, params, invalid_msg) {
             Ok(Some(v)) => v,
-            Ok(None) => return rpc_ok(id, SV::Null),
+            Ok(None) => return rpc_ok(id, empty_val),
             Err(e) => return e,
         };
         let doc = &self.docs[&uri];
         let session = self.cached_session(&uri, doc);
-        let schema = self.schema_for_doc(doc);
-        match completion_hover::build_hover(doc, byte_off, schema, session) {
-            Some(md) => rpc_ok(
-                id,
-                s_obj(vec![sf(
-                    "contents",
-                    s_obj(vec![ss("kind", "markdown"), ss("value", md)]),
-                )]),
-            ),
-            None => rpc_ok(id, SV::Null),
+        match f(self, &uri, doc, session, byte_off) {
+            Ok(val) => rpc_ok(id, val),
+            Err(msg) => rpc_err(id, RPC_INVALID_PARAMS, msg),
         }
     }
 
+    fn handle_hover(&mut self, id: SV, params: Option<&SV>) -> String {
+        self.with_doc_pos(
+            id,
+            params,
+            "Invalid hover params",
+            SV::Null,
+            |this, _, doc, s, off| {
+                let md = completion_hover::build_hover(doc, off, this.schema_for_doc(doc), s);
+                Ok(md.map_or(SV::Null, |v| {
+                    s_obj(vec![sf(
+                        "contents",
+                        s_obj(vec![ss("kind", "markdown"), ss("value", v)]),
+                    )])
+                }))
+            },
+        )
+    }
+
     fn handle_document_symbol(&mut self, id: SV, params: Option<&SV>) -> String {
-        let Some(uri) = params
-            .and_then(|p| s_get(p, "textDocument"))
-            .and_then(|td| s_str(td, "uri"))
-        else {
+        let Some(uri) = param_doc_uri(params) else {
             return rpc_err(id, RPC_INVALID_PARAMS, "Missing textDocument.uri");
         };
         let uri_owned = uri.to_owned();
-        if !self.docs.contains_key(&uri_owned) {
-            return rpc_ok(id, SV::List(Vec::new()));
-        }
-        if self.docs[&uri_owned].too_large {
+        if self.docs.get(&uri_owned).is_none_or(|d| d.too_large) {
             return rpc_ok(id, SV::List(Vec::new()));
         }
         self.ensure_parsed_cache(&uri_owned);
@@ -1192,23 +1201,27 @@ impl LspState {
     }
 
     fn handle_completion(&mut self, id: SV, params: Option<&SV>) -> String {
-        let (uri, byte_off) = match self.resolve_doc_pos(&id, params, "Invalid completion params") {
-            Ok(Some(v)) => v,
-            Ok(None) => return rpc_ok(id, SV::List(Vec::new())),
-            Err(e) => return e,
-        };
-        let doc = &self.docs[&uri];
-        let session = self.cached_session(&uri, doc);
-        let schema = self.schema_for_doc(doc);
-        let items = completion_hover::build_completions(doc, byte_off, schema, session);
-        rpc_ok(id, SV::List(items))
+        self.with_doc_pos(
+            id,
+            params,
+            "Invalid completion params",
+            SV::List(Vec::new()),
+            |this, _, doc, s, off| {
+                Ok(SV::List(completion_hover::build_completions(
+                    doc,
+                    off,
+                    this.schema_for_doc(doc),
+                    s,
+                )))
+            },
+        )
     }
 
     fn handle_code_action(&mut self, id: SV, params: Option<&SV>) -> String {
         let Some(p) = params else {
             return rpc_err(id, RPC_INVALID_PARAMS, "Missing codeAction params");
         };
-        let Some(uri) = s_get(p, "textDocument").and_then(|td| s_str(td, "uri")) else {
+        let Some(uri) = param_doc_uri(Some(p)) else {
             return rpc_err(id, RPC_INVALID_PARAMS, "Missing textDocument.uri");
         };
         let uri_owned = uri.to_owned();
@@ -1218,17 +1231,9 @@ impl LspState {
         self.ensure_parsed_cache(&uri_owned);
         let doc = &self.docs[&uri_owned];
         let enc = self.pos_encoding;
-        let req_range = s_get(p, "range").and_then(|r| {
-            let sp = s_get(r, "start")?;
-            let ep = s_get(r, "end")?;
-            let sl = s_usize(sp, "line")?;
-            let sc = s_usize(sp, "character")?;
-            let el = s_usize(ep, "line")?;
-            let ec = s_usize(ep, "character")?;
-            let s_off = doc.line_index.to_byte_offset(&doc.text, sl, sc, enc).ok()?;
-            let e_off = doc.line_index.to_byte_offset(&doc.text, el, ec, enc).ok()?;
-            Some((s_off.min(e_off), s_off.max(e_off)))
-        });
+        let req_range = s_get(p, "range")
+            .and_then(|r| parse_range_offsets(doc, r, enc))
+            .map(|(s, e)| (s.min(e), s.max(e)));
         let only_kinds: Option<Vec<String>> = s_get(p, "context")
             .and_then(|c| s_get(c, "only"))
             .and_then(|o| match o {
@@ -1242,18 +1247,8 @@ impl LspState {
                 ),
                 _ => None,
             });
-        let schema = self.schema.as_ref().or_else(|| {
-            doc.schema_key
-                .as_ref()
-                .and_then(|k| self.doc_schemas.get(k))
-                .map(|c| &c.loaded)
-        });
-        let session = self
-            .parsed_cache
-            .iter()
-            .rev()
-            .find(|e| e.uri == uri_owned && e.version == doc.version && e.format == doc.format)
-            .and_then(|e| e.session.as_ref());
+        let schema = lookup_doc_schema(self.schema.as_ref(), &self.doc_schemas, doc);
+        let session = lookup_cached_session(&self.parsed_cache, &uri_owned, doc);
         let actions = code_actions::build_code_actions(
             &uri_owned,
             doc,
@@ -1268,51 +1263,45 @@ impl LspState {
     }
 
     fn handle_definition(&mut self, id: SV, params: Option<&SV>) -> String {
-        let (uri, byte_off) = match self.resolve_doc_pos(&id, params, "Invalid definition params") {
-            Ok(Some(v)) => v,
-            Ok(None) => return rpc_ok(id, SV::Null),
-            Err(e) => return e,
-        };
-        let doc = &self.docs[&uri];
-        let session = self.cached_session(&uri, doc);
-        match nav_rename::find_definition(&uri, doc, byte_off, self.pos_encoding, session) {
-            Some(loc) => rpc_ok(id, loc),
-            None => rpc_ok(id, SV::Null),
-        }
+        self.with_doc_pos(
+            id,
+            params,
+            "Invalid definition params",
+            SV::Null,
+            |this, uri, doc, s, off| {
+                Ok(
+                    nav_rename::find_definition(uri, doc, off, this.pos_encoding, s)
+                        .unwrap_or(SV::Null),
+                )
+            },
+        )
     }
 
     fn handle_prepare_rename(&mut self, id: SV, params: Option<&SV>) -> String {
-        let (uri, byte_off) =
-            match self.resolve_doc_pos(&id, params, "Invalid prepareRename params") {
-                Ok(Some(v)) => v,
-                Ok(None) => return rpc_ok(id, SV::Null),
-                Err(e) => return e,
-            };
-        let doc = &self.docs[&uri];
-        let session = self.cached_session(&uri, doc);
-        match nav_rename::prepare_rename(doc, byte_off, self.pos_encoding, session) {
-            Some(res) => rpc_ok(id, res),
-            None => rpc_ok(id, SV::Null),
-        }
+        self.with_doc_pos(
+            id,
+            params,
+            "Invalid prepareRename params",
+            SV::Null,
+            |this, _, doc, s, off| {
+                Ok(nav_rename::prepare_rename(doc, off, this.pos_encoding, s).unwrap_or(SV::Null))
+            },
+        )
     }
 
     fn handle_rename(&mut self, id: SV, params: Option<&SV>) -> String {
-        let (uri, byte_off) = match self.resolve_doc_pos(&id, params, "Invalid rename params") {
-            Ok(Some(v)) => v,
-            Ok(None) => return rpc_ok(id, SV::Null),
-            Err(e) => return e,
-        };
-        let Some(new_name) = params.and_then(|p| s_str(p, "newName")) else {
-            return rpc_err(id, RPC_INVALID_PARAMS, "Missing rename newName");
-        };
-        let doc = &self.docs[&uri];
-        let session = self.cached_session(&uri, doc);
-        match nav_rename::compute_rename(&uri, doc, byte_off, new_name, self.pos_encoding, session)
-        {
-            Ok(Some(edit)) => rpc_ok(id, edit),
-            Ok(None) => rpc_ok(id, SV::Null),
-            Err(msg) => rpc_err(id, RPC_INVALID_PARAMS, msg),
-        }
+        let new_name = params.and_then(|p| s_str(p, "newName"));
+        self.with_doc_pos(
+            id,
+            params,
+            "Invalid rename params",
+            SV::Null,
+            |this, uri, doc, s, off| {
+                let nn = new_name.ok_or("Missing rename newName")?;
+                nav_rename::compute_rename(uri, doc, off, nn, this.pos_encoding, s)
+                    .map(|opt| opt.unwrap_or(SV::Null))
+            },
+        )
     }
 }
 
@@ -1464,7 +1453,7 @@ fn merge_spans(a: Option<(usize, usize)>, b: Option<(usize, usize)>) -> Option<(
     }
 }
 
-fn tape_leaf_span(node: stury::model::Node) -> Option<(usize, usize)> {
+pub(super) fn tape_leaf_span(node: stury::model::Node) -> Option<(usize, usize)> {
     let kind = node.kind();
     if node.is_container()
         || (node.flags() & node_flags::IN_ARENA) != 0

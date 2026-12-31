@@ -16,7 +16,7 @@ use core::{cmp::Ordering, fmt};
 
 use crate::model::columnar::hash::{
     MERSENNE_P, cmp_i64_f64, cmp_u64_f64, hash_bytes, mersenne_residue_f64, mersenne_residue_i64,
-    mersenne_residue_u64, mix64,
+    mersenne_residue_u64, mix64, mul_mod_p, pow_mod_p,
 };
 use crate::model::cst::{driver::ValueSpec, helpers::canonical_decimal, layout::EditError};
 use crate::model::write::{
@@ -658,17 +658,7 @@ impl<K: Copy> KeyedIndex<K> {
 
 // RFC 6901 JSON Pointer utilities
 
-#[inline]
-#[must_use]
-fn encode_pointer<S: AsRef<str>>(segments: &[S]) -> String {
-    crate::model::pointer::encode(segments)
-}
-
-#[inline]
-#[must_use]
-fn join_pointer(parent: &str, seg: &str) -> String {
-    crate::model::pointer::join(parent, seg)
-}
+use crate::model::pointer::{encode as encode_pointer, join as join_pointer};
 
 fn decode_pointer(pointer: &str) -> Result<Vec<String>, PatchError> {
     crate::model::pointer::parse_segments(pointer).ok_or_else(|| PatchError::InvalidPointer {
@@ -695,25 +685,6 @@ const HASH_TAG_TIMESTAMP64: u64 = 0xcccc_dddd_eeee_ffff;
 
 const INV_10_MOD_P: u64 = MERSENNE_P - (MERSENNE_P - 1) / 10;
 
-#[inline]
-const fn mersenne_mul_p(a: u64, b: u64) -> u64 {
-    let prod = (a as u128) * (b as u128);
-    let r = ((prod as u64) & MERSENNE_P) + ((prod >> 61) as u64);
-    if r >= MERSENNE_P { r - MERSENNE_P } else { r }
-}
-
-const fn mersenne_pow_p(mut base: u64, mut exp: u64) -> u64 {
-    let mut acc = 1u64;
-    while exp > 0 {
-        if (exp & 1) != 0 {
-            acc = mersenne_mul_p(acc, base);
-        }
-        base = mersenne_mul_p(base, base);
-        exp >>= 1;
-    }
-    acc
-}
-
 fn mersenne_residue_decimal(raw: &[u8]) -> Option<u64> {
     let (neg, digits, exp) = canonical_decimal(raw)?;
     if digits.is_empty() {
@@ -721,18 +692,22 @@ fn mersenne_residue_decimal(raw: &[u8]) -> Option<u64> {
     }
     let mut r = 0u64;
     for &d in &digits {
-        r = mersenne_mul_p(r, 10) + u64::from(d - b'0');
+        r = mul_mod_p(r, 10) + u64::from(d - b'0');
         if r >= MERSENNE_P {
             r -= MERSENNE_P;
         }
     }
     let exp_mod = (exp.unsigned_abs() % u128::from(MERSENNE_P - 1)) as u64;
-    let factor = if exp >= 0 {
-        mersenne_pow_p(10, exp_mod)
+    let base = if exp >= 0 { 10 } else { INV_10_MOD_P };
+    let (lo, hi) = (exp_mod as u32, (exp_mod >> 32) as u32);
+    let factor = if hi == 0 {
+        pow_mod_p(base, lo)
     } else {
-        mersenne_pow_p(INV_10_MOD_P, exp_mod)
+        let p31 = pow_mod_p(base, 1u32 << 31);
+        let p32 = mul_mod_p(p31, p31);
+        mul_mod_p(pow_mod_p(base, lo), pow_mod_p(p32, hi))
     };
-    let scaled = mersenne_mul_p(r, factor);
+    let scaled = mul_mod_p(r, factor);
     Some(if neg && scaled != 0 {
         MERSENNE_P - scaled
     } else {

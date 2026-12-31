@@ -7,11 +7,13 @@ use stury::formats::parquet::{ParquetReadOptions, ParquetSource, read_parquet_ba
 use stury::host::{InlineExecutor, NeverCancel};
 use stury::model::columnar::hash::hash_scalar;
 use stury::model::columnar::{
-    BATCH_SIZE, BudgetAccount, CmpOp, ColumnPredicate, DynamicFilter, DynamicFilterConfig,
+    BATCH_SIZE, BudgetAccount, ColumnPredicate, DynamicFilter, DynamicFilterConfig,
     DynamicFilterSlot, LogicalType, PredicateOp, ScalarValue, ScanPredicate, VectorBatch,
     apply_dynamic_filters_to_batch, eval_column_predicate,
 };
-use stury_fuzz::{TrackingBudget, fuzz_read_at};
+use stury_fuzz::{
+    TrackingBudget, batch_row_count, canonical_scalar_debug, cmp_op_for_byte, fuzz_read_at,
+};
 
 const MAX_FUZZ_INPUT: usize = 65_536;
 const FUZZ_BUDGET_BYTES: usize = 256 * 1024;
@@ -82,29 +84,13 @@ fn make_col0_predicate(mode: u8, ty: &LogicalType) -> ScanPredicate {
                 },
             }
         }
-        _ => {
-            let cmp = match (mode >> 3) & 7 {
-                0 => CmpOp::Eq,
-                1 => CmpOp::Ne,
-                2 => CmpOp::Lt,
-                3 => CmpOp::Le,
-                4 => CmpOp::Gt,
-                _ => CmpOp::Ge,
-            };
-            let val = typed_scalar_for(raw_n, mode, ty);
-            ScanPredicate {
-                col: 0,
-                op: PredicateOp::Cmp(cmp, val),
-            }
-        }
-    }
-}
-
-fn canonical_scalar(s: &ScalarValue) -> String {
-    match s {
-        ScalarValue::Float64(f) if f.is_nan() => String::from("Float64(NaN)"),
-        ScalarValue::Float64(f) if *f == 0.0 => String::from("Float64(0.0)"),
-        _ => format!("{s:?}"),
+        _ => ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(
+                cmp_op_for_byte(mode >> 3),
+                typed_scalar_for(raw_n, mode, ty),
+            ),
+        },
     }
 }
 
@@ -113,7 +99,7 @@ fn push_row(rows: &mut Vec<Vec<String>>, batch: &VectorBatch<'_>, phys: usize) {
         batch
             .columns
             .iter()
-            .map(|c| canonical_scalar(&c.slice_row_typed_scalar(phys)))
+            .map(|c| canonical_scalar_debug(&c.slice_row_typed_scalar(phys)))
             .collect(),
     );
 }
@@ -241,9 +227,8 @@ fuzz_target!(|data: &[u8]| {
             &NeverCancel,
         )
         .expect("read_parquet_batches failed after bounded ParquetSource succeeded");
-        let got_rows: usize = batches.iter().map(VectorBatch::len).sum();
         assert_eq!(
-            got_rows,
+            batch_row_count(&batches),
             exp_all.len(),
             "read_parquet_batches row count mismatch"
         );

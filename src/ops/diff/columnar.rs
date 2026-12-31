@@ -272,18 +272,6 @@ fn cells_equal(a: &ColumnVector<'_>, ra: usize, b: &ColumnVector<'_>, rb: usize)
     }
 }
 
-#[inline]
-fn scalar_as_decimal(s: &ScalarValue) -> Option<(i128, i8)> {
-    match *s {
-        ScalarValue::Int32(x) => Some((i128::from(x), 0)),
-        ScalarValue::Int64(x) => Some((i128::from(x), 0)),
-        ScalarValue::UInt64(x) => Some((i128::from(x), 0)),
-        ScalarValue::Int128(x) => Some((x, 0)),
-        ScalarValue::Decimal128 { value, scale, .. } => Some((value, scale)),
-        _ => None,
-    }
-}
-
 fn scalars_cell_equal(a: &ScalarValue, b: &ScalarValue) -> bool {
     use alloc::collections::BTreeMap;
     fn var(bytes: &[u8]) -> Option<VariantRef<'_>> {
@@ -296,30 +284,8 @@ fn scalars_cell_equal(a: &ScalarValue, b: &ScalarValue) -> bool {
             return false;
         }
         match (lhs, rhs) {
-            (ScalarValue::Null, ScalarValue::Null) | (ScalarValue::Absent, ScalarValue::Absent) => {
-            }
-            (ScalarValue::Bool(x), ScalarValue::Bool(y)) => {
-                if x != y {
-                    return false;
-                }
-            }
             (ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
                 if !eq_f64_canonical(*x, *y) {
-                    return false;
-                }
-            }
-            (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => {
-                if x != y {
-                    return false;
-                }
-            }
-            (ScalarValue::Binary(x), ScalarValue::Binary(y)) => {
-                if x != y {
-                    return false;
-                }
-            }
-            (ScalarValue::Date32(x), ScalarValue::Date32(y)) => {
-                if x != y {
                     return false;
                 }
             }
@@ -366,24 +332,23 @@ fn scalars_cell_equal(a: &ScalarValue, b: &ScalarValue) -> bool {
                             .map(|((_, vx), (_, vy))| (vx, vy, depth + 1)),
                     );
                 } else {
-                    let mut mx: BTreeMap<&str, Vec<&ScalarValue>> = BTreeMap::new();
-                    let mut my: BTreeMap<&str, Vec<&ScalarValue>> = BTreeMap::new();
-                    for (k, v) in xs {
-                        mx.entry(k.as_ref()).or_default().push(v);
+                    fn group<'a>(
+                        fs: &'a [(alloc::boxed::Box<str>, ScalarValue)],
+                    ) -> BTreeMap<&'a str, Vec<&'a ScalarValue>> {
+                        let mut m: BTreeMap<&'a str, Vec<&'a ScalarValue>> = BTreeMap::new();
+                        for (k, v) in fs {
+                            m.entry(k.as_ref()).or_default().push(v);
+                        }
+                        m
                     }
-                    for (k, v) in ys {
-                        my.entry(k.as_ref()).or_default().push(v);
-                    }
+                    let (mx, my) = (group(xs), group(ys));
                     if mx.len() != my.len() {
                         return false;
                     }
                     for (k, vxs) in mx {
-                        let Some(vys) = my.get(k) else {
+                        let Some(vys) = my.get(k).filter(|v| v.len() == vxs.len()) else {
                             return false;
                         };
-                        if vxs.len() != vys.len() {
-                            return false;
-                        }
                         stack.extend(
                             vxs.into_iter()
                                 .zip(vys)
@@ -393,13 +358,15 @@ fn scalars_cell_equal(a: &ScalarValue, b: &ScalarValue) -> bool {
                 }
             }
             (ScalarValue::Float64(f), other) | (other, ScalarValue::Float64(f)) => {
-                if scalar_as_decimal(other)
+                if other
+                    .as_view()
+                    .as_decimal()
                     .is_none_or(|(v, s)| cmp_decimal_vs_f64(v, s, *f) != Some(Ordering::Equal))
                 {
                     return false;
                 }
             }
-            _ => match (scalar_as_decimal(lhs), scalar_as_decimal(rhs)) {
+            _ => match (lhs.as_view().as_decimal(), rhs.as_view().as_decimal()) {
                 (Some((va, sa)), Some((vb, sb)))
                     if cmp_decimal128_exact(va, sa, vb, sb) == Ordering::Equal => {}
                 (Some(_), Some(_)) => return false,

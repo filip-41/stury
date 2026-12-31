@@ -279,10 +279,29 @@ fn reject_distinct(distinct: bool, offset: usize, name: &str) -> Result<(), SqlE
     Ok(())
 }
 
-fn extract_quantile_arg(arg: Option<&SqlExpr>, offset: usize, msg: &str) -> Result<f64, SqlError> {
+fn parse_quantile_arg(arg: Option<&SqlExpr>, offset: usize, name: &str) -> Result<f64, SqlError> {
     arg.and_then(eval_const_f64)
         .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
-        .ok_or_else(|| sem(offset, msg))
+        .ok_or_else(|| {
+            sem(
+                offset,
+                format!("{name} requires a constant quantile q in [0.0, 1.0]"),
+            )
+        })
+}
+
+fn push_agg_input(
+    pre_exprs: &mut Vec<ExprId>,
+    pre_cols: &mut Vec<BoundCol>,
+    prefix: &str,
+    ai: usize,
+    eid: ExprId,
+    ty: LogicalType,
+) -> usize {
+    let idx = pre_exprs.len();
+    pre_exprs.push(eid);
+    pre_cols.push(BoundCol::bare(format!("{prefix}_{ai}"), ty));
+    idx
 }
 
 struct GroupExpr {
@@ -406,10 +425,14 @@ impl<'a> Binder<'a> {
         if !matches!(f_ty.unwrap_dict(), LogicalType::Bool | LogicalType::Null) {
             f_id = self.plan.exprs_mut().cast(f_id, LogicalType::Bool);
         }
-        let fi = pre_exprs.len();
-        pre_exprs.push(f_id);
-        pre_cols.push(BoundCol::bare(format!("_agg_flt_{ai}"), LogicalType::Bool));
-        Ok(Some(fi))
+        Ok(Some(push_agg_input(
+            pre_exprs,
+            pre_cols,
+            "_agg_flt",
+            ai,
+            f_id,
+            LogicalType::Bool,
+        )))
     }
 
     fn wrap_filtered_expr(
@@ -487,9 +510,7 @@ impl<'a> Binder<'a> {
                 ));
             }
             let (arg_eid, arg_ty) = self.bind_expr(&args[0], in_scope)?;
-            let col_i = pre_exprs.len();
-            pre_exprs.push(arg_eid);
-            pre_cols.push(BoundCol::bare(format!("_agg_in_{ai}"), arg_ty.clone()));
+            let col_i = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, arg_eid, arg_ty.clone());
             let filter_col =
                 self.bind_agg_filter_col(filter.as_deref(), ai, in_scope, pre_exprs, pre_cols)?;
             return Ok((
@@ -510,12 +531,8 @@ impl<'a> Binder<'a> {
             }
             let (val_eid, val_ty) = self.bind_expr(&args[0], in_scope)?;
             let (ord_eid, ord_ty) = self.bind_expr(&args[1], in_scope)?;
-            let val_i = pre_exprs.len();
-            pre_exprs.push(val_eid);
-            pre_cols.push(BoundCol::bare(format!("_agg_in_{ai}"), val_ty.clone()));
-            let ord_i = pre_exprs.len();
-            pre_exprs.push(ord_eid);
-            pre_cols.push(BoundCol::bare(format!("_agg_ord_{ai}"), ord_ty));
+            let val_i = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, val_eid, val_ty.clone());
+            let ord_i = push_agg_input(pre_exprs, pre_cols, "_agg_ord", ai, ord_eid, ord_ty);
             let filter_col =
                 self.bind_agg_filter_col(filter.as_deref(), ai, in_scope, pre_exprs, pre_cols)?;
             let op = if lname == "arg_max" {
@@ -544,12 +561,8 @@ impl<'a> Binder<'a> {
             let (val_eid, val_ty) = self.bind_expr(&args[0], in_scope)?;
             let (sep_eid, sep_ty) = self.bind_expr(&args[1], in_scope)?;
             let eff = self.wrap_filtered_expr(filter.as_deref(), val_eid, in_scope)?;
-            let val_i = pre_exprs.len();
-            pre_exprs.push(eff);
-            pre_cols.push(BoundCol::bare(format!("_agg_in_{ai}"), val_ty));
-            let sep_i = pre_exprs.len();
-            pre_exprs.push(sep_eid);
-            pre_cols.push(BoundCol::bare(format!("_agg_sep_{ai}"), sep_ty));
+            let val_i = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, eff, val_ty);
+            let sep_i = push_agg_input(pre_exprs, pre_cols, "_agg_sep", ai, sep_eid, sep_ty);
             return Ok((
                 AggOp::StringAgg {
                     col: val_i,
@@ -576,9 +589,7 @@ impl<'a> Binder<'a> {
             self.bind_expr(first, in_scope)?
         };
         let eff = self.wrap_filtered_expr(filter.as_deref(), arg_eid, in_scope)?;
-        let pi = pre_exprs.len();
-        pre_exprs.push(eff);
-        pre_cols.push(BoundCol::bare(format!("_agg_in_{ai}"), arg_ty.clone()));
+        let pi = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, eff, arg_ty.clone());
         if let Some(res) = bind_standard_agg_op(&lname, pi, *distinct, &arg_ty) {
             return Ok(res);
         }
@@ -594,43 +605,33 @@ impl<'a> Binder<'a> {
             ("var_samp" | "variance", false) => Ok((AggOp::VarSamp(pi), LogicalType::Float64)),
             ("var_pop", false) => Ok((AggOp::VarPop(pi), LogicalType::Float64)),
             ("median", false) => Ok((AggOp::Median(pi), LogicalType::Float64)),
-            ("quantile_cont", false) => {
-                let q = extract_quantile_arg(
-                    args.get(1),
-                    offset,
-                    "QUANTILE_CONT requires a constant quantile q in [0.0, 1.0]",
-                )?;
-                Ok((AggOp::QuantileCont { col: pi, q }, LogicalType::Float64))
-            }
-            ("quantile_disc", false) => {
-                let q = extract_quantile_arg(
-                    args.get(1),
-                    offset,
-                    "QUANTILE_DISC requires a constant quantile q in [0.0, 1.0]",
-                )?;
-                Ok((
-                    AggOp::QuantileDisc { col: pi, q },
-                    arg_ty.unwrap_dict().clone(),
-                ))
-            }
+            ("quantile_cont", false) => Ok((
+                AggOp::QuantileCont {
+                    col: pi,
+                    q: parse_quantile_arg(args.get(1), offset, "QUANTILE_CONT")?,
+                },
+                LogicalType::Float64,
+            )),
+            ("quantile_disc", false) => Ok((
+                AggOp::QuantileDisc {
+                    col: pi,
+                    q: parse_quantile_arg(args.get(1), offset, "QUANTILE_DISC")?,
+                },
+                arg_ty.unwrap_dict().clone(),
+            )),
             ("approx_count_distinct" | "approx_distinct", _) => {
                 Ok((AggOp::ApproxCountDistinct(pi), LogicalType::Int64))
             }
-            ("approx_quantile" | "approx_percentile", false) => {
-                let q = extract_quantile_arg(
-                    args.get(1),
-                    offset,
-                    "APPROX_QUANTILE requires a numeric quantile in [0, 1]",
-                )?;
-                Ok((AggOp::ApproxQuantile { col: pi, q }, LogicalType::Float64))
-            }
+            ("approx_quantile" | "approx_percentile", false) => Ok((
+                AggOp::ApproxQuantile {
+                    col: pi,
+                    q: parse_quantile_arg(args.get(1), offset, "APPROX_QUANTILE")?,
+                },
+                LogicalType::Float64,
+            )),
             ("approx_quantile_rel", false) => {
                 let q = match args.get(1) {
-                    Some(arg) => extract_quantile_arg(
-                        Some(arg),
-                        offset,
-                        "APPROX_QUANTILE_REL requires a numeric quantile in [0, 1]",
-                    )?,
+                    Some(arg) => parse_quantile_arg(Some(arg), offset, "APPROX_QUANTILE_REL")?,
                     None => 0.5,
                 };
                 let alpha = match args.get(2) {

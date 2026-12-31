@@ -10,11 +10,12 @@ use crate::engine::stdlib::{
 };
 use crate::ir::{Op, SqPrimType, SqSpecs, SqTypeSpec};
 use crate::model::columnar::TimeUnit;
+use crate::model::datetime::valid_iso_time;
 use crate::model::{NodeKind as NK, SPAN_OFFSET_MASK, node_flags, offset_to_line_col};
 
 use super::super::jq::{EvalLimits, type_name_of};
 use super::super::jq_exec::JqRuntimeHooks;
-use super::super::store::{MAX_JSON_DEPTH, VmStore, tape_next_sibling};
+use super::super::store::{MAX_JSON_DEPTH, VmStore};
 use super::super::value::{ValueHandle as VH, ValueTag as VT};
 use super::{
     SqHostHook, as_f64, as_i64, check_sq_mem, find_entry, make_obj, raw_f64, raw_i64,
@@ -128,82 +129,6 @@ pub(super) fn eval_cast_time(
             };
             part.map(VH::from_i64)
                 .ok_or_else(|| alloc::format!("unknown date_part unit '{unit}'"))
-        }
-    }
-}
-
-pub(super) fn vh_merge_patch(
-    target: VH,
-    patch: VH,
-    st: &mut VmStore<'_>,
-    limits: EvalLimits<'_>,
-) -> Result<VH, String> {
-    struct Frame {
-        te: Vec<(String, VH)>,
-        pend: Vec<(String, VH)>,
-        cur_key: String,
-        cur_pos: Option<usize>,
-    }
-
-    let Ok(mut root_pe) = vh_to_obj(patch, st) else {
-        return Ok(patch);
-    };
-    root_pe.reverse();
-    let mut stack = vec![Frame {
-        te: vh_to_obj(target, st).unwrap_or_default(),
-        pend: root_pe,
-        cur_key: String::new(),
-        cur_pos: None,
-    }];
-    let mut work = 0usize;
-    loop {
-        limits.check_work(&mut work, "merge_patch work budget exceeded")?;
-        check_sq_mem(st, limits, "merge_patch exceeds memory limit")?;
-        let next_item = stack.last_mut().unwrap().pend.pop();
-        if let Some((k, v)) = next_item {
-            if unwrap_val(v, st).tag() == VT::Null {
-                stack.last_mut().unwrap().te.retain(|(ek, _)| ek != &k);
-                continue;
-            }
-            if let Ok(mut child_pe) = vh_to_obj(v, st) {
-                if stack.len() >= MAX_JSON_DEPTH {
-                    return Err(String::from("merge_patch exceeds the depth limit"));
-                }
-                let frame = stack.last_mut().unwrap();
-                let pos = frame.te.iter().position(|(ek, _)| ek == &k);
-                let child_te = pos
-                    .and_then(|p| vh_to_obj(frame.te[p].1, st).ok())
-                    .unwrap_or_default();
-                frame.cur_key = k;
-                frame.cur_pos = pos;
-                child_pe.reverse();
-                stack.push(Frame {
-                    te: child_te,
-                    pend: child_pe,
-                    cur_key: String::new(),
-                    cur_pos: None,
-                });
-            } else {
-                let frame = stack.last_mut().unwrap();
-                if let Some(pos) = frame.te.iter().position(|(ek, _)| ek == &k) {
-                    frame.te[pos].1 = v;
-                } else {
-                    frame.te.push((k, v));
-                }
-            }
-        } else {
-            let done = stack.pop().unwrap();
-            let obj = make_obj(done.te, st);
-            check_sq_mem(st, limits, "merge_patch exceeds memory limit")?;
-            let Some(parent) = stack.last_mut() else {
-                return Ok(obj);
-            };
-            if let Some(pos) = parent.cur_pos {
-                parent.te[pos].1 = obj;
-            } else {
-                let key = core::mem::take(&mut parent.cur_key);
-                parent.te.push((key, obj));
-            }
         }
     }
 }
@@ -468,34 +393,6 @@ pub(super) fn tree_node_loc(
     Some(make_obj(rec, st))
 }
 
-fn is_valid_iso_time(s: &str) -> bool {
-    let b = s.as_bytes();
-    let p2 = |i: usize| {
-        (b[i].is_ascii_digit() && b[i + 1].is_ascii_digit())
-            .then(|| (b[i] - b'0') * 10 + (b[i + 1] - b'0'))
-    };
-    if b.len() < 8 || b[2] != b':' || b[5] != b':' {
-        return false;
-    }
-    if !matches!((p2(0), p2(3), p2(6)), (Some(h), Some(m), Some(s)) if h <= 23 && m <= 59 && s <= 60)
-    {
-        return false;
-    }
-    let mut rest = &b[8..];
-    if let Some(after) = rest.strip_prefix(b".") {
-        let n = after.iter().take_while(|c| c.is_ascii_digit()).count();
-        if n == 0 {
-            return false;
-        }
-        rest = &after[n..];
-    }
-    matches!(rest, b"" | b"Z" | b"z")
-        || (rest.len() == 6
-            && matches!(rest[0], b'+' | b'-')
-            && rest[3] == b':'
-            && rest[1..3].iter().chain(&rest[4..6]).all(u8::is_ascii_digit))
-}
-
 pub(super) fn validate_vh_type(
     val: VH,
     tid: u32,
@@ -537,7 +434,7 @@ pub(super) fn validate_vh_type(
                             .str_ref(&u)
                             .is_some_and(|s| parse_iso_date32(s).is_some())
                 }
-                SqPrimType::Time => st.str_ref(&u).is_some_and(is_valid_iso_time),
+                SqPrimType::Time => st.str_ref(&u).is_some_and(valid_iso_time),
                 SqPrimType::DateTime => {
                     u.tag() == VT::Timestamp64
                         || st
@@ -638,33 +535,28 @@ pub(crate) fn tree_markup_field(
     missing: VH,
     st: &mut VmStore<'_>,
 ) -> Option<VH> {
+    let att = st.clone_attached_tape(tid)?;
+    let tape = att.as_tape();
+    let (nodes, node) = (tape.nodes(), *tape.nodes().get(nidx as usize)?);
+    let kind = node
+        .kind()
+        .filter(|k| matches!(k, NK::Document | NK::Element))?;
+    let end = (nidx as usize)
+        .saturating_add(node.n() as usize)
+        .min(nodes.len());
+    let mut cur = if kind == NK::Element {
+        tape.first_content(nidx)
+    } else {
+        nidx as usize + 1
+    };
     let mut matches = Vec::new();
-    {
-        let tv = st.tape_view(tid)?;
-        let (nodes, node) = (tv.nodes, *tv.nodes.get(nidx as usize)?);
-        let kind = node
-            .kind()
-            .filter(|k| matches!(k, NK::Document | NK::Element))?;
-        let end = (nidx as usize)
-            .saturating_add(node.n() as usize)
-            .min(nodes.len());
-        let mut cur =
-            nidx as usize + 1 + usize::from(kind == NK::Element && nidx as usize + 1 < end);
-        if kind == NK::Element {
-            while cur + 1 < end && nodes[cur + 1].kind() == Some(NK::Attr) {
-                cur += 2;
-            }
+    while cur < end {
+        if nodes[cur].kind() == Some(NK::Element)
+            && crate::engine::nav::index::elem_tag_qname(tape, cur as u32) == kb
+        {
+            matches.push(cur as u32);
         }
-        let mut buf = Vec::new();
-        while cur < end {
-            if nodes[cur].kind() == Some(NK::Element)
-                && cur + 1 < end
-                && tv.key_bytes(nodes[cur + 1], &mut buf) == kb
-            {
-                matches.push(cur as u32);
-            }
-            cur = tape_next_sibling(nodes, cur);
-        }
+        cur = tape.next_sibling(cur);
     }
     Some(match matches.as_slice() {
         [] => missing,

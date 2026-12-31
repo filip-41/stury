@@ -17,7 +17,6 @@ mod plan;
 #[cfg(feature = "query-core")]
 pub use bytecode::{
     ACC_STEP_BACKTRACK, Instr, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind, JqProgram, Op,
-    on_backtrack,
 };
 
 /// Evaluation mode for cross-language `~lang{...}` / `~lang#{...}#` embedded queries.

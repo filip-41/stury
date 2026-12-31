@@ -11,10 +11,10 @@ use crate::model::columnar::{
     VariantMetadata, VariantRef, cmp_decimal_vs_f64, cmp_decimal128_exact, decode_variant_framed,
     timestamp_to_nanos,
 };
+use crate::model::value_view::ValueView;
 use crate::model::{NodeKind as NK, node_flags};
 
 use super::jq::{NodeKey, NodeRef, UnpackedNode as UN, unpack_node};
-use super::jq_math::handle_as_f64;
 use super::store::{VmStore, subslice_offset, tape_next_sibling};
 use super::value::{
     ARENA_FLAG_SHARED, ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT,
@@ -548,69 +548,90 @@ fn try_add_or_sub_numbers(
     ))
 }
 
+#[inline(always)]
+fn mix_hash(acc: &mut u64, v: u64) {
+    *acc = (*acc ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+}
+
+fn mix_scalar_view(acc: &mut u64, seed: u64, view: ValueView<'_>) {
+    use crate::model::columnar::hash::hash_bytes;
+    let mix_f64 = |acc: &mut u64, f: f64| {
+        mix_hash(acc, 4);
+        mix_hash(
+            acc,
+            if f.is_nan() {
+                f64::NAN.to_bits()
+            } else if f == 0.0 {
+                0
+            } else {
+                f.to_bits()
+            },
+        );
+    };
+    match view {
+        ValueView::Absent => mix_hash(acc, 0),
+        ValueView::Null => mix_hash(acc, 1),
+        ValueView::Bool(b) => mix_hash(acc, 2 + u64::from(b)),
+        ValueView::Int32(n) => mix_f64(acc, f64::from(n)),
+        ValueView::Int64(n) => mix_f64(acc, n as f64),
+        ValueView::UInt64(n) => mix_f64(acc, n as f64),
+        ValueView::Int128(n) => mix_f64(acc, n.get() as f64),
+        ValueView::Float64(f) => mix_f64(acc, f),
+        ValueView::Decimal128 { value, scale, .. } => {
+            mix_f64(acc, decimal_to_f64(value.get(), scale))
+        }
+        ValueView::BigInt { neg, limbs } => {
+            let mag = limbs.iter().rev().fold(0.0f64, |a, &w| {
+                a * 18_446_744_073_709_551_616.0 + (w as f64)
+            });
+            let f = if neg { -mag } else { mag };
+            if !f.is_finite() {
+                mix_hash(acc, 4);
+                mix_hash(acc, 0x5a5a_5a5a_5a5a_5a5a);
+                mix_hash(acc, u64::from(neg));
+                for &limb in limbs {
+                    mix_hash(acc, limb);
+                }
+            } else {
+                mix_f64(acc, f);
+            }
+        }
+        ValueView::Utf8(b) => {
+            mix_hash(acc, 5);
+            mix_hash(acc, hash_bytes(b, seed));
+        }
+        ValueView::Binary(b) => {
+            mix_hash(acc, 6);
+            mix_hash(acc, hash_bytes(b, seed));
+        }
+        ValueView::Date32(d) => {
+            mix_hash(acc, 7);
+            mix_hash(acc, d as u64);
+        }
+        ValueView::Timestamp64 { ticks, unit, .. } => {
+            let ns = timestamp_to_nanos(ticks, unit);
+            mix_hash(acc, 8);
+            mix_hash(acc, ns as u64);
+            mix_hash(acc, (ns >> 64) as u64);
+        }
+        _ => mix_hash(acc, 11),
+    }
+}
+
 /// Mixes a seeded shallow hash of `h` into `acc`, normalizing numeric values (`-0.0 == +0.0`,
 /// `Int`/`UInt`/`Decimal`/`BigInt` -> canonical f64 or exact BigInt limbs), `TreeNode`, and
 /// `VariantRef` containers consistently across `jq` and `sq`.
 pub(super) fn mix_shallow_hash(acc: &mut u64, seed: u64, h: VH, st: &VmStore<'_>) {
-    use crate::model::columnar::TimeUnit;
-    use crate::model::columnar::hash::hash_bytes;
-
-    let mut mix = |v: u64| *acc = (*acc ^ v).wrapping_mul(0x0000_0100_0000_01b3);
-    let mix_f64 = |mix: &mut dyn FnMut(u64), f: f64| {
-        mix(4);
-        if f.is_nan() {
-            mix(f64::NAN.to_bits());
-        } else if f == 0.0 {
-            mix(0);
-        } else {
-            mix(f.to_bits());
-        }
-    };
     let u = if h.tag() == VT::Annotated {
         st.unwrap_annotated(h)
     } else {
         h
     };
+    if let Some(view) = super::handle_as_view(&u, st) {
+        mix_scalar_view(acc, seed, view);
+        return;
+    }
     match u.tag() {
-        VT::Absent => mix(0),
-        VT::Null => mix(1),
-        VT::Bool => mix(2 + u64::from(u.as_bool().unwrap_or(false))),
-        VT::Int | VT::UInt | VT::Float | VT::Decimal64 | VT::ArenaDecimal128 | VT::ArenaBigInt => {
-            let f = handle_as_f64(u, st).unwrap_or(0.0);
-            if u.tag() == VT::ArenaBigInt && !f.is_finite() {
-                mix(4);
-                mix(0x5a5a_5a5a_5a5a_5a5a);
-                if let Some(slot) = u.arena_slot()
-                    && let Some(ASK::BigInt(bi)) = st.arena.slot(slot).map(|s| &s.kind)
-                {
-                    mix(u64::from(bi.neg));
-                    for &limb in &bi.limbs {
-                        mix(limb);
-                    }
-                }
-            } else {
-                mix_f64(&mut mix, f);
-            }
-        }
-        VT::StrInline | VT::StrSpan => {
-            mix(5);
-            mix(hash_bytes(st.str_bytes(&u), seed));
-        }
-        VT::BytesInline | VT::BytesSpan => {
-            mix(6);
-            mix(hash_bytes(st.str_bytes(&u), seed));
-        }
-        VT::Date32 => {
-            mix(7);
-            mix(u.as_date32().unwrap_or(0) as u64);
-        }
-        VT::Timestamp64 => {
-            let (t, _, unit) = u.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
-            let ns = timestamp_to_nanos(t, unit);
-            mix(8);
-            mix(ns as u64);
-            mix((ns >> 64) as u64);
-        }
         VT::ArenaArr => {
             let len = u
                 .arena_slot()
@@ -619,8 +640,8 @@ pub(super) fn mix_shallow_hash(acc: &mut u64, seed: u64, h: VH, st: &VmStore<'_>
                     ASK::Array(v) => v.len(),
                     _ => 0,
                 });
-            mix(9);
-            mix(len as u64);
+            mix_hash(acc, 9);
+            mix_hash(acc, len as u64);
         }
         VT::ArenaObj => {
             let len = u
@@ -630,57 +651,50 @@ pub(super) fn mix_shallow_hash(acc: &mut u64, seed: u64, h: VH, st: &VmStore<'_>
                     ASK::Object(o) => o.entries.len(),
                     _ => 0,
                 });
-            mix(10);
-            mix(len as u64);
+            mix_hash(acc, 10);
+            mix_hash(acc, len as u64);
         }
         VT::TreeNode => {
             if let Some((tid, nidx)) = u.as_tree_node()
                 && let Some(tv) = st.tape_view(tid)
                 && let Some(&node) = tv.nodes.get(nidx as usize)
             {
+                if let Some(sh) = tv.decode_scalar_inline(node) {
+                    mix_shallow_hash(acc, seed, sh, st);
+                    return;
+                }
                 match node.kind() {
-                    Some(NK::Null) | None => mix(1),
-                    Some(NK::False) => mix(2),
-                    Some(NK::True) => mix(3),
-                    Some(NK::Int | NK::Uint | NK::Float | NK::Number | NK::Decimal64) => {
-                        let f = if let Some(sh) = tv.decode_scalar_inline(node) {
-                            handle_as_f64(sh, st).unwrap_or(0.0)
-                        } else {
-                            core::str::from_utf8(tv.raw_bytes(node).unwrap_or(b"0"))
-                                .ok()
-                                .and_then(|s| s.parse::<f64>().ok())
-                                .unwrap_or(0.0)
-                        };
-                        mix_f64(&mut mix, f);
+                    Some(NK::Null) | None => mix_scalar_view(acc, seed, ValueView::Null),
+                    Some(NK::Number) => {
+                        let f = core::str::from_utf8(tv.raw_bytes(node).unwrap_or(b"0"))
+                            .ok()
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        mix_scalar_view(acc, seed, ValueView::Float64(f));
                     }
                     Some(NK::Bytes) => {
-                        mix(6);
-                        mix(hash_bytes(tv.raw_bytes(node).unwrap_or(&[]), seed));
-                    }
-                    Some(NK::Date32 | NK::Timestamp64) => {
-                        if let Some(sh) = tv.decode_scalar_inline(node) {
-                            mix_shallow_hash(acc, seed, sh, st);
-                        } else {
-                            mix(11);
-                        }
+                        mix_scalar_view(
+                            acc,
+                            seed,
+                            ValueView::Binary(tv.raw_bytes(node).unwrap_or(&[])),
+                        );
                     }
                     Some(NK::Array) => {
-                        mix(9);
-                        mix(u64::from(tv.container_len(nidx).unwrap_or(0)));
+                        mix_hash(acc, 9);
+                        mix_hash(acc, u64::from(tv.container_len(nidx).unwrap_or(0)));
                     }
                     Some(NK::Object) => {
-                        mix(10);
-                        mix(tv.container_len_jq(nidx as usize).unwrap_or(0) as u64);
+                        mix_hash(acc, 10);
+                        mix_hash(acc, tv.container_len_jq(nidx as usize).unwrap_or(0) as u64);
                     }
                     _ => {
                         let mut tmp = Vec::new();
-                        mix(5);
-                        mix(hash_bytes(tv.key_bytes(node, &mut tmp), seed));
+                        mix_scalar_view(acc, seed, ValueView::Utf8(tv.key_bytes(node, &mut tmp)));
                     }
                 }
                 return;
             }
-            mix(11);
+            mix_hash(acc, 11);
         }
         VT::VariantRef => {
             if let Some(vref) =
@@ -692,31 +706,25 @@ pub(super) fn mix_shallow_hash(acc: &mut u64, seed: u64, h: VH, st: &VmStore<'_>
                 }
                 match vref {
                     VariantRef::Decimal16 { value, scale } => {
-                        mix_f64(&mut mix, decimal_to_f64(value, scale));
+                        mix_scalar_view(acc, seed, ValueView::decimal128(value, 38, scale));
                     }
-                    VariantRef::Str(s) => {
-                        mix(5);
-                        mix(hash_bytes(s, seed));
-                    }
-                    VariantRef::Binary(b) => {
-                        mix(6);
-                        mix(hash_bytes(b, seed));
-                    }
+                    VariantRef::Str(s) => mix_scalar_view(acc, seed, ValueView::Utf8(s)),
+                    VariantRef::Binary(b) => mix_scalar_view(acc, seed, ValueView::Binary(b)),
                     VariantRef::Array(a) => {
-                        mix(9);
-                        mix(a.len() as u64);
+                        mix_hash(acc, 9);
+                        mix_hash(acc, a.len() as u64);
                     }
                     VariantRef::Object(o) => {
-                        mix(10);
-                        mix(o.len() as u64);
+                        mix_hash(acc, 10);
+                        mix_hash(acc, o.len() as u64);
                     }
-                    _ => mix(11),
+                    _ => mix_hash(acc, 11),
                 }
                 return;
             }
-            mix(11);
+            mix_hash(acc, 11);
         }
-        _ => mix(11),
+        _ => mix_hash(acc, 11),
     }
 }
 

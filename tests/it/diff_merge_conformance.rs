@@ -775,118 +775,85 @@ fn merge_jsonc_conflicts_strategies_and_git_markers() {
 "#;
 
     // 1. Default Fail strategy reports exact conflict paths, kinds, and values.
-    let res = merge_cst(
-        base,
-        ours,
-        theirs,
-        FormatId::Jsonc,
-        &MergeOptions::default(),
-    )
-    .unwrap();
-    let MergeResult::Conflicts { output, conflicts } = res else {
+    let run_merge = |strategy: ConflictStrategy| {
+        merge_cst(
+            base,
+            ours,
+            theirs,
+            FormatId::Jsonc,
+            &MergeOptions {
+                strategy,
+                ..MergeOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let MergeResult::Conflicts { output, conflicts } = run_merge(ConflictStrategy::Fail) else {
         panic!("expected conflicts");
     };
     assert_eq!(conflicts.len(), 3, "expected 3 conflicts: {conflicts:?}");
     let c_host = conflicts.iter().find(|c| c.path == "/host").unwrap();
     assert_eq!(c_host.kind, ConflictKind::ModifyModify);
-    assert_eq!(c_host.base, Some(DiffValue::String("localhost".into())));
-    assert_eq!(c_host.ours, Some(DiffValue::String("ours.local".into())));
     assert_eq!(
-        c_host.theirs,
-        Some(DiffValue::String("theirs.local".into()))
+        (&c_host.base, &c_host.ours, &c_host.theirs),
+        (
+            &Some(DiffValue::String("localhost".into())),
+            &Some(DiffValue::String("ours.local".into())),
+            &Some(DiffValue::String("theirs.local".into())),
+        )
     );
-
-    let c_list = conflicts.iter().find(|c| c.path == "/list").unwrap();
-    assert_eq!(c_list.kind, ConflictKind::ArrayConcurrentEdit);
-
-    let c_shape = conflicts.iter().find(|c| c.path == "/shape").unwrap();
-    assert_eq!(c_shape.kind, ConflictKind::TypeChange);
+    assert_eq!(
+        conflicts.iter().find(|c| c.path == "/list").unwrap().kind,
+        ConflictKind::ArrayConcurrentEdit
+    );
+    assert_eq!(
+        conflicts.iter().find(|c| c.path == "/shape").unwrap().kind,
+        ConflictKind::TypeChange
+    );
 
     // Non-conflicting edit (/mode -> "prod") IS applied to output while preserving comment!
     let out_str = core::str::from_utf8(&output).unwrap();
-    assert!(out_str.contains("// keep me"));
-    assert!(out_str.contains("\"prod\""));
+    assert!(out_str.contains("// keep me") && out_str.contains("\"prod\""));
 
-    // 2. Strategy::Ours resolves cleanly in favor of ours.
-    let ours_res = merge_cst(
-        base,
-        ours,
-        theirs,
-        FormatId::Jsonc,
-        &MergeOptions {
-            strategy: ConflictStrategy::Ours,
-            ..MergeOptions::default()
-        },
-    )
-    .unwrap();
-    let MergeResult::Clean(ours_bytes) = ours_res else {
-        panic!("expected clean with Strategy::Ours");
-    };
-    let ours_val = parse_cst_value(&ours_bytes, FormatId::Jsonc);
-    assert_eq!(
-        ours_val.get_field("host"),
-        Some(&DiffValue::String("ours.local".into()))
-    );
-    assert_eq!(
-        ours_val.get_field("mode"),
-        Some(&DiffValue::String("prod".into()))
-    );
-
-    // 3. Strategy::Theirs resolves cleanly in favor of theirs.
-    let theirs_res = merge_cst(
-        base,
-        ours,
-        theirs,
-        FormatId::Jsonc,
-        &MergeOptions {
-            strategy: ConflictStrategy::Theirs,
-            ..MergeOptions::default()
-        },
-    )
-    .unwrap();
-    let MergeResult::Clean(theirs_bytes) = theirs_res else {
-        panic!("expected clean with Strategy::Theirs");
-    };
-    let theirs_val = parse_cst_value(&theirs_bytes, FormatId::Jsonc);
-    assert_eq!(
-        theirs_val.get_field("host"),
-        Some(&DiffValue::String("theirs.local".into()))
-    );
-    assert_eq!(theirs_val.get_field("port"), Some(&DiffValue::Int(8081)));
+    // 2-3. Strategy::Ours & Strategy::Theirs resolve cleanly.
+    for (strat, exp_host, extra_k, extra_v) in [
+        (
+            ConflictStrategy::Ours,
+            "ours.local",
+            "mode",
+            DiffValue::String("prod".into()),
+        ),
+        (
+            ConflictStrategy::Theirs,
+            "theirs.local",
+            "port",
+            DiffValue::Int(8081),
+        ),
+    ] {
+        let MergeResult::Clean(bytes) = run_merge(strat) else {
+            panic!("expected clean with {strat:?}");
+        };
+        let val = parse_cst_value(&bytes, FormatId::Jsonc);
+        assert_eq!(
+            val.get_field("host"),
+            Some(&DiffValue::String(exp_host.into()))
+        );
+        assert_eq!(val.get_field(extra_k), Some(&extra_v));
+    }
 
     // 4. Strategy::Markers renders git-style conflict markers.
-    let mark_res = merge_cst(
-        base,
-        ours,
-        theirs,
-        FormatId::Jsonc,
-        &MergeOptions {
-            strategy: ConflictStrategy::Markers,
-            ..MergeOptions::default()
-        },
-    )
-    .unwrap();
     let MergeResult::Conflicts {
         output: marked,
         conflicts: mconflicts,
-    } = mark_res
+    } = run_merge(ConflictStrategy::Markers)
     else {
         panic!("expected Conflicts with Strategy::Markers");
     };
     assert_eq!(mconflicts.len(), 3);
     let mtext = core::str::from_utf8(&marked).unwrap();
-    assert!(
-        mtext.contains("<<<<<<< ours (/host)"),
-        "missing ours marker: {mtext}"
-    );
-    assert!(
-        mtext.contains("======="),
-        "missing separator marker: {mtext}"
-    );
-    assert!(
-        mtext.contains(">>>>>>> theirs"),
-        "missing theirs marker: {mtext}"
-    );
+    for marker in ["<<<<<<< ours (/host)", "=======", ">>>>>>> theirs"] {
+        assert!(mtext.contains(marker), "missing {marker}: {mtext}");
+    }
 }
 
 #[test]

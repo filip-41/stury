@@ -973,6 +973,15 @@ mod tests {
     use crate::model::columnar::ScalarValue;
     use alloc::string::String;
 
+    fn mk_jq(code: Vec<Instr>, consts: Vec<ScalarValue>, names: Vec<&str>) -> JqProgram {
+        JqProgram::new(
+            code,
+            consts,
+            names.into_iter().map(String::from).collect(),
+            EvalDialect::Jq2vl,
+        )
+    }
+
     fn run_prog(
         prog: &JqProgram,
         input: ValueHandle,
@@ -991,7 +1000,7 @@ mod tests {
 
     #[test]
     fn cow_shared_propagation_and_100k_reduce_linear() {
-        let prog1 = JqProgram::new(
+        let prog1 = mk_jq(
             vec![
                 Instr::new(Op::LoadInput, 0),
                 Instr::new(Op::Comma, 7),
@@ -1009,7 +1018,6 @@ mod tests {
                 ScalarValue::List(vec![ScalarValue::Int64(2)]),
             ],
             vec![],
-            EvalDialect::Jq2vl,
         );
         let mut store = VmStore::new(b"");
         let inner = store.alloc_array(vec![ValueHandle::from_i64(1)]);
@@ -1025,7 +1033,7 @@ mod tests {
         let (o2, r2) = run_prog(&p2, outer_obj, &mut store, JqRunConfig::default());
         assert!(r2.error.is_none() && o2 == vec![r#"{"a":1,"b":2}"#, r#"{"a":1}"#]);
 
-        let prog3 = JqProgram::new(
+        let prog3 = mk_jq(
             vec![
                 Instr::new(Op::LoadInput, 0),
                 Instr::new(Op::Comma, 3),
@@ -1038,7 +1046,6 @@ mod tests {
             ],
             prog1.consts,
             vec![],
-            EvalDialect::Jq2vl,
         );
         let inner3 = store.alloc_array(vec![ValueHandle::from_i64(1)]);
         let outer3 = store.alloc_array(vec![inner3]);
@@ -1046,7 +1053,7 @@ mod tests {
         assert!(r3.error.is_none() && o3 == vec!["[[1]]", "[1,2]"]);
 
         let mut store2 = VmStore::new(b"");
-        let keys: Vec<ValueHandle> = (0..7)
+        let keys: Vec<_> = (0..7)
             .map(|i| store2.alloc_owned_str(alloc::format!("{i}").as_bytes()))
             .collect();
         let mut map = store2.alloc_object(Vec::new());
@@ -1066,20 +1073,28 @@ mod tests {
             .iter()
             .map(|&k| {
                 let kb = store2.str_bytes(&k).to_vec();
-                let arr = store2
-                    .get_object_field(map.arena_slot().unwrap(), &kb)
-                    .unwrap();
-                array_elements(arr, &store2).unwrap().len()
+                array_elements(
+                    store2
+                        .get_object_field(map.arena_slot().unwrap(), &kb)
+                        .unwrap(),
+                    &store2,
+                )
+                .unwrap()
+                .len()
             })
             .collect();
-        let expected: Vec<usize> = (0..7).map(|rem| ((iters as usize) + 6 - rem) / 7).collect();
-        assert_eq!(lens, expected);
+        assert_eq!(
+            lens,
+            (0..7)
+                .map(|rem| ((iters as usize) + 6 - rem) / 7)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
     fn break_and_halt_oracle_semantics() {
         let mut store = VmStore::new(b"");
-        let mut prog_brk = JqProgram::new(
+        let mut prog_brk = mk_jq(
             vec![
                 Instr::with_reg(Op::Label, 0, 7),
                 Instr::new(Op::LoadInput, 0),
@@ -1092,7 +1107,6 @@ mod tests {
             ],
             vec![],
             vec![],
-            EvalDialect::Jq2vl,
         );
         prog_brk.entry_locals = 1;
         let (ob, rb) = run_prog(
@@ -1103,7 +1117,7 @@ mod tests {
         );
         assert!(rb.error.is_none() && !rb.halted && ob == vec![r#"{"__jq":0}"#]);
 
-        let prog_halt = JqProgram::new(
+        let prog_halt = mk_jq(
             vec![
                 Instr::new(Op::PushConst, 0),
                 Instr::new(Op::Comma, 3),
@@ -1112,7 +1126,6 @@ mod tests {
             ],
             vec![ScalarValue::Int64(1)],
             vec![],
-            EvalDialect::Jq2vl,
         );
         let (oh, rh) = run_prog(
             &prog_halt,
@@ -1125,7 +1138,7 @@ mod tests {
 
     #[test]
     fn try_end_flags_2_disarms_destructure_alt_try() {
-        let prog = JqProgram::new(
+        let prog = mk_jq(
             vec![
                 Instr::with_flags(Op::TryBegin, 2, 0, 4),
                 Instr::with_flags(Op::TryEnd, 2, 0, 0),
@@ -1135,18 +1148,10 @@ mod tests {
                 Instr::new(Op::Ret, 0),
             ],
             vec![ScalarValue::Int64(99)],
-            vec![String::from("boom")],
-            EvalDialect::Jq2vl,
+            vec!["boom"],
         );
         let mut store = VmStore::new(b"");
-        let mut hooks = JqRuntimeHooks::default();
-        let out = eval_jq_program(
-            &prog,
-            ValueHandle::NULL,
-            &mut store,
-            JqRunConfig::default(),
-            &mut hooks,
-        );
+        let (_, out) = run_prog(&prog, ValueHandle::NULL, &mut store, JqRunConfig::default());
         assert!(out.outputs.is_empty() && out.error.unwrap().message == "boom");
     }
 
@@ -1158,7 +1163,7 @@ mod tests {
         } else {
             (28i64, 4 * 1024 * 1024usize)
         };
-        let mut prog_oom = JqProgram::new(
+        let mut prog_oom = mk_jq(
             vec![
                 Instr::new(Op::PushConst, 0),
                 Instr::with_reg(Op::AccInit, 0, 0),
@@ -1177,8 +1182,7 @@ mod tests {
                 ScalarValue::List(vec![ScalarValue::Int64(1)]),
                 ScalarValue::Int64(oom_iters),
             ],
-            vec![String::from("range")],
-            EvalDialect::Jq2vl,
+            vec!["range"],
         );
         prog_oom.entry_accs = 1;
         let (_, r_oom) = run_prog(
@@ -1195,12 +1199,11 @@ mod tests {
             Some(&JqEvalErrorKind::Memory)
         );
 
-        let dag_depth = if cfg!(miri) { 14 } else { 30 };
         let mut dag = store.alloc_array(vec![ValueHandle::from_i64(1)]);
-        for _ in 0..dag_depth {
+        for _ in 0..if cfg!(miri) { 14 } else { 30 } {
             dag = store.alloc_array(vec![dag, dag]);
         }
-        let prog_flat = JqProgram::new(
+        let prog_flat = mk_jq(
             vec![
                 Instr::new(Op::LoadInput, 0),
                 Instr::new(Op::PushConst, 0),
@@ -1208,8 +1211,7 @@ mod tests {
                 Instr::new(Op::Ret, 0),
             ],
             vec![ScalarValue::Int64(-1)],
-            vec![String::from("_flatten")],
-            EvalDialect::Jq2vl,
+            vec!["_flatten"],
         );
         let flat_cfg = if cfg!(miri) {
             JqRunConfig {
@@ -1228,17 +1230,13 @@ mod tests {
 
         if !cfg!(miri) {
             let mut bi = BigIntVal::parse_decimal_ascii("1000000000000000000000").unwrap();
-            let mut hit_cap = false;
-            for _ in 0..25 {
-                match bi.try_mul_exact(&bi) {
-                    Ok(n) => bi = n,
-                    Err(_) => {
-                        hit_cap = true;
-                        break;
-                    }
+            assert!((0..25).any(|_| match bi.try_mul_exact(&bi) {
+                Ok(n) => {
+                    bi = n;
+                    false
                 }
-            }
-            assert!(hit_cap);
+                Err(_) => true,
+            }));
         }
 
         let (a1, a2) = (
@@ -1269,7 +1267,7 @@ mod tests {
             ("ascii_downcase", store.alloc_owned_str(b"a")),
             ("floor", ValueHandle::from_i64(1)),
         ] {
-            let prog = JqProgram::new(
+            let prog = mk_jq(
                 vec![
                     Instr::new(Op::LoadInput, 0),
                     Instr::new(Op::PathBegin, 0),
@@ -1278,8 +1276,7 @@ mod tests {
                     Instr::new(Op::Ret, 0),
                 ],
                 vec![],
-                vec![String::from(bname)],
-                EvalDialect::Jq2vl,
+                vec![bname],
             );
             assert!(
                 run_prog(&prog, input, &mut store, JqRunConfig::default())
@@ -1306,68 +1303,63 @@ mod tests {
             ValueHandle::from_i64(1_709_164_800)
         );
 
-        {
-            let make_match_prog = |pat: &str, flags: &str, is_test: bool| {
-                JqProgram::new(
-                    vec![
-                        Instr::new(Op::LoadInput, 0),
-                        Instr::new(Op::PushConst, 0),
-                        Instr::new(Op::PushConst, 1),
-                        Instr::new(Op::PushConst, 2),
-                        Instr::with_reg(Op::CallBuiltin, 3, 0),
-                        Instr::new(Op::Ret, 0),
-                    ],
-                    vec![
-                        ScalarValue::Bool(is_test),
-                        ScalarValue::Utf8(String::from(flags)),
-                        ScalarValue::Utf8(String::from(pat)),
-                    ],
-                    vec![String::from("_match_impl")],
-                    EvalDialect::Jq2vl,
-                )
-            };
-            let anb = store.alloc_owned_str(b"a\nb");
-            for (pat, fl, input, exp) in [
-                ("^b", "m", anb, "false"),
-                ("a.b", "m", anb, "true"),
-                ("a.b", "s", anb, "false"),
-                (r"[a\H]", "", store.alloc_owned_str(b"z"), "false"),
-                (r"[a\H]", "", store.alloc_owned_str(b"H"), "true"),
-                ("[]a]", "", store.alloc_owned_str(b"]"), "true"),
-            ] {
-                assert_eq!(
-                    run_prog(
-                        &make_match_prog(pat, fl, true),
-                        input,
-                        &mut store,
-                        JqRunConfig::default()
-                    )
-                    .0,
-                    vec![exp]
-                );
-            }
-            let prog = make_match_prog("^foo[0-9]+$", "", true);
-            let mut session = JqSession::new(&prog);
-            let mut hooks = JqRuntimeHooks::default();
-            for (row, exp) in [
-                ("foo1", "true"),
-                ("foo22", "true"),
-                ("bar3", "false"),
-                ("foo999", "true"),
-            ] {
-                let h = store.alloc_owned_str(row.as_bytes());
-                let res = session.eval_row(h, &mut store, JqRunConfig::default(), &mut hooks);
-                assert!(
-                    res.error.is_none()
-                        && !res.halted
-                        && handle_to_json(res.outputs[0], &store) == exp
-                );
-            }
+        let make_match_prog = |pat: &str, flags: &str, is_test: bool| {
+            mk_jq(
+                vec![
+                    Instr::new(Op::LoadInput, 0),
+                    Instr::new(Op::PushConst, 0),
+                    Instr::new(Op::PushConst, 1),
+                    Instr::new(Op::PushConst, 2),
+                    Instr::with_reg(Op::CallBuiltin, 3, 0),
+                    Instr::new(Op::Ret, 0),
+                ],
+                vec![
+                    ScalarValue::Bool(is_test),
+                    ScalarValue::Utf8(flags.into()),
+                    ScalarValue::Utf8(pat.into()),
+                ],
+                vec!["_match_impl"],
+            )
+        };
+        let anb = store.alloc_owned_str(b"a\nb");
+        for (pat, fl, input, exp) in [
+            ("^b", "m", anb, "false"),
+            ("a.b", "m", anb, "true"),
+            ("a.b", "s", anb, "false"),
+            (r"[a\H]", "", store.alloc_owned_str(b"z"), "false"),
+            (r"[a\H]", "", store.alloc_owned_str(b"H"), "true"),
+            ("[]a]", "", store.alloc_owned_str(b"]"), "true"),
+        ] {
             assert_eq!(
-                (session.regex_cache.misses(), session.regex_cache.hits()),
-                (1, 3)
+                run_prog(
+                    &make_match_prog(pat, fl, true),
+                    input,
+                    &mut store,
+                    JqRunConfig::default()
+                )
+                .0,
+                vec![exp]
             );
         }
+        let prog = make_match_prog("^foo[0-9]+$", "", true);
+        let mut session = JqSession::new(&prog);
+        let mut hooks = JqRuntimeHooks::default();
+        for (row, exp) in [
+            ("foo1", "true"),
+            ("foo22", "true"),
+            ("bar3", "false"),
+            ("foo999", "true"),
+        ] {
+            let h = store.alloc_owned_str(row.as_bytes());
+            let res = session.eval_row(h, &mut store, JqRunConfig::default(), &mut hooks);
+            assert!(
+                res.error.is_none() && !res.halted && handle_to_json(res.outputs[0], &store) == exp
+            );
+        }
+        assert_eq!(
+            (session.regex_cache.misses(), session.regex_cache.hits()),
+            (1, 3)
+        );
     }
 
     #[test]
@@ -1377,27 +1369,32 @@ mod tests {
         use crate::model::columnar::{
             BufferBackingList, ColumnData, ColumnVector, LogicalType, StringView, VectorBatch,
         };
-        let mut batch = VectorBatch {
-            columns: vec![ColumnVector::new(
+
+        let mut batch = VectorBatch::dense(
+            vec![ColumnVector::new(
                 LogicalType::Binary,
                 ColumnData::StringView {
                     views: vec![StringView::new_inline(b"abc")],
                     buffers: BufferBackingList::Empty,
                 },
             )],
-            sel: None,
-            raw_len: 1,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+            1,
+            0,
+        );
         let mut arena = ExprArena::new();
-        let c0 = arena.col(ColId(0));
-        let lit = arena.lit_expr(ScalarValue::Utf8(String::from("abc")));
+        let (c0, lit) = (
+            arena.col(ColId(0)),
+            arena.lit_expr(ScalarValue::Utf8("abc".into())),
+        );
         let pred = arena.binary(BinaryOp::Eq, c0, lit);
-        let mut scratch = Vec::new();
-        apply_filter_arena(&mut batch, &arena, pred, EvalDialect::Jq2vl, &mut scratch).unwrap();
+        apply_filter_arena(
+            &mut batch,
+            &arena,
+            pred,
+            EvalDialect::Jq2vl,
+            &mut Vec::new(),
+        )
+        .unwrap();
         assert_eq!(batch.len(), 0);
     }
 
@@ -1408,7 +1405,7 @@ mod tests {
         struct CountingObjStream {
             cur: i64,
             limit: i64,
-            pad: alloc::vec::Vec<u8>,
+            pad: Vec<u8>,
         }
         impl JqInputSource for CountingObjStream {
             fn next_input(
@@ -1420,9 +1417,11 @@ mod tests {
                 }
                 let n = self.cur;
                 self.cur += 1;
-                let k_n = store.alloc_owned_str(b"n");
-                let k_p = store.alloc_owned_str(b"pad");
-                let v_p = store.alloc_owned_str(&self.pad);
+                let (k_n, k_p, v_p) = (
+                    store.alloc_owned_str(b"n"),
+                    store.alloc_owned_str(b"pad"),
+                    store.alloc_owned_str(&self.pad),
+                );
                 Ok(Some(store.alloc_object(vec![
                     (k_n, ValueHandle::from_i64(n)),
                     (k_p, v_p),
@@ -1433,31 +1432,26 @@ mod tests {
             }
         }
 
-        // Bytecode for: `reduce inputs as $x (0; . + $x.n)`
-        let mut prog = JqProgram::new(
+        let mut prog = mk_jq(
             vec![
-                Instr::new(Op::PushConst, 0),                             // 0: push 0
-                Instr::with_reg(Op::AccInit, 0, 0),                       // 1: acc[0] = 0
-                Instr::new(Op::Comma, 10),    // 2: fork -> 10 (emit acc)
-                Instr::new(Op::LoadInput, 0), // 3: dummy input
-                Instr::with_reg(Op::CallBuiltin, 0, 0), // 4: inputs()
-                Instr::with_reg(Op::StoreLocal, 0, 0), // 5: $x = input
-                Instr::with_reg(Op::AccLoad, 0, 0), // 6: acc[0]
-                Instr::with_reg(Op::LoadLocal, 0, 0), // 7: $x
-                Instr::new(Op::Field, 1),     // 8: $x.n
-                Instr::new(Op::Add, 0),       // 9: acc + $x.n
-                Instr::with_flags(Op::AccStep, ACC_STEP_BACKTRACK, 0, 0), // 10 -> wait, fix comma!
+                Instr::new(Op::PushConst, 0),
+                Instr::with_reg(Op::AccInit, 0, 0),
+                Instr::new(Op::Comma, 11),
+                Instr::new(Op::LoadInput, 0),
+                Instr::with_reg(Op::CallBuiltin, 0, 0),
+                Instr::with_reg(Op::StoreLocal, 0, 0),
+                Instr::with_reg(Op::AccLoad, 0, 0),
+                Instr::with_reg(Op::LoadLocal, 0, 0),
+                Instr::new(Op::Field, 1),
+                Instr::new(Op::Add, 0),
+                Instr::with_flags(Op::AccStep, ACC_STEP_BACKTRACK, 0, 0),
+                Instr::with_reg(Op::AccLoad, 0, 0),
+                Instr::new(Op::Ret, 0),
             ],
             vec![ScalarValue::Int64(0)],
-            vec![String::from("inputs"), String::from("n")],
-            EvalDialect::Jq2vl,
+            vec!["inputs", "n"],
         );
-        // Fix Comma jump target to AccLoad + Ret after AccStep:
-        prog.code[2] = Instr::new(Op::Comma, 11);
-        prog.code.push(Instr::with_reg(Op::AccLoad, 0, 0)); // 11
-        prog.code.push(Instr::new(Op::Ret, 0)); // 12
-        prog.entry_accs = 1;
-        prog.entry_locals = 1;
+        (prog.entry_accs, prog.entry_locals) = (1, 1);
 
         let count = if cfg!(miri) { 100 } else { 4_000 };
         let mut store = VmStore::new(b"");
@@ -1478,21 +1472,16 @@ mod tests {
             &mut hooks,
         );
         assert!(out.error.is_none(), "unexpected error: {:?}", out.error);
-        let expected = count * (count - 1) / 2;
-        assert_eq!(out.outputs.len(), 1);
-        assert_eq!(out.outputs[0].as_i64(), Some(expected));
-        assert_eq!(hooks.input_filename.as_deref(), Some("stream.ndjson"));
-        assert_eq!(hooks.input_line_number, count);
+        assert_eq!(
+            (out.outputs.len(), out.outputs[0].as_i64()),
+            (1, Some(count * (count - 1) / 2))
+        );
+        assert_eq!(
+            (hooks.input_filename.as_deref(), hooks.input_line_number),
+            (Some("stream.ndjson"), count)
+        );
         if !cfg!(miri) {
-            assert!(
-                store.compactions_run > 0,
-                "expected periodic VmStore compaction during streaming reduce inputs"
-            );
-            assert!(
-                store.estimated_owned_bytes() < 512 * 1024,
-                "live store bytes {} should stay strictly O(1) bounded",
-                store.estimated_owned_bytes()
-            );
+            assert!(store.compactions_run > 0 && store.estimated_owned_bytes() < 512 * 1024);
         }
     }
 }

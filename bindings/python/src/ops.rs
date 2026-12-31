@@ -558,17 +558,12 @@ pub fn merge(
         extract_input_bytes(ours)?,
         extract_input_bytes(theirs)?,
     );
-    let strat = match strategy.to_ascii_lowercase().as_str() {
-        "fail" => ConflictStrategy::Fail,
-        "ours" => ConflictStrategy::Ours,
-        "theirs" => ConflictStrategy::Theirs,
-        "markers" => ConflictStrategy::Markers,
-        other => {
-            return Err(SturyInvalidOptionError::new_err(format!(
-                "invalid merge strategy `{other}` (expected 'fail', 'ours', 'theirs', or 'markers')"
-            )));
-        }
-    };
+    let strat = ConflictStrategy::from_name(strategy).ok_or_else(|| {
+        SturyInvalidOptionError::new_err(format!(
+            "invalid merge strategy `{}` (expected 'fail', 'ours', 'theirs', or 'markers')",
+            strategy.to_ascii_lowercase()
+        ))
+    })?;
     let fav = match favor.map(|s| s.to_ascii_lowercase()).as_deref() {
         None | Some("none") => MergeFavor::None,
         Some("ours") => MergeFavor::Ours,

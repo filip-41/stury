@@ -519,36 +519,7 @@ fn resolve_handle_bytes<'a>(
         .unwrap_or(&[])
 }
 
-#[inline]
-pub(super) fn fast_parse_i64(b: &[u8]) -> Option<i64> {
-    let (&first, rest) = b.split_first()?;
-    let (neg, digits) = if first == b'-' {
-        (true, rest)
-    } else {
-        (false, b)
-    };
-    if digits.is_empty() || digits.len() > 18 {
-        return core::str::from_utf8(b).ok()?.parse::<i64>().ok();
-    }
-    let mut acc = 0i64;
-    for &d in digits {
-        let v = d.wrapping_sub(b'0');
-        if v > 9 {
-            return None;
-        }
-        acc = acc * 10 + i64::from(v);
-    }
-    Some(if neg { -acc } else { acc })
-}
-
-#[inline]
-pub(super) fn tape_key_bytes<'a>(
-    tape: &'a TreeTape<'_>,
-    kn: Node,
-    tmp: &'a mut Vec<u8>,
-) -> &'a [u8] {
-    tape.decode_key_bytes(kn, tmp)
-}
+pub(super) use crate::model::columnar::parse_num::parse_i64_fast as fast_parse_i64;
 
 #[inline]
 pub(super) fn tape_next_sibling(nodes: &[Node], idx: usize) -> usize {
@@ -557,12 +528,6 @@ pub(super) fn tape_next_sibling(nodes: &[Node], idx: usize) -> usize {
     } else {
         1
     }
-}
-
-/// Decodes scalar [`TreeTape`] nodes that fit directly into an inline [`ValueHandle`].
-#[inline]
-pub(super) fn decode_tree_scalar_inline(tape: &TreeTape<'_>, node: Node) -> Option<VH> {
-    TapeView::from_tape(tape).decode_scalar_inline(node)
 }
 
 #[inline]
@@ -895,7 +860,7 @@ impl<'src> VmStore<'src> {
     }
 
     fn decode_tape_scalar(&mut self, tape: &TreeTape<'_>, node: Node, tmp: &mut Vec<u8>) -> VH {
-        if let Some(h) = decode_tree_scalar_inline(tape, node) {
+        if let Some(h) = TapeView::from_tape(tape).decode_scalar_inline(node) {
             return h;
         }
         match node.kind() {
@@ -936,7 +901,7 @@ impl<'src> VmStore<'src> {
                 {
                     return self.alloc_chunk_str(o, l);
                 }
-                let bytes = tape_key_bytes(tape, node, tmp).to_vec();
+                let bytes = tape.decode_key_bytes(node, tmp).to_vec();
                 self.alloc_owned_str(&bytes)
             }
         }
@@ -999,87 +964,163 @@ impl<'src> VmStore<'src> {
         h
     }
 
+    fn promote_external_node<'a>(
+        &mut self,
+        tape: Option<&TreeTape<'a>>,
+        root: (Option<usize>, Option<VariantRef<'a>>),
+    ) -> Result<VH, &'static str> {
+        enum ExtNode<'a> {
+            Tape(usize),
+            Var(VariantRef<'a>),
+        }
+        enum ExtKey<'a> {
+            Tape(u32),
+            Bytes(&'a [u8]),
+        }
+        enum Frame<'a> {
+            Arr(Vec<ExtNode<'a>>, Vec<VH>),
+            Obj(Vec<(ExtKey<'a>, ExtNode<'a>)>, Vec<(VH, VH)>, VH),
+        }
+        let mut cur = match root {
+            (Some(idx), _) => ExtNode::Tape(idx),
+            (_, Some(v)) => ExtNode::Var(v),
+            _ => return Ok(VH::NULL),
+        };
+        let (mut stack, mut tmp): (Vec<Frame<'_>>, Vec<u8>) = (Vec::new(), Vec::new());
+        loop {
+            let mut out = match cur {
+                ExtNode::Tape(idx) => {
+                    let t = tape.unwrap();
+                    let nodes = t.nodes();
+                    let Some(&node) = nodes.get(idx) else {
+                        return Ok(VH::NULL);
+                    };
+                    match node.kind() {
+                        Some(NK::Array | NK::Object) if stack.len() >= MAX_JSON_DEPTH => {
+                            return Err("Exceeds the depth limit");
+                        }
+                        Some(NK::Array) => {
+                            let end = idx.saturating_add(node.n() as usize).min(nodes.len());
+                            let (mut c, mut kids) = (idx + 1, Vec::new());
+                            while c < end {
+                                kids.push(ExtNode::Tape(c));
+                                c = tape_next_sibling(nodes, c);
+                            }
+                            kids.reverse();
+                            let cap = kids.len();
+                            stack.push(Frame::Arr(kids, Vec::with_capacity(cap)));
+                            None
+                        }
+                        Some(NK::Object) => {
+                            let pairs = TapeView::from_tape(t).object_pairs(idx);
+                            let cap = pairs.len();
+                            let pend = pairs
+                                .into_iter()
+                                .rev()
+                                .map(|(k, v)| (ExtKey::Tape(k), ExtNode::Tape(v as usize)))
+                                .collect();
+                            stack.push(Frame::Obj(pend, Vec::with_capacity(cap), VH::NULL));
+                            None
+                        }
+                        _ => Some(self.decode_tape_scalar(t, node, &mut tmp)),
+                    }
+                }
+                ExtNode::Var(vref) => {
+                    if let Some(p) = Self::decode_inline_variant_prim(vref) {
+                        Some(p)
+                    } else {
+                        match vref {
+                            VariantRef::Decimal16 { value, scale } => {
+                                Some(self.alloc_decimal128(value, 38, scale))
+                            }
+                            VariantRef::Str(s) => Some(self.alloc_owned_str(s)),
+                            VariantRef::Binary(b) => Some(self.alloc_owned_bytes(b)),
+                            VariantRef::Array(_) | VariantRef::Object(_)
+                                if stack.len() >= MAX_JSON_DEPTH =>
+                            {
+                                return Err("Exceeds the depth limit");
+                            }
+                            VariantRef::Array(a) => {
+                                stack.push(Frame::Arr(
+                                    (0..a.len())
+                                        .rev()
+                                        .map(|i| ExtNode::Var(a.get(i).unwrap_or(VariantRef::Null)))
+                                        .collect(),
+                                    Vec::with_capacity(a.len()),
+                                ));
+                                None
+                            }
+                            VariantRef::Object(o) => {
+                                stack.push(Frame::Obj(
+                                    (0..o.len())
+                                        .rev()
+                                        .filter_map(|i| o.get_at(i))
+                                        .map(|(k, v)| (ExtKey::Bytes(k), ExtNode::Var(v)))
+                                        .collect(),
+                                    Vec::with_capacity(o.len()),
+                                    VH::NULL,
+                                ));
+                                None
+                            }
+                            _ => Some(VH::NULL),
+                        }
+                    }
+                }
+            };
+            loop {
+                if let Some(vh) = out.take() {
+                    match stack.last_mut() {
+                        None => return Ok(vh),
+                        Some(Frame::Arr(_, es)) => es.push(vh),
+                        Some(Frame::Obj(_, es, pk)) => es.push((*pk, vh)),
+                    }
+                }
+                match stack.last_mut() {
+                    None => return Ok(VH::NULL),
+                    Some(Frame::Arr(pend, _)) => {
+                        if let Some(n) = pend.pop() {
+                            cur = n;
+                            break;
+                        } else if let Some(Frame::Arr(_, es)) = stack.pop() {
+                            out = Some(self.alloc_array(es));
+                        }
+                    }
+                    Some(Frame::Obj(pend, _, pk)) => {
+                        if let Some((k, n)) = pend.pop() {
+                            *pk = match k {
+                                ExtKey::Tape(ki) => {
+                                    let t = tape.unwrap();
+                                    let kb = t.decode_key_bytes(t.nodes()[ki as usize], &mut tmp);
+                                    self.alloc_owned_str(kb)
+                                }
+                                ExtKey::Bytes(kb) => self.alloc_owned_str(kb),
+                            };
+                            cur = n;
+                            break;
+                        } else if let Some(Frame::Obj(_, es, _)) = stack.pop() {
+                            out = Some(self.alloc_object(es));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn promote_tape_node_owned(
         &mut self,
         tape: &TreeTape<'_>,
         root_idx: usize,
     ) -> Result<VH, &'static str> {
-        enum Frame {
-            Arr(usize, usize, Vec<VH>),
-            Obj(
-                usize,
-                usize,
-                Vec<(VH, VH)>,
-                BTreeMap<Vec<u8>, usize>,
-                Option<(Vec<u8>, VH)>,
-            ),
-        }
-        let nodes = tape.nodes();
-        let Some(&root) = nodes.get(root_idx) else {
+        self.promote_external_node(Some(tape), (Some(root_idx), None))
+    }
+
+    pub(crate) fn promote_variant_owned(&mut self, h: VH) -> Result<VH, &'static str> {
+        let bytes = self.str_bytes(&h).to_vec();
+        let Some(root) = decode_variant_framed(&bytes).and_then(|(m, v)| VariantRef::decode(m, v))
+        else {
             return Ok(VH::NULL);
         };
-        let mut tmp = Vec::new();
-        if !matches!(root.kind(), Some(NK::Array | NK::Object)) {
-            return Ok(self.decode_tape_scalar(tape, root, &mut tmp));
-        }
-        let mk = |idx: usize| {
-            let end = idx.saturating_add(nodes[idx].n() as usize).min(nodes.len());
-            if nodes[idx].kind() == Some(NK::Array) {
-                Frame::Arr(idx + 1, end, Vec::new())
-            } else {
-                Frame::Obj(idx + 1, end, Vec::new(), BTreeMap::new(), None)
-            }
-        };
-        let mut stack = vec![mk(root_idx)];
-        loop {
-            let next_child = match stack.last_mut().unwrap() {
-                Frame::Arr(cur, end, _) if *cur < *end => {
-                    let c = *cur;
-                    *cur = tape_next_sibling(nodes, c);
-                    Some(c)
-                }
-                Frame::Obj(cur, end, _, _, pending) if *cur + 1 < *end => {
-                    let (ki, vi) = (*cur, *cur + 1);
-                    *cur = tape_next_sibling(nodes, vi);
-                    let kb = tape_key_bytes(tape, nodes[ki], &mut tmp).to_vec();
-                    let kh = self.alloc_owned_str(&kb);
-                    *pending = Some((kb, kh));
-                    Some(vi)
-                }
-                _ => None,
-            };
-            let produced = if let Some(ci) = next_child {
-                if matches!(nodes[ci].kind(), Some(NK::Array | NK::Object)) {
-                    if stack.len() >= MAX_JSON_DEPTH {
-                        return Err("Exceeds the depth limit");
-                    }
-                    stack.push(mk(ci));
-                    continue;
-                }
-                self.decode_tape_scalar(tape, nodes[ci], &mut tmp)
-            } else {
-                let h = match stack.pop().unwrap() {
-                    Frame::Arr(_, _, es) => self.alloc_array(es),
-                    Frame::Obj(_, _, es, _, _) => self.alloc_object(es),
-                };
-                if stack.is_empty() {
-                    return Ok(h);
-                }
-                h
-            };
-            match stack.last_mut().unwrap() {
-                Frame::Arr(_, _, es) => es.push(produced),
-                Frame::Obj(_, _, es, seen, pending) => {
-                    let (kb, kh) = pending.take().unwrap();
-                    if let Some(&pos) = seen.get(&kb) {
-                        es[pos].1 = produced;
-                    } else {
-                        seen.insert(kb, es.len());
-                        es.push((kh, produced));
-                    }
-                }
-            }
-        }
+        self.promote_external_node(None, (None, Some(root)))
     }
 
     pub(crate) fn promote_tree_node_owned(&mut self, h: VH) -> Result<VH, &'static str> {

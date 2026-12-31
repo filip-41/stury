@@ -182,6 +182,14 @@ fn assert_limit_boundary(
     }
 }
 
+#[cfg(feature = "cst")]
+fn find_cst_node(tree: &CstTree, mut pred: impl FnMut(NodeId) -> bool) -> NodeId {
+    (0..tree.nodes().len() as u32)
+        .map(NodeId)
+        .find(|&n| pred(n))
+        .expect("expected CST node present")
+}
+
 fn assert_syntax_err_all(src: &[u8]) {
     assert_all_paths_err(
         src,
@@ -191,6 +199,45 @@ fn assert_syntax_err_all(src: &[u8]) {
         false,
     );
     assert_yaml_zero_cst_matches_cst(src, DuplicateKeyPolicy::Last);
+}
+
+fn assert_syntax_err_policies(src: &[u8], policies: &[DuplicateKeyPolicy]) {
+    for &policy in policies {
+        assert_eq!(
+            parse_yaml_to_tape_with_opts(src, opts_with_depth(src, DEFAULT_YAML_MAX_DEPTH, policy))
+                .unwrap_err(),
+            EE::SyntaxError
+        );
+        assert_yaml_zero_cst_matches_cst(src, policy);
+        #[cfg(feature = "cst")]
+        assert_eq!(
+            project_yaml_document_tape(&parse_cst(src), 0, policy).unwrap_err(),
+            EE::SyntaxError
+        );
+    }
+}
+
+fn assert_node_and_byte_limits_err(src: &[u8], max_nodes: usize, max_byte_nodes: usize) {
+    let base = YamlProjectionLimits::for_source_len(src.len());
+    for tight in [
+        YamlProjectionLimits {
+            max_alias_nodes: max_nodes,
+            ..base
+        },
+        YamlProjectionLimits {
+            max_alias_nodes: 100_000,
+            max_alias_bytes: max_byte_nodes * NODE_COST_BYTES,
+            ..base
+        },
+    ] {
+        assert_all_paths_err(
+            src,
+            tight,
+            Some(EE::Limit(CstLimitError::NodeLimitExceeded)),
+            true,
+            false,
+        );
+    }
 }
 
 fn assert_yaml_zero_cst_matches_cst(src: &[u8], policy: DuplicateKeyPolicy) {
@@ -1149,27 +1196,15 @@ fn yaml_merge_tags_nested_seq_shadowed_complex_key_and_seq_budget() {
         b"? !undef!tag [1, 2]\n: 10\n? [1, 2]\n: 20\n".as_slice(),
         b"? [1, 2]\n: 10\n? !undef!tag [1, 2]\n: 20\n".as_slice(),
     ] {
-        for policy in [
-            DuplicateKeyPolicy::Last,
-            DuplicateKeyPolicy::First,
-            DuplicateKeyPolicy::Refuse,
-            DuplicateKeyPolicy::All,
-        ] {
-            assert_eq!(
-                parse_yaml_to_tape_with_opts(
-                    bad_ckey,
-                    opts_with_depth(bad_ckey, DEFAULT_YAML_MAX_DEPTH, policy)
-                )
-                .unwrap_err(),
-                EE::SyntaxError
-            );
-            assert_yaml_zero_cst_matches_cst(bad_ckey, policy);
-            #[cfg(feature = "cst")]
-            assert_eq!(
-                project_yaml_document_tape(&parse_cst(bad_ckey), 0, policy).unwrap_err(),
-                EE::SyntaxError
-            );
-        }
+        assert_syntax_err_policies(
+            bad_ckey,
+            &[
+                DuplicateKeyPolicy::Last,
+                DuplicateKeyPolicy::First,
+                DuplicateKeyPolicy::Refuse,
+                DuplicateKeyPolicy::All,
+            ],
+        );
         assert_eq!(validate_yaml(bad_ckey).unwrap_err(), EE::SyntaxError);
     }
 
@@ -1182,25 +1217,7 @@ fn yaml_merge_tags_nested_seq_shadowed_complex_key_and_seq_budget() {
         big_merge_seq.push_str("*a");
     }
     big_merge_seq.push_str("]\n");
-    for tight in [
-        YamlProjectionLimits {
-            max_alias_nodes: 8,
-            ..YamlProjectionLimits::for_source_len(big_merge_seq.len())
-        },
-        YamlProjectionLimits {
-            max_alias_nodes: 100_000,
-            max_alias_bytes: 8 * NODE_COST_BYTES,
-            ..YamlProjectionLimits::for_source_len(big_merge_seq.len())
-        },
-    ] {
-        assert_all_paths_err(
-            big_merge_seq.as_bytes(),
-            tight,
-            Some(EE::Limit(CstLimitError::NodeLimitExceeded)),
-            true,
-            false,
-        );
-    }
+    assert_node_and_byte_limits_err(big_merge_seq.as_bytes(), 8, 8);
 
     let boundary_seq = b"<<: [{}, {}, {}]\n";
     let exact_nodes = YamlProjectionLimits {
@@ -1273,15 +1290,7 @@ fn yaml_complex_key_nested_tags_aliases_and_shadowed_values_validated() {
         b"a: 1\na: !undef!tag 2\n".as_slice(),
         b"a: 1\na: *missing\n".as_slice(),
     ] {
-        assert_eq!(
-            parse_yaml_to_tape_with_opts(
-                bad_first,
-                opts_with_depth(bad_first, DEFAULT_YAML_MAX_DEPTH, DuplicateKeyPolicy::First)
-            )
-            .unwrap_err(),
-            EE::SyntaxError
-        );
-        assert_yaml_zero_cst_matches_cst(bad_first, DuplicateKeyPolicy::First);
+        assert_syntax_err_policies(bad_first, &[DuplicateKeyPolicy::First]);
     }
 
     // Valid anchor defined inside a shadowed mapping value remains lexically resolvable.
@@ -1397,13 +1406,12 @@ fn yaml_alias_key_and_complex_key_single_charging() {
 
         // 5. Chained alias keys `&x -> &y -> *y` record `FK::YamlAlias` in hop order.
         let mut chain_tree = parse_cst(b"a: &x foo\nb: *x\nc: { *y : 1 }\n");
-        let find_alias = |t: &CstTree, name: &[u8]| {
-            (0..t.nodes().len() as u32)
-                .map(NodeId)
-                .find(|&n| t.is_kind(n, SK::YAML_ALIAS) && alias_bytes(t, n) == Some(name))
-                .expect("alias present")
-        };
-        let (alias_x, alias_y) = (find_alias(&chain_tree, b"x"), find_alias(&chain_tree, b"y"));
+        let alias_x = find_cst_node(&chain_tree, |n| {
+            chain_tree.is_kind(n, SK::YAML_ALIAS) && alias_bytes(&chain_tree, n) == Some(b"x")
+        });
+        let alias_y = find_cst_node(&chain_tree, |n| {
+            chain_tree.is_kind(n, SK::YAML_ALIAS) && alias_bytes(&chain_tree, n) == Some(b"y")
+        });
         BatchEditor::run(&mut chain_tree, |ed| {
             let anc_y = ed.alloc_synth_token(TK::ANCHOR, 0, b"&y", &[], &[])?;
             ed.push_child(alias_x, ChildId::token(anc_y)?);
@@ -1498,15 +1506,7 @@ fn yaml_inline_merge_nested_shadowed_values_validated() {
         b"<<:\n  x:\n    y: 1\n    y: !undef!tag 2\n".as_slice(),
         b"<<:\n  x:\n    - y: 1\n      y: *missing\n".as_slice(),
     ] {
-        assert_eq!(
-            parse_yaml_to_tape_with_opts(
-                bad_first,
-                opts_with_depth(bad_first, DEFAULT_YAML_MAX_DEPTH, DuplicateKeyPolicy::First)
-            )
-            .unwrap_err(),
-            EE::SyntaxError
-        );
-        assert_yaml_zero_cst_matches_cst(bad_first, DuplicateKeyPolicy::First);
+        assert_syntax_err_policies(bad_first, &[DuplicateKeyPolicy::First]);
     }
 
     for tag_case in [
@@ -1603,25 +1603,7 @@ fn yaml_validate_subtree_depth_and_map_budget_precheck() {
         let _ = write!(big_map, "k{i}: {i}");
     }
     big_map.push_str("}\nb: { *big : 1 }\n");
-    for tight in [
-        YamlProjectionLimits {
-            max_alias_nodes: 10,
-            ..YamlProjectionLimits::for_source_len(big_map.len())
-        },
-        YamlProjectionLimits {
-            max_alias_nodes: 100_000,
-            max_alias_bytes: 8 * NODE_COST_BYTES,
-            ..YamlProjectionLimits::for_source_len(big_map.len())
-        },
-    ] {
-        assert_all_paths_err(
-            big_map.as_bytes(),
-            tight,
-            Some(EE::Limit(CstLimitError::NodeLimitExceeded)),
-            true,
-            false,
-        );
-    }
+    assert_node_and_byte_limits_err(big_map.as_bytes(), 10, 8);
 
     for (src, exact_nodes) in [
         (
@@ -1652,10 +1634,9 @@ fn yaml_self_referential_merge_materialize_rejected() {
     use crate::model::cst::driver::{CstEditDriver, EditStep};
 
     let mut tree = parse_cst(b"a: &m\n  b:\n    <<: *m\n");
-    let target_map = (0..tree.nodes().len() as u32)
-        .map(NodeId)
-        .find(|&n| tree.is_kind(n, SK::MAPPING) && tree.node_has_flag(n, NF::MERGED_MAP))
-        .expect("merged child mapping present");
+    let target_map = find_cst_node(&tree, |n| {
+        tree.is_kind(n, SK::MAPPING) && tree.node_has_flag(n, NF::MERGED_MAP)
+    });
     let source_entry = tree.parent_of(target_map);
     assert!(tree.is_kind(source_entry, SK::ENTRY));
     assert!(tree.is_ancestor_of(source_entry, target_map));
@@ -1695,13 +1676,8 @@ fn yaml_self_referential_alias_unshare_rejected() {
     use crate::model::cst::driver::{CstEditDriver, EditStep, MutationKind};
 
     let mut tree = parse_cst(b"a: &a [*a]\n");
-    let find = |k: SK| {
-        (0..tree.nodes().len() as u32)
-            .map(NodeId)
-            .find(|&n| tree.is_kind(n, k))
-            .unwrap()
-    };
-    let (seq, alias) = (find(SK::SEQUENCE), find(SK::YAML_ALIAS));
+    let seq = find_cst_node(&tree, |n| tree.is_kind(n, SK::SEQUENCE));
+    let alias = find_cst_node(&tree, |n| tree.is_kind(n, SK::YAML_ALIAS));
     let adapter = YamlCstAdapter::default();
     let mut unshared = Vec::new();
 
@@ -1784,26 +1760,7 @@ fn yaml_chained_merge_sequence_queued_target_budget() {
         chained.push(']');
     }
     chained.push('\n');
-
-    for lim in [
-        YamlProjectionLimits {
-            max_alias_nodes: 30,
-            ..YamlProjectionLimits::for_source_len(chained.len())
-        },
-        YamlProjectionLimits {
-            max_alias_nodes: 100_000,
-            max_alias_bytes: 30 * NODE_COST_BYTES,
-            ..YamlProjectionLimits::for_source_len(chained.len())
-        },
-    ] {
-        assert_all_paths_err(
-            chained.as_bytes(),
-            lim,
-            Some(EE::Limit(CstLimitError::NodeLimitExceeded)),
-            true,
-            false,
-        );
-    }
+    assert_node_and_byte_limits_err(chained.as_bytes(), 30, 30);
 }
 
 #[cfg(feature = "cst")]
@@ -1820,10 +1777,9 @@ fn yaml_self_referential_merge_delete_no_partial_mutation() {
     for &src in cases {
         let mut tree = parse_cst(src);
         let (orig_bytes, orig_nodes) = (tree.render(), tree.nodes().len());
-        let b_map = (0..tree.nodes().len() as u32)
-            .map(NodeId)
-            .find(|&n| tree.is_kind(n, SK::MAPPING) && tree.node_has_flag(n, NF::MERGED_MAP))
-            .expect("merged mapping `b` present");
+        let b_map = find_cst_node(&tree, |n| {
+            tree.is_kind(n, SK::MAPPING) && tree.node_has_flag(n, NF::MERGED_MAP)
+        });
         let bx_entry = tree
             .children_of(b_map)
             .iter()

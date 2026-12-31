@@ -338,24 +338,8 @@ fn eval_json_val<'a, 'ctx: 'a, 'p: 'a>(
 }
 
 #[cfg(feature = "__columnar")]
-fn node_to_embed_scalar(
-    tape: &TreeTape<'_>,
-    h: u32,
-    lang: &str,
-) -> crate::model::columnar::ScalarValue {
-    use crate::model::columnar::ScalarValue;
-    if super::is_markup_embed_lang(lang)
-        && tape.nodes().get(h as usize).and_then(|n| n.kind()) == Some(NodeKind::Element)
-    {
-        ScalarValue::Utf8(super::super::display::node_html(tape, h as usize))
-    } else {
-        tape.to_scalar(h as usize)
-    }
-}
-
-#[cfg(feature = "__columnar")]
 fn json_val_to_scalar(
-    tape: &TreeTape<'_>,
+    idx: &super::TapeIndex<'_, '_>,
     v: JsonVal<'_>,
     lang: &str,
 ) -> crate::model::columnar::ScalarValue {
@@ -366,9 +350,9 @@ fn json_val_to_scalar(
         JsonVal::Int(i) => ScalarValue::Int64(i),
         JsonVal::Float(f) => ScalarValue::Float64(f),
         JsonVal::Str(s) => ScalarValue::Utf8(s.into_owned()),
-        JsonVal::NodeRef(h) => node_to_embed_scalar(tape, h, lang),
+        JsonVal::NodeRef(h) => super::node_to_embed_scalar(idx, h, lang, false),
         JsonVal::Nodes(ns) => {
-            super::nodes_to_embed_scalar(&ns, |h| node_to_embed_scalar(tape, h, lang))
+            super::nodes_to_embed_scalar(&ns, |h| super::node_to_embed_scalar(idx, h, lang, false))
         }
         JsonVal::Scalar(sv) => *sv,
     }
@@ -398,18 +382,16 @@ fn eval_json_embed<'a>(
     #[cfg(not(feature = "__columnar"))]
     {
         let _ = (ctx, node, target, spec);
-        Err(NavError::Embed(String::from(
-            "embedded query requires columnar runtime support",
-        )))
+        Err(super::no_columnar_embed_err())
     }
     #[cfg(feature = "__columnar")]
     {
         let input_sv = match target {
             Some(t) => {
                 let tv = eval_json_val(ctx, node, t)?;
-                json_val_to_scalar(ctx.idx.tape(), tv, &spec.lang)
+                json_val_to_scalar(ctx.idx, tv, &spec.lang)
             }
-            None => node_to_embed_scalar(ctx.idx.tape(), node, &spec.lang),
+            None => super::node_to_embed_scalar(ctx.idx, node, &spec.lang, false),
         };
         Ok(
             super::invoke_embed_scalar(ctx.embed_hook.as_deref_mut(), spec, &input_sv)?

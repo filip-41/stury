@@ -433,12 +433,16 @@ impl<R: ByteRead> JsonStreamPull<R> {
         }
     }
 
-    fn read_string_spilled(&mut self, start: u64) -> Result<Result<String, String>, String> {
+    fn spill_token(
+        &mut self,
+        start: u64,
+        max_len: usize,
+        scan_initial_from: Option<usize>,
+        mut scan_chunk: impl FnMut(&[u8]) -> Option<usize>,
+    ) -> Result<Result<(), String>, String> {
         self.tok_buf.clear();
         let slice = &self.buf[self.pos..self.filled];
-        // Allow opening quote + MAX_SCALAR_LEN bytes + closing quote.
-        let max_tok = MAX_SCALAR_LEN.saturating_add(2);
-        if slice.len() > max_tok {
+        if slice.len() > max_len {
             return Ok(Err(Self::fmt_parse_err(
                 start,
                 0,
@@ -447,25 +451,14 @@ impl<R: ByteRead> JsonStreamPull<R> {
         }
         self.tok_buf.extend_from_slice(slice);
         self.pos = self.filled;
-        let mut esc = false;
-        let mut scan_end = |bytes: &[u8]| -> Option<usize> {
-            for (i, &b) in bytes.iter().enumerate() {
-                if esc {
-                    esc = false;
-                } else if b == b'\\' {
-                    esc = true;
-                } else if b == b'"' || b < 0x20 {
-                    return Some(i + 1);
-                }
-            }
-            None
-        };
-        if scan_end(&self.tok_buf[1..]).is_none() {
+        let done =
+            scan_initial_from.is_some_and(|from| scan_chunk(&self.tok_buf[from..]).is_some());
+        if !done {
             while self.refill()? {
                 let avail = &self.buf[self.pos..self.filled];
-                let hit = scan_end(avail);
+                let hit = scan_chunk(avail);
                 let take = hit.unwrap_or(avail.len());
-                if self.tok_buf.len().saturating_add(take) > max_tok {
+                if self.tok_buf.len().saturating_add(take) > max_len {
                     self.shrink_scratch();
                     return Ok(Err(Self::fmt_parse_err(
                         start,
@@ -479,6 +472,28 @@ impl<R: ByteRead> JsonStreamPull<R> {
                     break;
                 }
             }
+        }
+        Ok(Ok(()))
+    }
+
+    fn read_string_spilled(&mut self, start: u64) -> Result<Result<String, String>, String> {
+        let mut esc = false;
+        // Allow opening quote + MAX_SCALAR_LEN bytes + closing quote.
+        if let Err(e) =
+            self.spill_token(start, MAX_SCALAR_LEN.saturating_add(2), Some(1), |bytes| {
+                for (i, &b) in bytes.iter().enumerate() {
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' || b < 0x20 {
+                        return Some(i + 1);
+                    }
+                }
+                None
+            })?
+        {
+            return Ok(Err(e));
         }
         let res = match cursor_scan_string(&self.tok_buf, 1, self.tier) {
             Ok((end_pos, s)) => {
@@ -528,36 +543,10 @@ impl<R: ByteRead> JsonStreamPull<R> {
     }
 
     fn read_number_spilled(&mut self, start: u64) -> Result<Result<ScalarValue, String>, String> {
-        self.tok_buf.clear();
-        let slice = &self.buf[self.pos..self.filled];
-        if slice.len() > MAX_SCALAR_LEN {
-            return Ok(Err(Self::fmt_parse_err(
-                start,
-                0,
-                ParseErrorKind::NodeLimitExceeded,
-            )));
-        }
-        self.tok_buf.extend_from_slice(slice);
-        self.pos = self.filled;
-        while self.refill()? {
-            let avail = &self.buf[self.pos..self.filled];
-            let take = avail
-                .iter()
-                .position(|&b| !is_num_byte(b))
-                .unwrap_or(avail.len());
-            if self.tok_buf.len().saturating_add(take) > MAX_SCALAR_LEN {
-                self.shrink_scratch();
-                return Ok(Err(Self::fmt_parse_err(
-                    start,
-                    0,
-                    ParseErrorKind::NodeLimitExceeded,
-                )));
-            }
-            self.tok_buf.extend_from_slice(&avail[..take]);
-            self.pos += take;
-            if take < avail.len() {
-                break;
-            }
+        if let Err(e) = self.spill_token(start, MAX_SCALAR_LEN, None, |avail| {
+            avail.iter().position(|&b| !is_num_byte(b))
+        })? {
+            return Ok(Err(e));
         }
         let res = match cursor_scan_number(&self.tok_buf, 0) {
             Ok((end_pos, num_str, flags)) if end_pos == self.tok_buf.len() => {

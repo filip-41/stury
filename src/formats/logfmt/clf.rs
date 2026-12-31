@@ -186,45 +186,130 @@ fn skip_hws_sep(b: &[u8], prev_end: usize) -> Option<usize> {
     Some(skip_hws(b, prev_end + 1))
 }
 
-#[inline]
-fn take_token_from(b: &[u8], start: usize) -> Option<(usize, usize)> {
-    let mut i = start;
-    while i < b.len() && !is_hws(b[i]) {
-        i += 1;
-    }
-    (i > start).then_some((start, i))
+/// Lightweight byte-offset cursor shared by `is_clf_line` and `parse_clf_inner`.
+struct ClfScan<'a> {
+    line: &'a [u8],
+    pos: usize,
 }
 
-#[inline]
-fn take_token_sep(b: &[u8], prev_end: usize) -> Option<(usize, usize)> {
-    let start = skip_hws_sep(b, prev_end)?;
-    take_token_from(b, start)
-}
-
-/// Scans a CLF quoted field end offset using SIMD `find_json_escape_utf8`.
-fn scan_clf_quoted_end(b: &[u8], start: usize) -> Option<usize> {
-    if b.get(start) != Some(&b'"') {
-        return None;
+impl<'a> ClfScan<'a> {
+    #[inline]
+    fn new(line: &'a [u8]) -> Self {
+        Self {
+            line,
+            pos: skip_hws(line, 0),
+        }
     }
-    let mut i = start + 1;
-    while i < b.len() {
-        let run = find_json_escape_utf8(&b[i..], b'"');
-        i += run;
-        if i >= b.len() {
+
+    #[inline]
+    fn opt_sep(&mut self) -> Option<usize> {
+        let next = skip_hws_sep(self.line, self.pos)?;
+        self.pos = next;
+        Some(next)
+    }
+
+    #[inline]
+    fn req_sep(&mut self, base_off: usize) -> Result<usize, ParseError> {
+        if self.pos >= self.line.len() {
+            return Err(ParseError::new(
+                base_off + self.pos,
+                ParseErrorKind::UnexpectedEof,
+            ));
+        }
+        self.opt_sep()
+            .ok_or_else(|| ParseError::new(base_off + self.pos, ParseErrorKind::UnexpectedByte))
+    }
+
+    #[inline]
+    fn take_tok(&mut self) -> Option<(usize, usize)> {
+        let start = self.pos;
+        let mut i = start;
+        while i < self.line.len() && !is_hws(self.line[i]) {
+            i += 1;
+        }
+        if i == start {
             return None;
         }
-        match b[i] {
-            b'"' => return Some(i + 1),
-            b'\\' => {
-                i = i.checked_add(2)?;
-                if i > b.len() {
-                    return None;
-                }
-            }
-            _ => return None, // raw control char < 0x20 or 0x7F
-        }
+        self.pos = i;
+        Some((start, i))
     }
-    None
+
+    #[inline]
+    fn opt_tok(&mut self, need_sep: bool) -> Option<(usize, usize)> {
+        if need_sep {
+            self.opt_sep()?;
+        }
+        self.take_tok()
+    }
+
+    #[inline]
+    fn req_tok(&mut self, base_off: usize, need_sep: bool) -> Result<(usize, usize), ParseError> {
+        if need_sep {
+            self.req_sep(base_off)?;
+        }
+        let start = self.pos;
+        self.take_tok()
+            .ok_or_else(|| ParseError::new(base_off + start, ParseErrorKind::UnexpectedEof))
+    }
+
+    /// Scans a CLF quoted field end offset using SIMD `find_json_escape_utf8`.
+    fn opt_quoted(&mut self) -> Option<usize> {
+        if self.line.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        let mut i = self.pos + 1;
+        while i < self.line.len() {
+            i += find_json_escape_utf8(&self.line[i..], b'"');
+            if i >= self.line.len() {
+                return None;
+            }
+            match self.line[i] {
+                b'"' => {
+                    self.pos = i + 1;
+                    return Some(self.pos);
+                }
+                b'\\' => {
+                    i = i.checked_add(2)?;
+                    if i > self.line.len() {
+                        return None;
+                    }
+                }
+                _ => return None, // raw control char < 0x20 or 0x7F
+            }
+        }
+        None
+    }
+
+    fn validate_ts(&mut self, base_off: usize) -> Result<(usize, usize), ParseError> {
+        let ts_open = self.pos;
+        if self.line.get(ts_open) != Some(&b'[') {
+            return Err(ParseError::new(
+                base_off + ts_open,
+                ParseErrorKind::UnexpectedByte,
+            ));
+        }
+        let ts_start = ts_open + 1;
+        let rel_close = memchr::memchr(b']', &self.line[ts_start..])
+            .ok_or_else(|| ParseError::new(base_off + ts_open, ParseErrorKind::UnexpectedEof))?;
+        let ts_end = ts_start + rel_close;
+        let ts_bytes = &self.line[ts_start..ts_end];
+        if ts_bytes.len() > MAX_SCALAR_LEN {
+            return Err(ParseError::new(
+                base_off + ts_start,
+                ParseErrorKind::NodeLimitExceeded,
+            ));
+        }
+        if !is_clf_timestamp(ts_bytes) {
+            let _ = validate_utf8_ascii(ts_bytes)
+                .map_err(|k| ParseError::new(base_off + ts_start, k))?;
+            return Err(ParseError::new(
+                base_off + ts_start,
+                ParseErrorKind::InvalidLiteral,
+            ));
+        }
+        self.pos = ts_end + 1;
+        Ok((ts_start, ts_end))
+    }
 }
 
 /// Returns `true` when `line` (without trailing `\r`/`\n`) matches the Apache/Nginx
@@ -232,73 +317,56 @@ fn scan_clf_quoted_end(b: &[u8], start: usize) -> Option<usize> {
 #[must_use]
 pub fn is_clf_line(line: &[u8]) -> bool {
     let line = line.strip_suffix(b"\r").unwrap_or(line);
-    let mut i = skip_hws(line, 0);
+    let mut sc = ClfScan::new(line);
     for idx in 0..3 {
-        let next = if idx == 0 {
-            take_token_from(line, i)
-        } else {
-            take_token_sep(line, i)
-        };
-        let Some((s, e)) = next else {
+        let Some((s, _)) = sc.opt_tok(idx > 0) else {
             return false;
         };
         if matches!(line[s], b'[' | b'"' | b'{' | b'}' | b'#') {
             return false;
         }
-        i = e;
     }
-    let Some(ts_open) = skip_hws_sep(line, i) else {
-        return false;
-    };
-    if line.get(ts_open) != Some(&b'[') {
+    if sc.opt_sep().is_none() || sc.validate_ts(0).is_err() {
         return false;
     }
-    let Some(rel_close) = memchr::memchr(b']', &line[ts_open + 1..]) else {
-        return false;
-    };
-    if !is_clf_timestamp(&line[ts_open + 1..ts_open + 1 + rel_close]) {
+    if sc.opt_sep().is_none() || sc.opt_quoted().is_none() {
         return false;
     }
-    let Some(req_start) = skip_hws_sep(line, ts_open + 1 + rel_close + 1) else {
-        return false;
-    };
-    let Some(req_end) = scan_clf_quoted_end(line, req_start) else {
-        return false;
-    };
-    let Some((st_s, st_e)) = take_token_sep(line, req_end) else {
+    let Some((st_s, st_e)) = sc.opt_tok(true) else {
         return false;
     };
     let st = &line[st_s..st_e];
     if !(st == b"-" || (st.len() == 3 && st.iter().all(u8::is_ascii_digit))) {
         return false;
     }
-    let Some((by_s, by_e)) = take_token_sep(line, st_e) else {
+    let Some((by_s, by_e)) = sc.opt_tok(true) else {
         return false;
     };
     let by = &line[by_s..by_e];
     if !(by == b"-" || (!by.is_empty() && by.iter().all(u8::is_ascii_digit))) {
         return false;
     }
-    let tail = skip_hws(line, by_e);
+    let tail = skip_hws(line, sc.pos);
     if tail == line.len() {
         return true;
     }
-    if tail == by_e {
+    if tail == sc.pos {
         return false;
     }
-    let Some(ref_end) = scan_clf_quoted_end(line, tail) else {
-        return false;
-    };
-    let Some(ua_start) = skip_hws_sep(line, ref_end) else {
-        return false;
-    };
-    let Some(ua_end) = scan_clf_quoted_end(line, ua_start) else {
-        return false;
-    };
-    skip_hws(line, ua_end) == line.len()
+    sc.pos = tail;
+    sc.opt_quoted().is_some()
+        && sc.opt_sep().is_some()
+        && sc.opt_quoted().is_some()
+        && skip_hws(line, sc.pos) == line.len()
 }
 
-fn token_or_null(line: &[u8], base_off: usize, s: usize, e: usize) -> Result<ClfSpan, ParseError> {
+fn parse_clf_token(
+    line: &[u8],
+    base_off: usize,
+    s: usize,
+    e: usize,
+    as_uint: bool,
+) -> Result<ClfSpan, ParseError> {
     let tok = &line[s..e];
     if tok == b"-" {
         return Ok(ClfSpan::Null);
@@ -309,59 +377,78 @@ fn token_or_null(line: &[u8], base_off: usize, s: usize, e: usize) -> Result<Clf
             ParseErrorKind::NodeLimitExceeded,
         ));
     }
-    let flags = validate_utf8_ascii(tok).map_err(|k| ParseError::new(base_off + s, k))?;
-    Ok(ClfSpan::Raw {
-        lo: s,
-        len: tok.len(),
-        kind: NodeKind::String,
-        flags,
-    })
-}
-
-fn uint_or_null(line: &[u8], base_off: usize, s: usize, e: usize) -> Result<ClfSpan, ParseError> {
-    let tok = &line[s..e];
-    if tok == b"-" {
-        return Ok(ClfSpan::Null);
-    }
-    if tok.len() > MAX_SCALAR_LEN {
-        return Err(ParseError::new(
-            base_off + s,
-            ParseErrorKind::NodeLimitExceeded,
-        ));
-    }
-    if tok.is_empty() || !tok.iter().all(u8::is_ascii_digit) {
-        return Err(ParseError::new(base_off + s, ParseErrorKind::InvalidNumber));
-    }
-    // RFC 8259 forbids leading zeros like "007".
-    let kind = if tok.len() > 1 && tok[0] == b'0' {
-        NodeKind::String
+    let (kind, flags) = if as_uint {
+        if tok.is_empty() || !tok.iter().all(u8::is_ascii_digit) {
+            return Err(ParseError::new(base_off + s, ParseErrorKind::InvalidNumber));
+        }
+        // RFC 8259 forbids leading zeros like "007".
+        let k = if tok.len() > 1 && tok[0] == b'0' {
+            NodeKind::String
+        } else {
+            NodeKind::Number
+        };
+        (k, node_flags::PURE_ASCII)
     } else {
-        NodeKind::Number
+        (
+            NodeKind::String,
+            validate_utf8_ascii(tok).map_err(|k| ParseError::new(base_off + s, k))?,
+        )
     };
     Ok(ClfSpan::Raw {
         lo: s,
         len: tok.len(),
         kind,
-        flags: node_flags::PURE_ASCII,
+        flags,
     })
 }
 
-type RequestParts<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, Option<&'a [u8]>);
-
-fn split_request(req: &[u8]) -> RequestParts<'_> {
-    if req.is_empty() || req == b"-" {
-        return (None, None, None);
-    }
-    let Some(sp1) = memchr::memchr(b' ', req) else {
-        return (Some(req), None, None);
+fn split_request_spans(line: &[u8], scratch: &[u8], req_span: ClfSpan) -> [ClfSpan; 3] {
+    let (buf, base, len, is_raw) = match req_span {
+        ClfSpan::Raw { lo, len, .. } => (line, lo, len, true),
+        ClfSpan::Decoded { start, len, .. } => (scratch, start, len, false),
+        ClfSpan::Null => return [ClfSpan::Null; 3],
     };
-    let method = &req[..sp1];
-    let rest = &req[sp1 + 1..];
-    if let Some(sp2) = memchr::memrchr(b' ', rest) {
-        (Some(method), Some(&rest[..sp2]), Some(&rest[sp2 + 1..]))
+    let req = &buf[base..base + len];
+    let (m_opt, p_opt, pr_opt) = if req.is_empty() || req == b"-" {
+        (None, None, None)
+    } else if let Some(sp1) = memchr::memchr(b' ', req) {
+        let rest = &req[sp1 + 1..];
+        if let Some(sp2) = memchr::memrchr(b' ', rest) {
+            (
+                Some(&req[..sp1]),
+                Some(&rest[..sp2]),
+                Some(&rest[sp2 + 1..]),
+            )
+        } else {
+            (Some(&req[..sp1]), Some(rest), None)
+        }
     } else {
-        (Some(method), Some(rest), None)
-    }
+        (Some(req), None, None)
+    };
+    let mk = |sub: Option<&[u8]>, off: usize| match sub {
+        Some(s) => {
+            let flags = u16::from(crate::kern::utf8::is_all_ascii(s)) * node_flags::PURE_ASCII;
+            if is_raw {
+                ClfSpan::Raw {
+                    lo: off,
+                    len: s.len(),
+                    kind: NodeKind::String,
+                    flags,
+                }
+            } else {
+                ClfSpan::Decoded {
+                    start: off,
+                    len: s.len(),
+                    kind: NodeKind::String,
+                    flags,
+                }
+            }
+        }
+        None => ClfSpan::Null,
+    };
+    let p_off = base + m_opt.map_or(0, |m| m.len() + 1);
+    let pr_off = pr_opt.map_or(base, |pr| base + len - pr.len());
+    [mk(m_opt, base), mk(p_opt, p_off), mk(pr_opt, pr_off)]
 }
 
 #[inline]
@@ -398,12 +485,20 @@ fn decode_clf_quoted(
 }
 
 #[inline]
-fn is_dash(line: &[u8], scratch: &[u8], sp: ClfSpan) -> bool {
-    match sp {
+fn decode_optional_quoted(
+    line: &[u8],
+    base_off: usize,
+    start: usize,
+    scratch: &mut Vec<u8>,
+) -> Result<(ClfSpan, usize), ParseError> {
+    scratch.clear();
+    let (end, sp) = decode_clf_quoted(line, base_off, start, scratch)?;
+    let is_dash = match sp {
         ClfSpan::Raw { lo, len: 1, .. } => line[lo] == b'-',
         ClfSpan::Decoded { start, len: 1, .. } => scratch[start] == b'-',
         _ => false,
-    }
+    };
+    Ok((if is_dash { ClfSpan::Null } else { sp }, end))
 }
 
 #[inline]
@@ -508,59 +603,6 @@ fn close_clf<S: DemandSink>(
     }
 }
 
-#[inline]
-fn require_sep(line: &[u8], base_off: usize, prev_end: usize) -> Result<usize, ParseError> {
-    if prev_end >= line.len() {
-        return Err(ParseError::new(
-            base_off + prev_end,
-            ParseErrorKind::UnexpectedEof,
-        ));
-    }
-    skip_hws_sep(line, prev_end)
-        .ok_or_else(|| ParseError::new(base_off + prev_end, ParseErrorKind::UnexpectedByte))
-}
-
-#[inline]
-fn require_token_sep(
-    line: &[u8],
-    base_off: usize,
-    prev_end: usize,
-) -> Result<(usize, usize), ParseError> {
-    let start = require_sep(line, base_off, prev_end)?;
-    take_token_from(line, start)
-        .ok_or_else(|| ParseError::new(base_off + start, ParseErrorKind::UnexpectedEof))
-}
-
-#[inline]
-fn validate_ts(line: &[u8], base_off: usize, ts_open: usize) -> Result<(usize, usize), ParseError> {
-    if line.get(ts_open) != Some(&b'[') {
-        return Err(ParseError::new(
-            base_off + ts_open,
-            ParseErrorKind::UnexpectedByte,
-        ));
-    }
-    let ts_start = ts_open + 1;
-    let rel_close = memchr::memchr(b']', &line[ts_start..])
-        .ok_or_else(|| ParseError::new(base_off + ts_open, ParseErrorKind::UnexpectedEof))?;
-    let ts_end = ts_start + rel_close;
-    let ts_bytes = &line[ts_start..ts_end];
-    if ts_bytes.len() > MAX_SCALAR_LEN {
-        return Err(ParseError::new(
-            base_off + ts_start,
-            ParseErrorKind::NodeLimitExceeded,
-        ));
-    }
-    if !is_clf_timestamp(ts_bytes) {
-        let _ =
-            validate_utf8_ascii(ts_bytes).map_err(|k| ParseError::new(base_off + ts_start, k))?;
-        return Err(ParseError::new(
-            base_off + ts_start,
-            ParseErrorKind::InvalidLiteral,
-        ));
-    }
-    Ok((ts_start, ts_end))
-}
-
 /// Core CLF parser shared by both streaming emission and `SkipSubtree` validation (passing
 /// `ValidateSink` when skipping so validation rules can never diverge).
 fn parse_clf_inner<S: DemandSink>(
@@ -572,6 +614,7 @@ fn parse_clf_inner<S: DemandSink>(
     regs: &mut S::Regs,
 ) -> Result<Option<usize>, ParseError> {
     let line_end = base_off + line.len();
+    let mut sc = ClfScan::new(line);
     let mut node_budget = 1usize;
     let mut skip_rest = false;
 
@@ -623,38 +666,25 @@ fn parse_clf_inner<S: DemandSink>(
         };
     }
 
-    // 1. host
-    let h_start = skip_hws(line, 0);
-    let (h_s, h_e) = take_token_from(line, h_start)
-        .ok_or_else(|| ParseError::new(base_off + h_start, ParseErrorKind::UnexpectedEof))?;
-    let host_end = step_field!(
-        b"host",
-        h_s,
-        token_or_null(line, base_off, h_s, h_e).map(|v| (v, h_e))
-    );
-
-    // 2. ident
-    let (id_s, id_e) = require_token_sep(line, base_off, host_end)?;
-    let ident_end = step_field!(
-        b"ident",
-        id_s,
-        token_or_null(line, base_off, id_s, id_e).map(|v| (v, id_e))
-    );
-
-    // 3. user
-    let (u_s, u_e) = require_token_sep(line, base_off, ident_end)?;
-    let user_end = step_field!(
-        b"user",
-        u_s,
-        token_or_null(line, base_off, u_s, u_e).map(|v| (v, u_e))
-    );
+    // 1-3. host, ident, user
+    for (idx, key) in [b"host".as_slice(), b"ident", b"user"]
+        .into_iter()
+        .enumerate()
+    {
+        let (s, e) = sc.req_tok(base_off, idx > 0)?;
+        sc.pos = step_field!(
+            key,
+            s,
+            parse_clf_token(line, base_off, s, e, false).map(|v| (v, e))
+        );
+    }
 
     // 4. [timestamp]
-    let ts_open = require_sep(line, base_off, user_end)?;
-    let ts_after = step_field!(
+    let ts_open = sc.req_sep(base_off)?;
+    sc.pos = step_field!(
         b"time",
         ts_open,
-        validate_ts(line, base_off, ts_open).map(|(s, e)| {
+        sc.validate_ts(base_off).map(|(s, e)| {
             (
                 ClfSpan::Raw {
                     lo: s,
@@ -668,109 +698,46 @@ fn parse_clf_inner<S: DemandSink>(
     );
 
     // 5-7. "method path protocol"
-    let req_pos = require_sep(line, base_off, ts_after)?;
+    let req_pos = sc.req_sep(base_off)?;
     scratch.clear();
     let (req_end, req_span) = decode_clf_quoted(line, base_off, req_pos, scratch)?;
-    let (method, path, protocol) = match req_span {
-        ClfSpan::Null => (ClfSpan::Null, ClfSpan::Null, ClfSpan::Null),
-        ClfSpan::Raw { lo, len, .. } => {
-            let (m_opt, p_opt, pr_opt) = split_request(&line[lo..lo + len]);
-            let mk = |sub: Option<&[u8]>, off: usize| match sub {
-                Some(s) => ClfSpan::Raw {
-                    lo: off,
-                    len: s.len(),
-                    kind: NodeKind::String,
-                    flags: if crate::kern::utf8::is_all_ascii(s) {
-                        node_flags::PURE_ASCII
-                    } else {
-                        0
-                    },
-                },
-                None => ClfSpan::Null,
-            };
-            let p_off = lo + m_opt.map_or(0, |m| m.len() + 1);
-            let pr_off = pr_opt.map_or(lo, |pr| lo + len - pr.len());
-            (mk(m_opt, lo), mk(p_opt, p_off), mk(pr_opt, pr_off))
-        }
-        ClfSpan::Decoded { start, len, .. } => {
-            let (m_opt, p_opt, pr_opt) = split_request(&scratch[start..start + len]);
-            let mk = |sub: Option<&[u8]>, off: usize| match sub {
-                Some(s) => ClfSpan::Decoded {
-                    start: off,
-                    len: s.len(),
-                    kind: NodeKind::String,
-                    flags: if crate::kern::utf8::is_all_ascii(s) {
-                        node_flags::PURE_ASCII
-                    } else {
-                        0
-                    },
-                },
-                None => ClfSpan::Null,
-            };
-            let p_off = start + m_opt.map_or(0, |m| m.len() + 1);
-            let pr_off = pr_opt.map_or(start, |pr| start + len - pr.len());
-            (mk(m_opt, start), mk(p_opt, p_off), mk(pr_opt, pr_off))
-        }
-    };
-    let _ = step_field!(b"method", req_pos, Ok::<_, ParseError>((method, req_end)));
-    let _ = step_field!(b"path", req_pos, Ok::<_, ParseError>((path, req_end)));
-    let _ = step_field!(
-        b"protocol",
-        req_pos,
-        Ok::<_, ParseError>((protocol, req_end))
-    );
+    for (key, span) in [b"method".as_slice(), b"path", b"protocol"]
+        .into_iter()
+        .zip(split_request_spans(line, scratch, req_span))
+    {
+        let _ = step_field!(key, req_pos, Ok::<_, ParseError>((span, req_end)));
+    }
+    sc.pos = req_end;
 
-    // 8. status
-    let (st_s, st_e) = require_token_sep(line, base_off, req_end)?;
-    let st_after = step_field!(
-        b"status",
-        st_s,
-        uint_or_null(line, base_off, st_s, st_e).map(|v| (v, st_e))
-    );
-
-    // 9. bytes
-    let (by_s, by_e) = require_token_sep(line, base_off, st_after)?;
-    let by_after = step_field!(
-        b"bytes",
-        by_s,
-        uint_or_null(line, base_off, by_s, by_e).map(|v| (v, by_e))
-    );
+    // 8-9. status, bytes
+    for key in [b"status".as_slice(), b"bytes"] {
+        let (s, e) = sc.req_tok(base_off, true)?;
+        sc.pos = step_field!(
+            key,
+            s,
+            parse_clf_token(line, base_off, s, e, true).map(|v| (v, e))
+        );
+    }
 
     // 10-11. Optional Combined Log Format: "referer" "user_agent"
-    let tail = skip_hws(line, by_after);
+    let tail = skip_hws(line, sc.pos);
     if tail < line.len() {
-        if tail == by_after {
+        if tail == sc.pos {
             return Err(ParseError::new(
-                base_off + by_after,
+                base_off + sc.pos,
                 ParseErrorKind::UnexpectedByte,
             ));
         }
-        scratch.clear();
-        let ref_after = step_field!(
+        sc.pos = step_field!(
             b"referer",
             tail,
-            decode_clf_quoted(line, base_off, tail, scratch).map(|(end, sp)| {
-                let v = if is_dash(line, scratch, sp) {
-                    ClfSpan::Null
-                } else {
-                    sp
-                };
-                (v, end)
-            })
+            decode_optional_quoted(line, base_off, tail, scratch)
         );
-        let ua_start = require_sep(line, base_off, ref_after)?;
-        scratch.clear();
+        let ua_start = sc.req_sep(base_off)?;
         let ua_after = step_field!(
             b"user_agent",
             ua_start,
-            decode_clf_quoted(line, base_off, ua_start, scratch).map(|(end, sp)| {
-                let v = if is_dash(line, scratch, sp) {
-                    ClfSpan::Null
-                } else {
-                    sp
-                };
-                (v, end)
-            })
+            decode_optional_quoted(line, base_off, ua_start, scratch)
         );
         let after = skip_hws(line, ua_after);
         if after < line.len() {

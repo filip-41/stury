@@ -261,39 +261,6 @@ mod tests {
     use crate::model::write::WriteOptions;
     use alloc::vec;
 
-    const ALL_FORMATS: [F; 30] = [
-        F::Json,
-        F::Jsonc,
-        F::Json5,
-        F::Yaml,
-        F::Xml,
-        F::Ndjson,
-        F::Rfc7464,
-        F::Csv,
-        F::Tsv,
-        F::Parquet,
-        F::Toml,
-        F::Html,
-        F::Cbor,
-        F::MsgPack,
-        F::Ini,
-        F::Dotenv,
-        F::Hcl,
-        F::Properties,
-        F::Lua,
-        F::Xlsx,
-        F::Ods,
-        F::ArrowIpc,
-        F::Sty,
-        F::Logfmt,
-        F::Protobuf,
-        F::Textproto,
-        F::Sqlite,
-        F::Markdown,
-        F::Avro,
-        F::Orc,
-    ];
-
     fn sample_bytes(fmt: F) -> Vec<u8> {
         match fmt {
             F::Json => br#"{"a":1,"b":"ok"}"#.to_vec(),
@@ -324,7 +291,7 @@ mod tests {
                 w.finish(&mut out).unwrap();
                 out
             }
-            F::Parquet | F::Orc | F::ArrowIpc | F::Avro | F::Sty | F::Xlsx | F::Ods => {
+            F::Parquet | F::Orc | F::ArrowIpc | F::Avro | F::Sty | F::Xlsx | F::Ods | F::Sqlite => {
                 let tbl = read_table_batches(
                     b"a,b\n1,ok\n2,hi\n",
                     F::Csv,
@@ -343,60 +310,12 @@ mod tests {
                 w.finish(&mut out).unwrap();
                 out
             }
-            F::Sqlite => {
-                // Minimal valid 2-page (1024-byte) SQLite 3 database with table `t(a INT, b TEXT)`
-                // and row `(1, 'ok')`.
-                let mut db = alloc::vec![0u8; 1024];
-                db[..16].copy_from_slice(b"SQLite format 3\0");
-                db[16..18].copy_from_slice(&512u16.to_be_bytes());
-                db[18] = 1; // write version
-                db[19] = 1; // read version
-                db[20] = 0; // reserved space
-                db[21] = 64; // max payload fraction
-                db[22] = 32; // min payload fraction
-                db[23] = 32; // leaf payload fraction
-                db[28..32].copy_from_slice(&2u32.to_be_bytes()); // page_count = 2
-                db[44..48].copy_from_slice(&4u32.to_be_bytes()); // schema_format = 4
-                db[56..60].copy_from_slice(&1u32.to_be_bytes()); // UTF-8
-                // Page 1: sqlite_schema row ('table', 't', 't', 2, 'CREATE TABLE t (a INT, b TEXT)').
-                let ddl = b"CREATE TABLE t (a INT, b TEXT)";
-                let mut rec1 = alloc::vec![
-                    6,                          // header_size
-                    23,                         // 'table' (5*2+13)
-                    15,                         // 't' (1*2+13)
-                    15,                         // 't' (1*2+13)
-                    1,                          // rootpage i8
-                    (ddl.len() * 2 + 13) as u8, // sql TEXT
-                ];
-                rec1.extend_from_slice(b"tablett");
-                rec1.push(2);
-                rec1.extend_from_slice(ddl);
-                let cell1_off = 512 - (2 + rec1.len());
-                db[100] = 0x0D; // leaf table
-                db[103..105].copy_from_slice(&1u16.to_be_bytes());
-                db[105..107].copy_from_slice(&(cell1_off as u16).to_be_bytes());
-                db[108..110].copy_from_slice(&(cell1_off as u16).to_be_bytes());
-                db[cell1_off] = rec1.len() as u8;
-                db[cell1_off + 1] = 1; // rowid = 1
-                db[cell1_off + 2..cell1_off + 2 + rec1.len()].copy_from_slice(&rec1);
-                // Page 2: leaf table with row (1, 'ok').
-                let rec2 = [3u8, 9, 17, b'o', b'k']; // hdr=3, st=9 (int 1), st=17 ('ok')
-                let cell2_off = 512 - (2 + rec2.len());
-                db[512] = 0x0D;
-                db[515..517].copy_from_slice(&1u16.to_be_bytes());
-                db[517..519].copy_from_slice(&(cell2_off as u16).to_be_bytes());
-                db[520..522].copy_from_slice(&(cell2_off as u16).to_be_bytes());
-                db[512 + cell2_off] = rec2.len() as u8;
-                db[512 + cell2_off + 1] = 1; // rowid = 1
-                db[512 + cell2_off + 2..512 + cell2_off + 2 + rec2.len()].copy_from_slice(&rec2);
-                db
-            }
         }
     }
 
     #[test]
     fn capflags_match_dispatch_for_all_formats() {
-        for fmt in ALL_FORMATS {
+        for fmt in F::ALL {
             let flags = fmt.caps().flags;
             let bytes = sample_bytes(fmt);
             assert_eq!(

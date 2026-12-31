@@ -1141,38 +1141,33 @@ struct WorkerResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::test_util::col_i64;
     use crate::host::{InlineExecutor, NeverCancel, NoopClock};
     use crate::ir::{BinaryOp, ColId};
-    use crate::model::columnar::{BatchSliceSource, ColumnData, ScalarValue};
+    use crate::model::columnar::{BatchSliceSource, ScalarValue};
     use core::sync::atomic::AtomicUsize;
 
-    struct CountingBorrowedOp {
-        borrowed_calls: Arc<AtomicUsize>,
-        owned_calls: Arc<AtomicUsize>,
-    }
-
+    struct CountingBorrowedOp(Arc<AtomicUsize>, Arc<AtomicUsize>);
     impl PushOperator for CountingBorrowedOp {
         fn name(&self) -> &'static str {
             "CountingBorrowed"
         }
-
         fn try_execute_borrowed(
             &mut self,
             batch: &VectorBatch<'_>,
             output: &mut Option<OwnedBatch>,
-            _cancel: &dyn CancelToken,
+            _: &dyn CancelToken,
         ) -> Option<Result<OpStatus, EngineError>> {
-            self.borrowed_calls.fetch_add(1, Ordering::Relaxed);
+            self.0.fetch_add(1, Ordering::Relaxed);
             *output = Some(batch.clone().into_owned());
             Some(Ok(OpStatus::NeedMoreInput))
         }
-
         fn execute(
             &mut self,
             input: Option<OwnedBatch>,
             output: &mut Option<OwnedBatch>,
         ) -> Result<OpStatus, EngineError> {
-            self.owned_calls.fetch_add(1, Ordering::Relaxed);
+            self.1.fetch_add(1, Ordering::Relaxed);
             *output = input;
             Ok(OpStatus::NeedMoreInput)
         }
@@ -1182,123 +1177,71 @@ mod tests {
         seen_seqs: Vec<(u64, u32)>,
         finished: bool,
     }
-
     impl BatchSink for StreamingRecorderSink {
         fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
             self.seen_seqs.push((batch.batch_seq, batch.batch_sub_seq));
             Ok(())
         }
-
         fn finish(&mut self) -> Result<(), EngineError> {
             self.finished = true;
             Ok(())
         }
     }
 
-    #[test]
-    fn projected_batch_drives_borrowed_op_and_streams_into_passthrough_sink() {
-        let n_batches = if cfg!(miri) { 4usize } else { 12usize };
-        let mut batches = Vec::with_capacity(n_batches);
-        for seq in 0..n_batches {
-            let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64], 4);
-            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
+    fn run_borrowed_passthrough(n_batches: usize, with_proj: bool, exec: &dyn Executor) {
+        let batches: Vec<_> = (0..n_batches)
+            .map(|seq| {
                 let base = (seq as i64) * 4;
-                v.extend_from_slice(&[base, base + 1, base + 2, base + 3]);
-            }
-            b.raw_len = 4;
-            b.batch_seq = seq as u64;
-            batches.push(b);
+                VectorBatch::dense(vec![col_i64((base..base + 4).collect())], 4, seq as u64)
+            })
+            .collect();
+        let (borrowed, owned) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (bc, oc) = (Arc::clone(&borrowed), Arc::clone(&owned));
+        let mut graph = PipelineGraph::new();
+        if with_proj {
+            let mut arena = ExprArena::new();
+            let (c0, ten) = (arena.col(ColId(0)), arena.lit_expr(ScalarValue::Int64(10)));
+            let plus = arena.binary(BinaryOp::Add, c0, ten);
+            graph = graph.with_project_arena(Arc::new(arena), vec![plus]);
         }
-
-        let mut arena = ExprArena::new();
-        let c0 = arena.col(ColId(0));
-        let ten = arena.lit_expr(ScalarValue::Int64(10));
-        let plus = arena.binary(BinaryOp::Add, c0, ten);
-
-        let borrowed_calls = Arc::new(AtomicUsize::new(0));
-        let owned_calls = Arc::new(AtomicUsize::new(0));
-        let b_clone = Arc::clone(&borrowed_calls);
-        let o_clone = Arc::clone(&owned_calls);
-
-        let graph = PipelineGraph::new()
-            .with_project_arena(Arc::new(arena), vec![plus])
+        let graph = graph
             .with_operator_factory(Arc::new(move || {
-                Box::new(CountingBorrowedOp {
-                    borrowed_calls: Arc::clone(&b_clone),
-                    owned_calls: Arc::clone(&o_clone),
-                })
+                Box::new(CountingBorrowedOp(Arc::clone(&bc), Arc::clone(&oc)))
             }))
             .with_sink(Sink::Collect);
 
         let src = BatchSliceSource::from_batches(&batches);
-        let src_ref: &dyn DynMorselSource<'_> = &src;
         let mut sink = StreamingRecorderSink {
             seen_seqs: Vec::new(),
             finished: false,
         };
         let (_, prof) = graph
-            .execute_dag_into_sink(
-                &[src_ref],
-                &InlineExecutor,
-                &NeverCancel,
-                &NoopClock,
-                &mut sink,
-            )
+            .execute_dag_into_sink(&[&src], exec, &NeverCancel, &NoopClock, &mut sink)
             .unwrap();
-
         assert!(sink.finished);
-        assert_eq!(borrowed_calls.load(Ordering::Relaxed), n_batches);
-        assert_eq!(owned_calls.load(Ordering::Relaxed), 0);
-        let expected: Vec<(u64, u32)> = (0..n_batches as u64).map(|s| (s, 0)).collect();
-        assert_eq!(sink.seen_seqs, expected);
+        assert_eq!(
+            (
+                borrowed.load(Ordering::Relaxed),
+                owned.load(Ordering::Relaxed)
+            ),
+            (n_batches, 0)
+        );
+        assert_eq!(
+            sink.seen_seqs,
+            (0..n_batches as u64).map(|s| (s, 0)).collect::<Vec<_>>()
+        );
         assert_eq!(prof.ops.last().unwrap().rows_out, (n_batches * 4) as u64);
+    }
+
+    #[test]
+    fn projected_batch_drives_borrowed_op_and_streams_into_passthrough_sink() {
+        run_borrowed_passthrough(if cfg!(miri) { 4 } else { 12 }, true, &InlineExecutor);
     }
 
     #[cfg(feature = "std")]
     #[test]
     fn parallel_passthrough_collect_with_op_factory_streams_in_batch_seq_order() {
-        let n_batches = if cfg!(miri) { 6usize } else { 24usize };
-        let mut batches = Vec::with_capacity(n_batches);
-        for seq in 0..n_batches {
-            let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64], 4);
-            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
-                let base = (seq as i64) * 4;
-                v.extend_from_slice(&[base, base + 1, base + 2, base + 3]);
-            }
-            b.raw_len = 4;
-            b.batch_seq = seq as u64;
-            batches.push(b);
-        }
-
-        let borrowed_calls = Arc::new(AtomicUsize::new(0));
-        let owned_calls = Arc::new(AtomicUsize::new(0));
-        let b_clone = Arc::clone(&borrowed_calls);
-        let o_clone = Arc::clone(&owned_calls);
-        let graph = PipelineGraph::new()
-            .with_operator_factory(Arc::new(move || {
-                Box::new(CountingBorrowedOp {
-                    borrowed_calls: Arc::clone(&b_clone),
-                    owned_calls: Arc::clone(&o_clone),
-                })
-            }))
-            .with_sink(Sink::Collect);
-
-        let src = BatchSliceSource::from_batches(&batches);
-        let src_ref: &dyn DynMorselSource<'_> = &src;
-        let mut sink = StreamingRecorderSink {
-            seen_seqs: Vec::new(),
-            finished: false,
-        };
         let exec = crate::host::ThreadPoolExecutor::new(4);
-        let (_, prof) = graph
-            .execute_dag_into_sink(&[src_ref], &exec, &NeverCancel, &NoopClock, &mut sink)
-            .unwrap();
-
-        assert!(sink.finished);
-        assert_eq!(borrowed_calls.load(Ordering::Relaxed), n_batches);
-        assert_eq!(owned_calls.load(Ordering::Relaxed), 0);
-        let expected: Vec<(u64, u32)> = (0..n_batches as u64).map(|s| (s, 0)).collect();
-        assert_eq!(sink.seen_seqs, expected);
-        assert_eq!(prof.ops.last().unwrap().rows_out, (n_batches * 4) as u64);
+        run_borrowed_passthrough(if cfg!(miri) { 6 } else { 24 }, false, &exec);
     }
 }

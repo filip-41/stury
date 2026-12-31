@@ -739,6 +739,84 @@ impl SeenDictPtrs {
     }
 }
 
+/// Shared spill-pressure tracker accounting both untracked column arrays and `TrackedBuf`
+/// buffers against a [`MemoryReservation`] while deduplicating shared `Arc` dictionaries.
+#[derive(Debug)]
+pub(crate) struct BatchSpillTracker {
+    in_memory_bytes: usize,
+    in_memory_tracked_bytes: usize,
+    seen_dicts: SeenDictPtrs,
+    reservation: MemoryReservation,
+}
+
+impl BatchSpillTracker {
+    #[inline]
+    #[must_use]
+    pub(crate) fn new(reservation: MemoryReservation) -> Self {
+        Self {
+            in_memory_bytes: 0,
+            in_memory_tracked_bytes: 0,
+            seen_dicts: SeenDictPtrs::default(),
+            reservation,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn pool(&self) -> &BudgetPool {
+        self.reservation.pool()
+    }
+
+    /// Accounts `batch` and returns `Ok(true)` if buffered batches should be spilled now (when
+    /// `spill_io` is attached), `Err(EngineError::OutOfMemory)` if over budget without `spill_io`,
+    /// or `Ok(false)` otherwise.
+    pub(crate) fn track_batch(&mut self, batch: &VectorBatch<'_>) -> Result<bool, EngineError> {
+        let (add_u, add_t) = self.seen_dicts.estimate_batch_bytes(batch);
+        self.in_memory_bytes = self.in_memory_bytes.saturating_add(add_u);
+        self.in_memory_tracked_bytes = self.in_memory_tracked_bytes.saturating_add(add_t);
+        let over = self.reservation.set_usage(self.in_memory_bytes).is_err();
+        let total_held = self
+            .in_memory_bytes
+            .saturating_add(self.in_memory_tracked_bytes);
+        let coop = self.reservation.should_spill()
+            || (self.reservation.pool().is_under_pressure()
+                && total_held >= self.reservation.floor());
+        if over || (coop && total_held > 0) {
+            if self.reservation.pool().spill_io().is_some() {
+                return Ok(true);
+            }
+            if over {
+                return Err(EngineError::OutOfMemory);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Resets in-memory accounting after spilling buffered batches.
+    pub(crate) fn reset_after_spill(&mut self) -> Result<(), EngineError> {
+        self.in_memory_bytes = 0;
+        self.in_memory_tracked_bytes = 0;
+        self.seen_dicts.clear();
+        self.reservation.set_usage(0)
+    }
+
+    /// Releases all tracked bytes back to [`BudgetPool`].
+    #[inline]
+    pub(crate) fn release_all(&mut self) {
+        self.in_memory_bytes = 0;
+        self.in_memory_tracked_bytes = 0;
+        self.seen_dicts.clear();
+        self.reservation.release_all();
+    }
+
+    /// Consumes this tracker and returns the underlying [`MemoryReservation`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn into_reservation(self) -> MemoryReservation {
+        self.reservation
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

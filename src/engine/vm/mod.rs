@@ -56,7 +56,7 @@ pub use value::{
 };
 
 #[inline]
-fn arena_kind<'a>(h: ValueHandle, store: &'a VmStore<'_>) -> Option<&'a ArenaSlotKind> {
+pub(super) fn arena_kind<'a>(h: ValueHandle, store: &'a VmStore<'_>) -> Option<&'a ArenaSlotKind> {
     h.arena_slot()
         .and_then(|s| store.arena.slot(s))
         .map(|s| &s.kind)
@@ -944,7 +944,16 @@ fn materialize_vm_output<'src>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::test_util::i64_batch;
     use crate::ir::{EvalDialect, Instr, Op};
+    use crate::model::columnar::VariantRef;
+
+    fn frame_variant(meta: &[u8], val: &[u8]) -> ScalarValue {
+        let mut out = (meta.len() as u32).to_le_bytes().to_vec();
+        out.extend_from_slice(meta);
+        out.extend_from_slice(val);
+        ScalarValue::Variant(out)
+    }
 
     #[test]
     fn miri_vm_mid_row_suspension_and_dict_passthrough() {
@@ -962,19 +971,7 @@ mod tests {
         let mut store = VmStore::new(b"");
         let arr = store.alloc_array((0..n as i64).map(ValueHandle::from_i64).collect());
         let mut vm = VectorVmOperator::from_program(&prog, store);
-        let batch = VectorBatch {
-            columns: vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![99]),
-            )],
-            sel: None,
-            raw_len: 1,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
-        vm.push_input(batch, vec![arr]);
+        vm.push_input(i64_batch(vec![99]), vec![arr]);
         let mut total = 0;
         while let Some(out) = vm.get_output().unwrap() {
             assert!(
@@ -989,24 +986,16 @@ mod tests {
     #[test]
     fn vm_variant_unboxing_container_cmp_bigint_overflow_setfield_and_outliers() {
         let mut store = VmStore::new(b"");
-
-        let mut raw_null = Vec::new();
-        variant_enc::encode_null(&mut raw_null);
-        let mut framed_null = (VARIANT_EMPTY_METADATA.len() as u32).to_le_bytes().to_vec();
-        framed_null.extend_from_slice(&VARIANT_EMPTY_METADATA);
-        framed_null.extend_from_slice(&raw_null);
+        let mut raw = Vec::new();
+        variant_enc::encode_null(&mut raw);
         assert_eq!(
-            store.from_scalar(&ScalarValue::Variant(framed_null)),
+            store.from_scalar(&frame_variant(&VARIANT_EMPTY_METADATA, &raw)),
             ValueHandle::NULL
         );
-
-        let mut raw_false = Vec::new();
-        variant_enc::encode_bool(&mut raw_false, false);
-        let mut framed_false = (VARIANT_EMPTY_METADATA.len() as u32).to_le_bytes().to_vec();
-        framed_false.extend_from_slice(&VARIANT_EMPTY_METADATA);
-        framed_false.extend_from_slice(&raw_false);
+        raw.clear();
+        variant_enc::encode_bool(&mut raw, false);
         assert_eq!(
-            store.from_scalar(&ScalarValue::Variant(framed_false)),
+            store.from_scalar(&frame_variant(&VARIANT_EMPTY_METADATA, &raw)),
             ValueHandle::from_bool(false)
         );
 
@@ -1022,27 +1011,17 @@ mod tests {
             EvalDialect::Jq2vl,
         );
         let mut vm_add = VectorVmOperator::from_program(&add_prog, VmStore::new(b""));
-        let b_add = VectorBatch {
-            columns: vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![i64::MAX]),
-            )],
-            sel: None,
-            raw_len: 1,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
-        vm_add.push_input(b_add, vec![ValueHandle::from_i64(i64::MAX)]);
+        vm_add.push_input(
+            i64_batch(vec![i64::MAX]),
+            vec![ValueHandle::from_i64(i64::MAX)],
+        );
         let out_add = vm_add.get_output().unwrap().unwrap();
         let ColumnData::Variant(vc) = &out_add.columns[1].data else {
-            panic!("expected Variant Decimal16 for i64::MAX + 1")
+            panic!("expected Variant Decimal16")
         };
-        assert!(matches!(
-            vc.value_ref(0),
-            Some(crate::model::columnar::VariantRef::Decimal16 { value, scale: 0 }) if value == i128::from(i64::MAX) + 1
-        ));
+        assert!(
+            matches!(vc.value_ref(0), Some(VariantRef::Decimal16 { value, scale: 0 }) if value == i128::from(i64::MAX) + 1)
+        );
 
         let set_prog = JqProgram::new(
             vec![
@@ -1063,28 +1042,13 @@ mod tests {
         let mut mb = VariantMetadataBuilder::with_seed(3);
         let kb = mb.intern(b"b");
         let (meta_b, rm_b) = mb.finish();
-        let mut v_b = Vec::new();
+        let (mut v_b, mut obj_b) = (Vec::new(), Vec::new());
         variant_enc::encode_i64(&mut v_b, 99);
-        let mut obj_b = Vec::new();
         variant_enc::encode_object(&mut obj_b, &[(rm_b[kb as usize], &v_b)]);
-        let mut framed_obj = (meta_b.len() as u32).to_le_bytes().to_vec();
-        framed_obj.extend_from_slice(&meta_b);
-        framed_obj.extend_from_slice(&obj_b);
-        let h_obj = st_set.from_scalar(&ScalarValue::Variant(framed_obj));
+        let h_obj = st_set.from_scalar(&frame_variant(&meta_b, &obj_b));
 
         let mut vm_set = VectorVmOperator::from_program(&set_prog, st_set);
-        let mut b_set = VectorBatch {
-            columns: vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![10, 20]),
-            )],
-            sel: None,
-            raw_len: 2,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
+        let mut b_set = i64_batch(vec![10, 20]);
         b_set.mark_outlier(1);
         b_set.outlier_rows = Some(OutlierRows {
             entries: vec![(1, StringView::new_outline(b"raw_outlier_row", 0, 0))],
@@ -1092,37 +1056,27 @@ mod tests {
         });
         vm_set.push_input(b_set, vec![ValueHandle::NULL, h_obj]);
         let out_set = vm_set.get_output().unwrap().unwrap();
-        assert!(out_set.is_outlier(1));
-        assert_eq!(out_set.outlier_rows.as_ref().unwrap().len(), 1);
+        assert!(out_set.is_outlier(1) && out_set.outlier_rows.as_ref().unwrap().len() == 1);
         let ColumnData::Variant(vc_set) = &out_set.columns[1].data else {
             panic!("expected Variant objects")
         };
-        let Some(crate::model::columnar::VariantRef::Object(o0)) = vc_set.value_ref(0) else {
-            panic!("null | .a = 7 must produce object")
+        let Some(VariantRef::Object(o0)) = vc_set.value_ref(0) else {
+            panic!("expected object 0")
         };
         assert!(matches!(
             o0.get(b"a"),
-            Some(
-                crate::model::columnar::VariantRef::Int8(7)
-                    | crate::model::columnar::VariantRef::Int64(7)
-            )
+            Some(VariantRef::Int8(7) | VariantRef::Int64(7))
         ));
-        let Some(crate::model::columnar::VariantRef::Object(o1)) = vc_set.value_ref(1) else {
-            panic!("variant object | .a = 7 must produce object")
+        let Some(VariantRef::Object(o1)) = vc_set.value_ref(1) else {
+            panic!("expected object 1")
         };
         assert!(matches!(
             o1.get(b"a"),
-            Some(
-                crate::model::columnar::VariantRef::Int8(7)
-                    | crate::model::columnar::VariantRef::Int64(7)
-            )
+            Some(VariantRef::Int8(7) | VariantRef::Int64(7))
         ));
         assert!(matches!(
             o1.get(b"b"),
-            Some(
-                crate::model::columnar::VariantRef::Int8(99)
-                    | crate::model::columnar::VariantRef::Int64(99)
-            )
+            Some(VariantRef::Int8(99) | VariantRef::Int64(99))
         ));
 
         let mut st_gt = VmStore::new(b"");
@@ -1135,68 +1089,53 @@ mod tests {
                 a1,
                 EvalDialect::Jq2vl.config(),
                 &mut st_gt,
-                jq::EvalLimits::UNBOUNDED,
+                jq::EvalLimits::UNBOUNDED
             )
             .unwrap(),
             ValueHandle::from_bool(true)
         );
 
-        let b_tree = VectorBatch {
-            columns: vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![1]),
-            )],
-            sel: None,
-            raw_len: 1,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
-        let tree_code = JqProgram::new(
+        let id_jq = JqProgram::new(
             vec![Instr::new(Op::LoadInput, 0), Instr::new(Op::Ret, 0)],
             vec![],
             vec![],
             EvalDialect::Jq2vl,
         );
-        let mut vm_tree = VectorVmOperator::from_program(&tree_code, VmStore::new(b""));
-        vm_tree.push_input(b_tree, vec![ValueHandle::from_tree_node(0, 0)]);
+        let mut vm_tree = VectorVmOperator::from_program(&id_jq, VmStore::new(b""));
+        vm_tree.push_input(i64_batch(vec![1]), vec![ValueHandle::from_tree_node(0, 0)]);
         assert!(matches!(
             vm_tree.get_output(),
             Err(EngineError::InvalidPlan(_))
         ));
 
-        // Decimal(12, 2) output preserves pinned precision 12 rather than widening to 18.
         let dec12 = LogicalType::Decimal {
             precision: 12,
             scale: 2,
         };
-        let b_dec = VectorBatch {
-            columns: vec![ColumnVector::new(
+        let b_dec = VectorBatch::dense(
+            vec![ColumnVector::new(
                 dec12.clone(),
                 ColumnData::FlatI64(vec![12345]),
             )],
-            sel: None,
-            raw_len: 1,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        };
-        let id_prog = JqProgram::new(
+            1,
+            0,
+        );
+        let id_sql = JqProgram::new(
             vec![Instr::new(Op::LoadInput, 0), Instr::new(Op::Ret, 0)],
             vec![],
             vec![],
             EvalDialect::Sql3vl,
         );
-        let mut vm_dec = VectorVmOperator::from_program(&id_prog, VmStore::new(b""));
+        let mut vm_dec = VectorVmOperator::from_program(&id_sql, VmStore::new(b""));
         let h_in = vm_dec.store.from_column_row(&b_dec.columns[0], 0);
         vm_dec.push_input(b_dec, vec![h_in]);
         let out_dec = vm_dec.get_output().unwrap().unwrap();
-        assert_eq!(out_dec.columns[1].logical_type, dec12);
         assert_eq!(
-            out_dec.columns[1].slice_row_scalar(0),
-            ScalarValue::Int64(12345)
+            (
+                &out_dec.columns[1].logical_type,
+                out_dec.columns[1].slice_row_scalar(0)
+            ),
+            (&dec12, ScalarValue::Int64(12345))
         );
     }
 }

@@ -255,8 +255,8 @@ mod tests {
     use super::*;
     use crate::host::{CancelToken, InlineExecutor, IoError, NeverCancel, OwnedReadAt, ReadAt};
     use crate::model::columnar::{
-        BudgetAccount, BufferBacking, BufferBackingList, CmpOp, ColumnData, ColumnVector, DictKeys,
-        LogicalType, PredicateOp, ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap,
+        BufferBacking, BufferBackingList, CmpOp, ColumnData, ColumnVector, DictKeys, LogicalType,
+        PredicateOp, ScalarValue, ScanPredicate, StringView, TestBudget, TimeUnit, ValidityBitmap,
         VariantColumn, VariantMeta, VectorBatch, encode_variant_metadata, variant_enc,
     };
     use crate::model::format::FormatId;
@@ -305,42 +305,6 @@ mod tests {
     impl CancelToken for FlagCancel {
         fn is_cancelled(&self) -> bool {
             self.0.load(Ordering::Relaxed)
-        }
-    }
-
-    struct CappedBudget {
-        limit: usize,
-        used: AtomicUsize,
-    }
-    impl CappedBudget {
-        fn new(limit: usize) -> Self {
-            Self {
-                limit,
-                used: AtomicUsize::new(0),
-            }
-        }
-    }
-    impl BudgetAccount for CappedBudget {
-        fn try_reserve(&self, bytes: usize) -> bool {
-            let mut cur = self.used.load(Ordering::Relaxed);
-            loop {
-                let Some(next) = cur.checked_add(bytes) else {
-                    return false;
-                };
-                if next > self.limit {
-                    return false;
-                }
-                match self
-                    .used
-                    .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Relaxed)
-                {
-                    Ok(_) => return true,
-                    Err(v) => cur = v,
-                }
-            }
-        }
-        fn release(&self, bytes: usize) {
-            self.used.fetch_sub(bytes, Ordering::AcqRel);
         }
     }
 
@@ -1207,7 +1171,7 @@ mod tests {
         ));
 
         // 4. BudgetAccount denial triggers OutOfMemory cleanly (no panic).
-        let tiny_budget = Arc::new(CappedBudget::new(8));
+        let tiny_budget = TestBudget::with_limit(8).as_account();
         let res = read_sty_batches(
             Arc::new(OwnedReadAt::from_vec(valid.clone())),
             StyReadOptions {

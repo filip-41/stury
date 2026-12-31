@@ -7,13 +7,16 @@ use stury::formats::csv::write::CsvBatchWriter;
 use stury::formats::json::write::{JsonBatchWriter, JsonWriter, write_json_escaped_str};
 use stury::formats::json::{self, ParseOptions};
 use stury::model::columnar::{
-    ColumnData, ColumnVector, DictKeys, LogicalType, ScalarValue, StringView, TimeUnit,
+    ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, TimeUnit,
     VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantRef, VariantSubtreeEncoder,
     VectorBatch, variant_enc,
 };
 use stury::model::cst::FormatId;
-use stury::model::write::{FormatBatchWriter, FormatWriter, WriteOptions};
-use stury_fuzz::{backing_from_vec, string_view_column};
+use stury::model::write::WriteOptions;
+use stury_fuzz::{
+    backing_from_vec, dict_string_col, frame_variant, string_view_column, write_and_finish_batches,
+    write_and_finish_scalar, write_and_finish_tree,
+};
 
 const MAX_VARIANT_DEPTH: usize = 128;
 const MAX_VARIANT_NODES: usize = 2048;
@@ -43,6 +46,14 @@ fn push_ctrl_ref(c: u8, out: &mut Vec<u8>) {
     }
 }
 
+fn push_ascii_ref(c: u8, out: &mut Vec<u8>) {
+    if c < 0x20 || c == 0x7F || c == b'"' || c == b'\\' {
+        push_ctrl_ref(c, out);
+    } else {
+        out.push(c);
+    }
+}
+
 /// Byte-by-byte scalar reference matching `write_json_escaped_str` (exercising both
 /// `kern::write::find_json_escape_ascii` and `kern::write::find_json_escape_utf8`).
 fn scalar_json_escape_ref(s: &[u8], ascii: bool) -> Vec<u8> {
@@ -50,11 +61,7 @@ fn scalar_json_escape_ref(s: &[u8], ascii: bool) -> Vec<u8> {
     out.push(b'"');
     let first_non_ascii = s.iter().position(|&b| b >= 0x80).unwrap_or(s.len());
     for &c in &s[..first_non_ascii] {
-        if c < 0x20 || c == 0x7F || c == b'"' || c == b'\\' {
-            push_ctrl_ref(c, &mut out);
-        } else {
-            out.push(c);
-        }
+        push_ascii_ref(c, &mut out);
     }
     let tail = &s[first_non_ascii..];
     if !tail.is_empty() {
@@ -63,11 +70,7 @@ fn scalar_json_escape_ref(s: &[u8], ascii: bool) -> Vec<u8> {
         while i < tail.len() {
             let c = tail[i];
             if c < 0x80 {
-                if c < 0x20 || c == 0x7F || c == b'"' || c == b'\\' {
-                    push_ctrl_ref(c, &mut out);
-                } else {
-                    out.push(c);
-                }
+                push_ascii_ref(c, &mut out);
                 i += 1;
             } else if !ascii && tail_str.is_some() {
                 out.push(c);
@@ -176,53 +179,43 @@ fn build_bounded_variant(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     while i < bytes.len() && i < 128 {
         let op = bytes[i];
         i += 1;
-        match op & 7 {
-            0 if depth < max_depth => {
-                push_key_if_obj(&mut enc, &open_kinds, op >> 3);
+        let kind = op & 7;
+        if kind == 1 {
+            if depth > 1 && enc.close_container() {
+                open_kinds.pop();
+                depth -= 1;
+            }
+            continue;
+        }
+        if kind == 0 && depth >= max_depth {
+            continue;
+        }
+        push_key_if_obj(&mut enc, &open_kinds, op >> 3);
+        match kind {
+            0 => {
                 let is_obj = (op & 8) != 0;
                 if enc.open_container(is_obj) {
                     open_kinds.push(is_obj);
                     depth += 1;
                 }
             }
-            1 if depth > 1 => {
-                if enc.close_container() {
-                    open_kinds.pop();
-                    depth -= 1;
+            2 => enc.push_i64(i64::from(op as i8) * 100),
+            3 | 4 => {
+                let mask = if kind == 3 { 15 } else { 7 };
+                let end = (i + ((op >> 3) as usize & mask)).min(bytes.len());
+                let slice = &bytes[i..end];
+                if kind == 3 {
+                    enc.push_scalar_with(|out| variant_enc::encode_str(out, slice));
+                } else {
+                    enc.push_scalar_with(|out| variant_enc::encode_binary(out, slice));
                 }
-            }
-            2 => {
-                push_key_if_obj(&mut enc, &open_kinds, op >> 3);
-                enc.push_i64(i64::from(op as i8) * 100);
-            }
-            3 => {
-                push_key_if_obj(&mut enc, &open_kinds, op >> 3);
-                let end = (i + ((op >> 3) as usize & 15)).min(bytes.len());
-                let slice = &bytes[i..end];
-                enc.push_scalar_with(|out| variant_enc::encode_str(out, slice));
                 i = end;
             }
-            4 => {
-                push_key_if_obj(&mut enc, &open_kinds, op >> 3);
-                let end = (i + ((op >> 3) as usize & 7)).min(bytes.len());
-                let slice = &bytes[i..end];
-                enc.push_scalar_with(|out| variant_enc::encode_binary(out, slice));
-                i = end;
-            }
-            5 => {
-                push_key_if_obj(&mut enc, &open_kinds, op >> 3);
-                enc.push_scalar_with(|out| {
-                    variant_enc::encode_decimal(out, i128::from(op) * 105, 10, 2)
-                });
-            }
-            6 => {
-                push_key_if_obj(&mut enc, &open_kinds, op >> 3);
-                enc.push_scalar_with(|out| variant_enc::encode_bool(out, (op & 8) != 0));
-            }
-            _ => {
-                push_key_if_obj(&mut enc, &open_kinds, op >> 3);
-                enc.push_scalar_with(variant_enc::encode_null);
-            }
+            5 => enc.push_scalar_with(|out| {
+                variant_enc::encode_decimal(out, i128::from(op) * 105, 10, 2)
+            }),
+            6 => enc.push_scalar_with(|out| variant_enc::encode_bool(out, (op & 8) != 0)),
+            _ => enc.push_scalar_with(variant_enc::encode_null),
         }
     }
     while depth > 0 {
@@ -237,12 +230,10 @@ fn build_bounded_variant(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     enc.finish_into(&mut meta, &mut val).then_some((meta, val))
 }
 
-fn frame_variant(meta: &[u8], val: &[u8]) -> Vec<u8> {
-    let mut framed = Vec::with_capacity(4 + meta.len() + val.len());
-    framed.extend_from_slice(&(meta.len() as u32).to_le_bytes());
-    framed.extend_from_slice(meta);
-    framed.extend_from_slice(val);
-    framed
+fn check_valid_json_out(out: &[u8], fmt: FormatId, opts: &WriteOptions, msg: &str) {
+    if fmt == FormatId::Json && !opts.color && !opts.raw_output && !opts.allow_non_finite {
+        assert!(json::validate(out).is_ok(), "{msg}");
+    }
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -285,12 +276,8 @@ fuzz_target!(|data: &[u8]| {
             1,
             0,
         );
-        let mut csv_out = Vec::new();
-        csv_w
-            .begin(&["s"], &[LogicalType::Utf8], &mut csv_out)
-            .unwrap();
-        csv_w.write_batch(&batch, &mut csv_out).unwrap();
-        csv_w.finish(&mut csv_out).unwrap();
+        let csv_out =
+            write_and_finish_batches(&mut csv_w, &["s"], &[LogicalType::Utf8], &[&batch]).unwrap();
         let mut exp = scalar_csv_quote_ref(payload, csv_delim);
         exp.push(b'\n');
         assert_eq!(
@@ -325,20 +312,14 @@ fuzz_target!(|data: &[u8]| {
             ..ParseOptions::default()
         },
     ) && let Ok(mut w) = JsonWriter::new(json_fmt, opts.clone())
+        && let Some(out) = write_and_finish_tree(&mut w, &tape, None)
     {
-        let mut out = Vec::new();
-        if w.write_tree(&tape, None, &mut out).is_ok()
-            && w.finish(&mut out).is_ok()
-            && json_fmt == FormatId::Json
-            && !opts.color
-            && !opts.raw_output
-            && !opts.allow_non_finite
-        {
-            assert!(
-                json::validate(&out).is_ok(),
-                "JsonWriter emitted invalid JSON for valid tape"
-            );
-        }
+        check_valid_json_out(
+            &out,
+            json_fmt,
+            &opts,
+            "JsonWriter emitted invalid JSON for valid tape",
+        );
     }
 
     // Synthetic duplicate-key object to guarantee `KeyDedupTable` exercise on every iteration.
@@ -356,42 +337,31 @@ fuzz_target!(|data: &[u8]| {
 
         if let Ok(tape) = json::build(&dup_json)
             && let Ok(mut w) = JsonWriter::new(FormatId::Json, opts.clone())
+            && let Some(out) = write_and_finish_tree(&mut w, &tape, None)
         {
-            let mut out = Vec::new();
-            if w.write_tree(&tape, None, &mut out).is_ok()
-                && w.finish(&mut out).is_ok()
-                && !opts.color
-                && !opts.raw_output
-                && !opts.allow_non_finite
-            {
-                assert!(
-                    json::validate(&out).is_ok(),
-                    "JsonWriter dedup path emitted invalid JSON"
-                );
-            }
+            check_valid_json_out(
+                &out,
+                FormatId::Json,
+                &opts,
+                "JsonWriter dedup path emitted invalid JSON",
+            );
         }
     }
 
     // 4. Bounded-depth `write_variant_ref_json` via `JsonWriter::write_scalar` (both structured
     //    depth <= 64 and raw fuzz VariantRef verified iteratively to depth <= 128).
     let struct_variant = build_bounded_variant(payload);
-    if let Some((ref meta, ref val)) = struct_variant {
-        let framed = frame_variant(meta, val);
-        if let Ok(mut w) = JsonWriter::new(FormatId::Json, opts.clone()) {
-            let mut out = Vec::new();
-            if w.write_scalar(&ScalarValue::Variant(framed), &mut out)
-                .is_ok()
-                && w.finish(&mut out).is_ok()
-                && !opts.color
-                && !opts.raw_output
-                && !opts.allow_non_finite
-            {
-                assert!(
-                    json::validate(&out).is_ok(),
-                    "JsonWriter(Variant) emitted invalid JSON"
-                );
-            }
-        }
+    if let Some((ref meta, ref val)) = struct_variant
+        && let Ok(mut w) = JsonWriter::new(FormatId::Json, opts.clone())
+        && let Some(out) =
+            write_and_finish_scalar(&mut w, &ScalarValue::Variant(frame_variant(meta, val)))
+    {
+        check_valid_json_out(
+            &out,
+            FormatId::Json,
+            &opts,
+            "JsonWriter(Variant) emitted invalid JSON",
+        );
     }
     if payload.len() >= 2 {
         let split = (payload[0] as usize).min(payload.len() - 1);
@@ -402,13 +372,12 @@ fuzz_target!(|data: &[u8]| {
         };
         if let Some(vref) = VariantRef::decode(raw_meta, raw_val)
             && variant_within_bounds(vref, MAX_VARIANT_DEPTH, MAX_VARIANT_NODES)
+            && let Ok(mut w) = JsonWriter::new(FormatId::Json, opts.clone())
         {
-            let framed = frame_variant(raw_meta, raw_val);
-            if let Ok(mut w) = JsonWriter::new(FormatId::Json, opts.clone()) {
-                let mut out = Vec::new();
-                let _ = w.write_scalar(&ScalarValue::Variant(framed), &mut out);
-                let _ = w.finish(&mut out);
-            }
+            let _ = write_and_finish_scalar(
+                &mut w,
+                &ScalarValue::Variant(frame_variant(raw_meta, raw_val)),
+            );
         }
     }
 
@@ -418,23 +387,7 @@ fuzz_target!(|data: &[u8]| {
     let sample_str = &payload[..payload.len().min(64)];
     let mut val_map = ValidityBitmap::all_valid(3);
     val_map.set_null(2);
-
-    let dict_vals = Arc::new(string_view_column(
-        LogicalType::Utf8,
-        &[b"cat_a", b"cat_b"],
-        None,
-    ));
-    let dict_col = ColumnVector::with_validity(
-        LogicalType::Dict {
-            key_bits: 16,
-            value_type: Box::new(LogicalType::Utf8),
-        },
-        ColumnData::Dictionary {
-            keys: DictKeys::U16(vec![0, 1, 0]),
-            values: dict_vals,
-        },
-        Some(val_map.clone()),
-    );
+    let dict_col = dict_string_col(&[b"cat_a", b"cat_b"], vec![0, 1, 0], Some(val_map.clone()));
 
     let (v_meta, v_bytes) = struct_variant.unwrap_or_else(|| {
         let mut raw = Vec::new();
@@ -518,38 +471,29 @@ fuzz_target!(|data: &[u8]| {
         outlier_rows: None,
     };
 
-    if let Ok(mut jbw) = JsonBatchWriter::new(json_fmt, opts.clone()) {
-        let mut out = Vec::new();
-        if jbw.begin(&col_names, &schema, &mut out).is_ok()
-            && jbw.write_batch(&batch, &mut out).is_ok()
-            && jbw.finish(&mut out).is_ok()
-            && json_fmt == FormatId::Ndjson
-            && !opts.color
-            && !opts.allow_non_finite
-        {
-            for line in out.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
-                assert!(
-                    json::validate(line).is_ok(),
-                    "JsonBatchWriter emitted invalid NDJSON line"
-                );
-            }
+    if let Ok(mut jbw) = JsonBatchWriter::new(json_fmt, opts.clone())
+        && let Some(out) = write_and_finish_batches(&mut jbw, &col_names, &schema, &[&batch])
+        && json_fmt == FormatId::Ndjson
+        && !opts.color
+        && !opts.allow_non_finite
+    {
+        for line in out.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+            assert!(
+                json::validate(line).is_ok(),
+                "JsonBatchWriter emitted invalid NDJSON line"
+            );
         }
     }
 
     let mut csv_opts2 = WriteOptions::default();
     csv_opts2.delimiter = Some(csv_delim);
     csv_opts2.write_header = (b1 & 2) != 0;
-    if let Ok(mut cbw) = CsvBatchWriter::new(
-        if (b0 & 1) == 0 {
-            FormatId::Csv
-        } else {
-            FormatId::Tsv
-        },
-        csv_opts2,
-    ) {
-        let mut out = Vec::new();
-        let _ = cbw.begin(&col_names, &schema, &mut out);
-        let _ = cbw.write_batch(&batch, &mut out);
-        let _ = cbw.finish(&mut out);
+    let csv_fmt = if (b0 & 1) == 0 {
+        FormatId::Csv
+    } else {
+        FormatId::Tsv
+    };
+    if let Ok(mut cbw) = CsvBatchWriter::new(csv_fmt, csv_opts2) {
+        let _ = write_and_finish_batches(&mut cbw, &col_names, &schema, &[&batch]);
     }
 });

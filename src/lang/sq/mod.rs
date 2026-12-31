@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn sq_audit_regressions_plan_builtins_order_group_modules_parser_and_update() {
         use crate::ir::{BuiltinId, ExprNode, PlanOp};
-        use crate::lang::ModuleLoader;
+        use crate::lang::MapModuleLoader;
         use crate::model::columnar::LogicalType;
 
         let mut schemas = alloc::collections::BTreeMap::new();
@@ -669,22 +669,16 @@ mod tests {
         assert!(compile_sq("match input { -9223372036854775808 -> 1, _ -> 0 }").is_ok());
 
         // 5. Module-local import aliases + scoped `std_aliases` + destructuring `let` + forward `def` `returns_seq`.
-        struct MapLoader(alloc::collections::BTreeMap<&'static str, &'static str>);
-        impl ModuleLoader for MapLoader {
-            fn load(&self, path: &str) -> Option<String> {
-                self.0.get(path).map(|s| String::from(*s))
-            }
-        }
-        let mut mods = alloc::collections::BTreeMap::new();
-        mods.insert(
-            "b.sq",
-            "let { scale: scale } = { scale: 2 }\ndef twice(x) = x * scale",
-        );
-        mods.insert(
-            "a.sq",
-            "import \"b\" as sub\nimport \"std/stats\" as m\ndef compute(x) = sub.twice(m.mean([x, x]))",
-        );
-        let loader = MapLoader(mods);
+        let loader = MapModuleLoader::from_pairs([
+            (
+                "b.sq",
+                "let { scale: scale } = { scale: 2 }\ndef twice(x) = x * scale",
+            ),
+            (
+                "a.sq",
+                "import \"b\" as sub\nimport \"std/stats\" as m\ndef compute(x) = sub.twice(m.mean([x, x]))",
+            ),
+        ]);
         let mopts = SqCompileOptions {
             loader: Some(&loader),
             ..Default::default()
@@ -730,26 +724,18 @@ mod tests {
         assert!(compile_sq("match input { [9, ...r] or [1, ...r] -> r, _ -> [] }").is_ok());
 
         // 8. Diamond module import DoS hits cumulative `MAX_TOTAL_MODULE_LOADS` (512).
-        struct DiamondLoader;
-        impl ModuleLoader for DiamondLoader {
-            fn load(&self, path: &str) -> Option<String> {
-                let n: usize = path
-                    .trim_end_matches(".sq")
-                    .strip_prefix("m")?
-                    .parse()
-                    .ok()?;
-                if n >= 12 {
-                    Some(String::from("def f() = 1"))
-                } else {
-                    Some(alloc::format!(
-                        "import \"m{}\" as a\nimport \"m{}\" as b\ndef f() = a.f() + b.f()",
-                        n + 1,
-                        n + 1
-                    ))
-                }
-            }
-        }
-        let dloader = DiamondLoader;
+        let dloader = MapModuleLoader::from_pairs((0..=12usize).map(|n| {
+            let body = if n >= 12 {
+                String::from("def f() = 1")
+            } else {
+                format!(
+                    "import \"m{}\" as a\nimport \"m{}\" as b\ndef f() = a.f() + b.f()",
+                    n + 1,
+                    n + 1
+                )
+            };
+            (format!("m{n}.sq"), body)
+        }));
         let dopts = SqCompileOptions {
             loader: Some(&dloader),
             ..Default::default()

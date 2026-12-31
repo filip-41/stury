@@ -167,29 +167,71 @@ pub enum ColumnData<'src> {
 }
 
 macro_rules! for_flat_data {
-    ($data:expr, $v:ident => $body:expr, $rest:tt) => {
-        match $data {
-            ColumnData::FlatI32($v) => $body,
-            ColumnData::FlatI64($v) => $body,
-            ColumnData::FlatU64($v) => $body,
-            ColumnData::FlatI128($v) => $body,
-            ColumnData::FlatF64($v) => $body,
-            ColumnData::FlatBool($v) => $body,
-            _ => $rest,
+    (pair $a:expr, $b:expr, |$d:ident, $s:ident| $body:expr, { $($rest:tt)* }) => {
+        match ($a, $b) {
+            (
+                $crate::model::columnar::ColumnData::FlatI32($d),
+                $crate::model::columnar::ColumnData::FlatI32($s),
+            ) => $body,
+            (
+                $crate::model::columnar::ColumnData::FlatI64($d),
+                $crate::model::columnar::ColumnData::FlatI64($s),
+            ) => $body,
+            (
+                $crate::model::columnar::ColumnData::FlatU64($d),
+                $crate::model::columnar::ColumnData::FlatU64($s),
+            ) => $body,
+            (
+                $crate::model::columnar::ColumnData::FlatI128($d),
+                $crate::model::columnar::ColumnData::FlatI128($s),
+            ) => $body,
+            (
+                $crate::model::columnar::ColumnData::FlatF64($d),
+                $crate::model::columnar::ColumnData::FlatF64($s),
+            ) => $body,
+            (
+                $crate::model::columnar::ColumnData::FlatBool($d),
+                $crate::model::columnar::ColumnData::FlatBool($s),
+            ) => $body,
+            $($rest)*
         }
     };
     (map $data:expr, $v:ident => $body:expr, $other:pat => $rest:expr) => {
         match $data {
-            ColumnData::FlatI32($v) => ColumnData::FlatI32($body),
-            ColumnData::FlatI64($v) => ColumnData::FlatI64($body),
-            ColumnData::FlatU64($v) => ColumnData::FlatU64($body),
-            ColumnData::FlatI128($v) => ColumnData::FlatI128($body),
-            ColumnData::FlatF64($v) => ColumnData::FlatF64($body),
-            ColumnData::FlatBool($v) => ColumnData::FlatBool($body),
+            $crate::model::columnar::ColumnData::FlatI32($v) => {
+                $crate::model::columnar::ColumnData::FlatI32($body)
+            }
+            $crate::model::columnar::ColumnData::FlatI64($v) => {
+                $crate::model::columnar::ColumnData::FlatI64($body)
+            }
+            $crate::model::columnar::ColumnData::FlatU64($v) => {
+                $crate::model::columnar::ColumnData::FlatU64($body)
+            }
+            $crate::model::columnar::ColumnData::FlatI128($v) => {
+                $crate::model::columnar::ColumnData::FlatI128($body)
+            }
+            $crate::model::columnar::ColumnData::FlatF64($v) => {
+                $crate::model::columnar::ColumnData::FlatF64($body)
+            }
+            $crate::model::columnar::ColumnData::FlatBool($v) => {
+                $crate::model::columnar::ColumnData::FlatBool($body)
+            }
             $other => $rest,
         }
     };
+    ($data:expr, $v:ident => $body:expr, $rest:tt) => {
+        match $data {
+            $crate::model::columnar::ColumnData::FlatI32($v) => $body,
+            $crate::model::columnar::ColumnData::FlatI64($v) => $body,
+            $crate::model::columnar::ColumnData::FlatU64($v) => $body,
+            $crate::model::columnar::ColumnData::FlatI128($v) => $body,
+            $crate::model::columnar::ColumnData::FlatF64($v) => $body,
+            $crate::model::columnar::ColumnData::FlatBool($v) => $body,
+            _ => $rest,
+        }
+    };
 }
+pub(super) use for_flat_data;
 
 impl<'src> ColumnData<'src> {
     /// Returns the number of physical rows stored in this column payload.
@@ -1883,146 +1925,134 @@ impl ColumnVector<'static> {
                     .map(Box::new),
             ),
         };
-        let data = match &self.data {
-            ColumnData::FlatBool(v) => {
-                ColumnData::FlatBool(try_gather_fixed(v, indices, charge, oom, depth_err)?)
-            }
-            ColumnData::FlatI32(v) => {
-                ColumnData::FlatI32(try_gather_fixed(v, indices, charge, oom, depth_err)?)
-            }
-            ColumnData::FlatI64(v) => {
-                ColumnData::FlatI64(try_gather_fixed(v, indices, charge, oom, depth_err)?)
-            }
-            ColumnData::FlatU64(v) => {
-                ColumnData::FlatU64(try_gather_fixed(v, indices, charge, oom, depth_err)?)
-            }
-            ColumnData::FlatF64(v) => {
-                ColumnData::FlatF64(try_gather_fixed(v, indices, charge, oom, depth_err)?)
-            }
-            ColumnData::FlatI128(v) => {
-                ColumnData::FlatI128(try_gather_fixed(v, indices, charge, oom, depth_err)?)
-            }
-            ColumnData::StringView { views, buffers } => ColumnData::StringView {
-                views: try_gather_fixed(views, indices, charge, oom, depth_err)?,
-                buffers: buffers.clone(),
-            },
-            ColumnData::Constant { value, .. } => {
-                if rows > 0 {
-                    let bytes = if value.is_absent() {
-                        rows.div_ceil(64)
-                            .checked_mul(8)
-                            .and_then(|b| b.checked_mul(2))
-                            .ok_or_else(oom)?
-                    } else if value.is_null() {
-                        rows.div_ceil(64).checked_mul(8).ok_or_else(oom)?
-                    } else {
-                        rows.div_ceil(8)
-                    };
-                    charge(bytes)?;
-                }
-                ColumnData::Constant {
-                    value: value.clone(),
-                    len: rows,
-                }
-            }
-            ColumnData::Dictionary { keys, values } => {
-                let out_keys = match keys {
-                    DictKeys::U16(v) => {
-                        DictKeys::U16(try_gather_fixed(v, indices, charge, oom, depth_err)?)
+        let data = for_flat_data!(
+            map &self.data,
+            v => try_gather_fixed(v, indices, charge, oom, depth_err)?,
+            other => match other {
+                ColumnData::StringView { views, buffers } => ColumnData::StringView {
+                    views: try_gather_fixed(views, indices, charge, oom, depth_err)?,
+                    buffers: buffers.clone(),
+                },
+                ColumnData::Constant { value, .. } => {
+                    if rows > 0 {
+                        let bytes = if value.is_absent() {
+                            rows.div_ceil(64)
+                                .checked_mul(8)
+                                .and_then(|b| b.checked_mul(2))
+                                .ok_or_else(oom)?
+                        } else if value.is_null() {
+                            rows.div_ceil(64).checked_mul(8).ok_or_else(oom)?
+                        } else {
+                            rows.div_ceil(8)
+                        };
+                        charge(bytes)?;
                     }
-                    DictKeys::U32(v) => {
-                        DictKeys::U32(try_gather_fixed(v, indices, charge, oom, depth_err)?)
+                    ColumnData::Constant {
+                        value: value.clone(),
+                        len: rows,
                     }
-                };
-                ColumnData::Dictionary {
-                    keys: out_keys,
-                    values: Arc::clone(values),
                 }
-            }
-            ColumnData::Variant(vc) => {
-                let out_views = try_gather_fixed(&vc.values, indices, charge, oom, depth_err)?;
-                let meta = match &vc.metadata {
-                    super::variant::VariantMeta::Shared(a) => {
-                        super::variant::VariantMeta::Shared(Arc::clone(a))
-                    }
-                    super::variant::VariantMeta::PerRow { views, buffers } => {
-                        super::variant::VariantMeta::PerRow {
-                            views: try_gather_fixed(views, indices, charge, oom, depth_err)?,
-                            buffers: buffers.clone(),
+                ColumnData::Dictionary { keys, values } => {
+                    let out_keys = match keys {
+                        DictKeys::U16(v) => {
+                            DictKeys::U16(try_gather_fixed(v, indices, charge, oom, depth_err)?)
                         }
-                    }
-                };
-                ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
-                    meta,
-                    out_views,
-                    vc.buffers.clone(),
-                )))
-            }
-            ColumnData::Struct { fields, .. } => {
-                let mut out_fields = Vec::with_capacity(fields.len());
-                for (nm, fc) in fields {
-                    out_fields.push((
-                        nm.clone(),
-                        fc.try_gather_indices(
-                            indices,
-                            charge,
-                            oom,
-                            depth + 1,
-                            max_depth,
-                            depth_err,
-                        )?,
-                    ));
-                }
-                ColumnData::Struct {
-                    fields: out_fields,
-                    len: rows,
-                }
-            }
-            ColumnData::List { offsets, values } => {
-                let rp1 = rows.checked_add(1).ok_or_else(oom)?;
-                charge(rp1.checked_mul(4).ok_or_else(oom)?)?;
-                let inner_len = values.len();
-                let mut total_elems = 0usize;
-                for &i in indices {
-                    let idx = i as usize;
-                    let (&lo, &hi) = match (offsets.get(idx), offsets.get(idx + 1)) {
-                        (Some(lo), Some(hi)) => (lo, hi),
-                        _ => return Err(depth_err()),
+                        DictKeys::U32(v) => {
+                            DictKeys::U32(try_gather_fixed(v, indices, charge, oom, depth_err)?)
+                        }
                     };
-                    if hi < lo || (hi as usize) > inner_len {
+                    ColumnData::Dictionary {
+                        keys: out_keys,
+                        values: Arc::clone(values),
+                    }
+                }
+                ColumnData::Variant(vc) => {
+                    let out_views =
+                        try_gather_fixed(&vc.values, indices, charge, oom, depth_err)?;
+                    let meta = match &vc.metadata {
+                        super::variant::VariantMeta::Shared(a) => {
+                            super::variant::VariantMeta::Shared(Arc::clone(a))
+                        }
+                        super::variant::VariantMeta::PerRow { views, buffers } => {
+                            super::variant::VariantMeta::PerRow {
+                                views: try_gather_fixed(views, indices, charge, oom, depth_err)?,
+                                buffers: buffers.clone(),
+                            }
+                        }
+                    };
+                    ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
+                        meta,
+                        out_views,
+                        vc.buffers.clone(),
+                    )))
+                }
+                ColumnData::Struct { fields, .. } => {
+                    let mut out_fields = Vec::with_capacity(fields.len());
+                    for (nm, fc) in fields {
+                        out_fields.push((
+                            nm.clone(),
+                            fc.try_gather_indices(
+                                indices,
+                                charge,
+                                oom,
+                                depth + 1,
+                                max_depth,
+                                depth_err,
+                            )?,
+                        ));
+                    }
+                    ColumnData::Struct {
+                        fields: out_fields,
+                        len: rows,
+                    }
+                }
+                ColumnData::List { offsets, values } => {
+                    let rp1 = rows.checked_add(1).ok_or_else(oom)?;
+                    charge(rp1.checked_mul(4).ok_or_else(oom)?)?;
+                    let inner_len = values.len();
+                    let mut total_elems = 0usize;
+                    for &i in indices {
+                        let idx = i as usize;
+                        let (&lo, &hi) = match (offsets.get(idx), offsets.get(idx + 1)) {
+                            (Some(lo), Some(hi)) => (lo, hi),
+                            _ => return Err(depth_err()),
+                        };
+                        if hi < lo || (hi as usize) > inner_len {
+                            return Err(depth_err());
+                        }
+                        let elen = (hi - lo) as usize;
+                        total_elems = total_elems.checked_add(elen).ok_or_else(oom)?;
+                    }
+                    if u32::try_from(total_elems).is_err() {
                         return Err(depth_err());
                     }
-                    let elen = (hi - lo) as usize;
-                    total_elems = total_elems.checked_add(elen).ok_or_else(oom)?;
+                    charge(total_elems.checked_mul(4).ok_or_else(oom)?)?;
+                    let mut new_offs = Vec::new();
+                    new_offs.try_reserve_exact(rp1).map_err(|_| oom())?;
+                    new_offs.push(0u32);
+                    let mut elem_idx = Vec::new();
+                    elem_idx.try_reserve_exact(total_elems).map_err(|_| oom())?;
+                    for &i in indices {
+                        let idx = i as usize;
+                        elem_idx.extend(offsets[idx]..offsets[idx + 1]);
+                        new_offs.push(elem_idx.len() as u32);
+                    }
+                    let inner = values.try_gather_indices(
+                        &elem_idx,
+                        charge,
+                        oom,
+                        depth + 1,
+                        max_depth,
+                        depth_err,
+                    )?;
+                    ColumnData::List {
+                        offsets: new_offs,
+                        values: Box::new(inner),
+                    }
                 }
-                if u32::try_from(total_elems).is_err() {
-                    return Err(depth_err());
-                }
-                charge(total_elems.checked_mul(4).ok_or_else(oom)?)?;
-                let mut new_offs = Vec::new();
-                new_offs.try_reserve_exact(rp1).map_err(|_| oom())?;
-                new_offs.push(0u32);
-                let mut elem_idx = Vec::new();
-                elem_idx.try_reserve_exact(total_elems).map_err(|_| oom())?;
-                for &i in indices {
-                    let idx = i as usize;
-                    elem_idx.extend(offsets[idx]..offsets[idx + 1]);
-                    new_offs.push(elem_idx.len() as u32);
-                }
-                let inner = values.try_gather_indices(
-                    &elem_idx,
-                    charge,
-                    oom,
-                    depth + 1,
-                    max_depth,
-                    depth_err,
-                )?;
-                ColumnData::List {
-                    offsets: new_offs,
-                    values: Box::new(inner),
-                }
+                _ => unreachable!(),
             }
-        };
+        );
         Ok(ColumnVector::with_validity_and_absent(
             self.logical_type.clone(),
             data,
@@ -2036,9 +2066,100 @@ impl ColumnVector<'static> {
 mod slice_and_gather_tests {
     use super::*;
 
+    fn i64_col(v: Vec<i64>) -> ColumnVector<'static> {
+        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v))
+    }
+
+    fn gather_charged(
+        col: &ColumnVector<'static>,
+        idx: &[u32],
+    ) -> Result<(ColumnVector<'static>, usize), ()> {
+        let mut charged = 0usize;
+        let out = col.try_gather_indices(
+            idx,
+            &mut |b| {
+                charged += b;
+                Ok(())
+            },
+            || (),
+            0,
+            8,
+            || (),
+        )?;
+        Ok((out, charged))
+    }
+
+    fn gather_str(
+        col: &ColumnVector<'static>,
+        idx: &[u32],
+    ) -> Result<(ColumnVector<'static>, usize), &'static str> {
+        let mut charged = 0usize;
+        let out = col.try_gather_indices(
+            idx,
+            &mut |b| {
+                charged += b;
+                Ok(())
+            },
+            || "oom",
+            0,
+            8,
+            || "bad",
+        )?;
+        Ok((out, charged))
+    }
+
+    fn all_null_charged(lt: LogicalType, len: usize) -> (ColumnVector<'static>, usize) {
+        let mut charged = 0usize;
+        let col = ColumnVector::try_all_null(
+            lt,
+            len,
+            &mut |b| {
+                charged += b;
+                Ok::<(), ()>(())
+            },
+            || (),
+        )
+        .unwrap();
+        (col, charged)
+    }
+
+    fn const_null_with_absent(len: usize, absent_idx: usize) -> ColumnVector<'static> {
+        let mut abm = ValidityBitmap::all_null(len);
+        abm.set_valid(absent_idx);
+        ColumnVector::with_validity_and_absent(
+            LogicalType::Null,
+            ColumnData::Constant {
+                value: ScalarValue::Null,
+                len,
+            },
+            None,
+            Some(Box::new(abm)),
+        )
+    }
+
+    fn const_absent(len: usize) -> ColumnVector<'static> {
+        ColumnVector::new(
+            LogicalType::Null,
+            ColumnData::Constant {
+                value: ScalarValue::Absent,
+                len,
+            },
+        )
+    }
+
+    fn list_i64(offsets: Vec<u32>, vals: Vec<i64>) -> ColumnVector<'static> {
+        ColumnVector::new(
+            LogicalType::List(Box::new(LogicalType::Int64)),
+            ColumnData::List {
+                offsets,
+                values: Box::new(i64_col(vals)),
+            },
+        )
+    }
+
     #[test]
     fn slice_range_absent_and_validity_elision() {
-        let mut col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3, 4]));
+        let mut col = i64_col(vec![1, 2, 3, 4]);
         let mut vbm = ValidityBitmap::all_valid(4);
         vbm.set_null(0);
         vbm.set_null(1);
@@ -2051,50 +2172,22 @@ mod slice_and_gather_tests {
         let abs_slice = col.slice_range(0, 2);
         assert_eq!(abs_slice.len(), 2);
         assert!(abs_slice.absent().is_some());
-        assert!(abs_slice.is_absent(0));
-        assert!(abs_slice.is_absent(1));
-        assert!(!abs_slice.is_valid(0));
-        assert!(!abs_slice.is_valid(1));
+        assert!(abs_slice.is_absent(0) && abs_slice.is_absent(1));
+        assert!(!abs_slice.is_valid(0) && !abs_slice.is_valid(1));
 
         // Zero-absent, all-valid slice MUST elide both bitmaps.
         let clean_slice = col.slice_range(2, 4);
         assert_eq!(clean_slice.len(), 2);
-        assert!(clean_slice.absent().is_none());
-        assert!(clean_slice.validity().is_none());
-        assert!(clean_slice.is_valid(0));
-        assert!(!clean_slice.is_absent(1));
+        assert!(clean_slice.absent().is_none() && clean_slice.validity().is_none());
+        assert!(clean_slice.is_valid(0) && !clean_slice.is_absent(1));
 
         // try_gather_indices preserves absent bitmap and rejects OOB indices.
-        let mut charged = 0usize;
-        let gathered = col
-            .try_gather_indices(
-                &[0, 2, 1],
-                &mut |b| {
-                    charged += b;
-                    Ok::<(), ()>(())
-                },
-                || (),
-                0,
-                8,
-                || (),
-            )
-            .unwrap();
-        assert!(gathered.is_absent(0));
-        assert!(gathered.is_valid(1));
-        assert!(!gathered.is_absent(1));
-        assert!(gathered.is_absent(2));
-        assert!(charged > 0);
-
-        assert!(
-            col.try_gather_indices(&[4], &mut |_| Ok::<(), ()>(()), || (), 0, 8, || ())
-                .is_err()
-        );
+        let (gathered, charged) = gather_charged(&col, &[0, 2, 1]).unwrap();
+        assert!(gathered.is_absent(0) && gathered.is_valid(1) && !gathered.is_absent(1));
+        assert!(gathered.is_absent(2) && charged > 0);
+        assert!(gather_charged(&col, &[4]).is_err());
 
         // try_gather_indices handles DictKeys::U16 without panicking and preserves absent.
-        let dict_vals = Arc::new(ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![10, 20]),
-        ));
         let mut dcol = ColumnVector::new(
             LogicalType::Dict {
                 key_bits: 16,
@@ -2102,7 +2195,7 @@ mod slice_and_gather_tests {
             },
             ColumnData::Dictionary {
                 keys: DictKeys::U16(vec![0, 1, 0]),
-                values: dict_vals,
+                values: Arc::new(i64_col(vec![10, 20])),
             },
         );
         let mut dabm = ValidityBitmap::all_null(3);
@@ -2110,89 +2203,32 @@ mod slice_and_gather_tests {
         let mut dvbm = ValidityBitmap::all_valid(3);
         dvbm.set_null(1);
         dcol.set_validity_and_absent(Some(dvbm), Some(Box::new(dabm)));
-        let dg = dcol
-            .try_gather_indices(&[1, 0], &mut |_| Ok::<(), ()>(()), || (), 0, 8, || ())
-            .unwrap();
+        let (dg, _) = gather_charged(&dcol, &[1, 0]).unwrap();
         assert!(matches!(
             &dg.data,
-            ColumnData::Dictionary {
-                keys: DictKeys::U16(k),
-                ..
-            } if k == &[1, 0]
+            ColumnData::Dictionary { keys: DictKeys::U16(k), .. } if k == &[1, 0]
         ));
-        assert!(dg.is_absent(0));
-        assert!(dg.is_valid(1));
+        assert!(dg.is_absent(0) && dg.is_valid(1));
 
         // try_all_null charges before allocating and avoids double-allocating for LogicalType::Null.
-        let mut null_charged = 0usize;
-        let nc = ColumnVector::try_all_null(
-            LogicalType::Null,
-            10,
-            &mut |b| {
-                null_charged += b;
-                Ok::<(), ()>(())
-            },
-            || (),
-        )
-        .unwrap();
+        let (nc, null_charged) = all_null_charged(LogicalType::Null, 10);
         assert_eq!(null_charged, 8);
-        assert!(nc.validity().is_some());
-        assert!(!nc.is_valid(0));
+        assert!(nc.validity().is_some() && !nc.is_valid(0));
 
-        let mut empty_null_charged = 0usize;
-        let nc0 = ColumnVector::try_all_null(
-            LogicalType::Null,
-            0,
-            &mut |b| {
-                empty_null_charged += b;
-                Ok::<(), ()>(())
-            },
-            || (),
-        )
-        .unwrap();
+        let (nc0, empty_null_charged) = all_null_charged(LogicalType::Null, 0);
         assert_eq!(empty_null_charged, 0);
         assert!(nc0.validity().is_none());
 
-        let mut int_charged = 0usize;
-        let ic = ColumnVector::try_all_null(
-            LogicalType::Int64,
-            10,
-            &mut |b| {
-                int_charged += b;
-                Ok::<(), ()>(())
-            },
-            || (),
-        )
-        .unwrap();
+        let (ic, int_charged) = all_null_charged(LogicalType::Int64, 10);
         assert!(int_charged >= 8 + 80);
-        assert!(ic.validity().is_some());
-        assert!(!ic.is_valid(9));
+        assert!(ic.validity().is_some() && !ic.is_valid(9));
 
-        let mut empty_int_charged = 0usize;
-        let ic0 = ColumnVector::try_all_null(
-            LogicalType::Int64,
-            0,
-            &mut |b| {
-                empty_int_charged += b;
-                Ok::<(), ()>(())
-            },
-            || (),
-        )
-        .unwrap();
+        let (ic0, empty_int_charged) = all_null_charged(LogicalType::Int64, 0);
         assert_eq!(empty_int_charged, 0);
         assert!(ic0.validity().is_none());
 
-        let mut empty_list_charged = 0usize;
-        let lc0 = ColumnVector::try_all_null(
-            LogicalType::List(Box::new(LogicalType::Int64)),
-            0,
-            &mut |b| {
-                empty_list_charged += b;
-                Ok::<(), ()>(())
-            },
-            || (),
-        )
-        .unwrap();
+        let (lc0, empty_list_charged) =
+            all_null_charged(LogicalType::List(Box::new(LogicalType::Int64)), 0);
         assert_eq!(empty_list_charged, core::mem::size_of::<u32>());
         assert!(lc0.validity().is_none());
         let ColumnData::List { values, .. } = &lc0.data else {
@@ -2204,180 +2240,67 @@ mod slice_and_gather_tests {
     #[test]
     fn slice_range_constant_null_and_absent() {
         // Constant(Null) with a partial absent bitmap: rows [0: null, 1: absent, 2: null, 3: null].
-        let mut abm = ValidityBitmap::all_null(4);
-        abm.set_valid(1);
-        let cnull = ColumnVector::with_validity_and_absent(
-            LogicalType::Null,
-            ColumnData::Constant {
-                value: ScalarValue::Null,
-                len: 4,
-            },
-            None,
-            Some(Box::new(abm)),
-        );
+        let cnull = const_null_with_absent(4, 1);
 
         // Partial-absent slice preserves absent bitmap and keeps all-null validity.
         let partial = cnull.slice_range(0, 3);
         assert_eq!(partial.len(), 3);
-        assert!(partial.absent().is_some());
-        assert!(partial.validity().is_some());
-        assert!(!partial.is_absent(0));
-        assert!(partial.is_absent(1));
-        assert!(!partial.is_absent(2));
-        for i in 0..3 {
-            assert!(!partial.is_valid(i));
-        }
+        assert!(partial.absent().is_some() && partial.validity().is_some());
+        assert!(!partial.is_absent(0) && partial.is_absent(1) && !partial.is_absent(2));
+        assert!((0..3).all(|i| !partial.is_valid(i)));
 
         // Zero-absent slice elides absent bitmap while preserving all-null validity.
         let zero_abs = cnull.slice_range(2, 4);
         assert_eq!(zero_abs.len(), 2);
-        assert!(zero_abs.absent().is_none());
-        assert!(zero_abs.validity().is_some());
-        for i in 0..2 {
-            assert!(!zero_abs.is_absent(i));
-            assert!(!zero_abs.is_valid(i));
-        }
+        assert!(zero_abs.absent().is_none() && zero_abs.validity().is_some());
+        assert!((0..2).all(|i| !zero_abs.is_absent(i) && !zero_abs.is_valid(i)));
 
         // Empty start == end slice elides both bitmaps.
         let empty_null = cnull.slice_range(1, 1);
         assert_eq!(empty_null.len(), 0);
-        assert!(empty_null.absent().is_none());
-        assert!(empty_null.validity().is_none());
+        assert!(empty_null.absent().is_none() && empty_null.validity().is_none());
 
         // Constant(Absent) across a non-empty sub-slice and an empty start == end slice.
-        let cabsent = ColumnVector::new(
-            LogicalType::Null,
-            ColumnData::Constant {
-                value: ScalarValue::Absent,
-                len: 4,
-            },
-        );
-
+        let cabsent = const_absent(4);
         let sub_abs = cabsent.slice_range(1, 3);
         assert_eq!(sub_abs.len(), 2);
-        assert!(sub_abs.absent().is_some());
-        assert!(sub_abs.validity().is_some());
-        for i in 0..2 {
-            assert!(sub_abs.is_absent(i));
-            assert!(!sub_abs.is_valid(i));
-        }
+        assert!(sub_abs.absent().is_some() && sub_abs.validity().is_some());
+        assert!((0..2).all(|i| sub_abs.is_absent(i) && !sub_abs.is_valid(i)));
 
         let empty_abs = cabsent.slice_range(2, 2);
         assert_eq!(empty_abs.len(), 0);
-        assert!(empty_abs.absent().is_none());
-        assert!(empty_abs.validity().is_none());
+        assert!(empty_abs.absent().is_none() && empty_abs.validity().is_none());
     }
 
     #[test]
     fn gather_constant_null_preserves_partial_absent_and_charges() {
-        let mut abm = ValidityBitmap::all_null(3);
-        abm.set_valid(1);
-        let cnull = ColumnVector::with_validity_and_absent(
-            LogicalType::Null,
-            ColumnData::Constant {
-                value: ScalarValue::Null,
-                len: 3,
-            },
-            None,
-            Some(Box::new(abm)),
-        );
-        let mut charged = 0usize;
-        let gathered = cnull
-            .try_gather_indices(
-                &[0, 1, 2, 1],
-                &mut |b| {
-                    charged += b;
-                    Ok::<(), ()>(())
-                },
-                || (),
-                0,
-                8,
-                || (),
-            )
-            .unwrap();
+        let cnull = const_null_with_absent(3, 1);
+        let (gathered, charged) = gather_charged(&cnull, &[0, 1, 2, 1]).unwrap();
         assert_eq!(gathered.len(), 4);
-        assert!(!gathered.is_absent(0));
-        assert!(gathered.is_absent(1));
-        assert!(!gathered.is_absent(2));
-        assert!(gathered.is_absent(3));
-        for i in 0..4 {
-            assert!(!gathered.is_valid(i));
-        }
+        assert!(
+            !gathered.is_absent(0)
+                && gathered.is_absent(1)
+                && !gathered.is_absent(2)
+                && gathered.is_absent(3)
+        );
+        assert!((0..4).all(|i| !gathered.is_valid(i)));
         // 8 B for gathered absent bitmap + 8 B for rebuilt validity bitmap.
         assert_eq!(charged, 16);
 
-        let mut empty_charged = 0usize;
-        let g0 = cnull
-            .try_gather_indices(
-                &[],
-                &mut |b| {
-                    empty_charged += b;
-                    Ok::<(), ()>(())
-                },
-                || (),
-                0,
-                8,
-                || (),
-            )
-            .unwrap();
-        assert_eq!(g0.len(), 0);
-        assert_eq!(empty_charged, 0);
+        let (g0, empty_charged) = gather_charged(&cnull, &[]).unwrap();
+        assert_eq!((g0.len(), empty_charged), (0, 0));
 
-        let cabsent = ColumnVector::new(
-            LogicalType::Null,
-            ColumnData::Constant {
-                value: ScalarValue::Absent,
-                len: 3,
-            },
-        );
-        let mut abs_charged = 0usize;
-        let ga = cabsent
-            .try_gather_indices(
-                &[0, 1],
-                &mut |b| {
-                    abs_charged += b;
-                    Ok::<(), ()>(())
-                },
-                || (),
-                0,
-                8,
-                || (),
-            )
-            .unwrap();
-        assert_eq!(ga.len(), 2);
-        assert!(ga.is_absent(0));
-        assert!(ga.is_absent(1));
-        assert_eq!(abs_charged, 16);
+        let cabsent = const_absent(3);
+        let (ga, abs_charged) = gather_charged(&cabsent, &[0, 1]).unwrap();
+        assert_eq!((ga.len(), abs_charged), (2, 16));
+        assert!(ga.is_absent(0) && ga.is_absent(1));
     }
 
     #[test]
     fn gather_indices_list_nested_rebase_corrupt_and_budget() {
-        let inner = ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![10, 20, 30, 40, 50]),
-        );
         // Row 0: [10, 20], Row 1: [], Row 2: [30, 40, 50]
-        let list = ColumnVector::new(
-            LogicalType::List(Box::new(LogicalType::Int64)),
-            ColumnData::List {
-                offsets: vec![0, 2, 2, 5],
-                values: Box::new(inner),
-            },
-        );
-        let mut charged = 0usize;
-        let gathered = list
-            .try_gather_indices(
-                &[2, 1, 0, 2],
-                &mut |b| {
-                    charged += b;
-                    Ok::<(), &str>(())
-                },
-                || "oom",
-                0,
-                8,
-                || "bad",
-            )
-            .unwrap();
+        let list = list_i64(vec![0, 2, 2, 5], vec![10, 20, 30, 40, 50]);
+        let (gathered, charged) = gather_str(&list, &[2, 1, 0, 2]).unwrap();
         assert!(charged > 0);
         let ColumnData::List { offsets, values } = &gathered.data else {
             panic!("expected List");
@@ -2388,17 +2311,8 @@ mod slice_and_gather_tests {
         };
         assert_eq!(vals, &[30, 40, 50, 10, 20, 30, 40, 50]);
 
-        // Nested List<List<Int64>> gather + offset rebasing.
-        let nested_inner =
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3, 4]));
-        let mid = ColumnVector::new(
-            LogicalType::List(Box::new(LogicalType::Int64)),
-            ColumnData::List {
-                offsets: vec![0, 1, 3, 4],
-                values: Box::new(nested_inner),
-            },
-        );
-        // Outer row 0: [[1], [2, 3]], row 1: [[4]]
+        // Nested List<List<Int64>> gather + offset rebasing: row 0 [[1], [2, 3]], row 1 [[4]].
+        let mid = list_i64(vec![0, 1, 3, 4], vec![1, 2, 3, 4]);
         let nested = ColumnVector::new(
             LogicalType::List(Box::new(LogicalType::List(Box::new(LogicalType::Int64)))),
             ColumnData::List {
@@ -2406,16 +2320,7 @@ mod slice_and_gather_tests {
                 values: Box::new(mid),
             },
         );
-        let ng = nested
-            .try_gather_indices(
-                &[1, 0],
-                &mut |_| Ok::<(), &str>(()),
-                || "oom",
-                0,
-                8,
-                || "bad",
-            )
-            .unwrap();
+        let (ng, _) = gather_str(&nested, &[1, 0]).unwrap();
         let ColumnData::List {
             offsets: outer_off,
             values: mid_out,
@@ -2437,45 +2342,14 @@ mod slice_and_gather_tests {
         };
         assert_eq!(leaf_vals, &[4, 1, 2, 3]);
 
-        // Corrupt non-monotonic offsets rejected.
-        let bad_mono = ColumnVector::new(
-            LogicalType::List(Box::new(LogicalType::Int64)),
-            ColumnData::List {
-                offsets: vec![0, 3, 2],
-                values: Box::new(ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(vec![1, 2, 3]),
-                )),
-            },
-        );
-        assert_eq!(
-            bad_mono
-                .try_gather_indices(&[1], &mut |_| Ok::<(), &str>(()), || "oom", 0, 8, || "bad")
-                .unwrap_err(),
-            "bad"
-        );
-
-        // Corrupt OOB offset rejected.
-        let bad_oob = ColumnVector::new(
-            LogicalType::List(Box::new(LogicalType::Int64)),
-            ColumnData::List {
-                offsets: vec![0, 5],
-                values: Box::new(ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(vec![1, 2]),
-                )),
-            },
-        );
-        assert_eq!(
-            bad_oob
-                .try_gather_indices(&[0], &mut |_| Ok::<(), &str>(()), || "oom", 0, 8, || "bad")
-                .unwrap_err(),
-            "bad"
-        );
+        // Corrupt non-monotonic and OOB offsets rejected.
+        let bad_mono = list_i64(vec![0, 3, 2], vec![1, 2, 3]);
+        assert_eq!(gather_str(&bad_mono, &[1]).unwrap_err(), "bad");
+        let bad_oob = list_i64(vec![0, 5], vec![1, 2]);
+        assert_eq!(gather_str(&bad_oob, &[0]).unwrap_err(), "bad");
 
         // Budget denial stops gathering cleanly.
-        let mut used = 0usize;
-        let cap = 24usize;
+        let (mut used, cap) = (0usize, 24usize);
         let err = list
             .try_gather_indices(
                 &[2, 2, 2],
@@ -2498,10 +2372,7 @@ mod slice_and_gather_tests {
     #[test]
     fn gather_indices_struct_and_variant_per_row_meta() {
         let fields = vec![
-            (
-                Box::<str>::from("a"),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30])),
-            ),
+            (Box::<str>::from("a"), i64_col(vec![10, 20, 30])),
             (
                 Box::<str>::from("b"),
                 ColumnVector::new(LogicalType::Bool, ColumnData::FlatBool(vec![1, 0, 1])),
@@ -2512,9 +2383,7 @@ mod slice_and_gather_tests {
             (Box::<str>::from("b"), LogicalType::Bool),
         ]));
         let scol = ColumnVector::new(s_lt, ColumnData::Struct { fields, len: 3 });
-        let sg = scol
-            .try_gather_indices(&[2, 0], &mut |_| Ok::<(), ()>(()), || (), 0, 8, || ())
-            .unwrap();
+        let (sg, _) = gather_charged(&scol, &[2, 0]).unwrap();
         let ColumnData::Struct {
             fields: out_fields,
             len,
@@ -2523,14 +2392,8 @@ mod slice_and_gather_tests {
             panic!("expected Struct");
         };
         assert_eq!(*len, 2);
-        let ColumnData::FlatI64(a_vals) = &out_fields[0].1.data else {
-            panic!("expected FlatI64");
-        };
-        assert_eq!(a_vals, &[30, 10]);
-        let ColumnData::FlatBool(b_vals) = &out_fields[1].1.data else {
-            panic!("expected FlatBool");
-        };
-        assert_eq!(b_vals, &[1, 1]);
+        assert!(matches!(&out_fields[0].1.data, ColumnData::FlatI64(v) if v == &[30, 10]));
+        assert!(matches!(&out_fields[1].1.data, ColumnData::FlatBool(v) if v == &[1, 1]));
 
         // Variant with PerRow metadata.
         let m0: &[u8] = &[0x01, 0x01, 0x00, 0x01, b'x'];
@@ -2540,9 +2403,7 @@ mod slice_and_gather_tests {
         meta.push_row_meta(2, m0);
         assert!(!meta.is_shared());
 
-        let v0 = StringView::new_inline(&[0x01]);
-        let v1 = StringView::new_inline(&[0x02]);
-        let v2 = StringView::new_inline(&[0x03]);
+        let [v0, v1, v2] = [1u8, 2, 3].map(|b| StringView::new_inline(&[b]));
         let vc = ColumnVector::new(
             LogicalType::Variant,
             ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
@@ -2551,9 +2412,7 @@ mod slice_and_gather_tests {
                 BufferBackingList::default(),
             ))),
         );
-        let vg = vc
-            .try_gather_indices(&[1, 2, 0, 1], &mut |_| Ok::<(), ()>(()), || (), 0, 8, || ())
-            .unwrap();
+        let (vg, _) = gather_charged(&vc, &[1, 2, 0, 1]).unwrap();
         let ColumnData::Variant(out_vc) = &vg.data else {
             panic!("expected Variant");
         };
@@ -2572,87 +2431,33 @@ mod slice_and_gather_tests {
             (Box::<str>::from("y"), LogicalType::Utf8),
         ]));
 
-        let mut s0_charged = 0usize;
-        let s0 = ColumnVector::try_all_null(
-            s_lt.clone(),
-            0,
-            &mut |b| {
-                s0_charged += b;
-                Ok::<(), ()>(())
-            },
-            || (),
-        )
-        .unwrap();
-        assert_eq!(s0_charged, 0);
-        assert_eq!(s0.len(), 0);
+        let (s0, s0_charged) = all_null_charged(s_lt.clone(), 0);
+        assert_eq!((s0_charged, s0.len()), (0, 0));
         assert!(s0.validity().is_none());
 
-        let mut s3_charged = 0usize;
-        let s3 = ColumnVector::try_all_null(
-            s_lt,
-            3,
-            &mut |b| {
-                s3_charged += b;
-                Ok::<(), ()>(())
-            },
-            || (),
-        )
-        .unwrap();
-        assert!(s3_charged > 0);
-        assert_eq!(s3.len(), 3);
-        assert!(s3.validity().is_some());
-        for i in 0..3 {
-            assert!(!s3.is_valid(i));
-        }
+        let (s3, s3_charged) = all_null_charged(s_lt, 3);
+        assert!(s3_charged > 0 && s3.len() == 3 && s3.validity().is_some());
+        assert!((0..3).all(|i| !s3.is_valid(i)));
         let ColumnData::Struct { fields, len } = &s3.data else {
             panic!("expected Struct");
         };
         assert_eq!(*len, 3);
         for (_, f) in fields {
-            assert_eq!(f.len(), 3);
-            assert!(f.validity().is_some());
-            assert!(!f.is_valid(0));
+            assert!(f.len() == 3 && f.validity().is_some() && !f.is_valid(0));
         }
 
         let d_lt = LogicalType::Dict {
             key_bits: 16,
             value_type: Box::new(LogicalType::Int64),
         };
-        let mut d_charged = 0usize;
-        let dc = ColumnVector::try_all_null(
-            d_lt,
-            4,
-            &mut |b| {
-                d_charged += b;
-                Ok::<(), ()>(())
-            },
-            || (),
-        )
-        .unwrap();
-        assert_eq!(dc.logical_type, LogicalType::Int64);
-        assert_eq!(dc.len(), 4);
-        assert!(d_charged >= 8 + 4 * 8);
-        assert!(dc.validity().is_some());
-        assert!(!dc.is_valid(3));
+        let (dc, d_charged) = all_null_charged(d_lt, 4);
+        assert_eq!((&dc.logical_type, dc.len()), (&LogicalType::Int64, 4));
+        assert!(d_charged >= 8 + 4 * 8 && dc.validity().is_some() && !dc.is_valid(3));
 
-        let mut v_charged = 0usize;
-        let vc = ColumnVector::try_all_null(
-            LogicalType::Variant,
-            3,
-            &mut |b| {
-                v_charged += b;
-                Ok::<(), ()>(())
-            },
-            || (),
-        )
-        .unwrap();
-        assert_eq!(vc.logical_type, LogicalType::Variant);
-        assert_eq!(vc.len(), 3);
+        let (vc, v_charged) = all_null_charged(LogicalType::Variant, 3);
+        assert_eq!((&vc.logical_type, vc.len()), (&LogicalType::Variant, 3));
         assert!(v_charged >= 8 + 3 * core::mem::size_of::<StringView>());
-        assert!(vc.validity().is_some());
-        for i in 0..3 {
-            assert!(!vc.is_valid(i));
-        }
+        assert!(vc.validity().is_some() && (0..3).all(|i| !vc.is_valid(i)));
         let ColumnData::Variant(inner_vc) = &vc.data else {
             panic!("expected Variant");
         };
@@ -2666,7 +2471,7 @@ mod slice_and_gather_tests {
 
     #[test]
     fn try_gather_indices_rejects_depth_overflow() {
-        let col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1]));
+        let col = i64_col(vec![1]);
         let res = col.try_gather_indices(
             &[0],
             &mut |_| Ok::<(), &str>(()),

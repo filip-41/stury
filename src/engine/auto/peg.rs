@@ -2588,26 +2588,69 @@ fn esc_byte(b: u8) -> String {
 mod tests {
     use super::*;
     use crate::ir::auto::{CapField, FirstSet, PegRuleInfo};
-    use crate::model::columnar::BufferBackingList;
 
-    #[test]
-    fn mixed_const_str_and_outline_capture_preserves_buffer_indices() {
-        // Row 0 emits a >12B ConstVal::Str on 'A'; row 1 captures a >12B slice on 'B'.
-        let long_const = "constant_string_exceeding_inline_len";
-        let prog = PegProgram {
-            rules: vec![PegRuleInfo {
-                name: String::from("entry"),
-                entry_pc: 0,
-                is_lexical: true,
-                is_silent: false,
-                emits_captures: true,
-                memo_slot: None,
-                first: FirstSet::EMPTY,
-            }],
+    fn mk_rule(name: &str, entry_pc: u32, is_lexical: bool) -> PegRuleInfo {
+        PegRuleInfo {
+            name: String::from(name),
+            entry_pc,
+            is_lexical,
+            is_silent: false,
+            emits_captures: true,
+            memo_slot: None,
+            first: FirstSet::EMPTY,
+        }
+    }
+
+    fn mk_field(name: &str, ty: LogicalType, coerce: CoerceKind) -> CapField {
+        CapField {
+            name: String::from(name),
+            ty,
+            coerce,
+            embed: None,
+        }
+    }
+
+    fn mk_prog(
+        rules: Vec<PegRuleInfo>,
+        insts: Vec<PegInstr>,
+        bytes: Vec<u8>,
+        classes: Vec<CharClass>,
+        fields: Vec<CapField>,
+        consts: Vec<ConstVal>,
+    ) -> PegProgram {
+        PegProgram {
+            rules,
             entry_rule: 0,
             skip_rule: None,
             skip_pc: None,
-            insts: vec![
+            insts,
+            bytes,
+            classes,
+            regexes: Vec::new(),
+            fields,
+            consts,
+            memo_count: 0,
+            auto_cuts: 0,
+            embeds: Vec::new(),
+            post_embeds: Vec::new(),
+            embed_fields: Box::new([]),
+        }
+    }
+
+    fn digit_class() -> CharClass {
+        let mut c = CharClass::default();
+        for b in b'0'..=b'9' {
+            c.ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+        c
+    }
+
+    #[test]
+    fn mixed_const_str_and_outline_capture_preserves_buffer_indices() {
+        let long_const = "constant_string_exceeding_inline_len";
+        let prog = mk_prog(
+            vec![mk_rule("entry", 0, true)],
+            vec![
                 PegInstr::Choice(4, 0),
                 PegInstr::Char(b'A'),
                 PegInstr::EmitConst(0, 0),
@@ -2620,38 +2663,24 @@ mod tests {
                 PegInstr::CloseCap,
                 PegInstr::Return,
             ],
-            bytes: Vec::new(),
-            classes: Vec::new(),
-            regexes: Vec::new(),
-            fields: vec![CapField {
-                name: String::from("v"),
-                ty: LogicalType::Utf8,
-                coerce: CoerceKind::Str,
-                embed: None,
-            }],
-            consts: vec![ConstVal::Str(String::from(long_const))],
-            memo_count: 0,
-            auto_cuts: 0,
-            embeds: Vec::new(),
-            post_embeds: Vec::new(),
-            embed_fields: Box::new([]),
-        };
+            Vec::new(),
+            Vec::new(),
+            vec![mk_field("v", LogicalType::Utf8, CoerceKind::Str)],
+            vec![ConstVal::Str(String::from(long_const))],
+        );
         let eng = PegEngine::new(prog).unwrap();
-        let src = b"A\nBcaptured_slice_exceeding_inline_len\n";
         let batches = eng
-            .parse_lines_to_batches(src, &PegBatchOptions::default(), &mut PegScratch::new())
+            .parse_lines_to_batches(
+                b"A\nBcaptured_slice_exceeding_inline_len\n",
+                &PegBatchOptions::default(),
+                &mut PegScratch::new(),
+            )
             .unwrap();
-        assert_eq!(batches.len(), 1);
-        let batch = &batches[0];
-        assert_eq!(batch.raw_len, 2);
-        let ColumnData::StringView { views, buffers } = &batch.columns[0].data else {
+        assert_eq!((batches.len(), batches[0].raw_len), (1, 2));
+        let ColumnData::StringView { views, buffers } = &batches[0].columns[0].data else {
             panic!("expected StringView");
         };
-        let bufs: &[BufferBacking<'_>] = match buffers {
-            BufferBackingList::Empty => &[],
-            BufferBackingList::One(b) => core::slice::from_ref(b),
-            BufferBackingList::Many(v) => v.as_slice(),
-        };
+        let bufs = buffers.as_slice();
         assert_eq!(views[0].as_bytes(bufs), long_const.as_bytes());
         assert_eq!(
             views[1].as_bytes(bufs),
@@ -2661,21 +2690,9 @@ mod tests {
 
     #[test]
     fn parse_to_tape_handles_deep_nesting_without_stack_overflow() {
-        // Grammar: expr <- '(' @[ expr ] ')' / 'x'
-        let prog = PegProgram {
-            rules: vec![PegRuleInfo {
-                name: String::from("expr"),
-                entry_pc: 0,
-                is_lexical: true,
-                is_silent: false,
-                emits_captures: true,
-                memo_slot: None,
-                first: FirstSet::EMPTY,
-            }],
-            entry_rule: 0,
-            skip_rule: None,
-            skip_pc: None,
-            insts: vec![
+        let prog = mk_prog(
+            vec![mk_rule("expr", 0, true)],
+            vec![
                 PegInstr::Choice(7, 0),
                 PegInstr::Char(b'('),
                 PegInstr::OpenArr,
@@ -2686,66 +2703,43 @@ mod tests {
                 PegInstr::Char(b'x'),
                 PegInstr::Return,
             ],
-            bytes: Vec::new(),
-            classes: Vec::new(),
-            regexes: Vec::new(),
-            fields: Vec::new(),
-            consts: Vec::new(),
-            memo_count: 0,
-            auto_cuts: 0,
-            embeds: Vec::new(),
-            post_embeds: Vec::new(),
-            embed_fields: Box::new([]),
-        };
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
         let eng = PegEngine::new(prog).unwrap();
         let depth = 3_000usize;
-        let mut input = Vec::with_capacity(depth * 2 + 1);
-        input.resize(depth, b'(');
+        let mut input = vec![b'('; depth];
         input.push(b'x');
         input.resize(depth * 2 + 1, b')');
-        let mut sc = PegScratch::new();
         let res = eng
-            .parse_to_tape(&input, false, &PegLimits::default(), &mut sc)
+            .parse_to_tape(&input, false, &PegLimits::default(), &mut PegScratch::new())
             .unwrap();
-        assert_eq!(res.end_pos, input.len());
-        assert_eq!(res.tape.nodes()[0].kind(), Some(NodeKind::Array));
+        assert_eq!(
+            (res.end_pos, res.tape.nodes()[0].kind()),
+            (input.len(), Some(NodeKind::Array))
+        );
     }
 
     #[test]
     fn peg_error_source_and_display() {
-        let re_err = PegError::Regex(RegexError::Syntax(String::from("bad")));
+        let re_err = PegError::Regex(RegexError::Syntax("bad".into()));
         assert!(core::error::Error::source(&re_err).is_some());
         let lim_err = PegError::LimitExceeded(PegStatus::StepsLimit);
         assert!(core::error::Error::source(&lim_err).is_none());
-        let msg = alloc::format!("{lim_err}");
-        assert!(msg.contains("step budget"), "unexpected display: {msg}");
+        assert!(alloc::format!("{lim_err}").contains("step budget"));
     }
 
     fn kv_test_engine() -> Arc<PegEngine> {
-        // Grammar: k: [^=]+ '=' v: [0-9]+ :int
         let mut eq_cls = CharClass {
             negated: true,
             ..CharClass::default()
         };
         eq_cls.ascii[(b'=' >> 6) as usize] |= 1u64 << (b'=' & 63);
-        let mut dig_cls = CharClass::default();
-        for b in b'0'..=b'9' {
-            dig_cls.ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
-        }
-        let prog = PegProgram {
-            rules: vec![PegRuleInfo {
-                name: String::from("line"),
-                entry_pc: 0,
-                is_lexical: true,
-                is_silent: false,
-                emits_captures: true,
-                memo_slot: None,
-                first: FirstSet::EMPTY,
-            }],
-            entry_rule: 0,
-            skip_rule: None,
-            skip_pc: None,
-            insts: vec![
+        let prog = mk_prog(
+            vec![mk_rule("line", 0, true)],
+            vec![
                 PegInstr::OpenCap(0, CoerceKind::Str),
                 PegInstr::Span(0, 1),
                 PegInstr::CloseCap,
@@ -2755,87 +2749,42 @@ mod tests {
                 PegInstr::CloseCap,
                 PegInstr::Return,
             ],
-            bytes: Vec::new(),
-            classes: vec![eq_cls, dig_cls],
-            regexes: Vec::new(),
-            fields: vec![
-                CapField {
-                    name: String::from("k"),
-                    ty: LogicalType::Utf8,
-                    coerce: CoerceKind::Str,
-                    embed: None,
-                },
-                CapField {
-                    name: String::from("v"),
-                    ty: LogicalType::Int64,
-                    coerce: CoerceKind::Int,
-                    embed: None,
-                },
+            Vec::new(),
+            vec![eq_cls, digit_class()],
+            vec![
+                mk_field("k", LogicalType::Utf8, CoerceKind::Str),
+                mk_field("v", LogicalType::Int64, CoerceKind::Int),
             ],
-            consts: Vec::new(),
-            memo_count: 0,
-            auto_cuts: 0,
-            embeds: Vec::new(),
-            post_embeds: Vec::new(),
-            embed_fields: Box::new([]),
-        };
+            Vec::new(),
+        );
         Arc::new(PegEngine::new(prog).unwrap())
     }
 
     #[test]
     fn push_loc_row_preserves_64bit_file_offset() {
         let eng = kv_test_engine();
-        let schema = eng.batch_schema(true);
-        let mut batch = VectorBatch::new_with_schema(&schema, 4);
+        let mut batch = VectorBatch::new_with_schema(&eng.batch_schema(true), 4);
         let big_off = (1u64 << 32) + 123;
         push_loc_row(&mut batch, 2, 0, big_off, 10, 7);
         let ColumnData::Struct { fields, len } = &batch.columns[2].data else {
             panic!("expected _loc Struct");
         };
-        assert_eq!(*len, 1);
         let ColumnData::FlatI64(offs) = &fields[0].1.data else {
             panic!("expected FlatI64 offset");
         };
-        assert_eq!(offs[0], big_off as i64);
+        assert_eq!((*len, offs[0]), (1, big_off as i64));
     }
 
     #[test]
     fn linear_plan_obj_call_and_direct_tape_match_vm_exactly() {
-        // Simulates `{ [0-9]+ ' status=' status: num ' latency_ms=' lat: num }; num := [0-9]+ :int`
-        let mut dig_cls = CharClass::default();
-        for b in b'0'..=b'9' {
-            dig_cls.ascii[(b >> 6) as usize] |= 1u64 << (b & 63);
-        }
         let mut bytes = Vec::new();
         let o0 = bytes.len() as u32;
         bytes.extend_from_slice(b" status=");
         let o1 = bytes.len() as u32;
         bytes.extend_from_slice(b" latency_ms=");
-        let prog = PegProgram {
-            rules: vec![
-                PegRuleInfo {
-                    name: String::from("line"),
-                    entry_pc: 0,
-                    is_lexical: false,
-                    is_silent: false,
-                    emits_captures: true,
-                    memo_slot: None,
-                    first: FirstSet::EMPTY,
-                },
-                PegRuleInfo {
-                    name: String::from("num"),
-                    entry_pc: 11,
-                    is_lexical: true,
-                    is_silent: false,
-                    emits_captures: true,
-                    memo_slot: None,
-                    first: FirstSet::EMPTY,
-                },
-            ],
-            entry_rule: 0,
-            skip_rule: None,
-            skip_pc: None,
-            insts: vec![
+        let prog = mk_prog(
+            vec![mk_rule("line", 0, false), mk_rule("num", 12, true)],
+            vec![
                 PegInstr::OpenObj,
                 PegInstr::SimdSpan(0, 1),
                 PegInstr::Literal(o0, 8),
@@ -2848,74 +2797,57 @@ mod tests {
                 PegInstr::CloseCap,
                 PegInstr::CloseContainer,
                 PegInstr::Return,
-                // rule 1 (`num`)
                 PegInstr::OpenCap(UNNAMED_FIELD, CoerceKind::Int),
                 PegInstr::SimdSpan(0, 1),
                 PegInstr::CloseCap,
                 PegInstr::Return,
             ],
             bytes,
-            classes: vec![dig_cls],
-            regexes: Vec::new(),
-            fields: vec![
-                CapField {
-                    name: String::from("status"),
-                    ty: LogicalType::Int64,
-                    coerce: CoerceKind::Int,
-                    embed: None,
-                },
-                CapField {
-                    name: String::from("lat"),
-                    ty: LogicalType::Int64,
-                    coerce: CoerceKind::Int,
-                    embed: None,
-                },
+            vec![digit_class()],
+            vec![
+                mk_field("status", LogicalType::Int64, CoerceKind::Int),
+                mk_field("lat", LogicalType::Int64, CoerceKind::Int),
             ],
-            consts: Vec::new(),
-            memo_count: 0,
-            auto_cuts: 0,
-            embeds: Vec::new(),
-            post_embeds: Vec::new(),
-            embed_fields: Box::new([]),
-        };
-        let mut prog_fixed = prog;
-        prog_fixed.rules[1].entry_pc = 12;
-        let eng = PegEngine::new(prog_fixed).unwrap();
+            Vec::new(),
+        );
+        let eng = PegEngine::new(prog).unwrap();
         let plan = eng.linear_plan.as_ref().expect("linear plan compiled");
-        assert!(plan.key_arena.is_empty(), "keys should be zero-copy SrcLit");
+        assert!(plan.key_arena.is_empty());
         assert!(
             plan.ops
                 .iter()
                 .any(|op| matches!(op, LinearOp::CapUint(..)))
         );
 
-        let line = b"42 status=503 latency_ms=142";
-        let mut sc = PegScratch::new();
-        let lim = PegLimits::default();
-        let fast = eng.parse_to_tape(line, false, &lim, &mut sc).unwrap();
-        let m = eng.parse(line, false, &lim, &mut sc).unwrap();
-        let slow = eng
-            .caps_to_tape(line, m.end_pos, &sc.caps, &sc.cap_ends)
-            .unwrap();
-        assert_eq!(fast.end_pos, slow.end_pos);
-        assert_eq!(fast.spans, slow.spans);
-        assert_eq!(fast.tape.to_scalar(0), slow.tape.to_scalar(0));
-        assert!(fast.tape.arena().is_empty());
+        let (mut sc, lim) = (PegScratch::new(), PegLimits::default());
+        let check_parity =
+            |e: &PegEngine, sc: &mut PegScratch, input: &[u8], expect_empty_arena: bool| {
+                let fast = e.parse_to_tape(input, false, &lim, sc).unwrap();
+                let m = e.parse(input, false, &lim, sc).unwrap();
+                let slow = e
+                    .caps_to_tape(input, m.end_pos, &sc.caps, &sc.cap_ends)
+                    .unwrap();
+                assert_eq!(
+                    (fast.end_pos, fast.spans, fast.tape.to_scalar(0)),
+                    (slow.end_pos, slow.spans, slow.tape.to_scalar(0))
+                );
+                if expect_empty_arena {
+                    assert!(fast.tape.arena().is_empty());
+                }
+            };
+        check_parity(&eng, &mut sc, b"42 status=503 latency_ms=142", true);
+        assert!(
+            eng.parse_to_tape(
+                b"42 status=99999999999999999999 latency_ms=1",
+                false,
+                &lim,
+                &mut sc
+            )
+            .is_err()
+        );
 
-        // Overflow (> i64::MAX) must fail identically via fallback diagnostics.
-        let bad = b"42 status=99999999999999999999 latency_ms=1";
-        assert!(eng.parse_to_tape(bad, false, &lim, &mut sc).is_err());
-
-        // Arena-key fallback (`kv_test_engine` has no literals matching "k"/"v") must match VM too.
         let kv = kv_test_engine();
         assert!(kv.linear_plan.is_some());
-        let kv_in = b"alpha=987654321012345678";
-        let kv_fast = kv.parse_to_tape(kv_in, false, &lim, &mut sc).unwrap();
-        let kv_m = kv.parse(kv_in, false, &lim, &mut sc).unwrap();
-        let kv_slow = kv
-            .caps_to_tape(kv_in, kv_m.end_pos, &sc.caps, &sc.cap_ends)
-            .unwrap();
-        assert_eq!(kv_fast.spans, kv_slow.spans);
-        assert_eq!(kv_fast.tape.to_scalar(0), kv_slow.tape.to_scalar(0));
+        check_parity(&kv, &mut sc, b"alpha=987654321012345678", false);
     }
 }

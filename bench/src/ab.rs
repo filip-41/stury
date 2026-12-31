@@ -12,6 +12,8 @@
 use std::collections::BTreeMap;
 
 use crate::model::{AbVerdict, RunReport, ToolMeasurement};
+use crate::report::fmt_ns;
+use crate::timing::median_f64;
 
 pub const WALL_THRESHOLD: f64 = 0.03;
 pub const INSN_FLAG: f64 = 0.005;
@@ -39,7 +41,7 @@ pub fn judge_pair(
     }
 
     let speedup = if !ratios.is_empty() {
-        median(&ratios) - 1.0
+        median_f64(&ratios) - 1.0
     } else if cand.median_ns > 0.0 {
         (base.median_ns / cand.median_ns) - 1.0
     } else {
@@ -170,35 +172,12 @@ pub fn format_ab_markdown(verdicts: &[AbVerdict]) -> (String, i32) {
     (md, exit_code)
 }
 
-fn median(vals: &[f64]) -> f64 {
-    let mut s = vals.to_vec();
-    s.sort_by(|a, b| a.total_cmp(b));
-    let n = s.len();
-    if n % 2 == 1 {
-        s[n / 2]
-    } else {
-        0.5 * (s[n / 2 - 1] + s[n / 2])
-    }
-}
-
-fn fmt_ns(ns: f64) -> String {
-    if ns >= 1_000_000_000.0 {
-        format!("{:.3} s", ns / 1e9)
-    } else if ns >= 1_000_000.0 {
-        format!("{:.2} ms", ns / 1e6)
-    } else if ns >= 1_000.0 {
-        format!("{:.1} us", ns / 1e3)
-    } else {
-        format!("{:.0} ns", ns)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn mk(tool: &str, rounds: &[f64], insns: Option<f64>, digest: &str) -> ToolMeasurement {
-        let med = median(rounds);
+        let med = median_f64(rounds);
         ToolMeasurement {
             tool: tool.to_owned(),
             version: None,

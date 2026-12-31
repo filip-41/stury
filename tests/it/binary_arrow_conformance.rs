@@ -164,15 +164,7 @@ fn make_bin_col(vals: &[Option<&[u8]>]) -> ColumnVector<'static> {
     )
 }
 
-fn collect_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
-    let mut out = Vec::new();
-    for b in batches {
-        for r in 0..b.len() {
-            out.push(b.columns.iter().map(|c| c.slice_row_scalar(r)).collect());
-        }
-    }
-    out
-}
+use crate::common::columnar::collect_rows;
 
 // =================================================================================================
 // 1. CBOR (RFC 8949) CONFORMANCE, EDGE VECTORS, F16, TAGS, DETERMINISTIC WRITER, DOS, EXT DIFF
@@ -3564,7 +3556,7 @@ fn xml_and_html_tapes_project_into_cbor_and_msgpack_matching_json() {
     use stury::formats::json::write::JsonWriter;
     use stury::formats::xml::parse_xml_to_tape;
     use stury::model::format::FormatId;
-    use stury::model::write::{FormatWriter, WriteOptions};
+    use stury::model::write::FormatWriter;
 
     let (xml_tape, _) =
         parse_xml_to_tape(br#"<root id="1"><item>a</item><item>b</item></root>"#).unwrap();
@@ -3572,12 +3564,7 @@ fn xml_and_html_tapes_project_into_cbor_and_msgpack_matching_json() {
 
     for tape in [&xml_tape, &html_tape] {
         let mut expected_json = Vec::new();
-        let mut jw = JsonWriter::new(FormatId::Json, {
-            let mut __o = WriteOptions::default();
-            __o.compact = true;
-            __o
-        })
-        .unwrap();
+        let mut jw = JsonWriter::new(FormatId::Json, crate::common::compact_write_opts()).unwrap();
         jw.write_tree(tape, None, &mut expected_json).unwrap();
         jw.finish(&mut expected_json).unwrap();
 
@@ -3588,12 +3575,7 @@ fn xml_and_html_tapes_project_into_cbor_and_msgpack_matching_json() {
         assert_ne!(cbor_bytes, [0xF6], "CBOR must not emit silent null");
         let cbor_rt = cbor::parse(&cbor_bytes).unwrap();
         let mut cbor_json = Vec::new();
-        let mut jw2 = JsonWriter::new(FormatId::Json, {
-            let mut __o = WriteOptions::default();
-            __o.compact = true;
-            __o
-        })
-        .unwrap();
+        let mut jw2 = JsonWriter::new(FormatId::Json, crate::common::compact_write_opts()).unwrap();
         jw2.write_tree(&cbor_rt.tape, None, &mut cbor_json).unwrap();
         jw2.finish(&mut cbor_json).unwrap();
         assert_eq!(cbor_json, expected_json);
@@ -3605,12 +3587,7 @@ fn xml_and_html_tapes_project_into_cbor_and_msgpack_matching_json() {
         assert_ne!(mp_bytes, [0xC0], "MsgPack must not emit silent null");
         let mp_rt = msgpack::parse(&mp_bytes).unwrap();
         let mut mp_json = Vec::new();
-        let mut jw3 = JsonWriter::new(FormatId::Json, {
-            let mut __o = WriteOptions::default();
-            __o.compact = true;
-            __o
-        })
-        .unwrap();
+        let mut jw3 = JsonWriter::new(FormatId::Json, crate::common::compact_write_opts()).unwrap();
         jw3.write_tree(&mp_rt.tape, None, &mut mp_json).unwrap();
         jw3.finish(&mut mp_json).unwrap();
         assert_eq!(mp_json, expected_json);
@@ -3863,12 +3840,8 @@ fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
 
         // Decode CBOR back to NDJSON and compare byte-for-byte against parse_stream_each + JsonWriter.
         let mut ref_json = Vec::new();
-        let mut jw = JsonWriter::new(FormatId::Ndjson, {
-            let mut __o = WriteOptions::default();
-            __o.compact = true;
-            __o
-        })
-        .unwrap();
+        let mut jw =
+            JsonWriter::new(FormatId::Ndjson, crate::common::compact_write_opts()).unwrap();
         cbor::parse_stream_each::<CborError>(&ref_cbor, |tape, facts| {
             jw.write_tree(tape, facts, &mut ref_json).unwrap();
             Ok(())
@@ -3907,12 +3880,7 @@ fn cbor_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
     special.extend_from_slice(&hex("a2 01 61 61 f9 7e 00 f9 7c 00"));
     special.extend_from_slice(&hex("a1 82 01 02 61 76"));
     let mut ref_spec = Vec::new();
-    let mut jw = JsonWriter::new(FormatId::Ndjson, {
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap();
+    let mut jw = JsonWriter::new(FormatId::Ndjson, crate::common::compact_write_opts()).unwrap();
     cbor::parse_stream_each::<CborError>(&special, |tape, facts| {
         jw.write_tree(tape, facts, &mut ref_spec).unwrap();
         Ok(())
@@ -4009,12 +3977,8 @@ fn msgpack_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
         );
 
         let mut ref_json = Vec::new();
-        let mut jw = JsonWriter::new(FormatId::Ndjson, {
-            let mut __o = WriteOptions::default();
-            __o.compact = true;
-            __o
-        })
-        .unwrap();
+        let mut jw =
+            JsonWriter::new(FormatId::Ndjson, crate::common::compact_write_opts()).unwrap();
         msgpack::parse_stream_each::<MsgPackError>(&ref_mp, |tape, facts| {
             jw.write_tree(tape, facts, &mut ref_json).unwrap();
             Ok(())
@@ -4046,12 +4010,7 @@ fn msgpack_zero_tape_stream_and_parallel_transcode_parity_and_dos() {
     special.extend_from_slice(&hex("81 01 a2 6f 6b"));
     special.extend_from_slice(&hex("81 92 01 02 a1 76"));
     let mut ref_spec = Vec::new();
-    let mut jw = JsonWriter::new(FormatId::Ndjson, {
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap();
+    let mut jw = JsonWriter::new(FormatId::Ndjson, crate::common::compact_write_opts()).unwrap();
     msgpack::parse_stream_each::<MsgPackError>(&special, |tape, facts| {
         jw.write_tree(tape, facts, &mut ref_spec).unwrap();
         Ok(())
@@ -4175,11 +4134,10 @@ fn cbor_rfc8949_appendix_a_full_82_vectors() {
         // for plain JSON values.
         if let Some(expected) = get("decoded") {
             let mut jout = Vec::new();
-            let mut jw = stury::formats::json::write::JsonWriter::new(FormatId::Json, {
-                let mut __o = WriteOptions::default();
-                __o.compact = true;
-                __o
-            })
+            let mut jw = stury::formats::json::write::JsonWriter::new(
+                FormatId::Json,
+                crate::common::compact_write_opts(),
+            )
             .unwrap();
             if jw
                 .write_tree(&doc.tape, Some(&doc.facts), &mut jout)

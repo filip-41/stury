@@ -10,7 +10,7 @@ use crate::model::cst::driver::{
     EditStep, FactEdit, FactSelector, InsertSpec, Position, ValueSpec,
 };
 use crate::model::cst::editor::BatchEditor;
-use crate::model::cst::helpers::canonical_decimal;
+use crate::model::cst::helpers::{canonical_decimal, node_parent_and_slot};
 use crate::model::cst::layout::EditError;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId};
 use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
@@ -30,7 +30,7 @@ use super::{
     SK_TABLE, SK_TABLE_BODY, SK_TABLE_CELL, SK_TABLE_HEAD, SK_TABLE_ROW, SK_TASK_CHECK, detect_eol,
     first_direct_child_of_kind, fm_delims, fm_lang_to_meta, fm_meta_to_lang,
     frontmatter_body_bytes, frontmatter_info, insert_new_frontmatter, is_kind, md_target_node,
-    node_text_string, parent_and_slot, set_frontmatter_body, validate_frontmatter_body,
+    node_text_string, set_frontmatter_body, validate_frontmatter_body,
 };
 
 // ---------------------------------------------------------------------------
@@ -97,25 +97,11 @@ fn escape_link_text(text: &str) -> Result<Vec<u8>, EditError> {
     }
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
-    let mut backslashes = 0usize;
     for &b in bytes {
-        match b {
-            b'\\' => {
-                out.push(b'\\');
-                out.push(b'\\');
-                backslashes += 1;
-            }
-            b'[' | b']' => {
-                let _ = backslashes;
-                out.push(b'\\');
-                out.push(b);
-                backslashes = 0;
-            }
-            _ => {
-                out.push(b);
-                backslashes = 0;
-            }
+        if matches!(b, b'\\' | b'[' | b']') {
+            out.push(b'\\');
         }
+        out.push(b);
     }
     Ok(out)
 }
@@ -320,15 +306,41 @@ fn apply_object_step_members(
     Ok(())
 }
 
+fn set_existing_link_title(
+    tree: &mut CstTree,
+    title_nid: NodeId,
+    title: &str,
+) -> Result<(), EditError> {
+    let qch = tree.node(title_nid).map_or(b'"', |n| (n.meta & 0xFF) as u8);
+    let q = if matches!(qch, b'"' | b'\'' | b'(') {
+        qch
+    } else {
+        b'"'
+    };
+    replace_first_token(tree, title_nid, escape_link_title(title, q))
+}
+
+fn set_inline_container_object(
+    tree: &mut CstTree,
+    nid: NodeId,
+    members: Vec<(String, ValueSpec)>,
+) -> Result<(), EditError> {
+    let first_link = first_direct_child_of_kind(tree, nid, SK_LINK);
+    for (k, v) in members {
+        if k == "a"
+            && let Some(ln) = first_link
+        {
+            set_node_value(tree, ln, v)?;
+        } else if k == "#text" && first_link.is_none() {
+            set_node_value(tree, nid, v)?;
+        }
+    }
+    Ok(())
+}
+
 fn set_link_title(tree: &mut CstTree, link_nid: NodeId, title: &str) -> Result<(), EditError> {
     if let Some(tn) = find_link_child(tree, link_nid, SK_LINK_TITLE) {
-        let qch = tree.node(tn).map_or(b'"', |n| (n.meta & 0xFF) as u8);
-        let q = if matches!(qch, b'"' | b'\'' | b'(') {
-            qch
-        } else {
-            b'"'
-        };
-        return replace_first_token(tree, tn, escape_link_title(title, q));
+        return set_existing_link_title(tree, tn, title);
     }
     if tree.node(link_nid).is_some_and(|n| n.meta == 1) {
         return Err(EditError::InvalidTarget);
@@ -364,7 +376,7 @@ fn set_link_title(tree: &mut CstTree, link_nid: NodeId, title: &str) -> Result<(
 
 fn delete_link_title(tree: &mut CstTree, link_nid: NodeId) -> Result<(), EditError> {
     let tn = find_link_child(tree, link_nid, SK_LINK_TITLE).ok_or(EditError::NotFound)?;
-    let (_, slot) = parent_and_slot(tree, tn).ok_or(EditError::InvalidTarget)?;
+    let (_, slot) = node_parent_and_slot(tree, tn).map_err(|_| EditError::InvalidTarget)?;
     let kids = tree.children_of(link_nid);
     let prev_tok = slot
         .checked_sub(1)
@@ -412,7 +424,7 @@ fn frame_section_body(body: &str, eol: &[u8], has_following: bool) -> Vec<u8> {
 fn set_section_body(tree: &mut CstTree, body_nid: NodeId, new_body: &str) -> Result<(), EditError> {
     let sec_nid = tree.parent_of(body_nid);
     let eol = detect_eol(tree.source().as_bytes());
-    let has_following = if let Some((parent, slot)) = parent_and_slot(tree, sec_nid) {
+    let has_following = if let Ok((parent, slot)) = node_parent_and_slot(tree, sec_nid) {
         tree.children_of(parent)[slot + 1..].iter().any(|c| {
             c.as_node().is_some_and(|n| is_kind(tree, n, SK_SECTION))
                 || c.as_token()
@@ -727,48 +739,30 @@ fn mutate_md_attr(
             delete_link_title(tree, nid)?;
             Ok(nid)
         }
-        (SK_LIST_ITEM | SK_TASK_CHECK, "checked" | "data-task", Some(v)) => {
+        (SK_LIST_ITEM | SK_TASK_CHECK, "checked" | "data-task", val)
+            if val.is_some() || attr == "checked" || allow_data_task_delete =>
+        {
             let ck = if kind == SK_TASK_CHECK {
                 nid
             } else {
                 find_task_check(tree, nid).ok_or(EditError::InvalidTarget)?
             };
-            let b = if attr == "checked" && matches!(&v, ValueSpec::String(s) if s.is_empty()) {
-                true
-            } else {
-                parse_task_bool(&v)?
+            let b = match val {
+                Some(ValueSpec::String(s)) if attr == "checked" && s.is_empty() => true,
+                Some(v) => parse_task_bool(&v)?,
+                None => false,
             };
             set_task_check_value(tree, ck, b)?;
             Ok(ck)
         }
-        (SK_LIST_ITEM | SK_TASK_CHECK, "checked", None) => {
-            let ck = if kind == SK_TASK_CHECK {
-                nid
-            } else {
-                find_task_check(tree, nid).ok_or(EditError::InvalidTarget)?
-            };
-            set_task_check_value(tree, ck, false)?;
-            Ok(ck)
-        }
-        (SK_LIST_ITEM | SK_TASK_CHECK, "data-task", None) if allow_data_task_delete => {
-            let ck = if kind == SK_TASK_CHECK {
-                nid
-            } else {
-                find_task_check(tree, nid).ok_or(EditError::InvalidTarget)?
-            };
-            set_task_check_value(tree, ck, false)?;
-            Ok(ck)
-        }
-        (SK_CODE_BLOCK, "lang" | "data-lang", Some(v)) => {
+        (SK_CODE_BLOCK, "lang" | "data-lang", val) => {
             let ln =
                 first_direct_child_of_kind(tree, nid, SK_CODE_LANG).ok_or(EditError::NotFound)?;
-            set_node_value(tree, ln, v)?;
-            Ok(ln)
-        }
-        (SK_CODE_BLOCK, "lang" | "data-lang", None) => {
-            let ln =
-                first_direct_child_of_kind(tree, nid, SK_CODE_LANG).ok_or(EditError::NotFound)?;
-            set_node_value(tree, ln, ValueSpec::String(String::new()))?;
+            set_node_value(
+                tree,
+                ln,
+                val.unwrap_or_else(|| ValueSpec::String(String::new())),
+            )?;
             Ok(ln)
         }
         (SK_SECTION, "data-title", Some(v)) => {
@@ -853,7 +847,7 @@ pub(super) fn set_node_value(
             let mut clean = s.replace(['\r', '\n'], " ");
             if !clean.is_empty()
                 && !clean.starts_with([' ', '\t'])
-                && let Some((parent, slot)) = parent_and_slot(tree, nid)
+                && let Ok((parent, slot)) = node_parent_and_slot(tree, nid)
                 && tree
                     .node(parent)
                     .is_some_and(|n| n.syntax_kind() == SK_HEADING && (n.meta & (1 << 8)) == 0)
@@ -911,20 +905,7 @@ pub(super) fn set_node_value(
         },
         SK_TABLE_CELL => match value {
             ValueSpec::Array(items) => set_siblings_array(tree, nid, items),
-            ValueSpec::Object(members) => {
-                for (k, v) in members {
-                    if k == "a"
-                        && let Some(ln) = first_direct_child_of_kind(tree, nid, SK_LINK)
-                    {
-                        set_node_value(tree, ln, v)?;
-                    } else if k == "#text"
-                        && first_direct_child_of_kind(tree, nid, SK_LINK).is_none()
-                    {
-                        set_node_value(tree, nid, v)?;
-                    }
-                }
-                Ok(())
-            }
+            ValueSpec::Object(members) => set_inline_container_object(tree, nid, members),
             other => {
                 let s = value_spec_to_string(&other)?;
                 let escaped = escape_table_cell(&s);
@@ -1071,31 +1052,10 @@ pub(super) fn set_node_value(
                 .is_some_and(|n| n.syntax_kind() == SK_LINK && n.meta == 1);
             replace_first_token(tree, nid, format_link_href(&s, was_angle, is_autolink)?)
         }
-        SK_LINK_TITLE => {
-            let s = value_spec_to_string(&value)?;
-            let qch = tree.node(nid).map_or(b'"', |n| (n.meta & 0xFF) as u8);
-            let q = if matches!(qch, b'"' | b'\'' | b'(') {
-                qch
-            } else {
-                b'"'
-            };
-            replace_first_token(tree, nid, escape_link_title(&s, q))
-        }
+        SK_LINK_TITLE => set_existing_link_title(tree, nid, &value_spec_to_string(&value)?),
         SK_PARAGRAPH => match value {
             ValueSpec::Array(items) => set_siblings_array(tree, nid, items),
-            ValueSpec::Object(members) => {
-                let first_link = first_direct_child_of_kind(tree, nid, SK_LINK);
-                for (k, v) in members {
-                    if k == "a"
-                        && let Some(ln) = first_link
-                    {
-                        set_node_value(tree, ln, v)?;
-                    } else if k == "#text" && first_link.is_none() {
-                        set_node_value(tree, nid, v)?;
-                    }
-                }
-                Ok(())
-            }
+            ValueSpec::Object(members) => set_inline_container_object(tree, nid, members),
             other => {
                 let s = value_spec_to_string(&other)?;
                 if node_text_string(tree, nid) == s {
@@ -1211,7 +1171,8 @@ pub(super) fn delete_node(tree: &mut CstTree, nid: NodeId) -> Result<(), EditErr
         SK_SECTION_BODY => set_section_body(tree, nid, ""),
         SK_TABLE_CELL => set_node_value(tree, nid, ValueSpec::String(String::new())),
         _ => {
-            let (parent, slot) = parent_and_slot(tree, nid).ok_or(EditError::InvalidTarget)?;
+            let (parent, slot) =
+                node_parent_and_slot(tree, nid).map_err(|_| EditError::InvalidTarget)?;
             let mut end_slot = slot + 1;
             if kind == SK_FRONTMATTER
                 && let Some(next_tok) = tree

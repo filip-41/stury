@@ -623,6 +623,73 @@ impl JoinSpec {
             JoinKind::LeftDelim | JoinKind::RightDelim
         ))
     }
+
+    /// Visits every column index on the left (`left == true`) or right (`left == false`) input
+    /// referenced by equality keys, `asof`, or `range` specs (excluding `residual`).
+    #[inline]
+    pub fn for_each_side_col_mut(&mut self, left: bool, mut f: impl FnMut(&mut usize)) {
+        if left {
+            self.left_keys.iter_mut().for_each(&mut f);
+            if let Some(ref mut asof) = self.asof {
+                f(&mut asof.left_col);
+            }
+            if let Some(ref mut range) = self.range {
+                match range {
+                    RangeJoinSpec::Between { left_col, .. }
+                    | RangeJoinSpec::Inequality { left_col, .. } => f(left_col),
+                }
+            }
+        } else {
+            self.right_keys.iter_mut().for_each(&mut f);
+            if let Some(ref mut asof) = self.asof {
+                f(&mut asof.right_col);
+            }
+            if let Some(ref mut range) = self.range {
+                match range {
+                    RangeJoinSpec::Between {
+                        right_lo, right_hi, ..
+                    } => {
+                        f(right_lo);
+                        f(right_hi);
+                    }
+                    RangeJoinSpec::Inequality { right_col, .. } => f(right_col),
+                }
+            }
+        }
+    }
+
+    /// Visits every column index on the left or right input referenced by keys, `asof`, or `range`.
+    #[inline]
+    pub fn for_each_side_col(&self, left: bool, mut f: impl FnMut(usize)) {
+        if left {
+            self.left_keys.iter().copied().for_each(&mut f);
+            if let Some(asof) = self.asof {
+                f(asof.left_col);
+            }
+            if let Some(range) = self.range {
+                match range {
+                    RangeJoinSpec::Between { left_col, .. }
+                    | RangeJoinSpec::Inequality { left_col, .. } => f(left_col),
+                }
+            }
+        } else {
+            self.right_keys.iter().copied().for_each(&mut f);
+            if let Some(asof) = self.asof {
+                f(asof.right_col);
+            }
+            if let Some(range) = self.range {
+                match range {
+                    RangeJoinSpec::Between {
+                        right_lo, right_hi, ..
+                    } => {
+                        f(right_lo);
+                        f(right_hi);
+                    }
+                    RangeJoinSpec::Inequality { right_col, .. } => f(right_col),
+                }
+            }
+        }
+    }
 }
 
 /// Sort key specification for `ORDER BY`, `TopK`, and window ordering.
@@ -1549,6 +1616,53 @@ impl PlanArena {
     /// Runs cross-embed predicate and projection pushdown over this plan.
     pub(crate) fn optimize_cross_boundary(&mut self) -> CrossBoundaryStats {
         pushdown::optimize_cross_boundary_plan(self)
+    }
+
+    /// Prunes a `PlanOp::Scan` node at `id` to `need` (plus any columns referenced by
+    /// `pushed_predicates`), composing onto any existing `projection` when `allow_existing_proj`
+    /// is `true`. Returns the old-to-new column remap if any columns were pruned.
+    pub(crate) fn prune_scan_columns(
+        &mut self,
+        id: PlanId,
+        mut need: alloc::collections::BTreeSet<usize>,
+        allow_existing_proj: bool,
+        allow_empty: bool,
+    ) -> Option<Vec<Option<usize>>> {
+        let n = self.node_mut(id)?;
+        let orig = n.output_schema.len();
+        let PlanOp::Scan {
+            projection,
+            pushed_predicates,
+            ..
+        } = &mut n.op
+        else {
+            return None;
+        };
+        if !allow_existing_proj && projection.is_some() {
+            return None;
+        }
+        need.extend(pushed_predicates.iter().map(|sp| sp.col));
+        if (!allow_empty && need.is_empty()) || need.len() >= orig {
+            return None;
+        }
+        let kept: Vec<usize> = need.into_iter().collect();
+        let mut map = alloc::vec![None; orig];
+        for (new_i, &old_i) in kept.iter().enumerate() {
+            map[old_i] = Some(new_i);
+        }
+        *projection = Some(match projection.take() {
+            Some(old) => kept.iter().map(|&k| old[k]).collect(),
+            None => kept.clone(),
+        });
+        for sp in pushed_predicates {
+            sp.col = map.get(sp.col).copied().flatten().unwrap_or(0);
+        }
+        n.output_schema = kept.iter().map(|&k| n.output_schema[k].clone()).collect();
+        n.output_names = kept
+            .iter()
+            .filter_map(|&k| n.output_names.get(k).cloned())
+            .collect();
+        Some(map)
     }
 
     /// Computes output `(schema, names)` for a join of `kind` over left and right metadata.

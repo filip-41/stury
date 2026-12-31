@@ -150,32 +150,20 @@ fn build_schema_node(
     }
 }
 
-/// Guard releasing partially-built `ArrowSchema`s on early `?` error returns.
-struct SchemaVec(Vec<ArrowSchema>);
-impl SchemaVec {
-    fn into_vec(mut self) -> Vec<ArrowSchema> {
+/// Guard releasing partially-built Arrow FFI structs on early `?` error returns.
+struct ReleaseVec<T>(Vec<T>, fn(&mut T));
+impl<T> ReleaseVec<T> {
+    fn with_capacity(cap: usize, release: fn(&mut T)) -> Self {
+        Self(Vec::with_capacity(cap), release)
+    }
+    fn into_vec(mut self) -> Vec<T> {
         std::mem::take(&mut self.0)
     }
 }
-impl Drop for SchemaVec {
+impl<T> Drop for ReleaseVec<T> {
     fn drop(&mut self) {
-        for s in &mut self.0 {
-            s.release_in_place();
-        }
-    }
-}
-
-/// Guard releasing partially-built `ArrowArray`s on early `?` error returns.
-struct ArrayVec(Vec<ArrowArray>);
-impl ArrayVec {
-    fn into_vec(mut self) -> Vec<ArrowArray> {
-        std::mem::take(&mut self.0)
-    }
-}
-impl Drop for ArrayVec {
-    fn drop(&mut self) {
-        for a in &mut self.0 {
-            a.release_in_place();
+        for item in &mut self.0 {
+            (self.1)(item);
         }
     }
 }
@@ -247,7 +235,8 @@ pub fn export_field_schema_with_tz(
             Ok(build_schema_node(name, "+l", None, flags, vec![item], None))
         }
         LogicalType::Struct(fields) => {
-            let mut children = SchemaVec(Vec::with_capacity(fields.len()));
+            let mut children =
+                ReleaseVec::with_capacity(fields.len(), ArrowSchema::release_in_place);
             for (fname, fty) in fields.iter() {
                 children
                     .0
@@ -298,7 +287,7 @@ pub fn export_batch_schema_with_tz(
             types.len()
         )));
     }
-    let mut children = SchemaVec(Vec::with_capacity(names.len()));
+    let mut children = ReleaseVec::with_capacity(names.len(), ArrowSchema::release_in_place);
     for (n, ty) in names.iter().zip(types.iter()) {
         children
             .0
@@ -696,12 +685,12 @@ fn export_col(
             return Ok((sch, arr));
         }
         ColumnData::Struct { fields, .. } => {
-            let mut ch_schemas = SchemaVec(Vec::with_capacity(if name.is_some() {
-                fields.len()
-            } else {
-                0
-            }));
-            let mut ch_arrays = ArrayVec(Vec::with_capacity(fields.len()));
+            let mut ch_schemas = ReleaseVec::with_capacity(
+                if name.is_some() { fields.len() } else { 0 },
+                ArrowSchema::release_in_place,
+            );
+            let mut ch_arrays =
+                ReleaseVec::with_capacity(fields.len(), ArrowArray::release_in_place);
             for (fname, fcol) in fields {
                 let (cs, ca) = export_col(
                     name.map(|_| fname.as_ref()),
@@ -848,12 +837,6 @@ fn export_col(
     Ok((sch, arr))
 }
 
-/// Exports a single `Arc<ColumnVector<'static>>` into an [`ArrowArray`] matching the fixed schema
-/// produced by [`export_field_schema_with_tz`].
-pub fn export_column_array(col: Arc<ColumnVector<'static>>) -> Result<ArrowArray, ArrowFfiError> {
-    export_col(None, col, true, &TimezoneTable::new()).map(|(_, arr)| arr)
-}
-
 fn prepare_batch(mut batch: OwnedBatch) -> Result<OwnedBatch, ArrowFfiError> {
     batch
         .ensure_no_outliers()
@@ -868,9 +851,12 @@ fn prepare_batch(mut batch: OwnedBatch) -> Result<OwnedBatch, ArrowFfiError> {
 pub fn export_batch_array(batch: OwnedBatch) -> Result<ArrowArray, ArrowFfiError> {
     let batch = prepare_batch(batch)?;
     let len = batch.len();
-    let mut children = ArrayVec(Vec::with_capacity(batch.columns.len()));
+    let tz = TimezoneTable::new();
+    let mut children = ReleaseVec::with_capacity(batch.columns.len(), ArrowArray::release_in_place);
     for col in batch.columns {
-        children.0.push(export_column_array(Arc::new(col))?);
+        children
+            .0
+            .push(export_col(None, Arc::new(col), true, &tz)?.1);
     }
     Ok(build_array_node(
         len,
@@ -898,8 +884,10 @@ pub fn export_batch_with_tz(
     }
     let batch = prepare_batch(batch)?;
     let len = batch.len();
-    let mut ch_schemas = SchemaVec(Vec::with_capacity(batch.columns.len()));
-    let mut ch_arrays = ArrayVec(Vec::with_capacity(batch.columns.len()));
+    let mut ch_schemas =
+        ReleaseVec::with_capacity(batch.columns.len(), ArrowSchema::release_in_place);
+    let mut ch_arrays =
+        ReleaseVec::with_capacity(batch.columns.len(), ArrowArray::release_in_place);
     for (name, col) in names.iter().zip(batch.columns) {
         let (cs, ca) = export_col(Some(name.as_str()), Arc::new(col), true, tz_table)?;
         ch_schemas.0.push(cs.expect("named export produces schema"));
@@ -915,12 +903,4 @@ pub fn export_batch_with_tz(
         None,
     );
     Ok((schema, array))
-}
-
-/// Exports an [`OwnedBatch`] together with its column `names` into `(ArrowSchema, ArrowArray)`.
-pub fn export_batch(
-    names: &[String],
-    batch: OwnedBatch,
-) -> Result<(ArrowSchema, ArrowArray), ArrowFfiError> {
-    export_batch_with_tz(names, batch, &TimezoneTable::new())
 }

@@ -141,27 +141,26 @@ pub fn sniff_logfmt_schema(
 
 #[inline]
 fn is_compatible_for_schema(target: &LogicalType, actual: &LogicalType) -> bool {
-    if *actual == LogicalType::Null || target == actual {
-        return true;
-    }
-    match (target, actual) {
-        (LogicalType::Variant, _) => true,
-        (
-            LogicalType::Decimal {
-                precision,
-                scale: 0,
-            },
-            LogicalType::Int64,
-        ) => *precision >= 19,
-        (
-            LogicalType::Decimal {
-                precision,
-                scale: 0,
-            },
-            LogicalType::UInt64,
-        ) => *precision >= 20,
-        _ => false,
-    }
+    *actual == LogicalType::Null
+        || target == actual
+        || matches!(
+            (target, actual),
+            (LogicalType::Variant, _)
+                | (
+                    LogicalType::Decimal {
+                        precision: 19..,
+                        scale: 0
+                    },
+                    LogicalType::Int64
+                )
+                | (
+                    LogicalType::Decimal {
+                        precision: 20..,
+                        scale: 0
+                    },
+                    LogicalType::UInt64
+                )
+        )
 }
 
 pub(super) enum ProjColBuilder {
@@ -194,25 +193,58 @@ pub(super) enum ProjColBuilder {
     },
 }
 
+macro_rules! match_prim {
+    ($self:expr, |$vals:ident, $valid:pat_param| $body:expr; $($rest:tt)*) => {
+        match $self {
+            Self::I64 { vals: $vals, valid: $valid } => $body,
+            Self::U64 { vals: $vals, valid: $valid } => $body,
+            Self::F64 { vals: $vals, valid: $valid } => $body,
+            Self::Bool { vals: $vals, valid: $valid } => $body,
+            $($rest)*
+        }
+    };
+}
+
+macro_rules! prim_op {
+    (@new $ty:expr, $cap:expr; $(($lt:ident, $var:ident)),+; $($rest:tt)*) => {
+        match $ty {
+            $(LogicalType::$lt => Self::$var {
+                vals: Vec::with_capacity($cap),
+                valid: ValidityBitmap::with_capacity($cap),
+            },)+
+            $($rest)*
+        }
+    };
+    (@check $s:expr, $k:expr, $r:expr, $f:expr; $(($var:ident, $parse:ident)),+; $($rest:tt)*) => {
+        match $s {
+            $(Self::$var { .. } => Self::$parse($k, $r, $f).map(|_| ()),)+
+            $($rest)*
+        }
+    };
+    (@write $s:expr, $ri:expr, $k:expr, $r:expr, $f:expr; $(($var:ident, $parse:ident)),+; $($rest:tt)*) => {
+        match $s {
+            $(Self::$var { vals, valid } => {
+                vals[$ri] = Self::$parse($k, $r, $f)?;
+                valid.set_valid($ri);
+                Ok(())
+            })+
+            $($rest)*
+        }
+    };
+    (@finish $s:expr; $(($var:ident, $lt:ident, $flat:ident)),+; $($rest:tt)*) => {
+        match $s {
+            $(Self::$var { vals, valid } => {
+                Self::finish_flat(LogicalType::$lt, ColumnData::$flat(vals), valid)
+            })+
+            $($rest)*
+        }
+    };
+}
+
 impl ProjColBuilder {
     pub(super) fn new(ty: &LogicalType, cap: usize, pack_cap: usize) -> Self {
-        match ty {
-            LogicalType::Int64 => Self::I64 {
-                vals: Vec::with_capacity(cap),
-                valid: ValidityBitmap::with_capacity(cap),
-            },
-            LogicalType::UInt64 => Self::U64 {
-                vals: Vec::with_capacity(cap),
-                valid: ValidityBitmap::with_capacity(cap),
-            },
-            LogicalType::Float64 => Self::F64 {
-                vals: Vec::with_capacity(cap),
-                valid: ValidityBitmap::with_capacity(cap),
-            },
-            LogicalType::Bool => Self::Bool {
-                vals: Vec::with_capacity(cap),
-                valid: ValidityBitmap::with_capacity(cap),
-            },
+        prim_op!(@new ty, cap;
+            (Int64, I64), (UInt64, U64), (Float64, F64), (Bool, Bool);
             LogicalType::Utf8 => Self::Utf8 {
                 views: Vec::with_capacity(cap),
                 valid: ValidityBitmap::with_capacity(cap),
@@ -228,55 +260,29 @@ impl ProjColBuilder {
                 ty: other.clone(),
                 vals: Vec::with_capacity(cap),
             },
-        }
+        )
     }
 
     #[inline(always)]
     pub(super) fn push_null(&mut self) {
-        match self {
-            Self::I64 { vals, valid } => {
-                vals.push(0);
-                valid.push(false);
-            }
-            Self::U64 { vals, valid } => {
-                vals.push(0);
-                valid.push(false);
-            }
-            Self::F64 { vals, valid } => {
-                vals.push(0.0);
-                valid.push(false);
-            }
-            Self::Bool { vals, valid } => {
-                vals.push(0);
-                valid.push(false);
-            }
+        match_prim!(self, |vals, valid| {
+            vals.push(Default::default());
+            valid.push(false);
+        };
             Self::Utf8 { views, valid, .. } => {
                 views.push(StringView::EMPTY);
                 valid.push(false);
             }
             Self::Other { vals, .. } => vals.push(ScalarValue::Null),
-        }
+        )
     }
 
     #[inline(never)]
     pub(super) fn pop_last(&mut self) {
-        match self {
-            Self::I64 { vals, valid } => {
-                vals.pop();
-                valid.pop();
-            }
-            Self::U64 { vals, valid } => {
-                vals.pop();
-                valid.pop();
-            }
-            Self::F64 { vals, valid } => {
-                vals.pop();
-                valid.pop();
-            }
-            Self::Bool { vals, valid } => {
-                vals.pop();
-                valid.pop();
-            }
+        match_prim!(self, |vals, valid| {
+            vals.pop();
+            valid.pop();
+        };
             Self::Utf8 {
                 views,
                 valid,
@@ -306,7 +312,7 @@ impl ProjColBuilder {
             Self::Other { vals, .. } => {
                 vals.pop();
             }
-        }
+        )
     }
 
     #[inline(never)]
@@ -323,47 +329,32 @@ impl ProjColBuilder {
             PredicateOp::IsNull => is_null,
             PredicateOp::IsNotNull => !is_null,
             PredicateOp::Cmp(op, ScalarValue::Int64(rhs)) => {
-                if is_null {
-                    return false;
-                }
-                match self {
-                    Self::I64 { vals, .. } => op.matches(vals[ri].cmp(rhs)),
-                    _ => true,
-                }
-            }
-            PredicateOp::Cmp(op, ScalarValue::Utf8(rhs)) => {
-                if is_null {
-                    return false;
-                }
-                match self {
-                    Self::Utf8 {
-                        views,
-                        buffers,
-                        pack,
-                        ..
-                    } => {
-                        let s = resolve_string_view(&views[ri], buffers, pack);
-                        op.matches(s.cmp(rhs.as_bytes()))
+                !is_null
+                    && match self {
+                        Self::I64 { vals, .. } => op.matches(vals[ri].cmp(rhs)),
+                        _ => true,
                     }
-                    _ => true,
-                }
             }
-            PredicateOp::Prefix(pfx) => {
-                if is_null {
-                    return false;
-                }
-                match self {
-                    Self::Utf8 {
-                        views,
-                        buffers,
-                        pack,
-                        ..
-                    } => {
-                        let s = resolve_string_view(&views[ri], buffers, pack);
-                        s.starts_with(pfx.as_bytes())
+            PredicateOp::Cmp(_, ScalarValue::Utf8(_)) | PredicateOp::Prefix(_) => {
+                !is_null
+                    && match self {
+                        Self::Utf8 {
+                            views,
+                            buffers,
+                            pack,
+                            ..
+                        } => {
+                            let s = resolve_string_view(&views[ri], buffers, pack);
+                            match &pred.op {
+                                PredicateOp::Cmp(op, ScalarValue::Utf8(rhs)) => {
+                                    op.matches(s.cmp(rhs.as_bytes()))
+                                }
+                                PredicateOp::Prefix(pfx) => s.starts_with(pfx.as_bytes()),
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => true,
                     }
-                    _ => true,
-                }
             }
             _ => true,
         }
@@ -386,30 +377,6 @@ impl ProjColBuilder {
                 ScalarValue::Utf8(core::str::from_utf8(raw).unwrap_or("").into()),
             ),
         }
-    }
-
-    #[inline(always)]
-    fn parse_f64_checked(raw: &[u8], flags: u16) -> Result<f64, &'static str> {
-        if (flags & node_flags::HAS_FRAC_OR_EXP) == 0 {
-            if let Some(v) = parse_i64_fast(raw) {
-                return if v.unsigned_abs() <= F64_EXACT_INT_LIMIT {
-                    Ok(v as f64)
-                } else {
-                    Err("Int64(>2^53)")
-                };
-            }
-            if let Ok(s) = core::str::from_utf8(raw)
-                && s.parse::<u64>().is_ok()
-            {
-                return Err("UInt64(>2^53)");
-            }
-        }
-        if let Some(v) = parse_f64_fast(raw)
-            && v.is_finite()
-        {
-            return Ok(v);
-        }
-        Err("overflow")
     }
 
     #[inline(always)]
@@ -441,15 +408,33 @@ impl ProjColBuilder {
 
     #[inline(always)]
     fn parse_f64_strict(kind: NK, raw: &[u8], flags: u16) -> Result<f64, &'static str> {
-        if kind == NK::Number {
-            Self::parse_f64_checked(raw, flags)
-        } else {
-            Err("non-float64")
+        if kind != NK::Number {
+            return Err("non-float64");
         }
+        if (flags & node_flags::HAS_FRAC_OR_EXP) == 0 {
+            if let Some(v) = parse_i64_fast(raw) {
+                return if v.unsigned_abs() <= F64_EXACT_INT_LIMIT {
+                    Ok(v as f64)
+                } else {
+                    Err("Int64(>2^53)")
+                };
+            }
+            if let Ok(s) = core::str::from_utf8(raw)
+                && s.parse::<u64>().is_ok()
+            {
+                return Err("UInt64(>2^53)");
+            }
+        }
+        if let Some(v) = parse_f64_fast(raw)
+            && v.is_finite()
+        {
+            return Ok(v);
+        }
+        Err("overflow")
     }
 
     #[inline(always)]
-    fn parse_bool_strict(kind: NK) -> Result<u8, &'static str> {
+    fn parse_bool_strict(kind: NK, _raw: &[u8], _flags: u16) -> Result<u8, &'static str> {
         match kind {
             NK::True => Ok(1),
             NK::False => Ok(0),
@@ -464,11 +449,9 @@ impl ProjColBuilder {
         if kind == NK::Null {
             return Ok(());
         }
-        match self {
-            Self::I64 { .. } => Self::parse_i64_strict(kind, raw, flags).map(|_| ()),
-            Self::U64 { .. } => Self::parse_u64_strict(kind, raw, flags).map(|_| ()),
-            Self::F64 { .. } => Self::parse_f64_strict(kind, raw, flags).map(|_| ()),
-            Self::Bool { .. } => Self::parse_bool_strict(kind).map(|_| ()),
+        prim_op!(@check self, kind, raw, flags;
+            (I64, parse_i64_strict), (U64, parse_u64_strict),
+            (F64, parse_f64_strict), (Bool, parse_bool_strict);
             Self::Utf8 { .. } => Ok(()),
             Self::Other { ty, .. } => {
                 let (vty, _) = Self::classify_other_scalar(kind, raw, flags);
@@ -476,7 +459,7 @@ impl ProjColBuilder {
                     .then_some(())
                     .ok_or("incompatible")
             }
-        }
+        )
     }
 
     #[inline(always)]
@@ -543,27 +526,9 @@ impl ProjColBuilder {
             self.set_null_at(ri);
             return Ok(());
         }
-        match self {
-            Self::I64 { vals, valid } => {
-                vals[ri] = Self::parse_i64_strict(kind, raw, flags)?;
-                valid.set_valid(ri);
-                Ok(())
-            }
-            Self::U64 { vals, valid } => {
-                vals[ri] = Self::parse_u64_strict(kind, raw, flags)?;
-                valid.set_valid(ri);
-                Ok(())
-            }
-            Self::F64 { vals, valid } => {
-                vals[ri] = Self::parse_f64_strict(kind, raw, flags)?;
-                valid.set_valid(ri);
-                Ok(())
-            }
-            Self::Bool { vals, valid } => {
-                vals[ri] = Self::parse_bool_strict(kind)?;
-                valid.set_valid(ri);
-                Ok(())
-            }
+        prim_op!(@write self, ri, kind, raw, flags;
+            (I64, parse_i64_strict), (U64, parse_u64_strict),
+            (F64, parse_f64_strict), (Bool, parse_bool_strict);
             Self::Utf8 {
                 views,
                 valid,
@@ -589,7 +554,7 @@ impl ProjColBuilder {
                 vals[ri] = coerce_scalar_to_type(ty, sv);
                 Ok(())
             }
-        }
+        )
     }
 
     #[inline(always)]
@@ -606,19 +571,9 @@ impl ProjColBuilder {
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Result<(ColumnVector<'static>, usize), SourceError> {
-        match self {
-            Self::I64 { vals, valid } => {
-                Self::finish_flat(LogicalType::Int64, ColumnData::FlatI64(vals), valid)
-            }
-            Self::U64 { vals, valid } => {
-                Self::finish_flat(LogicalType::UInt64, ColumnData::FlatU64(vals), valid)
-            }
-            Self::F64 { vals, valid } => {
-                Self::finish_flat(LogicalType::Float64, ColumnData::FlatF64(vals), valid)
-            }
-            Self::Bool { vals, valid } => {
-                Self::finish_flat(LogicalType::Bool, ColumnData::FlatBool(vals), valid)
-            }
+        prim_op!(@finish self;
+            (I64, Int64, FlatI64), (U64, UInt64, FlatU64),
+            (F64, Float64, FlatF64), (Bool, Bool, FlatBool);
             Self::Utf8 {
                 views,
                 valid,
@@ -645,7 +600,7 @@ impl ProjColBuilder {
             Self::Other { ty, vals } => ColumnVector::try_from_scalars(ty, &vals)
                 .map(|cv| (cv, 0))
                 .ok_or_else(oom_err),
-        }
+        )
     }
 }
 
@@ -663,9 +618,9 @@ pub(super) fn eval_raw_predicate(
         None => {
             return match pred.op {
                 PredicateOp::IsNull => Some(true),
-                PredicateOp::IsNotNull => Some(false),
-                PredicateOp::Cmp(..) => Some(false),
-                PredicateOp::Prefix(_) => Some(false),
+                PredicateOp::IsNotNull | PredicateOp::Cmp(..) | PredicateOp::Prefix(_) => {
+                    Some(false)
+                }
                 _ => None,
             };
         }

@@ -34,19 +34,7 @@ fn run_duckdb(sql: &str) -> String {
     run_duckdb_null(sql, "__NULL__")
 }
 
-fn collect_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
-    let mut rows = Vec::new();
-    for b in batches {
-        for r in 0..b.len() {
-            let mut row = Vec::with_capacity(b.columns.len());
-            for c in &b.columns {
-                row.push(c.slice_row_scalar(r));
-            }
-            rows.push(row);
-        }
-    }
-    rows
-}
+use crate::common::columnar::collect_rows;
 
 fn assert_f64_close(got: f64, want: f64, ctx: &str) {
     let diff = (got - want).abs();

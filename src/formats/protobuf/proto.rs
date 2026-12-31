@@ -747,46 +747,46 @@ impl SchemaBuilder<'_> {
                 lex.next()?;
                 continue;
             }
-            match tok.as_ident() {
+            let field = match tok.as_ident() {
                 Some("message") => {
                     lex.next()?;
                     self.parse_message(lex, &full_name, syntax, Some(msg_idx), depth + 1)?;
+                    continue;
                 }
                 Some("enum") => {
                     lex.next()?;
                     self.parse_enum(lex, &full_name, syntax, Some(msg_idx))?;
+                    continue;
                 }
                 Some("option") => {
                     lex.next()?;
                     skip_option_stmt(lex)?;
+                    continue;
                 }
                 Some("reserved") => {
                     lex.next()?;
                     self.parse_reserved(lex, msg_idx)?;
+                    continue;
                 }
                 Some("extensions") => {
                     lex.next()?;
                     skip_until_semi(lex)?;
+                    continue;
                 }
                 Some("extend") => {
                     lex.next()?;
                     let _ = lex.parse_type_name()?;
                     skip_brace_block(lex, depth + 1)?;
+                    continue;
                 }
                 Some("oneof") => {
                     lex.next()?;
                     self.parse_oneof(lex, msg_idx, syntax, &mut used_numbers, &mut used_names)?;
+                    continue;
                 }
                 Some("map") => {
                     lex.next()?;
-                    let field = parse_map_field(lex, syntax)?;
-                    validate_and_push_field(
-                        &mut self.schema.messages[msg_idx],
-                        field,
-                        lex.pos,
-                        &mut used_numbers,
-                        &mut used_names,
-                    )?;
+                    parse_map_field(lex, syntax)?
                 }
                 Some("optional" | "required" | "repeated") => {
                     let lbl_tok = lex.expect_bare_ident()?;
@@ -819,9 +819,10 @@ impl SchemaBuilder<'_> {
                             Some(msg_idx),
                             depth + 1,
                         )?;
-                        let field = ProtoField {
-                            name: gname.to_ascii_lowercase(),
-                            json_name: to_lower_camel(&gname.to_ascii_lowercase()),
+                        let lower = gname.to_ascii_lowercase();
+                        ProtoField {
+                            json_name: to_lower_camel(&lower),
+                            name: lower,
                             number,
                             label,
                             ty: ProtoFieldType::Message(gmsg_idx),
@@ -831,32 +832,18 @@ impl SchemaBuilder<'_> {
                             syntax,
                             explicit_presence: true,
                             is_group: true,
-                        };
-                        validate_and_push_field(
-                            &mut self.schema.messages[msg_idx],
-                            field,
-                            lex.pos,
-                            &mut used_numbers,
-                            &mut used_names,
-                        )?;
-                        continue;
+                        }
+                    } else {
+                        let ty = parse_field_type(lex)?;
+                        parse_field_rest(
+                            lex,
+                            label,
+                            ty,
+                            None,
+                            syntax,
+                            syntax == ProtoSyntax::Proto2 || explicit_opt,
+                        )?
                     }
-                    let ty = parse_field_type(lex)?;
-                    let field = parse_field_rest(
-                        lex,
-                        label,
-                        ty,
-                        None,
-                        syntax,
-                        syntax == ProtoSyntax::Proto2 || explicit_opt,
-                    )?;
-                    validate_and_push_field(
-                        &mut self.schema.messages[msg_idx],
-                        field,
-                        lex.pos,
-                        &mut used_numbers,
-                        &mut used_names,
-                    )?;
                 }
                 _ => {
                     if syntax == ProtoSyntax::Proto2 {
@@ -865,17 +852,16 @@ impl SchemaBuilder<'_> {
                         ));
                     }
                     let ty = parse_field_type(lex)?;
-                    let field =
-                        parse_field_rest(lex, ProtoFieldLabel::Optional, ty, None, syntax, false)?;
-                    validate_and_push_field(
-                        &mut self.schema.messages[msg_idx],
-                        field,
-                        lex.pos,
-                        &mut used_numbers,
-                        &mut used_names,
-                    )?;
+                    parse_field_rest(lex, ProtoFieldLabel::Optional, ty, None, syntax, false)?
                 }
-            }
+            };
+            validate_and_push_field(
+                &mut self.schema.messages[msg_idx],
+                field,
+                lex.pos,
+                &mut used_numbers,
+                &mut used_names,
+            )?;
         }
 
         // Validate reserved field numbers & names using BTreeSet lookups.
@@ -1703,12 +1689,7 @@ impl<'a> Lexer<'a> {
             self.next()?;
             s.push('.');
         }
-        s.push_str(&self.expect_bare_ident()?);
-        while self.peek()?.is_some_and(|t| t.is_sym(b'.')) {
-            self.next()?;
-            s.push('.');
-            s.push_str(&self.expect_bare_ident()?);
-        }
+        s.push_str(&self.parse_full_ident()?);
         Ok(s)
     }
 
@@ -1744,16 +1725,20 @@ impl<'a> Lexer<'a> {
         u32::try_from(v).map_err(|_| self.err(format!("integer {v} out of u32 range")))
     }
 
-    fn expect_i64(&mut self) -> Result<i64, ProtobufError> {
-        let neg = if self.peek()?.is_some_and(|t| t.is_sym(b'-')) {
+    fn consume_sign(&mut self) -> Result<bool, ProtobufError> {
+        if self.peek()?.is_some_and(|t| t.is_sym(b'-')) {
             self.next()?;
-            true
+            Ok(true)
         } else {
             if self.peek()?.is_some_and(|t| t.is_sym(b'+')) {
                 self.next()?;
             }
-            false
-        };
+            Ok(false)
+        }
+    }
+
+    fn expect_i64(&mut self) -> Result<i64, ProtobufError> {
+        let neg = self.consume_sign()?;
         let raw = self.expect_num_raw()?;
         let mag =
             parse_proto_u64(&raw).ok_or_else(|| self.err(format!("invalid integer '{raw}'")))?;
@@ -1776,15 +1761,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn expect_f64(&mut self) -> Result<f64, ProtobufError> {
-        let neg = if self.peek()?.is_some_and(|t| t.is_sym(b'-')) {
-            self.next()?;
-            true
-        } else {
-            if self.peek()?.is_some_and(|t| t.is_sym(b'+')) {
-                self.next()?;
-            }
-            false
-        };
+        let neg = self.consume_sign()?;
         let raw = self.expect_num_raw()?;
         let trimmed = raw.strip_suffix(['f', 'F']).unwrap_or(&raw);
         let v = match raw.as_str() {

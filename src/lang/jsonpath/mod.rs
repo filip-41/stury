@@ -461,17 +461,12 @@ impl<'a> Parser<'a> {
             let rem = p.max_depth.saturating_sub(p.depth);
             let sc = scan_embed(p.src, p.pos, rem).map_err(scan_embed_compile_err)?;
             p.pos = sc.next_pos;
-            let target = sc
-                .target_expr
-                .map(|tsrc| {
-                    if tsrc.is_empty() {
-                        return Err(Self::syn_at(
-                            sc.target_offset,
-                            "empty embed target expression",
-                        ));
-                    }
+            let target = crate::lang::parse_embed_target_with(
+                sc.target_expr.map(|s| (s, sc.target_offset)),
+                true,
+                |tsrc| {
                     let mut sub = Parser {
-                        src: &tsrc,
+                        src: tsrc,
                         bytes: tsrc.as_bytes(),
                         pos: 0,
                         depth: 0,
@@ -482,28 +477,21 @@ impl<'a> Parser<'a> {
                     let expr = match sub.peek() {
                         Some(c @ (b'$' | b'@')) => {
                             sub.pos += 1;
-                            let (plan, singular) =
-                                sub.parse_query(c == b'$').map_err(|mut e| {
-                                    e.offset = e.offset.saturating_add(sc.target_offset);
-                                    e
-                                })?;
+                            let (plan, singular) = sub.parse_query(c == b'$')?;
                             NavPred::Query { plan, singular }
                         }
-                        _ => sub.parse_comparable().map_err(|mut e| {
-                            e.offset = e.offset.saturating_add(sc.target_offset);
-                            e
-                        })?,
+                        _ => sub.parse_comparable()?,
                     };
                     sub.skip_s();
-                    if sub.pos != sub.bytes.len() {
-                        return Err(Self::syn_at(
-                            sc.target_offset.saturating_add(sub.pos),
-                            "unexpected trailing token in embed target expression",
-                        ));
-                    }
-                    Ok(Box::new(expr))
-                })
-                .transpose()?;
+                    let trail = (sub.pos != sub.bytes.len()).then_some(sub.pos);
+                    Ok((Box::new(expr), trail))
+                },
+                Self::syn_at,
+                |mut e, toff| {
+                    e.offset = e.offset.saturating_add(toff);
+                    e
+                },
+            )?;
             Ok(NavPred::Embed {
                 target,
                 spec: sc.spec,

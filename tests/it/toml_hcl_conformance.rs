@@ -26,12 +26,8 @@ use stury::model::{NodeKind, TreeTape};
 
 fn tape_to_json(tape: &TreeTape<'_>) -> String {
     let mut out = Vec::new();
-    let mut w = JsonWriter::new(FormatId::Json, {
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .expect("json writer");
+    let mut w =
+        JsonWriter::new(FormatId::Json, crate::common::compact_write_opts()).expect("json writer");
     w.write_tree(tape, None, &mut out).expect("write json");
     String::from_utf8(out).expect("utf8").trim_end().to_owned()
 }
@@ -472,13 +468,8 @@ ip = "10.0.0.2"
     let jt2 = stury::formats::json::build(j2.as_bytes()).unwrap();
     let mut s1 = Vec::new();
     let mut s2 = Vec::new();
-    let mut jw = JsonWriter::new(FormatId::Json, {
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o.sort_keys = true;
-        __o
-    })
-    .unwrap();
+    let mut jw =
+        JsonWriter::new(FormatId::Json, crate::common::sorted_compact_write_opts()).unwrap();
     jw.write_tree(&jt1, None, &mut s1).unwrap();
     jw.write_tree(&jt2, None, &mut s2).unwrap();
     assert_eq!(s1, s2, "TOML writer round-trip semantic mismatch");

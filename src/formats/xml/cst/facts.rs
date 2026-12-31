@@ -6,23 +6,22 @@ use alloc::{format, string::String, vec, vec::Vec};
 
 use super::build::{
     build_xml_pi, ensure_open_tag_newline, expand_if_self_closing, set_or_insert_attr_on_tag,
+    xml_spec_scalar_str,
 };
 use super::format::has_text_or_cdata;
 use super::layout::{XmlAttrList, XmlElement};
 use super::ns::{
-    effective_scope_at, extract_element_attrs, validate_ns_decl_bytes,
+    decoded_attr_value, effective_scope_at, extract_element_attrs, validate_ns_decl_bytes,
     validate_subtree_namespaces_override, validate_tag_with_attrs,
 };
 use super::{
-    attr_name_bytes, attr_raw_value_bytes, decode_xml_attr, detect_child_indent, element_attrs,
-    element_close_tag, element_depth, element_tag_name, is_valid_qname, is_xml_char, is_xml_ws,
-    resolve_element_node, split_pi_token, validate_xml_pi,
+    attr_name_bytes, detect_child_indent, element_attrs, element_close_tag, element_depth,
+    element_tag_name, is_valid_qname, is_xml_char, is_xml_ws, resolve_element_node, split_pi_token,
+    validate_xml_pi,
 };
 use crate::model::cst::driver::{FactSelector as FS, ValueSpec as VS};
 use crate::model::cst::editor::BatchEditor;
-use crate::model::cst::helpers::{
-    canonical_decimal, detect_newline_with_ancestors, push_indent_trivia,
-};
+use crate::model::cst::helpers::{detect_newline_with_ancestors, push_indent_trivia};
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::tree::{
     ChildId, CstTree, NodeId, TokenId, TriviaKind as TrK, TriviaPiece, node_flags as NF,
@@ -336,14 +335,10 @@ pub(crate) fn set_attr_node_value(
     attr_nid: NodeId,
     value: &VS,
 ) -> Result<(), EE> {
-    let val_str = match value {
-        VS::String(s) => s.clone(),
-        VS::Int(n) => format!("{n}"),
-        VS::Bool(b) => String::from(if *b { "true" } else { "false" }),
-        VS::Float(f) if f.is_finite() => format!("{f}"),
-        VS::Raw(raw) if canonical_decimal(raw.as_bytes()).is_some() => raw.clone(),
-        _ => return Err(EE::UnspellableValue),
-    };
+    if matches!(value, VS::Null) {
+        return Err(EE::UnspellableValue);
+    }
+    let val_str = xml_spec_scalar_str(value)?;
     dispatch_attr_node(tree, attr_nid, Some(&val_str))
 }
 
@@ -351,14 +346,21 @@ pub(crate) fn delete_attr_node(tree: &mut CstTree, attr_nid: NodeId) -> Result<(
     dispatch_attr_node(tree, attr_nid, None)
 }
 
-fn validate_elem_attrs_after(
-    tree: &CstTree,
+fn is_xmlns_name(name: &str) -> bool {
+    NamespaceTable::xmlns_prefix(name.as_bytes()).is_some() || name.starts_with("xmlns:")
+}
+
+fn commit_attr_change(
+    tree: &mut CstTree,
     elem: NodeId,
     attrs: &[(Vec<u8>, Vec<u8>)],
+    new_preserve: Option<bool>,
+    edit: impl FnOnce(&mut BatchEditor<'_>) -> Result<(), EE>,
 ) -> Result<(), EE> {
     let anc_scope = effective_scope_at(tree, elem, false)?;
     let elem_tag = element_tag_name(tree, elem).ok_or(EE::InvalidTarget)?;
-    validate_tag_with_attrs(&anc_scope, elem_tag, attrs).map_err(|_| EE::BadName)
+    validate_tag_with_attrs(&anc_scope, elem_tag, attrs).map_err(|_| EE::BadName)?;
+    commit_with_xml_space(tree, elem, new_preserve, edit)
 }
 
 pub(crate) fn rename_attr_node(
@@ -366,8 +368,7 @@ pub(crate) fn rename_attr_node(
     attr_nid: NodeId,
     new_name: &str,
 ) -> Result<(), EE> {
-    if NamespaceTable::xmlns_prefix(new_name.as_bytes()).is_some() || new_name.starts_with("xmlns:")
-    {
+    if is_xmlns_name(new_name) {
         return Err(EE::BadName);
     }
     let (elem, old_name) = attr_owner_and_name(tree, attr_nid)?;
@@ -376,8 +377,7 @@ pub(crate) fn rename_attr_node(
     }
     let (mut attrs, mut attr_val) = (Vec::new(), Vec::new());
     for a in element_attrs(tree, elem) {
-        let av =
-            decode_xml_attr(attr_raw_value_bytes(tree, a).ok_or(EE::InvalidTarget)?)?.into_owned();
+        let av = decoded_attr_value(tree, a)?;
         let an = if a == attr_nid {
             attr_val.clone_from(&av);
             new_name.as_bytes().to_vec()
@@ -386,8 +386,6 @@ pub(crate) fn rename_attr_node(
         };
         attrs.push((an, av));
     }
-    validate_elem_attrs_after(tree, elem, &attrs)?;
-
     let name_tok = tree.first_token(attr_nid).ok_or(EE::InvalidTarget)?;
     let new_preserve = if new_name == "xml:space" {
         Some(xml_space_for_val(tree, elem, &attr_val))
@@ -396,7 +394,7 @@ pub(crate) fn rename_attr_node(
     } else {
         None
     };
-    commit_with_xml_space(tree, elem, new_preserve, |ed| {
+    commit_attr_change(tree, elem, &attrs, new_preserve, |ed| {
         ed.replace_token_bytes_in(attr_nid, name_tok, new_name.as_bytes().to_vec());
         Ok(())
     })
@@ -408,10 +406,7 @@ pub(crate) fn set_xml_attr_fact(
     name: &str,
     value: &str,
 ) -> Result<(), EE> {
-    if !is_valid_qname(name)
-        || NamespaceTable::xmlns_prefix(name.as_bytes()).is_some()
-        || name.starts_with("xmlns:")
-    {
+    if !is_valid_qname(name) || is_xmlns_name(name) {
         return Err(EE::BadName);
     }
     if !value.chars().all(is_xml_char) {
@@ -428,11 +423,9 @@ pub(crate) fn set_xml_attr_fact(
     } else {
         attrs.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
     }
-    validate_elem_attrs_after(tree, elem, &attrs)?;
-
     let new_preserve =
         (name == "xml:space").then(|| xml_space_for_val(tree, elem, value.as_bytes()));
-    commit_with_xml_space(tree, elem, new_preserve, |ed| {
+    commit_attr_change(tree, elem, &attrs, new_preserve, |ed| {
         set_or_insert_attr_on_tag(ed, tag_nid, name.as_bytes(), value)
     })
 }
@@ -516,6 +509,18 @@ fn resolve_doc_or_element(tree: &CstTree, target: ChildId) -> Result<(NodeId, SK
     }
 }
 
+fn take_leading_bom(
+    tree: &CstTree,
+    container: NodeId,
+) -> Option<(NodeId, TokenId, TriviaPiece, Vec<TriviaPiece>)> {
+    let (owner, tok) = tree
+        .child_node(container, 0)
+        .and_then(|n| tree.first_token_with_owner(n))?;
+    let lead = tree.leading_trivia(tok);
+    let bom = lead.first().copied().filter(|p| p.kind() == TrK::Other)?;
+    Some((owner, tok, bom, lead[1..].to_vec()))
+}
+
 pub(crate) fn set_xml_pi_fact(
     tree: &mut CstTree,
     target: ChildId,
@@ -546,14 +551,7 @@ pub(crate) fn set_xml_pi_fact(
             })
             .unwrap_or(0);
         let bom_xfer = (insert_idx == 0)
-            .then(|| {
-                let (o, tok) = tree
-                    .child_node(container, 0)
-                    .and_then(|n| tree.first_token_with_owner(n))?;
-                let lead = tree.leading_trivia(tok);
-                let bom = lead.first().copied().filter(|p| p.kind() == TrK::Other)?;
-                Some((o, tok, bom, lead[1..].to_vec()))
-            })
+            .then(|| take_leading_bom(tree, container))
             .flatten();
         return BatchEditor::run(tree, |ed| {
             let mut lead = Vec::new();
@@ -598,11 +596,7 @@ pub(crate) fn delete_xml_pi_fact(
     let (pos, _, _) = find_pi_child(tree, container, pi_target).ok_or(EE::NotFound)?;
     let bom_xfer = (kind == SK::XML_DOCUMENT && pos == 0)
         .then(|| {
-            let bom = tree
-                .child_node(container, 0)
-                .and_then(|n| tree.first_token(n))
-                .and_then(|t| tree.leading_trivia(t).first().copied())
-                .filter(|p| p.kind() == TrK::Other)?;
+            let (_, _, bom, _) = take_leading_bom(tree, container)?;
             let next = tree
                 .child_node(container, 1)
                 .and_then(|n| tree.first_token_with_owner(n))?;

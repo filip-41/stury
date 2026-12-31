@@ -53,6 +53,35 @@ const SBBF_SALT: [u32; 8] = [
     0x5c6b_fb31,
 ];
 
+/// Checks whether a 32-byte little-endian Parquet SBBF block contains `hash`.
+#[allow(dead_code)]
+#[inline]
+#[must_use]
+pub(crate) fn parquet_sbbf_block_contains(block_bytes: &[u8; 32], hash: u64) -> bool {
+    let key = hash as u32;
+    for (i, &salt) in SBBF_SALT.iter().enumerate() {
+        let word = u32::from_le_bytes(block_bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        let bit = 1u32 << (key.wrapping_mul(salt) >> 27);
+        if (word & bit) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes the byte offset of the 32-byte Parquet SBBF block selected by `hash`.
+#[allow(dead_code)]
+#[inline]
+#[must_use]
+pub(crate) const fn parquet_sbbf_block_offset(
+    bitset_offset: u64,
+    num_blocks: u64,
+    hash: u64,
+) -> u64 {
+    let block_idx = ((hash >> 32).wrapping_mul(num_blocks)) >> 32;
+    bitset_offset + block_idx * 32
+}
+
 type SbbfBlockSlot<'a> = SyncLock<Option<&'a mut [MaybeUninit<[u32; 8]>]>>;
 type SbbfPhase1Slot<'a> = SyncLock<
     Option<(

@@ -9,22 +9,12 @@ use stury::engine::vm::{
 use stury::host::{InlineExecutor, NeverCancel, NoopClock};
 use stury::lang::jq::{JqCompileOptions, compile_jq_with_options};
 use stury::lang::sql::TableSchema;
-use stury::model::columnar::{LogicalType, ScalarValue, VARIANT_EMPTY_METADATA, variant_enc};
+use stury::model::columnar::{LogicalType, ScalarValue};
 use stury::ops::query::{
     BatchTableSource, FusedFromStream, JsonStreamConfig, QueryEngine, fromstream_json_truncated,
     stream_json_zero_dom,
 };
-use stury_fuzz::shared_pool;
-
-fn make_variant(sc: &ScalarValue) -> ScalarValue {
-    let mut raw = Vec::new();
-    variant_enc::encode_scalar(&mut raw, sc);
-    let mut framed = Vec::with_capacity(4 + VARIANT_EMPTY_METADATA.len() + raw.len());
-    framed.extend_from_slice(&(VARIANT_EMPTY_METADATA.len() as u32).to_le_bytes());
-    framed.extend_from_slice(&VARIANT_EMPTY_METADATA);
-    framed.extend_from_slice(&raw);
-    ScalarValue::Variant(framed)
-}
+use stury_fuzz::{encode_variant_scalar, shared_pool};
 
 fn canonical_scalar(v: &ScalarValue) -> String {
     match v {
@@ -182,14 +172,14 @@ fuzz_target!(|data: &[u8]| {
                         ScalarValue::Utf8("alpha".into()),
                         ScalarValue::Float64(1.5),
                         ScalarValue::Bool(true),
-                        make_variant(&ScalarValue::Int64(7)),
+                        encode_variant_scalar(&ScalarValue::Int64(7)),
                     ],
                     vec![
                         ScalarValue::Null,
                         ScalarValue::Utf8("beta".into()),
                         ScalarValue::Float64(-3.0),
                         ScalarValue::Null,
-                        make_variant(&ScalarValue::Utf8("mix".into())),
+                        encode_variant_scalar(&ScalarValue::Utf8("mix".into())),
                     ],
                     vec![
                         ScalarValue::Int64(2),
@@ -203,14 +193,14 @@ fuzz_target!(|data: &[u8]| {
                         ScalarValue::Utf8("gamma_123".into()),
                         ScalarValue::Float64(0.0),
                         ScalarValue::Bool(true),
-                        make_variant(&ScalarValue::Bool(false)),
+                        encode_variant_scalar(&ScalarValue::Bool(false)),
                     ],
                     vec![
                         ScalarValue::Int64(-5),
                         ScalarValue::Utf8("alpha_beta".into()),
                         ScalarValue::Float64(4.25),
                         ScalarValue::Bool(false),
-                        make_variant(&ScalarValue::Float64(2.5)),
+                        encode_variant_scalar(&ScalarValue::Float64(2.5)),
                     ],
                     vec![
                         ScalarValue::Null,

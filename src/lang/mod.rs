@@ -785,6 +785,139 @@ pub(crate) fn decode_json_unicode_escape(
     char::from_u32(cp).ok_or("invalid unicode escape")
 }
 
+/// Parses an optional `~lang(target){...}` target expression fragment, rejecting empty targets
+/// (when `reject_empty` is `true`), rejecting unexpected trailing tokens when `parse` returns a
+/// trailing offset, and rebasing all sub-parser error offsets by the target's byte offset.
+#[cfg(any(feature = "query-core", feature = "query-nav"))]
+pub(crate) fn parse_embed_target_with<T, E>(
+    target: Option<(String, usize)>,
+    reject_empty: bool,
+    parse: impl FnOnce(&str) -> Result<(T, Option<usize>), E>,
+    mut make_syn: impl FnMut(usize, &'static str) -> E,
+    mut shift_err: impl FnMut(E, usize) -> E,
+) -> Result<Option<T>, E> {
+    let Some((tsrc, toff)) = target else {
+        return Ok(None);
+    };
+    if reject_empty && tsrc.trim().is_empty() {
+        return Err(make_syn(toff, "empty embed target expression"));
+    }
+    let (val, trailing) = parse(&tsrc).map_err(|e| shift_err(e, toff))?;
+    if let Some(rel) = trailing {
+        return Err(make_syn(
+            toff.saturating_add(rel),
+            "unexpected trailing token in embed target expression",
+        ));
+    }
+    Ok(Some(val))
+}
+
+/// Shared SQL:2011 `ROWS | RANGE | GROUPS` window frame parser (`BETWEEN ... AND ...` and
+/// `EXCLUDE CURRENT ROW | GROUP | TIES | NO OTHERS`) shared by `sql` and `sq`.
+#[cfg(feature = "query-core")]
+pub(crate) fn parse_window_frame<P, E>(
+    p: &mut P,
+    mut eat_kw: impl FnMut(&mut P, &str) -> bool,
+    mut expect_kw: impl FnMut(&mut P, &str) -> Result<(), E>,
+    mut parse_bound: impl FnMut(&mut P) -> Result<crate::ir::FrameBound, E>,
+    mut err: impl FnMut(&P, &'static str) -> E,
+) -> Result<Option<crate::ir::WindowFrame>, E> {
+    use crate::ir::{FrameBound, FrameExclude, FrameKind, WindowFrame};
+    let kind = if eat_kw(p, "rows") {
+        FrameKind::Rows
+    } else if eat_kw(p, "range") {
+        FrameKind::Range
+    } else if eat_kw(p, "groups") {
+        FrameKind::Groups
+    } else {
+        return Ok(None);
+    };
+    let (start, end) = if eat_kw(p, "between") {
+        let s = parse_bound(p)?;
+        expect_kw(p, "and")?;
+        (s, parse_bound(p)?)
+    } else {
+        (parse_bound(p)?, FrameBound::CurrentRow)
+    };
+    let exclude = if eat_kw(p, "exclude") {
+        if eat_kw(p, "current") {
+            expect_kw(p, "row")?;
+            FrameExclude::CurrentRow
+        } else if eat_kw(p, "group") {
+            FrameExclude::Group
+        } else if eat_kw(p, "ties") {
+            FrameExclude::Ties
+        } else if eat_kw(p, "no") {
+            expect_kw(p, "others")?;
+            FrameExclude::NoOthers
+        } else {
+            return Err(err(p, "invalid window EXCLUDE clause"));
+        }
+    } else {
+        FrameExclude::NoOthers
+    };
+    Ok(Some(
+        WindowFrame::new(kind, start, end).with_exclude(exclude),
+    ))
+}
+
+/// Shared SQL:2011 window frame bound parser (`CURRENT ROW`, `UNBOUNDED PRECEDING/FOLLOWING`,
+/// or caller-parsed numeric/interval offset + `PRECEDING/FOLLOWING`).
+#[cfg(feature = "query-core")]
+pub(crate) fn parse_frame_bound<P, E>(
+    p: &mut P,
+    mut eat_kw: impl FnMut(&mut P, &str) -> bool,
+    mut expect_kw: impl FnMut(&mut P, &str) -> Result<(), E>,
+    parse_offset: impl FnOnce(&mut P) -> Result<(crate::ir::FrameBound, crate::ir::FrameBound), E>,
+    err: impl FnOnce(&P, &'static str) -> E,
+) -> Result<crate::ir::FrameBound, E> {
+    use crate::ir::FrameBound;
+    if eat_kw(p, "current") {
+        expect_kw(p, "row")?;
+        return Ok(FrameBound::CurrentRow);
+    }
+    let (prec, foll) = if eat_kw(p, "unbounded") {
+        (
+            FrameBound::UnboundedPreceding,
+            FrameBound::UnboundedFollowing,
+        )
+    } else {
+        parse_offset(p)?
+    };
+    if eat_kw(p, "preceding") {
+        Ok(prec)
+    } else if eat_kw(p, "following") {
+        Ok(foll)
+    } else {
+        Err(err(p, "expected PRECEDING or FOLLOWING"))
+    }
+}
+
+/// In-memory map-backed [`ModuleLoader`] shared by `jq` and `sq` unit tests.
+#[cfg(all(test, feature = "query-core"))]
+pub(crate) struct MapModuleLoader(pub(crate) alloc::collections::BTreeMap<String, String>);
+
+#[cfg(all(test, feature = "query-core"))]
+impl MapModuleLoader {
+    pub(crate) fn from_pairs<K: Into<String>, V: Into<String>>(
+        pairs: impl IntoIterator<Item = (K, V)>,
+    ) -> Self {
+        Self(
+            pairs
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        )
+    }
+}
+
+#[cfg(all(test, feature = "query-core"))]
+impl ModuleLoader for MapModuleLoader {
+    fn load(&self, path: &str) -> Option<String> {
+        self.0.get(path).cloned()
+    }
+}
+
 /// Returns `true` for XML / RFC 9535 whitespace (` `, `\t`, `\r`, `\n`).
 #[cfg(feature = "query-nav")]
 #[inline]

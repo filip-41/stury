@@ -35,11 +35,12 @@ use stury::ops::outline::{
 use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::schema::codegen::CodegenTarget;
 use stury::ops::schema::{
-    CompatMode, CompatVerdict, EmptyResolver, SchemaDoc, SchemaLoadOptions, SubsumptionOptions,
-    SubsumptionVerdict, ValidateScratch, analyze_impact, load_schema,
+    CompatMode, EmptyResolver, SchemaDialect, SchemaDoc, SchemaLoadOptions, SubsumptionOptions,
+    ValidateScratch, analyze_impact, load_schema,
 };
 use stury::ops::store::{
-    DbEngine, DbTableSource, SearchOptions, attach_db_tables, decode_key_scalar, decode_row_scalar,
+    DbEngine, DbTableSource, SearchOptions, TableDef, attach_db_tables, decode_key_scalar,
+    decode_row_scalar,
 };
 use stury::{VERSION, kern};
 
@@ -149,6 +150,49 @@ impl CancelToken for DeadlineToken {
     #[inline]
     fn is_cancelled(&self) -> bool {
         cancel::is_cancelled() || self.0.is_some_and(|d| Instant::now() >= d)
+    }
+}
+
+fn run_with_deadline(
+    req_timeout: Option<Duration>,
+    f: impl FnOnce(&DeadlineToken) -> Result<SV, OpError>,
+) -> Result<SV, OpError> {
+    let deadline = req_timeout.map(|d| Instant::now() + d);
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(OpError::timeout());
+    }
+    let tok = DeadlineToken(deadline);
+    let res = f(&tok);
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        Err(OpError::timeout())
+    } else {
+        res
+    }
+}
+
+struct EditReq<'a> {
+    patch: Option<&'a SV>,
+    merge_patch: Option<&'a SV>,
+    filter: Option<&'a str>,
+    sheet: Option<&'a str>,
+    create: bool,
+    eo: EditOptions,
+}
+
+impl<'a> EditReq<'a> {
+    fn from_params(p: &'a SV) -> Self {
+        Self {
+            patch: s_get(p, "patch"),
+            merge_patch: s_get(p, "merge_patch"),
+            filter: s_str(p, "filter"),
+            sheet: s_str(p, "sheet"),
+            create: s_bool(p, "create").unwrap_or(false),
+            eo: EditOptions {
+                verify: s_bool(p, "verify").unwrap_or(false),
+                edit_anchors: s_bool(p, "edit_anchors").unwrap_or(false),
+                ..Default::default()
+            },
+        }
     }
 }
 
@@ -507,46 +551,13 @@ impl ServerState {
     }
 
     fn open_jailed_read_at(&self, raw: &str) -> Result<(PathBuf, Arc<dyn ReadAt>), OpError> {
-        let canon = self.resolve_jailed_path(raw)?;
-        let pre_meta = match fs::symlink_metadata(&canon) {
-            Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(OpError::rt(format!("path '{raw}' not found")));
-            }
-            Err(e) => return Err(OpError::rt(format!("cannot stat '{raw}': {e}"))),
-        };
-        if pre_meta.file_type().is_symlink() {
-            return Err(OpError::invalid(format!(
-                "path '{raw}' changed to a symlink before open"
-            )));
-        }
-        if !pre_meta.is_file() {
-            return Err(OpError::invalid(format!(
-                "path '{raw}' is not a regular file"
-            )));
-        }
-        let f = match fs::File::open(&canon) {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Err(OpError::rt(format!("path '{raw}' not found")));
-            }
-            Err(e) => return Err(OpError::rt(format!("cannot open '{raw}': {e}"))),
-        };
-        let post_meta = f
-            .metadata()
-            .map_err(|e| OpError::rt(format!("cannot stat '{raw}': {e}")))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if !post_meta.is_file()
-                || post_meta.dev() != pre_meta.dev()
-                || post_meta.ino() != pre_meta.ino()
-            {
-                return Err(OpError::invalid(format!(
-                    "path '{raw}' changed during open (possible symlink swap)"
-                )));
-            }
-        }
+        let jail = self.workspace_jail();
+        let canon = jail
+            .resolve_existing(raw, JailPolicy::STRICT)
+            .map_err(Self::map_jail_err)?;
+        let (f, _) = jail
+            .open_resolved_regular(&canon, raw)
+            .map_err(Self::map_jail_err)?;
         let ra: Arc<dyn ReadAt> = Arc::new(
             FileReadAt::from_file(f)
                 .map_err(|e| OpError::rt(format!("cannot open '{raw}': {e}")))?,
@@ -606,82 +617,70 @@ impl ServerState {
         }
     }
 
-    fn parse_dialect(
-        p: &SV,
-        allow_xsd: bool,
-    ) -> Result<stury::ops::schema::SchemaDialect, OpError> {
-        use stury::ops::schema::SchemaDialect as SD;
+    fn parse_dialect(p: &SV, allow_xsd: bool) -> Result<SchemaDialect, OpError> {
         let raw = s_str(p, "dialect").unwrap_or("json-schema");
         // DTD stays CLI-only for now; serve/MCP exposes JSON Schema, SQL DDL, and optional XSD.
-        match super::schema::parse_schema_dialect_name(raw) {
-            Some(d @ (SD::JsonDraft202012 | SD::SqlDdl)) => Ok(d),
-            Some(SD::Xsd10) if allow_xsd => Ok(SD::Xsd10),
+        match SchemaDialect::from_name(raw) {
+            Some(d @ (SchemaDialect::JsonDraft202012 | SchemaDialect::SqlDdl)) => Ok(d),
+            Some(SchemaDialect::Xsd10) if allow_xsd => Ok(SchemaDialect::Xsd10),
             _ => Err(OpError::invalid(format!("unknown schema dialect '{raw}'"))),
         }
     }
 
-    const fn dialect_cache_tag(d: stury::ops::schema::SchemaDialect) -> u8 {
+    const fn dialect_cache_tag(d: SchemaDialect) -> u8 {
         match d {
-            stury::ops::schema::SchemaDialect::SqlDdl => 1,
-            stury::ops::schema::SchemaDialect::Xsd10 => 2,
-            stury::ops::schema::SchemaDialect::XmlDtd => 3,
+            SchemaDialect::SqlDdl => 1,
+            SchemaDialect::Xsd10 => 2,
+            SchemaDialect::XmlDtd => 3,
             _ => 0,
         }
     }
 
     fn dispatch(&mut self, op: &str, p: &SV, req_timeout: Option<Duration>) -> Result<SV, OpError> {
-        let deadline = req_timeout.map(|d| Instant::now() + d);
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(OpError::timeout());
-        }
-        self.total_requests += 1;
-        let tok = DeadlineToken(deadline);
-        let res = match op {
-            "ping" | "version" => Ok(obj([
-                ss("version", VERSION),
-                ss("isa", kern::detect_tier().as_str()),
-            ])),
-            "stats" => {
-                let c = &self.cache;
-                let cs = obj([
-                    su("entries", c.entries.len() as u64),
-                    su("max", c.max_entries as u64),
-                    su("bytes", c.cur_bytes as u64),
-                    su("hits", c.hits),
-                    su("misses", c.misses),
-                    su("evictions", c.evictions),
-                ]);
-                Ok(obj([su("requests", self.total_requests), sf("cache", cs)]))
+        run_with_deadline(req_timeout, |tok| {
+            self.total_requests += 1;
+            match op {
+                "ping" | "version" => Ok(obj([
+                    ss("version", VERSION),
+                    ss("isa", kern::detect_tier().as_str()),
+                ])),
+                "stats" => {
+                    let c = &self.cache;
+                    let cs = obj([
+                        su("entries", c.entries.len() as u64),
+                        su("max", c.max_entries as u64),
+                        su("bytes", c.cur_bytes as u64),
+                        su("hits", c.hits),
+                        su("misses", c.misses),
+                        su("evictions", c.evictions),
+                    ]);
+                    Ok(obj([su("requests", self.total_requests), sf("cache", cs)]))
+                }
+                "query" => self.op_query(p, tok),
+                "validate" | "check" => self.op_validate(p, tok),
+                "convert" | "fmt" => self.op_convert(p),
+                "diff" => self.op_diff(p),
+                "edit" => self.op_edit(p, tok),
+                "edit.batch" => self.op_edit_batch(p, tok),
+                "patch" => self.op_patch(p),
+                "merge" => self.op_merge(p),
+                "inspect" => self.op_inspect(p, tok),
+                "outline" => self.op_outline(p),
+                "schema.check" => self.op_schema_check(p, tok),
+                "schema.infer" => self.op_schema_infer(p),
+                "schema.impact" => self.op_schema_impact(p),
+                "db_status" | "db_query" | "db_get" | "db_put" | "db_delete" | "db_search"
+                | "db_compact" => {
+                    let (db, db_path) = self.req_db()?;
+                    dispatch_db_op(&db, &db_path, self.max_file_bytes, op, p, tok)
+                }
+                o => Err(OpError(
+                    "UNKNOWN_OP",
+                    RPC_METHOD_NOT_FOUND,
+                    format!("unknown operation '{o}'"),
+                )),
             }
-            "query" => self.op_query(p, &tok),
-            "validate" | "check" => self.op_validate(p, &tok),
-            "convert" | "fmt" => self.op_convert(p),
-            "diff" => self.op_diff(p),
-            "edit" => self.op_edit(p, &tok),
-            "edit.batch" => self.op_edit_batch(p, &tok),
-            "patch" => self.op_patch(p),
-            "merge" => self.op_merge(p),
-            "inspect" => self.op_inspect(p, &tok),
-            "outline" => self.op_outline(p),
-            "schema.check" => self.op_schema_check(p, &tok),
-            "schema.infer" => self.op_schema_infer(p),
-            "schema.impact" => self.op_schema_impact(p),
-            "db_status" | "db_query" | "db_get" | "db_put" | "db_delete" | "db_search"
-            | "db_compact" => {
-                let (db, db_path) = self.req_db()?;
-                dispatch_db_op(&db, &db_path, self.max_file_bytes, op, p, &tok)
-            }
-            o => Err(OpError(
-                "UNKNOWN_OP",
-                RPC_METHOD_NOT_FOUND,
-                format!("unknown operation '{o}'"),
-            )),
-        };
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            Err(OpError::timeout())
-        } else {
-            res
-        }
+        })
     }
 
     fn op_query(&mut self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
@@ -906,11 +905,10 @@ impl ServerState {
         raw: &[u8],
         fmt: F,
         label: &str,
-        p: &SV,
-        eo: EditOptions,
+        req: &EditReq<'_>,
     ) -> Result<Vec<u8>, OpError> {
         let is_sheet = matches!(fmt, F::Xlsx | F::Ods);
-        if let Some(pv) = s_get(p, "patch") {
+        if let Some(pv) = req.patch {
             let ops = parse_json_patch(str_or_json(pv).as_bytes())
                 .map_err(|e| OpError::compile(format!("invalid JSON Patch: {e}")))?;
             if is_sheet {
@@ -918,16 +916,16 @@ impl ServerState {
                     raw,
                     label,
                     &ops,
-                    s_str(p, "sheet"),
+                    req.sheet,
                     self.opts.max_memory,
                 )
                 .map_err(|e| OpError::rt(e.message));
             }
-            return commit_cst_edit(raw, fmt, eo, |sess| {
+            return commit_cst_edit(raw, fmt, req.eo, |sess| {
                 apply_patch_to_session(sess, &ops).map_err(OpError::rt)
             });
         }
-        if let Some(mp) = s_get(p, "merge_patch") {
+        if let Some(mp) = req.merge_patch {
             if is_sheet {
                 return Err(OpError::invalid(
                     "merge_patch is not supported on spreadsheet workbooks (use 'patch' or 'filter')",
@@ -937,7 +935,7 @@ impl ServerState {
             let tape = fjson::build(mp_str.as_bytes())
                 .map_err(|e| OpError::compile(format!("invalid JSON Merge Patch: {e}")))?;
             let patch_val = DiffValue::from_tape(&tape, 0);
-            return commit_cst_edit(raw, fmt, eo, |sess| {
+            return commit_cst_edit(raw, fmt, req.eo, |sess| {
                 let (t, _, _) = sess.project_tape().map_err(OpError::rt)?;
                 let ops = merge_patch_to_diff_ops(&DiffValue::from_tape(&t, 0), &patch_val);
                 apply_patch_to_session(sess, &ops).map_err(OpError::rt)
@@ -951,16 +949,12 @@ impl ServerState {
     fn run_single_edit(
         &self,
         p: &SV,
-        compute: impl FnOnce(&[u8], F, &str, EditOptions) -> Result<Vec<u8>, OpError>,
+        compute: impl FnOnce(&[u8], F, &str, &EditReq<'_>) -> Result<Vec<u8>, OpError>,
     ) -> Result<SV, OpError> {
         let (raw, fmt, file) = self.resolve_doc_input(p, "path", "format", true, false)?;
-        let eo = EditOptions {
-            verify: s_bool(p, "verify").unwrap_or(false),
-            edit_anchors: s_bool(p, "edit_anchors").unwrap_or(false),
-            ..Default::default()
-        };
+        let req = EditReq::from_params(p);
         let label = file.as_ref().map_or("document", |(s, _)| s.as_str());
-        let out = compute(&raw, fmt, label, eo)?;
+        let out = compute(&raw, fmt, label, &req)?;
         self.finish_edit_reply(
             &raw,
             &out,
@@ -972,14 +966,14 @@ impl ServerState {
     }
 
     fn op_patch(&self, p: &SV) -> Result<SV, OpError> {
-        self.run_single_edit(p, |raw, fmt, label, eo| {
+        self.run_single_edit(p, |raw, fmt, label, req| {
             if !matches!(fmt, F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
                 return Err(OpError::invalid(format!(
                     "format '{}' does not support lossless patching",
                     fmt.name()
                 )));
             }
-            self.apply_patch_bytes(raw, fmt, label, p, eo)
+            self.apply_patch_bytes(raw, fmt, label, req)
         })
     }
 
@@ -988,8 +982,7 @@ impl ServerState {
         raw: &[u8],
         fmt: F,
         label: &str,
-        p: &SV,
-        eo: EditOptions,
+        req: &EditReq<'_>,
         tok: &dyn CancelToken,
     ) -> Result<Vec<u8>, OpError> {
         if !matches!(fmt, F::Xlsx | F::Ods) && !fmt.caps().flags.contains(C::HAS_CST) {
@@ -998,21 +991,16 @@ impl ServerState {
                 fmt.name()
             )));
         }
-        if s_get(p, "patch").is_some() || s_get(p, "merge_patch").is_some() {
-            self.apply_patch_bytes(raw, fmt, label, p, eo)
-        } else if let Some(filter) = s_str(p, "filter") {
+        if req.patch.is_some() || req.merge_patch.is_some() {
+            self.apply_patch_bytes(raw, fmt, label, req)
+        } else if let Some(filter) = req.filter {
             if matches!(fmt, F::Xlsx | F::Ods) {
-                patch_sheet_with_script(raw, label, filter, s_str(p, "sheet"), self.opts.max_memory)
+                patch_sheet_with_script(raw, label, filter, req.sheet, self.opts.max_memory)
                     .map_err(|e| OpError::rt(e.message))
             } else if is_dot_edit_script(filter) {
-                commit_cst_edit(raw, fmt, eo, |sess| {
-                    apply_edit_script_to_session(
-                        sess,
-                        label,
-                        filter,
-                        s_bool(p, "create").unwrap_or(false),
-                    )
-                    .map_err(|e| OpError::rt(e.message))
+                commit_cst_edit(raw, fmt, req.eo, |sess| {
+                    apply_edit_script_to_session(sess, label, filter, req.create)
+                        .map_err(|e| OpError::rt(e.message))
                 })
             } else {
                 let clk = MonotonicClock::new();
@@ -1027,7 +1015,7 @@ impl ServerState {
                 ro.max_steps = self.opts.max_steps.unwrap_or(ro.max_steps);
                 ro.max_mem_bytes = self.opts.max_memory.unwrap_or(ro.max_mem_bytes);
                 Ok(QueryEngine::new()
-                    .update_doc_sq(filter, raw, fmt, eo, &ro)
+                    .update_doc_sq(filter, raw, fmt, req.eo, &ro)
                     .map_err(OpError::rt)?
                     .bytes)
             }
@@ -1039,8 +1027,8 @@ impl ServerState {
     }
 
     fn op_edit(&self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
-        self.run_single_edit(p, |raw, fmt, label, eo| {
-            self.compute_edit_bytes(raw, fmt, label, p, eo, tok)
+        self.run_single_edit(p, |raw, fmt, label, req| {
+            self.compute_edit_bytes(raw, fmt, label, req, tok)
         })
     }
 
@@ -1147,15 +1135,6 @@ impl ServerState {
                     .or_else(|| sniff_bytes_with_eof(&raw, true).format)
                     .unwrap_or(F::Json)
             };
-            let eo = EditOptions {
-                verify: opt_bool(entry_params, "verify")?.unwrap_or(false) || top_verify,
-                edit_anchors: opt_bool(entry_params, "edit_anchors")?.unwrap_or(false)
-                    || top_anchors,
-                ..Default::default()
-            };
-            let create = opt_bool(entry_params, "create")?.unwrap_or(top_create);
-            let sheet = opt_str(entry_params, "sheet")?.or(top_sheet);
-            let mut merged_fields = Vec::new();
             let base = if s_get(entry_params, "filter").is_some()
                 || s_get(entry_params, "patch").is_some()
                 || s_get(entry_params, "merge_patch").is_some()
@@ -1164,19 +1143,20 @@ impl ServerState {
             } else {
                 p
             };
-            if let SV::Struct(kvs) = base {
-                merged_fields.extend(
-                    kvs.iter()
-                        .filter(|(k, _)| !matches!(k.as_ref(), "create" | "sheet"))
-                        .cloned(),
-                );
-            }
-            merged_fields.push(sb("create", create));
-            if let Some(sh) = sheet {
-                merged_fields.push(ss("sheet", sh));
-            }
-            let eff_sv = s_obj(merged_fields);
-            let out = self.compute_edit_bytes(&raw, fmt, req_path, &eff_sv, eo, tok)?;
+            let req = EditReq {
+                patch: s_get(base, "patch"),
+                merge_patch: s_get(base, "merge_patch"),
+                filter: s_str(base, "filter"),
+                sheet: opt_str(entry_params, "sheet")?.or(top_sheet),
+                create: opt_bool(entry_params, "create")?.unwrap_or(top_create),
+                eo: EditOptions {
+                    verify: opt_bool(entry_params, "verify")?.unwrap_or(false) || top_verify,
+                    edit_anchors: opt_bool(entry_params, "edit_anchors")?.unwrap_or(false)
+                        || top_anchors,
+                    ..Default::default()
+                },
+            };
+            let out = self.compute_edit_bytes(&raw, fmt, req_path, &req, tok)?;
             let (dirty, diff_old, diff_new) = edit_dirty_and_summaries(&raw, &out, fmt);
             staged.push(StagedEdit {
                 label: req_path.to_owned(),
@@ -1264,17 +1244,12 @@ impl ServerState {
                 fmt.name()
             )));
         }
-        let strategy = match s_str(p, "strategy").unwrap_or("strict") {
-            "strict" | "fail" => ConflictStrategy::Fail,
-            "ours" => ConflictStrategy::Ours,
-            "theirs" => ConflictStrategy::Theirs,
-            "conflict-markers" | "markers" => ConflictStrategy::Markers,
-            other => {
-                return Err(OpError::invalid(format!(
-                    "unknown merge strategy '{other}' (expected strict, ours, theirs, conflict-markers)"
-                )));
-            }
-        };
+        let strat_raw = s_str(p, "strategy").unwrap_or("strict");
+        let strategy = ConflictStrategy::from_name(strat_raw).ok_or_else(|| {
+            OpError::invalid(format!(
+                "unknown merge strategy '{strat_raw}' (expected strict, ours, theirs, conflict-markers)"
+            ))
+        })?;
         let mopts = MergeOptions {
             strategy,
             diff3: s_bool(p, "diff3").unwrap_or(false),
@@ -1340,21 +1315,17 @@ impl ServerState {
             .build())
     }
 
-    fn op_inspect(&self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
-        const CSV_EXACT_LEN_MAX_BYTES: u64 = 32 * 1024;
-        check_cancel_op(tok)?;
-        let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::rt(e.message))?;
-        let iopts = InspectOptions {
-            read: ro,
-            max_bytes: Some(self.max_file_bytes),
-            ..Default::default()
-        };
-        let map_err = |e: InspectError| match e {
+    fn finish_inspect(
+        &self,
+        res: Result<SV, InspectError>,
+        fmt: F,
+        small_csv: Option<&[u8]>,
+    ) -> Result<SV, OpError> {
+        let mut sv = res.map_err(|e| match e {
             InspectError::Cancelled => cancel_op_err(),
             other => OpError::rt(other),
-        };
-        let enrich_tabular = |sv: &mut SV, fmt: F, small_csv: Option<&[u8]>| {
-            let SV::Struct(fs) = sv else { return };
+        })?;
+        if let SV::Struct(fs) = &mut sv {
             if let Some(n) = fs.iter().find_map(|(k, v)| match (k.as_ref(), v) {
                 ("rows", SV::UInt64(n)) => Some(*n),
                 _ => None,
@@ -1369,9 +1340,21 @@ impl ServerState {
                     fs.push(su("len", rows.len() as u64));
                 }
             }
+        }
+        Ok(sv)
+    }
+
+    fn op_inspect(&self, p: &SV, tok: &dyn CancelToken) -> Result<SV, OpError> {
+        const CSV_EXACT_LEN_MAX_BYTES: u64 = 32 * 1024;
+        check_cancel_op(tok)?;
+        let ro = read_opts_from_cli(&self.opts).map_err(|e| OpError::rt(e.message))?;
+        let iopts = InspectOptions {
+            read: ro,
+            max_bytes: Some(self.max_file_bytes),
+            ..Default::default()
         };
 
-        if let Some(path_str) = s_str(p, "path") {
+        let (raw, fmt) = if let Some(path_str) = s_str(p, "path") {
             let (_canon, ra) = self.open_jailed_read_at(path_str)?;
             let fmt = if s_get(p, "format").is_some() {
                 Self::parse_fmt(p, "format", F::Json)?
@@ -1380,18 +1363,17 @@ impl ServerState {
                     .or_else(|| {
                         let mut head = [0u8; 4096];
                         let n = (ra.len() as usize).min(head.len());
-                        if n > 0 && ra.read_exact_at(0, &mut head[..n]).is_ok() {
-                            sniff_bytes_with_eof(&head[..n], (n as u64) >= ra.len()).format
-                        } else {
-                            None
-                        }
+                        (n > 0 && ra.read_exact_at(0, &mut head[..n]).is_ok())
+                            .then(|| {
+                                sniff_bytes_with_eof(&head[..n], (n as u64) >= ra.len()).format
+                            })
+                            .flatten()
                     })
                     .unwrap_or(F::Json)
             };
             if format_has_detail(fmt) {
-                let mut sv =
-                    inspect_read_at(Arc::clone(&ra), fmt, &iopts, InspectScalarStyle::Full, tok)
-                        .map_err(map_err)?;
+                let res =
+                    inspect_read_at(Arc::clone(&ra), fmt, &iopts, InspectScalarStyle::Full, tok);
                 let small_csv = (matches!(fmt, F::Csv | F::Tsv)
                     && ra.len() <= CSV_EXACT_LEN_MAX_BYTES)
                     .then(|| {
@@ -1399,8 +1381,7 @@ impl ServerState {
                         (buf.is_empty() || ra.read_exact_at(0, &mut buf).is_ok()).then_some(buf)
                     })
                     .flatten();
-                enrich_tabular(&mut sv, fmt, small_csv.as_deref());
-                return Ok(sv);
+                return self.finish_inspect(res, fmt, small_csv.as_deref());
             }
             if ra.len() > self.max_file_bytes as u64 {
                 return Err(OpError::rt(format!(
@@ -1414,37 +1395,35 @@ impl ServerState {
             if len > 0 {
                 ra.read_exact_at(0, &mut raw).map_err(OpError::rt)?;
             }
-            let (sc, _) = decode_doc_bytes(&raw, fmt, &self.opts).map_err(OpError::rt)?;
-            return Ok(inspect_scalar_shape(&sc, fmt, raw.len() as u64));
-        }
-
-        let dv = Self::req_data(p)?;
-        let (raw, fmt) = if s_get(p, "format").is_some() {
-            let f = Self::parse_fmt(p, "format", F::Json)?;
-            (Self::extract_bytes(p, dv, f, false), f)
-        } else if let Some(s) = s_str(p, "raw").or_else(|| s_str(p, "input")) {
-            let f = sniff_bytes_with_eof(s.as_bytes(), true)
-                .format
-                .unwrap_or(F::Json);
-            (s.as_bytes().to_vec(), f)
-        } else if let SV::Utf8(s) = dv
-            && let Some(f) = sniff_bytes_with_eof(s.as_bytes(), true)
-                .format
-                .filter(|&f| f != F::Json)
-        {
-            (s.as_bytes().to_vec(), f)
+            (raw, fmt)
         } else {
-            (compact_json_scalar(dv).into_bytes(), F::Json)
+            let dv = Self::req_data(p)?;
+            let (raw, fmt) = if s_get(p, "format").is_some() {
+                let f = Self::parse_fmt(p, "format", F::Json)?;
+                (Self::extract_bytes(p, dv, f, false), f)
+            } else if let Some(s) = s_str(p, "raw").or_else(|| s_str(p, "input")) {
+                let f = sniff_bytes_with_eof(s.as_bytes(), true)
+                    .format
+                    .unwrap_or(F::Json);
+                (s.as_bytes().to_vec(), f)
+            } else if let SV::Utf8(s) = dv
+                && let Some(f) = sniff_bytes_with_eof(s.as_bytes(), true)
+                    .format
+                    .filter(|&f| f != F::Json)
+            {
+                (s.as_bytes().to_vec(), f)
+            } else {
+                (compact_json_scalar(dv).into_bytes(), F::Json)
+            };
+            if format_has_detail(fmt) {
+                let res = inspect_bytes(&raw, fmt, &iopts, InspectScalarStyle::Full, tok);
+                let small_csv = (matches!(fmt, F::Csv | F::Tsv)
+                    && (raw.len() as u64) <= CSV_EXACT_LEN_MAX_BYTES)
+                    .then_some(raw.as_slice());
+                return self.finish_inspect(res, fmt, small_csv);
+            }
+            (raw, fmt)
         };
-        if format_has_detail(fmt) {
-            let mut sv =
-                inspect_bytes(&raw, fmt, &iopts, InspectScalarStyle::Full, tok).map_err(map_err)?;
-            let small_csv = (matches!(fmt, F::Csv | F::Tsv)
-                && (raw.len() as u64) <= CSV_EXACT_LEN_MAX_BYTES)
-                .then_some(raw.as_slice());
-            enrich_tabular(&mut sv, fmt, small_csv);
-            return Ok(sv);
-        }
         let (sc, _) = decode_doc_bytes(&raw, fmt, &self.opts).map_err(OpError::rt)?;
         Ok(inspect_scalar_shape(&sc, fmt, raw.len() as u64))
     }
@@ -1533,7 +1512,7 @@ impl ServerState {
         val_k: &str,
         alt_k: Option<&str>,
         path_k: &str,
-        dialect: stury::ops::schema::SchemaDialect,
+        dialect: SchemaDialect,
     ) -> Result<(Arc<SchemaDoc>, bool), OpError> {
         let (sstr, from_inline) = if let Some(ps) = s_str(p, path_k) {
             let (_, bytes) = self.read_jailed_file(ps)?;
@@ -1629,7 +1608,7 @@ impl ServerState {
 
     fn op_schema_infer(&self, p: &SV) -> Result<SV, OpError> {
         let tgt = match Self::parse_dialect(p, false)? {
-            stury::ops::schema::SchemaDialect::JsonDraft202012 => CodegenTarget::JsonSchema202012,
+            SchemaDialect::JsonDraft202012 => CodegenTarget::JsonSchema202012,
             _ => CodegenTarget::SqlDdl,
         };
         let (raw, fmt, _) = self.resolve_doc_input(p, "path", "format", false, false)?;
@@ -1643,52 +1622,18 @@ impl ServerState {
 
     fn op_schema_impact(&mut self, p: &SV) -> Result<SV, OpError> {
         let dialect = Self::parse_dialect(p, true)?;
-        let (mode, mode_s) = match s_str(p, "mode").unwrap_or("backward") {
-            "backward" => (CompatMode::Backward, "backward"),
-            "forward" => (CompatMode::Forward, "forward"),
-            "full" => (CompatMode::Full, "full"),
-            other => {
-                return Err(OpError::invalid(format!(
-                    "unknown impact mode '{other}' (expected backward, forward, full)"
-                )));
-            }
-        };
+        let mode_raw = s_str(p, "mode").unwrap_or("backward");
+        let mode = CompatMode::from_name(mode_raw).ok_or_else(|| {
+            OpError::invalid(format!(
+                "unknown impact mode '{mode_raw}' (expected backward, forward, full)"
+            ))
+        })?;
         let (old_doc, _) =
             self.load_schema_from_param(p, "old_schema", Some("old"), "old_path", dialect)?;
         let (new_doc, _) =
             self.load_schema_from_param(p, "new_schema", Some("new"), "new_path", dialect)?;
         let rep = analyze_impact(&old_doc, &new_doc, mode, &SubsumptionOptions::default());
-        let vstr = |v: CompatVerdict| match v {
-            CompatVerdict::Compatible => "compatible",
-            CompatVerdict::Breaking => "breaking",
-            // Keep hyphenated wire string for MCP compatibility.
-            CompatVerdict::ReviewRequired => "review-required",
-            _ => v.as_str(),
-        };
-        let findings: Vec<SV> = rep
-            .findings
-            .iter()
-            .map(|f| {
-                let mut fs = vec![
-                    ss("pointer", f.pointer.as_str()),
-                    ss("change_kind", f.change_kind.as_str()),
-                    ss("classification", vstr(f.classification)),
-                    ss("summary", f.summary.as_str()),
-                ];
-                if let SubsumptionVerdict::No(ce) = &f.verdict {
-                    fs.push(ss("witness", ce.witness_json.as_str()));
-                    fs.push(ss("violated_rule", ce.violated_rule.as_str()));
-                    fs.push(ss("failing_path", ce.failing_path.as_str()));
-                }
-                s_obj(fs)
-            })
-            .collect();
-        Ok(obj([
-            ss("mode", mode_s),
-            ss("verdict", vstr(rep.verdict)),
-            sb("requires_data_scan", rep.migration.requires_data_scan),
-            sf("findings", SV::List(findings)),
-        ]))
+        Ok(rep.to_scalar(true))
     }
 }
 
@@ -1798,17 +1743,21 @@ fn op_db_query(
     ]))
 }
 
+fn decode_db_pk(def: &TableDef, p: &SV) -> Result<Vec<SV>, OpError> {
+    let raw_pk = s_get(p, "pk")
+        .or_else(|| s_get(p, "key"))
+        .ok_or_else(|| OpError::invalid("missing required field 'pk' (or 'key')"))?;
+    decode_key_scalar(def, &def.pk_cols, raw_pk.clone(), true)
+        .map_err(|e| OpError::invalid(e.to_string()))
+}
+
 fn op_db_get(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
     let table = req_str_param(p, "table")?;
     let tx = db.begin_read().map_err(OpError::rt)?;
     let def = tx
         .table_def(table)
         .ok_or_else(|| OpError::rt(format!("table '{table}' not found")))?;
-    let raw_pk = s_get(p, "pk")
-        .or_else(|| s_get(p, "key"))
-        .ok_or_else(|| OpError::invalid("missing required field 'pk' (or 'key')"))?;
-    let pk = decode_key_scalar(&def, &def.pk_cols, raw_pk.clone(), true)
-        .map_err(|e| OpError::invalid(e.to_string()))?;
+    let pk = decode_db_pk(&def, p)?;
     match tx.get(table, &pk).map_err(OpError::rt)? {
         Some(row) => Ok(obj([
             sb("found", true),
@@ -1870,11 +1819,7 @@ fn op_db_delete(db: &Arc<DbEngine>, p: &SV) -> Result<SV, OpError> {
     let def = tx
         .table_def(table)
         .ok_or_else(|| OpError::rt(format!("table '{table}' not found")))?;
-    let raw_pk = s_get(p, "pk")
-        .or_else(|| s_get(p, "key"))
-        .ok_or_else(|| OpError::invalid("missing required field 'pk' (or 'key')"))?;
-    let pk = decode_key_scalar(&def, &def.pk_cols, raw_pk.clone(), true)
-        .map_err(|e| OpError::invalid(e.to_string()))?;
+    let pk = decode_db_pk(&def, p)?;
     let existed = tx.get(table, &pk).map_err(OpError::rt)?.is_some();
     if !existed {
         tx.abort();
@@ -1996,32 +1941,17 @@ fn dispatch_locked(
     req_timeout: Option<Duration>,
 ) -> Result<SV, OpError> {
     if is_db_op(op) {
-        let deadline = req_timeout.map(|d| Instant::now() + d);
-        let ctx = {
+        let (db, db_path, max_resp) = {
             let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
             g.total_requests += 1;
             g.req_db().map(|(db, p)| (db, p, g.max_file_bytes))
-        };
-        let tok = DeadlineToken(deadline);
-        match ctx {
-            Ok((db, db_path, max_resp)) => {
-                if deadline.is_some_and(|d| Instant::now() >= d) {
-                    Err(OpError::timeout())
-                } else {
-                    let out = dispatch_db_op(&db, &db_path, max_resp, op, params, &tok);
-                    if deadline.is_some_and(|d| Instant::now() >= d) {
-                        Err(OpError::timeout())
-                    } else {
-                        out
-                    }
-                }
-            }
-            Err(e) => Err(e),
-        }
-    } else {
-        let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
-        g.dispatch(op, params, req_timeout)
+        }?;
+        return run_with_deadline(req_timeout, |tok| {
+            dispatch_db_op(&db, &db_path, max_resp, op, params, tok)
+        });
     }
+    let mut g = srv.lock().unwrap_or_else(|e| e.into_inner());
+    g.dispatch(op, params, req_timeout)
 }
 
 fn handle_serve_line_locked(
@@ -2690,6 +2620,11 @@ fn handle_mcp_prompts_get(id: SV, params: &SV) -> String {
     )
 }
 
+fn parse_static_list(raw: &str, key: &str) -> SV {
+    fjson::build(raw.as_bytes())
+        .map_or_else(|_| obj([sf(key, SV::List(Vec::new()))]), |t| t.to_scalar(0))
+}
+
 #[cfg(test)]
 fn handle_mcp_message(srv: &mut ServerState, payload: &[u8]) -> Option<String> {
     let req_timeout = srv.opts.serve_request_timeout.map(Duration::from_secs);
@@ -2740,24 +2675,12 @@ fn handle_mcp_message_with_timeout(
             )
         }
         "ping" => rpc_ok(id, s_obj(Vec::new())),
-        "tools/list" => {
-            let list = fjson::build(MCP_TOOLS_JSON.as_bytes()).map_or_else(
-                |_| obj([sf("tools", SV::List(Vec::new()))]),
-                |t| t.to_scalar(0),
-            );
-            rpc_ok(id, list)
-        }
+        "tools/list" => rpc_ok(id, parse_static_list(MCP_TOOLS_JSON, "tools")),
         "tools/call" => handle_mcp_tool_call(srv, id, params, req_timeout),
         "resources/list" => handle_mcp_resources_list(srv, id),
         "resources/templates/list" => handle_mcp_resource_templates_list(id),
         "resources/read" => handle_mcp_resources_read(srv, id, params),
-        "prompts/list" => {
-            let list = fjson::build(MCP_PROMPTS_JSON.as_bytes()).map_or_else(
-                |_| obj([sf("prompts", SV::List(Vec::new()))]),
-                |t| t.to_scalar(0),
-            );
-            rpc_ok(id, list)
-        }
+        "prompts/list" => rpc_ok(id, parse_static_list(MCP_PROMPTS_JSON, "prompts")),
         "prompts/get" => handle_mcp_prompts_get(id, params),
         other => rpc_err(
             id,

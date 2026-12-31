@@ -7,7 +7,7 @@ use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub(crate) use crate::ir::{EmbedMode, FrameBound, FrameExclude, FrameKind, JoinKind, WindowFrame};
+pub(crate) use crate::ir::{EmbedMode, FrameBound, JoinKind, WindowFrame};
 
 /// Byte span `(start, end)` in the source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

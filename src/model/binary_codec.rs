@@ -11,7 +11,7 @@ use crate::model::facts::TreeFacts;
 use crate::model::format::FormatId;
 use crate::model::write::{self as mw, WriteError, WriteOptions, write_date32_bytes};
 use crate::model::{
-    DemandSink, DocElemRoots, MarkupObject, NodeKind as NK, NodeRole, SinkAction, TreeTape,
+    DemandSink, DocElemRoots, MarkupField, NodeKind as NK, NodeRole, SinkAction, TreeTape,
     ValidateSink, node_flags,
 };
 
@@ -782,37 +782,44 @@ fn encode_markup_container<C: BinaryCodec>(
     out: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
 ) -> Result<(), C::Err> {
-    match tape.resolve_markup_object(idx, is_doc, None, true).0 {
-        MarkupObject::Text(text) => C::write_str(&text, out)?,
-        MarkupObject::Object {
-            attrs,
-            text,
-            children,
-        } => {
-            let nodes = tape.nodes();
-            let mut pairs =
-                Vec::with_capacity(attrs.len() + usize::from(text.is_some()) + children.len());
-            for (ki, vi) in attrs {
-                let k = alloc::format!("@{}", tape.decode_string_lossy(nodes[ki], scratch));
-                let v = tape.raw_bytes(nodes[vi]).unwrap_or(&[]);
-                let mut vb = Vec::with_capacity(v.len() + 5);
-                C::write_str(v, &mut vb)?;
-                pairs.push(C::str_entry(k.as_bytes(), vb)?);
-            }
-            if let Some(text) = text {
-                let mut vb = Vec::with_capacity(text.len() + 5);
-                C::write_str(&text, &mut vb)?;
-                pairs.push(C::str_entry(b"#text", vb)?);
-            }
-            for (tag, list) in children {
-                let mut vb = Vec::new();
-                if list.len() != 1 {
-                    C::write_container_head(false, list.len(), &mut vb)?;
-                }
-                for el in list {
-                    encode_tree_node::<C>(tape, facts, el, opts, depth + 1, &mut vb, scratch)?;
-                }
-                pairs.push(C::str_entry(tag, vb)?);
+    match tape.collect_markup_fields(idx, is_doc, None, true, false).0 {
+        Err(text) => C::write_str(&text, out)?,
+        Ok(fields) => {
+            let mut pairs = Vec::with_capacity(fields.len());
+            for f in fields {
+                pairs.push(match f {
+                    MarkupField::Attr { key, raw, .. } => {
+                        let mut vb = Vec::with_capacity(raw.len() + 5);
+                        C::write_str(raw, &mut vb)?;
+                        C::str_entry(key.as_bytes(), vb)?
+                    }
+                    MarkupField::Text(text) => {
+                        let mut vb = Vec::with_capacity(text.len() + 5);
+                        C::write_str(&text, &mut vb)?;
+                        C::str_entry(b"#text", vb)?
+                    }
+                    MarkupField::Child(tag, el) => {
+                        let mut vb = Vec::new();
+                        encode_tree_node::<C>(tape, facts, el, opts, depth + 1, &mut vb, scratch)?;
+                        C::str_entry(tag, vb)?
+                    }
+                    MarkupField::Children(tag, list) => {
+                        let mut vb = Vec::new();
+                        C::write_container_head(false, list.len(), &mut vb)?;
+                        for el in list {
+                            encode_tree_node::<C>(
+                                tape,
+                                facts,
+                                el,
+                                opts,
+                                depth + 1,
+                                &mut vb,
+                                scratch,
+                            )?;
+                        }
+                        C::str_entry(tag, vb)?
+                    }
+                });
             }
             C::finish_map(pairs, opts, out)?;
         }

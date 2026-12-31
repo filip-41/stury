@@ -3,10 +3,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
-use stury::formats::json as fjson;
 use stury::model::columnar::ScalarValue;
 
-use crate::common::cli::stury_bin as bin;
+use crate::common::cli::{json_field as field, parse_json_scalar, stury_bin as bin};
 use crate::common::mocks::TempDir;
 
 struct LspClient {
@@ -56,30 +55,14 @@ impl LspClient {
         let len = clen.expect("missing Content-Length header");
         let mut body = vec![0u8; len];
         self.stdout.read_exact(&mut body).expect("read body");
-        let tape =
-            fjson::build_with_options(&body, fjson::ParseOptions::default()).unwrap_or_else(|e| {
-                panic!(
-                    "invalid JSON from lsp: {e:?}: {}",
-                    String::from_utf8_lossy(&body)
-                )
-            });
-        tape.to_scalar(0)
+        let body_str = String::from_utf8(body).expect("utf8 lsp body");
+        parse_json_scalar(&body_str)
     }
 
     fn wait_code(mut self) -> i32 {
         drop(self.stdin);
         self.child.wait().unwrap().code().unwrap_or(-1)
     }
-}
-
-fn field<'a>(v: &'a ScalarValue, key: &str) -> &'a ScalarValue {
-    let ScalarValue::Struct(fs) = v else {
-        panic!("expected object, got {v:?}");
-    };
-    &fs.iter()
-        .find(|(k, _)| k.as_ref() == key)
-        .unwrap_or_else(|| panic!("missing key '{key}' in {v:?}"))
-        .1
 }
 
 #[test]

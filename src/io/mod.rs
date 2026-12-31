@@ -341,54 +341,22 @@ pub(crate) fn read_line_snapped_chunk<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    struct CountingBudget {
-        limit: usize,
-        used: AtomicUsize,
-    }
-
-    impl BudgetAccount for CountingBudget {
-        fn try_reserve(&self, bytes: usize) -> bool {
-            let mut cur = self.used.load(Ordering::Relaxed);
-            loop {
-                let next = cur.saturating_add(bytes);
-                if next > self.limit {
-                    return false;
-                }
-                match self.used.compare_exchange_weak(
-                    cur,
-                    next,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return true,
-                    Err(actual) => cur = actual,
-                }
-            }
-        }
-        fn release(&self, bytes: usize) {
-            self.used.fetch_sub(bytes, Ordering::AcqRel);
-        }
-    }
+    use crate::model::columnar::TestBudget;
 
     #[test]
     fn slab_pool_reuses_slabs_and_releases_exact_budget() {
-        let budget = Arc::new(CountingBudget {
-            limit: 4 * 1024,
-            used: AtomicUsize::new(0),
-        });
+        let budget = TestBudget::with_limit(4 * 1024);
         {
-            let pool = SlabPool::new(1, 1024, Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>));
+            let pool = SlabPool::new(1, 1024, Some(budget.as_account()));
             assert_eq!(pool.max_slabs(), 4);
             let (mut b1, r1) = pool.acquire_raw().unwrap();
             b1.extend_from_slice(b"hello");
             let (b2, r2) = pool.acquire_raw().unwrap();
-            assert_eq!(budget.used.load(Ordering::Acquire), 2048);
+            assert_eq!(budget.used(), 2048);
             pool.release_raw(b1, r1);
             let (b3, r3) = pool.acquire_raw().unwrap();
             assert!(b3.is_empty());
-            assert_eq!(budget.used.load(Ordering::Acquire), 2048);
+            assert_eq!(budget.used(), 2048);
             pool.release_raw(b2, r2);
             pool.release_raw(b3, r3);
             let a = pool.acquire_raw().unwrap();
@@ -405,7 +373,7 @@ mod tests {
             assert!(b4.capacity() >= 1024);
             pool.release_raw(b4, r4);
         }
-        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

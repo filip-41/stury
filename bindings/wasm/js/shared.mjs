@@ -10,42 +10,11 @@ const DEFAULT_MAX_INPUT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_OUTPUT_BYTES = 32 * 1024 * 1024;
 const DEFAULT_MAX_DEPTH = 128;
 
-const BINARY_FORMATS = new Set([
-  "cbor",
-  "msgpack",
-  "mp",
-  "mpk",
-  "msgpk",
-  "parquet",
-  "pq",
-  "parq",
-  "orc",
-  "arrow",
-  "arrow:stream",
-  "arrow:file",
-  "arrow-ipc",
-  "arrows",
-  "ipc",
-  "feather",
-  "avro",
-  "avro-ocf",
-  "sty",
-  "styf",
-  "sqlite",
-  "sqlite3",
-  "sqlite-db",
-  "db",
-  "xlsx",
-  "xlsm",
-  "excel",
-  "ods",
-  "odf",
-  "opendocument",
-  "protobuf",
-  "proto-wire",
-  "binpb",
-  "pb",
-]);
+const BINARY_FORMATS = new Set(
+  "cbor msgpack mp mpk msgpk parquet pq parq orc arrow arrow:stream arrow:file arrow-ipc arrows ipc feather avro avro-ocf sty styf sqlite sqlite3 sqlite-db db xlsx xlsm excel ods odf opendocument protobuf proto-wire binpb pb".split(
+    " ",
+  ),
+);
 
 export class SturyError extends Error {
   constructor(code, message) {
@@ -89,6 +58,20 @@ function validateLimit(value, name, fallback) {
     throw new SturyError("usage", `${name} must be an integer in 0..=4294967295`);
   }
   return value;
+}
+
+function parseLimits(opts) {
+  return [
+    validateLimit(opts.maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES),
+    validateLimit(opts.maxOutputBytes, "maxOutputBytes", DEFAULT_MAX_OUTPUT_BYTES),
+    validateLimit(opts.maxDepth, "maxDepth", DEFAULT_MAX_DEPTH),
+  ];
+}
+
+const maxInLimit = (value) => validateLimit(value, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
+
+function decodeOutput(out, format) {
+  return isBinaryFormat(format) ? out : decoder.decode(out);
 }
 
 function validateIndent(value, fallback = 2) {
@@ -238,7 +221,11 @@ export function createSturyApi(wasmModuleUrl, loader) {
     return epoch === instanceEpoch && !poisoned;
   }
 
-  class CompiledQuery {
+  function callJson(fn) {
+    return JSON.parse(callGuarded(fn));
+  }
+
+  class WasmHandle {
     #state;
 
     constructor(inner, epoch) {
@@ -250,18 +237,9 @@ export function createSturyApi(wasmModuleUrl, loader) {
       }
     }
 
-    eval(input, opts = {}) {
+    _inner() {
       checkHandleEpoch(this.#state.epoch, this.#state.freed);
-      const bytes = toBytes(input);
-      const from = opts.from ?? "auto";
-      const to = opts.to ?? "json";
-      const maxIn = validateLimit(opts.maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
-      const maxOut = validateLimit(opts.maxOutputBytes, "maxOutputBytes", DEFAULT_MAX_OUTPUT_BYTES);
-      const maxDepth = validateLimit(opts.maxDepth, "maxDepth", DEFAULT_MAX_DEPTH);
-      const out = callGuarded(() =>
-        this.#state.inner.eval(bytes, from, to, maxIn, maxOut, maxDepth),
-      );
-      return isBinaryFormat(to) ? out : decoder.decode(out);
+      return this.#state.inner;
     }
 
     free() {
@@ -275,34 +253,24 @@ export function createSturyApi(wasmModuleUrl, loader) {
     }
   }
 
-  class CompiledSchema {
-    #state;
-
-    constructor(inner, epoch) {
-      const state = { inner, epoch, freed: false };
-      this.#state = state;
-      if (handleRegistry) {
-        // Detached heldValue holds zero reference to `this` so GC can collect handles.
-        handleRegistry.register(this, { inner, isActive: isActiveEpoch, state }, state);
-      }
-    }
-
-    validate(input, format = "auto", maxInputBytes = DEFAULT_MAX_INPUT_BYTES) {
-      checkHandleEpoch(this.#state.epoch, this.#state.freed);
+  class CompiledQuery extends WasmHandle {
+    eval(input, opts = {}) {
+      const inner = this._inner();
       const bytes = toBytes(input);
-      const maxIn = validateLimit(maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
-      const json = callGuarded(() => this.#state.inner.validate(bytes, format, maxIn));
-      return JSON.parse(json);
+      const from = opts.from ?? "auto";
+      const to = opts.to ?? "json";
+      const limits = parseLimits(opts);
+      const out = callGuarded(() => inner.eval(bytes, from, to, ...limits));
+      return decodeOutput(out, to);
     }
+  }
 
-    free() {
-      const state = this.#state;
-      if (state.freed) return;
-      state.freed = true;
-      if (handleRegistry) handleRegistry.unregister(state);
-      if (isActiveEpoch(state.epoch)) {
-        callGuarded(() => state.inner.free());
-      }
+  class CompiledSchema extends WasmHandle {
+    validate(input, format = "auto", maxInputBytes = DEFAULT_MAX_INPUT_BYTES) {
+      const inner = this._inner();
+      const bytes = toBytes(input);
+      const maxIn = maxInLimit(maxInputBytes);
+      return callJson(() => inner.validate(bytes, format, maxIn));
     }
   }
 
@@ -312,178 +280,95 @@ export function createSturyApi(wasmModuleUrl, loader) {
     CompiledSchema,
     init,
     version: () => callGuarded((m) => m.version()),
-    sniff: (input) => JSON.parse(callGuarded((m) => m.sniff_json(toBytes(input)))),
+    sniff: (input) => callJson((m) => m.sniff_json(toBytes(input))),
     validate: (input, format = "auto", maxInputBytes = DEFAULT_MAX_INPUT_BYTES) => {
-      const maxIn = validateLimit(maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
+      const maxIn = maxInLimit(maxInputBytes);
       return callGuarded((m) => m.validate(toBytes(input), format, maxIn));
     },
     format: (input, fmt = "auto", opts = {}) => {
       const isStr = typeof input === "string";
-      const maxIn = validateLimit(opts.maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
-      const maxOut = validateLimit(opts.maxOutputBytes, "maxOutputBytes", DEFAULT_MAX_OUTPUT_BYTES);
-      const maxDepth = validateLimit(opts.maxDepth, "maxDepth", DEFAULT_MAX_DEPTH);
+      const limits = parseLimits(opts);
       const indent = validateIndent(opts.indent, 2);
       const out = callGuarded((m) =>
         m.format_bytes(
-          toBytes(input),
-          fmt,
-          indent,
-          Boolean(opts.compact),
-          Boolean(opts.sortKeys),
-          maxIn,
-          maxOut,
-          maxDepth,
+          toBytes(input), fmt, indent, Boolean(opts.compact), Boolean(opts.sortKeys), ...limits,
         ),
       );
       return isStr && !isBinaryFormat(fmt) ? decoder.decode(out) : out;
     },
     convert: (input, to, opts = {}) => {
-      const maxIn = validateLimit(opts.maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
-      const maxOut = validateLimit(opts.maxOutputBytes, "maxOutputBytes", DEFAULT_MAX_OUTPUT_BYTES);
-      const maxDepth = validateLimit(opts.maxDepth, "maxDepth", DEFAULT_MAX_DEPTH);
+      const limits = parseLimits(opts);
       const indent = validateIndent(opts.indent, 2);
       const out = callGuarded((m) =>
         m.convert_bytes(
-          toBytes(input),
-          opts.from ?? "auto",
-          to,
-          indent,
-          Boolean(opts.compact),
-          Boolean(opts.sortKeys),
-          maxIn,
-          maxOut,
-          maxDepth,
+          toBytes(input), opts.from ?? "auto", to, indent, Boolean(opts.compact), Boolean(opts.sortKeys), ...limits,
         ),
       );
-      return isBinaryFormat(to) ? out : decoder.decode(out);
+      return decodeOutput(out, to);
     },
     query: (expr, input, opts = {}) => {
       const to = opts.to ?? "json";
-      const maxIn = validateLimit(opts.maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
-      const maxOut = validateLimit(opts.maxOutputBytes, "maxOutputBytes", DEFAULT_MAX_OUTPUT_BYTES);
-      const maxDepth = validateLimit(opts.maxDepth, "maxDepth", DEFAULT_MAX_DEPTH);
+      const limits = parseLimits(opts);
       const out = callGuarded((m) =>
-        m.query_bytes(
-          opts.lang ?? "jq",
-          expr,
-          toBytes(input),
-          opts.from ?? "auto",
-          to,
-          maxIn,
-          maxOut,
-          maxDepth,
-        ),
+        m.query_bytes(opts.lang ?? "jq", expr, toBytes(input), opts.from ?? "auto", to, ...limits),
       );
-      return isBinaryFormat(to) ? out : decoder.decode(out);
+      return decodeOutput(out, to);
     },
     diff: (oldInput, newInput, opts = {}) => {
-      const maxIn = validateLimit(opts.maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
-      const maxOut = validateLimit(opts.maxOutputBytes, "maxOutputBytes", DEFAULT_MAX_OUTPUT_BYTES);
-      const maxDepth = validateLimit(opts.maxDepth, "maxDepth", DEFAULT_MAX_DEPTH);
-      const json = callGuarded((m) =>
+      const limits = parseLimits(opts);
+      return callJson((m) =>
         m.diff_bytes(
-          toBytes(oldInput),
-          toBytes(newInput),
-          opts.oldFormat ?? "auto",
-          opts.newFormat ?? "auto",
-          maxIn,
-          maxOut,
-          maxDepth,
+          toBytes(oldInput), toBytes(newInput), opts.oldFormat ?? "auto", opts.newFormat ?? "auto", ...limits,
         ),
       );
-      return JSON.parse(json);
     },
     merge: (base, ours, theirs, opts = {}) => {
-      const maxIn = validateLimit(opts.maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
-      const maxOut = validateLimit(opts.maxOutputBytes, "maxOutputBytes", DEFAULT_MAX_OUTPUT_BYTES);
-      const maxDepth = validateLimit(opts.maxDepth, "maxDepth", DEFAULT_MAX_DEPTH);
-      const json = callGuarded((m) =>
+      const limits = parseLimits(opts);
+      return callJson((m) =>
         m.merge_bytes(
-          toBytes(base),
-          toBytes(ours),
-          toBytes(theirs),
-          opts.format ?? "auto",
-          opts.strategy ?? "strict",
-          maxIn,
-          maxOut,
-          maxDepth,
+          toBytes(base), toBytes(ours), toBytes(theirs), opts.format ?? "auto", opts.strategy ?? "strict", ...limits,
         ),
       );
-      return JSON.parse(json);
     },
     outline: (input, opts = {}) => {
-      const maxIn = validateLimit(opts.maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
-      const maxOut = validateLimit(opts.maxOutputBytes, "maxOutputBytes", DEFAULT_MAX_OUTPUT_BYTES);
-      const maxDepth = validateLimit(opts.maxDepth, "maxDepth", DEFAULT_MAX_DEPTH);
+      const limits = parseLimits(opts);
       const budgetBytes = validateLimit(opts.budgetBytes, "budgetBytes", 4096);
-      const json = callGuarded((m) =>
-        m.outline_bytes_json(
-          toBytes(input),
-          opts.format ?? "auto",
-          budgetBytes,
-          opts.pathStyle ?? "jq",
-          maxIn,
-          maxOut,
-          maxDepth,
-        ),
+      return callJson((m) =>
+        m.outline_bytes_json(toBytes(input), opts.format ?? "auto", budgetBytes, opts.pathStyle ?? "jq", ...limits),
       );
-      return JSON.parse(json);
     },
     compileQuery: (expr, lang = "jq", maxDepth = DEFAULT_MAX_DEPTH) => {
       const depth = validateLimit(maxDepth, "maxDepth", DEFAULT_MAX_DEPTH);
       const epoch = instanceEpoch;
-      const inner = callGuarded((m) => new m.CompiledQuery(lang, expr, depth));
-      return new CompiledQuery(inner, epoch);
+      return new CompiledQuery(callGuarded((m) => new m.CompiledQuery(lang, expr, depth)), epoch);
     },
     compileSchema: (schemaDoc, dialect = "auto", maxInputBytes = DEFAULT_MAX_INPUT_BYTES) => {
-      const maxIn = validateLimit(maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
+      const maxIn = maxInLimit(maxInputBytes);
       const epoch = instanceEpoch;
-      const inner = callGuarded((m) => new m.CompiledSchema(toBytes(schemaDoc), dialect, maxIn));
-      return new CompiledSchema(inner, epoch);
+      return new CompiledSchema(callGuarded((m) => new m.CompiledSchema(toBytes(schemaDoc), dialect, maxIn)), epoch);
     },
     schema: {
       infer: (input, fmt = "auto", maxInputBytes = DEFAULT_MAX_INPUT_BYTES) => {
-        const maxIn = validateLimit(maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
-        const json = callGuarded((m) => m.schema_infer_json(toBytes(input), fmt, maxIn));
-        return JSON.parse(json);
+        const maxIn = maxInLimit(maxInputBytes);
+        return callJson((m) => m.schema_infer_json(toBytes(input), fmt, maxIn));
       },
       validate: (schemaDoc, input, opts = {}) => {
-        const maxIn = validateLimit(opts.maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
-        const json = callGuarded((m) =>
-          m.schema_validate_json(
-            toBytes(schemaDoc),
-            toBytes(input),
-            opts.format ?? "auto",
-            opts.dialect ?? "auto",
-            maxIn,
-          ),
+        const maxIn = maxInLimit(opts.maxInputBytes);
+        return callJson((m) =>
+          m.schema_validate_json(toBytes(schemaDoc), toBytes(input), opts.format ?? "auto", opts.dialect ?? "auto", maxIn),
         );
-        return JSON.parse(json);
       },
       codegen: (schemaDoc, target, opts = {}) => {
-        const maxIn = validateLimit(opts.maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
+        const maxIn = maxInLimit(opts.maxInputBytes);
         return callGuarded((m) =>
-          m.schema_codegen(
-            toBytes(schemaDoc),
-            target,
-            opts.name ?? "",
-            opts.dialect ?? "auto",
-            maxIn,
-          ),
+          m.schema_codegen(toBytes(schemaDoc), target, opts.name ?? "", opts.dialect ?? "auto", maxIn),
         );
       },
       diff: (oldSchema, newSchema, opts = {}) => {
-        const maxIn = validateLimit(opts.maxInputBytes, "maxInputBytes", DEFAULT_MAX_INPUT_BYTES);
-        const json = callGuarded((m) =>
-          m.schema_diff_json(
-            toBytes(oldSchema),
-            toBytes(newSchema),
-            opts.mode ?? "backward",
-            opts.dialect ?? "auto",
-            maxIn,
-          ),
+        const maxIn = maxInLimit(opts.maxInputBytes);
+        return callJson((m) =>
+          m.schema_diff_json(toBytes(oldSchema), toBytes(newSchema), opts.mode ?? "backward", opts.dialect ?? "auto", maxIn),
         );
-        return JSON.parse(json);
       },
     },
   };

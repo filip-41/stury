@@ -122,7 +122,7 @@ pub use scalar::{
     decode_single_quoted, needs_quoting,
 };
 pub(crate) use scalar::{
-    format_double_quoted, format_yaml_string_bytes, is_valid_yaml_anchor_str,
+    ScalarFmtCtx, format_double_quoted, format_yaml_string_ctx, is_valid_yaml_anchor_str,
     is_valid_yaml_comment_str, is_valid_yaml_tag, needs_quoting_for_schema, write_yaml_f64_bytes,
 };
 

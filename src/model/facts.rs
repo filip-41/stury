@@ -969,14 +969,6 @@ impl TreeFacts {
         fn arena -> &[u8] = |s| &s.arena;
     );
 
-    /// Returns facts present in `self` that `supported` cannot represent.
-    #[cfg(test)]
-    #[inline]
-    #[must_use]
-    pub(crate) const fn dropped_for(&self, supported: FactMask) -> FactMask {
-        self.mask().difference(supported)
-    }
-
     /// Mutable reference to the XML namespace table.
     ///
     /// [`FactMask::XML_NAMESPACE`] is reported automatically once at least one scope is pushed.
@@ -1088,7 +1080,7 @@ mod tests {
         let mut facts = TreeFacts::new();
         facts.push(0, FactKind::YamlTag(FactSpan::source(0, 4)));
         facts.push(1, FactKind::XmlDoctype(FactSpan::source(5, 10)));
-        assert_eq!(facts.dropped_for(yaml_supported), FactMask::XML_DOCTYPE);
+        assert_eq!(facts.mask() - yaml_supported, FactMask::XML_DOCTYPE);
 
         let mut hcl_facts = TreeFacts::new();
         hcl_facts.push(0, FactKind::Style(FactStyle::RawExpr));
@@ -1096,7 +1088,7 @@ mod tests {
         assert!(hcl_facts.mask().contains(FactMask::TEMPLATE_EXPR));
         assert!(!hcl_facts.mask().contains(FactMask::STYLE));
         assert_eq!(
-            hcl_facts.dropped_for(FactMask::STYLE | FactMask::COMMENT),
+            hcl_facts.mask() - (FactMask::STYLE | FactMask::COMMENT),
             FactMask::TEMPLATE_EXPR
         );
     }

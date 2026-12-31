@@ -9,72 +9,15 @@ use crate::model::write::format_decimal128;
 
 use super::{OutlineColumn, OutlineKind, OutlineOptions, OutlineReport, sanitize_preview};
 
-const MAX_TYPE_DEPTH: usize = 32;
-
 /// Formats a [`LogicalType`] into a concise human/agent-readable type label.
 pub(crate) fn format_logical_type(ty: &LogicalType) -> String {
-    format_logical_type_depth(ty, 0, false)
+    crate::ops::format_logical_type(ty, false, false)
 }
 
 /// Formats a [`LogicalType`] into an uppercase SQL `DESCRIBE`/`typeof` label with bounded depth.
 #[allow(dead_code)]
 pub(crate) fn format_logical_type_sql(ty: &LogicalType) -> String {
-    format_logical_type_depth(ty, 0, true)
-}
-
-fn format_logical_type_depth(ty: &LogicalType, depth: usize, sql: bool) -> String {
-    if depth >= MAX_TYPE_DEPTH {
-        return String::from("...");
-    }
-    let ty = if sql { ty.unwrap_dict() } else { ty };
-    match (ty, sql) {
-        (LogicalType::Null, false) => String::from("null"),
-        (LogicalType::Null, true) => String::from("NULL"),
-        (LogicalType::Bool, false) => String::from("bool"),
-        (LogicalType::Bool, true) => String::from("BOOLEAN"),
-        (LogicalType::Int32, false) => String::from("int32"),
-        (LogicalType::Int32, true) => String::from("INTEGER"),
-        (LogicalType::Int64, false) => String::from("int64"),
-        (LogicalType::Int64, true) => String::from("BIGINT"),
-        (LogicalType::UInt64, false) => String::from("uint64"),
-        (LogicalType::UInt64, true) => String::from("UBIGINT"),
-        (LogicalType::Float64, false) => String::from("float64"),
-        (LogicalType::Float64, true) => String::from("DOUBLE"),
-        (LogicalType::Decimal { precision, scale }, false) => {
-            format!("decimal({precision},{scale})")
-        }
-        (LogicalType::Decimal { precision, scale }, true) => {
-            format!("DECIMAL({precision},{scale})")
-        }
-        (LogicalType::Date32, false) => String::from("date32"),
-        (LogicalType::Date32, true) => String::from("DATE"),
-        (LogicalType::Timestamp64 { .. }, false) => String::from("timestamp64"),
-        (LogicalType::Timestamp64 { .. }, true) => String::from("TIMESTAMP"),
-        (LogicalType::Utf8, false) => String::from("utf8"),
-        (LogicalType::Utf8, true) => String::from("VARCHAR"),
-        (LogicalType::Binary, false) => String::from("binary"),
-        (LogicalType::Binary, true) => String::from("BLOB"),
-        (LogicalType::Dict { value_type, .. }, false) => {
-            format!(
-                "dict({})",
-                format_logical_type_depth(value_type, depth + 1, false)
-            )
-        }
-        (LogicalType::List(inner), false) => {
-            format!(
-                "list({})",
-                format_logical_type_depth(inner, depth + 1, false)
-            )
-        }
-        (LogicalType::List(inner), true) => {
-            format!("{}[]", format_logical_type_depth(inner, depth + 1, true))
-        }
-        (LogicalType::Struct(fs), false) => format!("struct({})", fs.len()),
-        (LogicalType::Struct(_), true) => String::from("STRUCT"),
-        (LogicalType::Variant, false) => String::from("variant"),
-        (LogicalType::Variant, true) => String::from("VARIANT"),
-        (LogicalType::Dict { .. }, true) => unreachable!(),
-    }
+    crate::ops::format_logical_type(ty, true, false)
 }
 
 fn format_scalar_preview(sv: &ScalarValue, max_bytes: usize) -> Option<String> {
@@ -301,10 +244,6 @@ mod tests {
         let expected_dict = format!("{}...{}", "dict(".repeat(32), ")".repeat(32));
         assert_eq!(d35, expected_dict);
 
-        assert_eq!(
-            format_logical_type_depth(&LogicalType::Int64, 33, false),
-            "..."
-        );
         assert_eq!(
             format_logical_type_sql(&list_35),
             format!("...{}", "[]".repeat(32))

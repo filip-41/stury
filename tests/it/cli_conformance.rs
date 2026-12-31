@@ -8,8 +8,9 @@ use std::process::{Command, Stdio};
 use std::time::Instant;
 
 use crate::common::cli::{
-    cli_err, cli_err_code, cli_expect, cli_expect_raw, cli_ok, cli_ok_raw, code_of, run_cli,
-    stderr_str, stdout_str, stury_bin as bin,
+    cli_err, cli_err_code, cli_err_contains, cli_exit_cases, cli_expect, cli_expect_raw, cli_ok,
+    cli_ok_cases, cli_ok_contains, cli_ok_raw, code_of, run_cli, run_cli_env, stderr_str,
+    stdout_str, stury_bin as bin,
 };
 use crate::common::mocks::{TempDir, duckdb_bin};
 
@@ -90,48 +91,56 @@ fn exit_codes_0_to_5_and_halt_error() {
     let dir = TempDir::new("exits");
     let good_json = dir.write("good.json", r#"{"a": 1}"#);
     let bad_json = dir.write("bad.json", r#"{"a": 01}"#);
+    let good_s = good_json.to_str().unwrap();
+    let bad_s = bad_json.to_str().unwrap();
+    let w1 = format!("t={good_s}");
 
-    // Exit 0
-    cli_expect_raw(&["--jq", ".a"], Some(b"{\"a\":1}"), 0);
-    cli_expect_raw(&["--jq", "."], Some(b""), 0);
-    cli_expect_raw(&["validate", good_json.to_str().unwrap()], None, 0);
-    cli_expect_raw(&["--jq", "-ne", "true"], None, 0);
-
-    // Exit 1
-    cli_expect_raw(&["--jq", "-ne", "false"], None, 1);
-    cli_expect_raw(&["--jq", "-ne", "null"], None, 1);
-
-    // Exit 2 (usage / flag errors)
-    for bad_args in [
-        &["--no-such-flag"][..],
-        &["--jq", "--sql", "."][..],
-        &["--jq", "--indent", "9", "."][..],
-        &["--jq", "--to", "ndjson", "--tab", "."][..],
-        &["--jq", "--to", "ndjson", "--indent", "2", "."][..],
-        &["--jq", ".", "/nonexistent/stury_missing_file_xyz.json"][..],
-        &["--jq", "-n", "--argjson", "x", "notjson", "$x"][..],
-        &["--jq", "--threads", "0", "-n", "1"][..],
-        &["--jq", "--argfile", "a", "b", "-n", "1"][..],
-        &["--peg"][..],
-        &[
-            "edit",
-            "--in-place",
-            "--check",
-            ".a = 1",
-            good_json.to_str().unwrap(),
-        ][..],
-    ] {
-        cli_expect_raw(bad_args, Some(b"{}"), 2);
-    }
-
-    // Duplicate --with -> exit 2
-    let p = good_json.to_str().unwrap();
-    let w1 = format!("t={p}");
-    cli_expect_raw(
-        &["--sql", "--with", &w1, "--with", &w1, "SELECT 1"],
-        None,
-        2,
-    );
+    // Exit 0, 1, 2, 4, 5 matrix
+    cli_exit_cases(&[
+        (&["--jq", ".a"], Some(b"{\"a\":1}"), 0),
+        (&["--jq", "."], Some(b""), 0),
+        (&["validate", good_s], None, 0),
+        (&["--jq", "-ne", "true"], None, 0),
+        (&["--jq", "-ne", "false"], None, 1),
+        (&["--jq", "-ne", "null"], None, 1),
+        (&["--no-such-flag"], Some(b"{}"), 2),
+        (&["--jq", "--sql", "."], Some(b"{}"), 2),
+        (&["--jq", "--indent", "9", "."], Some(b"{}"), 2),
+        (&["--jq", "--to", "ndjson", "--tab", "."], Some(b"{}"), 2),
+        (
+            &["--jq", "--to", "ndjson", "--indent", "2", "."],
+            Some(b"{}"),
+            2,
+        ),
+        (
+            &["--jq", ".", "/nonexistent/stury_missing_file_xyz.json"],
+            Some(b"{}"),
+            2,
+        ),
+        (
+            &["--jq", "-n", "--argjson", "x", "notjson", "$x"],
+            Some(b"{}"),
+            2,
+        ),
+        (&["--jq", "--threads", "0", "-n", "1"], Some(b"{}"), 2),
+        (&["--jq", "--argfile", "a", "b", "-n", "1"], Some(b"{}"), 2),
+        (&["--peg"], Some(b"{}"), 2),
+        (
+            &["edit", "--in-place", "--check", ".a = 1", good_s],
+            Some(b"{}"),
+            2,
+        ),
+        (
+            &["--sql", "--with", &w1, "--with", &w1, "SELECT 1"],
+            None,
+            2,
+        ),
+        (&["--jq", "-ne", "empty"], None, 4),
+        (&["--jq", "."], Some(b"{bad"), 5),
+        (&["validate", bad_s], None, 5),
+        (&["--jq", "-n", r#"error("boom")"#], None, 5),
+        (&["--jq", "--stream-errors"], Some(b"x"), 5),
+    ]);
 
     // Exit 3 (compile errors across languages + caret snippet on stderr)
     for (lang, bad_q) in [
@@ -143,71 +152,56 @@ fn exit_codes_0_to_5_and_halt_error() {
         ("--css", "div > > span"),
         ("--peg", "broken ==="),
     ] {
-        let out = cli_err_code(&[lang, bad_q], Some(b"{}"), 3);
-        assert!(
-            out.as_str().contains('^'),
-            "expected caret snippet on stderr for {lang}: {}",
-            out.as_str()
-        );
+        cli_err_contains(&[lang, bad_q], Some(b"{}"), 3, &["^"]);
     }
 
-    // Exit 4 (-e with zero outputs)
-    cli_expect_raw(&["--jq", "-ne", "empty"], None, 4);
-
-    // Exit 5 (parse / runtime errors)
-    cli_expect_raw(&["--jq", "."], Some(b"{bad"), 5);
-    cli_expect_raw(&["validate", bad_json.to_str().unwrap()], None, 5);
-    cli_expect_raw(&["--jq", "-n", r#"error("boom")"#], None, 5);
-    // --stream --stream-errors: 0 valid events -> exit 5; >=1 valid event -> exit 0
-    cli_expect_raw(&["--jq", "--stream-errors"], Some(b"x"), 5);
+    // --stream --stream-errors: >=1 valid event -> exit 0
     let partial_stream = cli_ok(&["--jq", "--stream-errors"], Some(b"[1,x]"));
     assert!(partial_stream.contains("[[0],1]") || partial_stream.contains("[\n"));
 
     // halt_error(N) -> exact jq 1.8.2 exit code and stderr parity
-    assert_eq!(
-        cli_expect_raw(&["--jq", "-n", "halt_error(7)"], None, 7).stderr,
-        b""
-    );
-
-    assert_eq!(
-        cli_expect_raw(&["--jq", "-c", "halt_error(7)"], Some(br#""boom""#), 7).stderr,
-        b"boom"
-    );
-
-    assert_eq!(
-        cli_expect_raw(&["--jq", "-c", "halt_error(7)"], Some(br#""boom\n""#), 7).stderr,
-        b"boom\n"
-    );
-
-    assert_eq!(
-        cli_expect_raw(&["--jq", "-c", "halt_error(7)"], Some(b"42"), 7).stderr,
-        b"42\n"
-    );
-
-    assert_eq!(
-        cli_expect_raw(&["--jq", "-c", "halt_error(7)"], Some(br#"{"a":1}"#), 7).stderr,
-        b"{\"a\":1}\n"
-    );
-
-    assert_eq!(
-        cli_ok_raw(&["--jq", "-c", "halt"], Some(br#""hi""#)).stderr,
-        b""
-    );
-
-    assert_eq!(
-        cli_ok_raw(&["--jq", "-c", "halt_error(0)"], Some(br#""hi""#)).stderr,
-        b"hi"
-    );
-
-    assert_eq!(
-        cli_ok_raw(&["--jq", "-n", "halt_error(-1)"], None).stderr,
-        b""
-    );
-
-    assert_eq!(
-        cli_ok_raw(&["--jq", "-c", "halt_error(-1)"], Some(br#""msg""#)).stderr,
-        b"msg"
-    );
+    for &(args, stdin, code, want_err) in &[
+        (
+            &["--jq", "-n", "halt_error(7)"][..],
+            None,
+            7,
+            b"".as_slice(),
+        ),
+        (
+            &["--jq", "-c", "halt_error(7)"],
+            Some(br#""boom""#.as_slice()),
+            7,
+            b"boom",
+        ),
+        (
+            &["--jq", "-c", "halt_error(7)"],
+            Some(br#""boom\n""#),
+            7,
+            b"boom\n",
+        ),
+        (&["--jq", "-c", "halt_error(7)"], Some(b"42"), 7, b"42\n"),
+        (
+            &["--jq", "-c", "halt_error(7)"],
+            Some(br#"{"a":1}"#),
+            7,
+            b"{\"a\":1}\n",
+        ),
+        (&["--jq", "-c", "halt"], Some(br#""hi""#), 0, b""),
+        (&["--jq", "-c", "halt_error(0)"], Some(br#""hi""#), 0, b"hi"),
+        (&["--jq", "-n", "halt_error(-1)"], None, 0, b""),
+        (
+            &["--jq", "-c", "halt_error(-1)"],
+            Some(br#""msg""#),
+            0,
+            b"msg",
+        ),
+    ] {
+        assert_eq!(
+            cli_expect_raw(args, stdin, code).stderr,
+            want_err,
+            "args={args:?}"
+        );
+    }
 }
 
 #[test]
@@ -386,89 +380,62 @@ fn sigpipe_and_pipe_streaming() {
 #[test]
 fn jq_182_full_flag_matrix() {
     let dir = TempDir::new("jq_flags");
-
-    // -c, -r, -j, --raw-output0 (and NUL refusal -> exit 5)
-    assert_eq!(
-        cli_ok(&["--jq", "-c", "."], Some(b"{\"b\": 1, \"a\": 2}")),
-        "{\"b\":1,\"a\":2}\n"
-    );
-    assert_eq!(cli_ok(&["--jq", "-r", "."], Some(b"\"hello\"")), "hello\n");
-    assert_eq!(cli_ok(&["--jq", "-j", ".[]"], Some(b"[\"a\",\"b\"]")), "ab");
-    assert_eq!(
-        cli_ok_raw(&["--jq", "--raw-output0", ".[]"], Some(b"[\"a\",\"b\"]")).stdout,
-        b"a\0b\0"
-    );
-    cli_expect_raw(&["--jq", "--raw-output0", "."], Some(br#""a\u0000b""#), 5);
-
-    // -S, -a, --tab, --indent -1|0|2|4, last-wins with -c
-    assert_eq!(
-        cli_ok(&["--jq", "-cS", "."], Some(b"{\"z\":1,\"a\":2}")),
-        "{\"a\":2,\"z\":1}\n"
-    );
-    assert_eq!(
-        cli_ok(&["--jq", "-ca", "."], Some("\"café\"".as_bytes())),
-        "\"caf\\u00e9\"\n"
-    );
-    assert_eq!(cli_ok(&["--jq", "--tab", "."], Some(b"[1]")), "[\n\t1\n]\n");
-    assert_eq!(
-        cli_ok(&["--jq", "--indent", "4", "."], Some(b"[1]")),
-        "[\n    1\n]\n"
-    );
-    assert_eq!(
-        cli_ok(&["--jq", "--indent", "0", "."], Some(b"[1]")),
-        "[\n1\n]\n"
-    );
-    // Last-wins: --indent 4 -c -> compact; -c --indent 2 -> pretty
-    assert_eq!(
-        cli_ok(&["--jq", "--indent", "4", "-c", "."], Some(b"[1]")),
-        "[1]\n"
-    );
-    assert_eq!(
-        cli_ok(&["--jq", "-c", "--indent", "2", "."], Some(b"[1]")),
-        "[\n  1\n]\n"
-    );
-
-    // -C / -M / $JQ_COLORS
-    let colored = Command::new(bin())
-        .args(["--jq", "-C", "-n", "1"])
-        .env("JQ_COLORS", "1;30:0;39:0;39:1;35:0;32:1;39:1;39:1;34")
-        .output()
-        .expect("run -C");
-    assert_eq!(code_of(&colored), 0);
-    assert!(stdout_str(&colored).contains("\x1b[1;35m1\x1b[0m"));
-
-    let mono = run_cli(&["--jq", "-C", "-M", "-n", "1"], None);
-    assert_eq!(stdout_str(&mono), "1\n");
-
-    // -f extension auto-select (.jq)
     let flt_file = dir.write("pick.jq", ".x + 1");
-    assert_eq!(
-        cli_ok(&["-f", flt_file.to_str().unwrap()], Some(b"{\"x\":41}")),
-        "42\n"
-    );
-
-    // -L module import
-    let mod_dir = dir.path("mods");
-    fs::create_dir_all(&mod_dir).unwrap();
+    let mod_dir = dir.mkdir("mods");
     fs::write(mod_dir.join("math.jq"), "def double: . * 2;\n").unwrap();
-    assert_eq!(
-        cli_ok(
+    let raw_f = dir.write("raw.txt", "hello-raw");
+    let slurp_f = dir.write("slurp.json", "10\n20\n");
+    let mf1 = dir.write("m1.json", "10\n20\n");
+    let mf2 = dir.write("m2.json", "30\n");
+
+    cli_ok_cases(&[
+        (
+            &["--jq", "-c", "."],
+            Some(b"{\"b\": 1, \"a\": 2}"),
+            "{\"b\":1,\"a\":2}\n",
+        ),
+        (&["--jq", "-r", "."], Some(b"\"hello\""), "hello\n"),
+        (&["--jq", "-j", ".[]"], Some(b"[\"a\",\"b\"]"), "ab"),
+        (
+            &["--jq", "-cS", "."],
+            Some(b"{\"z\":1,\"a\":2}"),
+            "{\"a\":2,\"z\":1}\n",
+        ),
+        (
+            &["--jq", "-ca", "."],
+            Some("\"café\"".as_bytes()),
+            "\"caf\\u00e9\"\n",
+        ),
+        (&["--jq", "--tab", "."], Some(b"[1]"), "[\n\t1\n]\n"),
+        (
+            &["--jq", "--indent", "4", "."],
+            Some(b"[1]"),
+            "[\n    1\n]\n",
+        ),
+        (&["--jq", "--indent", "0", "."], Some(b"[1]"), "[\n1\n]\n"),
+        (&["--jq", "--indent", "4", "-c", "."], Some(b"[1]"), "[1]\n"),
+        (
+            &["--jq", "-c", "--indent", "2", "."],
+            Some(b"[1]"),
+            "[\n  1\n]\n",
+        ),
+        (&["--jq", "-C", "-M", "-n", "1"], None, "1\n"),
+        (
+            &["-f", flt_file.to_str().unwrap()],
+            Some(b"{\"x\":41}"),
+            "42\n",
+        ),
+        (
             &[
                 "--jq",
                 "-L",
                 mod_dir.to_str().unwrap(),
                 r#"import "math" as m; m::double"#,
             ],
-            Some(b"21")
+            Some(b"21"),
+            "42\n",
         ),
-        "42\n"
-    );
-
-    // --arg, --argjson (with `-` values!), --rawfile, --slurpfile, --args, --jsonargs
-    let raw_f = dir.write("raw.txt", "hello-raw");
-    let slurp_f = dir.write("slurp.json", "10\n20\n");
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--jq",
                 "-nc",
@@ -489,13 +456,10 @@ fn jq_182_full_flag_matrix() {
                 "first",
                 "-second",
             ],
-            None
+            None,
+            "{\"s\":\"-dash-val\",\"n\":-42,\"rf\":\"hello-raw\",\"sf\":[10,20],\"named_n\":-42,\"pos\":[\"first\",\"-second\"]}\n",
         ),
-        "{\"s\":\"-dash-val\",\"n\":-42,\"rf\":\"hello-raw\",\"sf\":[10,20],\"named_n\":-42,\"pos\":[\"first\",\"-second\"]}\n"
-    );
-
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--jq",
                 "-nc",
@@ -505,30 +469,15 @@ fn jq_182_full_flag_matrix() {
                 "-2",
                 "\"ok\"",
             ],
-            None
+            None,
+            "[1,-2,\"ok\"]\n",
         ),
-        "[1,-2,\"ok\"]\n"
-    );
-
-    // --indent -1 (equivalent to --tab)
-    assert_eq!(
-        cli_ok(&["--jq", "--indent", "-1", "."], Some(b"[1]")),
-        "[\n\t1\n]\n"
-    );
-
-    // $ENV, $FILENAME, $DOCINDEX, $FILEINDEX, and `inputs`
-    let env_out = Command::new(bin())
-        .args(["--jq", "-nr", "$ENV.STURY_CLI_ENV_TEST"])
-        .env("STURY_CLI_ENV_TEST", "hello_env")
-        .output()
-        .expect("run $ENV");
-    assert_eq!(code_of(&env_out), 0);
-    assert_eq!(stdout_str(&env_out), "hello_env\n");
-
-    let mf1 = dir.write("m1.json", "10\n20\n");
-    let mf2 = dir.write("m2.json", "30\n");
-    assert_eq!(
-        cli_ok(
+        (
+            &["--jq", "--indent", "-1", "."],
+            Some(b"[1]"),
+            "[\n\t1\n]\n",
+        ),
+        (
             &[
                 "--jq",
                 "-c",
@@ -536,15 +485,37 @@ fn jq_182_full_flag_matrix() {
                 mf1.to_str().unwrap(),
                 mf2.to_str().unwrap(),
             ],
-            None
+            None,
+            "[10,0,0]\n[20,1,0]\n[30,2,1]\n",
         ),
-        "[10,0,0]\n[20,1,0]\n[30,2,1]\n"
-    );
+        (
+            &["--jq", "-nc", "[inputs]"],
+            Some(b"1\n2\n3\n"),
+            "[1,2,3]\n",
+        ),
+    ]);
 
     assert_eq!(
-        cli_ok(&["--jq", "-nc", "[inputs]"], Some(b"1\n2\n3\n")),
-        "[1,2,3]\n"
+        cli_ok_raw(&["--jq", "--raw-output0", ".[]"], Some(b"[\"a\",\"b\"]")).stdout,
+        b"a\0b\0"
     );
+    cli_expect_raw(&["--jq", "--raw-output0", "."], Some(br#""a\u0000b""#), 5);
+
+    let colored = run_cli_env(
+        &["--jq", "-C", "-n", "1"],
+        None,
+        &[("JQ_COLORS", "1;30:0;39:0;39:1;35:0;32:1;39:1;39:1;34")],
+    );
+    assert_eq!(code_of(&colored), 0);
+    assert!(stdout_str(&colored).contains("\x1b[1;35m1\x1b[0m"));
+
+    let env_out = run_cli_env(
+        &["--jq", "-nr", "$ENV.STURY_CLI_ENV_TEST"],
+        None,
+        &[("STURY_CLI_ENV_TEST", "hello_env")],
+    );
+    assert_eq!(code_of(&env_out), 0);
+    assert_eq!(stdout_str(&env_out), "hello_env\n");
 }
 
 #[test]
@@ -679,19 +650,16 @@ fn all_query_languages_and_cross_format_streaming() {
     assert_eq!(code_of(&t4), 0);
     assert_eq!(t1.stdout, t4.stdout);
 
-    // --jsonpath
-    assert_eq!(
-        cli_ok(
-            &["--jsonpath", "-c", "$.items[?@.n > 5].name"],
-            Some(br#"{"items":[{"name":"a","n":2},{"name":"b","n":8}]}"#)
-        ),
-        "\"b\"\n"
-    );
-
-    // --xpath + --xpath-ns
+    // --jsonpath, --xpath + --xpath-ns, --css, --peg
     let xml = br#"<feed xmlns:a="http://example.com/atom"><a:entry><a:title>Hello</a:title></a:entry></feed>"#;
-    assert_eq!(
-        cli_ok(
+    let html_xml = br#"<div><a class="story" href="https://stury.dev">Read</a></div>"#;
+    cli_ok_cases(&[
+        (
+            &["--jsonpath", "-c", "$.items[?@.n > 5].name"],
+            Some(br#"{"items":[{"name":"a","n":2},{"name":"b","n":8}]}"#),
+            "\"b\"\n",
+        ),
+        (
             &[
                 "--xpath",
                 "--xpath-ns",
@@ -699,34 +667,25 @@ fn all_query_languages_and_cross_format_streaming() {
                 "-r",
                 "string(//a:entry/a:title)",
             ],
-            Some(xml)
+            Some(xml),
+            "Hello\n",
         ),
-        "Hello\n"
-    );
-
-    // --css (pup text{}, attr{}, json{})
-    let html_xml = br#"<div><a class="story" href="https://stury.dev">Read</a></div>"#;
-    assert_eq!(
-        cli_ok(&["--css", "a.story text{}"], Some(html_xml)),
-        "Read\n"
-    );
-
-    assert_eq!(
-        cli_ok(&["--css", "a.story attr{href}"], Some(html_xml)),
-        "https://stury.dev\n"
-    );
-
-    let css_json = cli_ok(&["--css", "-c", "a.story json{}"], Some(html_xml));
-    assert!(css_json.contains("\"tag\":\"a\""));
-    assert!(css_json.contains("\"text\":\"Read\""));
-
-    // --peg
-    assert_eq!(
-        cli_ok(
+        (&["--css", "a.story text{}"], Some(html_xml), "Read\n"),
+        (
+            &["--css", "a.story attr{href}"],
+            Some(html_xml),
+            "https://stury.dev\n",
+        ),
+        (
             &["--peg", "-c", "main <- [a-z]+ '=' [0-9]+"],
-            Some(b"port=8080")
+            Some(b"port=8080"),
+            "\"port=8080\"\n",
         ),
-        "\"port=8080\"\n"
+    ]);
+    cli_ok_contains(
+        &["--css", "-c", "a.story json{}"],
+        Some(html_xml),
+        &["\"tag\":\"a\"", "\"text\":\"Read\""],
     );
 
     // CSV --delimiter, --no-header, --ragged
@@ -795,29 +754,31 @@ fn validate_check_and_lossless_edit() {
     let dir = TempDir::new("edit_val");
 
     // Validate across JSON, NDJSON (empty ok), JSON (empty fails), CSV, YAML, XML
-    cli_expect_raw(&["validate"], Some(b"{\"a\":1}"), 0);
-    cli_expect_raw(&["check"], Some(b""), 5);
-    cli_expect_raw(&["validate", "--from", "ndjson"], Some(b""), 0);
-    cli_expect_raw(
-        &["validate", "--from", "ndjson"],
-        Some(b"{\"a\":1}\n{\"b\":2}\n"),
-        0,
-    );
-    cli_expect_raw(
-        &["validate", "--from", "ndjson"],
-        Some(b"{\"a\":1}\n{bad}\n"),
-        5,
-    );
     let csv_ok = dir.write("ok.csv", "a,b\n1,2\n3,4\n");
     let csv_bad = dir.write("bad.csv", "a,b\n1,\"unclosed\n");
-    cli_expect_raw(&["check", csv_ok.to_str().unwrap()], None, 0);
-    cli_expect_raw(&["check", csv_bad.to_str().unwrap()], None, 5);
     let yaml_ok = dir.write("ok.yaml", "name: stury\nport: 8080\n");
     let xml_ok = dir.write("ok.xml", "<root><item id=\"1\">ok</item></root>");
     let xml_bad = dir.write("bad.xml", "<root><unclosed></root>");
-    cli_expect_raw(&["validate", yaml_ok.to_str().unwrap()], None, 0);
-    cli_expect_raw(&["validate", xml_ok.to_str().unwrap()], None, 0);
-    cli_expect_raw(&["validate", xml_bad.to_str().unwrap()], None, 5);
+    cli_exit_cases(&[
+        (&["validate"], Some(b"{\"a\":1}"), 0),
+        (&["check"], Some(b""), 5),
+        (&["validate", "--from", "ndjson"], Some(b""), 0),
+        (
+            &["validate", "--from", "ndjson"],
+            Some(b"{\"a\":1}\n{\"b\":2}\n"),
+            0,
+        ),
+        (
+            &["validate", "--from", "ndjson"],
+            Some(b"{\"a\":1}\n{bad}\n"),
+            5,
+        ),
+        (&["check", csv_ok.to_str().unwrap()], None, 0),
+        (&["check", csv_bad.to_str().unwrap()], None, 5),
+        (&["validate", yaml_ok.to_str().unwrap()], None, 0),
+        (&["validate", xml_ok.to_str().unwrap()], None, 0),
+        (&["validate", xml_bad.to_str().unwrap()], None, 5),
+    ]);
 
     // Lossless JSONC edit with --check and --in-place preserving comments & untouched bytes
     let jsonc_src = "{\n  // keep this comment\n  \"port\": 8080,\n  \"host\": \"localhost\",\n}\n";
@@ -923,13 +884,8 @@ fn library_streaming_writers_and_execute_into_sink() {
     // FormatCaps & make_tree_writer
     assert!(FormatId::Json.caps().flags.contains(CapFlags::WRITE_TREE));
     assert!(FormatId::Json.is_strict_subset_of(FormatId::Json5));
-    let mut w = make_tree_writer(FormatId::Json, {
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o.sort_keys = true;
-        __o
-    })
-    .unwrap();
+    let mut w =
+        make_tree_writer(FormatId::Json, crate::common::sorted_compact_write_opts()).unwrap();
     let mut out_bytes = Vec::new();
     let tape = stury::formats::json::build(br#"{"b":1,"a":2}"#).unwrap();
     let rep = w.write_tree(&tape, None, &mut out_bytes).unwrap();
@@ -986,12 +942,7 @@ fn library_streaming_writers_and_execute_into_sink() {
 
     // WriteScalar via ByteWrite Vec<u8>
     let mut out2 = Vec::new();
-    let mut jw2 = make_tree_writer(FormatId::Json, {
-        let mut __o = WriteOptions::default();
-        __o.compact = true;
-        __o
-    })
-    .unwrap();
+    let mut jw2 = make_tree_writer(FormatId::Json, crate::common::compact_write_opts()).unwrap();
     jw2.write_scalar(&ScalarValue::Int64(99), &mut out2)
         .unwrap();
     assert_eq!(out2, b"99\n");
@@ -1076,57 +1027,44 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
     );
     cli_expect_raw(&["--jq", "-c", ".a", no_path.to_str().unwrap()], None, 5);
 
-    // Absent keys not fabricated, key order preserved, >i64::MAX integers exact.
+    // Absent keys not fabricated, key order preserved, >i64::MAX integers exact, XML structured doc.
     let abs_f = dir.write("abs.ndjson", "{\"a\":1,\"b\":2}\n{\"a\":3}\n");
-    assert_eq!(
-        cli_ok(
-            &["--jq", "-c", "select(.a == 3)", abs_f.to_str().unwrap()],
-            None
-        ),
-        "{\"a\":3}\n"
-    );
-
     let ord_f = dir.write("ord.ndjson", "{\"a\":1,\"b\":2}\n{\"b\":4,\"a\":3}\n");
-    assert_eq!(
-        cli_ok(
-            &["--jq", "-c", "select(.a == 3)", ord_f.to_str().unwrap()],
-            None
-        ),
-        "{\"b\":4,\"a\":3}\n"
-    );
-
     let u64_f = dir.write(
         "u64.ndjson",
         "{\"a\":18446744073709551615}\n{\"a\":18446744073709551614}\n",
     );
-    assert_eq!(
-        cli_ok(&["--jq", "-c", ".a", u64_f.to_str().unwrap()], None),
-        "18446744073709551615\n18446744073709551614\n"
-    );
-
-    // `--jq --from xml` and `--sql --from xml` return structured XML document.
-    assert_eq!(
-        cli_ok(
+    let xml_doc = br#"<root a="1"><b>hi</b></root>"#;
+    cli_ok_cases(&[
+        (
+            &["--jq", "-c", "select(.a == 3)", abs_f.to_str().unwrap()],
+            None,
+            "{\"a\":3}\n",
+        ),
+        (
+            &["--jq", "-c", "select(.a == 3)", ord_f.to_str().unwrap()],
+            None,
+            "{\"b\":4,\"a\":3}\n",
+        ),
+        (
+            &["--jq", "-c", ".a", u64_f.to_str().unwrap()],
+            None,
+            "18446744073709551615\n18446744073709551614\n",
+        ),
+        (
             &["--jq", "--from", "xml", "-c", "."],
-            Some(br#"<root a="1"><b>hi</b></root>"#)
+            Some(xml_doc),
+            "{\"@a\":\"1\",\"b\":\"hi\"}\n",
         ),
-        "{\"@a\":\"1\",\"b\":\"hi\"}\n"
-    );
-
-    assert_eq!(
-        cli_ok(
+        (
             &["--sql", "--from", "xml", "-c", "SELECT b FROM _"],
-            Some(br#"<root a="1"><b>hi</b></root>"#)
+            Some(xml_doc),
+            "{\"b\":\"hi\"}\n",
         ),
-        "{\"b\":\"hi\"}\n"
-    );
+    ]);
 
     // `--jq -c --max-memory 262144` streams large NDJSON in O(1) RAM without OOM.
-    let mut mem_ndjson = String::with_capacity(30_000 * 20);
-    for _ in 0..30_000 {
-        mem_ndjson.push_str("{\"a\":1234567890}\n");
-    }
-    let mem_f = dir.write("mem.ndjson", &mem_ndjson);
+    let mem_f = dir.write("mem.ndjson", "{\"a\":1234567890}\n".repeat(30_000));
     assert_eq!(
         cli_ok(
             &[
@@ -1135,7 +1073,7 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
                 "--max-memory",
                 "262144",
                 ".a",
-                mem_f.to_str().unwrap(),
+                mem_f.to_str().unwrap()
             ],
             None
         )
@@ -1144,28 +1082,21 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
         30_000
     );
 
-    // `input` loops over remaining unconsumed inputs matching `jq 1.8.2`.
-    assert_eq!(
-        cli_ok(&["--jq", "-c", "[., input]"], Some(b"1\n2\n3\n4\n")),
-        "[1,2]\n[3,4]\n"
-    );
-
-    assert_eq!(
-        cli_expect(&["--jq", "-c", "[., input]"], Some(b"1\n2\n3\n"), 5).0,
-        "[1,2]\n"
-    );
-
-    assert_eq!(
-        cli_ok(
-            &["--jq", "-c", "if . == 1 then [., input] else [.] end"],
-            Some(b"1\n2\n3\n")
+    // `input` loops over remaining unconsumed inputs, `--stream` flags, `-R` invalid UTF-8, `stury edit`, `--from html`.
+    let flt_f = dir.write("st_flt.jq", "select(length == 2 and .[0][0] == \"b\")");
+    let big_raw = dir.write("big_raw.txt", "x".repeat(128));
+    cli_ok_cases(&[
+        (
+            &["--jq", "-c", "[., input]"],
+            Some(b"1\n2\n3\n4\n"),
+            "[1,2]\n[3,4]\n",
         ),
-        "[1,2]\n[3]\n"
-    );
-
-    // `--stream` honors `-f`, `--arg`, `-L`, `-s`, and `halt_error(N)`.
-    assert_eq!(
-        cli_ok(
+        (
+            &["--jq", "-c", "if . == 1 then [., input] else [.] end"],
+            Some(b"1\n2\n3\n"),
+            "[1,2]\n[3]\n",
+        ),
+        (
             &[
                 "--jq",
                 "--stream",
@@ -1175,147 +1106,111 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
                 "a",
                 "select(.[0][0] == $k)",
             ],
-            Some(b"{\"a\":1,\"b\":2}\n")
+            Some(b"{\"a\":1,\"b\":2}\n"),
+            "[[\"a\"],1]\n",
         ),
-        "[[\"a\"],1]\n"
-    );
-
-    cli_expect_raw(
-        &["--jq", "--stream", "-c", "halt_error(7)"],
-        Some(b"{\"a\":1,\"b\":2}\n"),
-        7,
-    );
-
-    assert_eq!(
-        cli_ok(
+        (
             &["--jq", "--stream", "-cs", "."],
-            Some(b"{\"a\":1,\"b\":2}\n")
+            Some(b"{\"a\":1,\"b\":2}\n"),
+            "[[[\"a\"],1],[[\"b\"],2],[[\"b\"]]]\n",
         ),
-        "[[[\"a\"],1],[[\"b\"],2],[[\"b\"]]]\n"
-    );
-
-    let flt_f = dir.write("st_flt.jq", "select(length == 2 and .[0][0] == \"b\")");
-    assert_eq!(
-        cli_ok(
+        (
             &["--jq", "--stream", "-c", "-f", flt_f.to_str().unwrap()],
-            Some(b"{\"a\":1,\"b\":2}\n")
+            Some(b"{\"a\":1,\"b\":2}\n"),
+            "[[\"b\"],2]\n",
         ),
-        "[[\"b\"],2]\n"
-    );
-
-    // Invalid UTF-8 in `-R` / `validate --from ndjson`, `\r` preservation, bounded `read_text_file`.
-    assert_eq!(
-        cli_ok(&["--jq", "-R", "-c", "."], Some(b"ok\n\xff\xfe\n")),
-        "\"ok\"\n\"\u{fffd}\u{fffd}\"\n"
-    );
-
-    assert_eq!(
-        cli_ok(&["--jq", "-R", "-c", "."], Some(b"abc\r\n")),
-        "\"abc\"\n"
-    );
-
-    cli_expect_raw(
-        &["validate", "--from", "ndjson"],
-        Some(b"{\"a\":\"\xff\"}\n"),
-        5,
-    );
-
-    let big_raw = dir.write("big_raw.txt", "x".repeat(128));
-    cli_expect_raw(
-        &[
-            "--jq",
-            "--max-memory",
-            "32",
-            "--rawfile",
-            "big",
-            big_raw.to_str().unwrap(),
-            "-n",
-            "$big",
-        ],
-        None,
-        5,
-    );
-
-    // `stury edit` handles `|` in strings, `=` in keys, and RFC 6902 numeric object keys.
-    assert_eq!(
-        cli_ok(
+        (
+            &["--jq", "-R", "-c", "."],
+            Some(b"ok\n\xff\xfe\n"),
+            "\"ok\"\n\"\u{fffd}\u{fffd}\"\n",
+        ),
+        (&["--jq", "-R", "-c", "."], Some(b"abc\r\n"), "\"abc\"\n"),
+        (
             &["edit", ".a = \"foo|bar\" | .b = 2"],
-            Some(b"{\"a\":\"old\",\"b\":1}")
+            Some(b"{\"a\":\"old\",\"b\":1}"),
+            "{\"a\":\"foo|bar\",\"b\":2}",
         ),
-        "{\"a\":\"foo|bar\",\"b\":2}"
-    );
-
-    assert_eq!(
-        cli_ok(&["edit", ".[\"a=b\"] = 1"], Some(b"{\"a=b\":0}")),
-        "{\"a=b\":1}"
-    );
-
-    // `rename()` JSON-unescapes quoted new keys (e.g. `\"`, `\n`) without double-escaping.
-    assert_eq!(
-        cli_ok(&["edit", "rename(.a; \"foo\\\"bar\")"], Some(b"{\"a\":1}")),
-        "{\"foo\\\"bar\":1}"
-    );
-
-    assert_eq!(
-        cli_ok(
+        (
+            &["edit", ".[\"a=b\"] = 1"],
+            Some(b"{\"a=b\":0}"),
+            "{\"a=b\":1}",
+        ),
+        (
+            &["edit", "rename(.a; \"foo\\\"bar\")"],
+            Some(b"{\"a\":1}"),
+            "{\"foo\\\"bar\":1}",
+        ),
+        (
             &["edit", "rename(.a; \"line1\\nline2\")"],
-            Some(b"{\"a\":1}")
+            Some(b"{\"a\":1}"),
+            "{\"line1\\nline2\":1}",
         ),
-        "{\"line1\\nline2\":1}"
+        (
+            &[
+                "edit",
+                "[{\"op\":\"replace\",\"path\":\"/0\",\"value\":\"one\"}]",
+            ],
+            Some(b"{\"0\":\"zero\"}"),
+            "{\"0\":\"one\"}",
+        ),
+        (
+            &[
+                "edit",
+                "[{\"op\":\"replace\",\"path\":\"/0\",\"value\":\"one\"}]",
+            ],
+            Some(b"[\"zero\"]"),
+            "[\"one\"]",
+        ),
+        (
+            &["--css", "--from", "html", "p text{}"],
+            Some(b"<div><p>hi</p></div>"),
+            "hi\n",
+        ),
+    ]);
+    assert_eq!(
+        cli_expect(&["--jq", "-c", "[., input]"], Some(b"1\n2\n3\n"), 5).0,
+        "[1,2]\n"
     );
-
     cli_err(&["edit", "rename(.a; \"bad\\q\")"], Some(b"{\"a\":1}"));
-
-    assert_eq!(
-        cli_ok(
-            &[
-                "edit",
-                "[{\"op\":\"replace\",\"path\":\"/0\",\"value\":\"one\"}]",
-            ],
-            Some(b"{\"0\":\"zero\"}")
+    cli_exit_cases(&[
+        (
+            &["--jq", "--stream", "-c", "halt_error(7)"],
+            Some(b"{\"a\":1,\"b\":2}\n"),
+            7,
         ),
-        "{\"0\":\"one\"}"
-    );
-
-    assert_eq!(
-        cli_ok(
-            &[
-                "edit",
-                "[{\"op\":\"replace\",\"path\":\"/0\",\"value\":\"one\"}]",
-            ],
-            Some(b"[\"zero\"]")
+        (
+            &["validate", "--from", "ndjson"],
+            Some(b"{\"a\":\"\xff\"}\n"),
+            5,
         ),
-        "[\"one\"]"
-    );
+        (
+            &[
+                "--jq",
+                "--max-memory",
+                "32",
+                "--rawfile",
+                "big",
+                big_raw.to_str().unwrap(),
+                "-n",
+                "$big",
+            ],
+            None,
+            5,
+        ),
+        (
+            &["--jq", "--seq", "-c", "."],
+            Some(b"junk-before-rs\x1e{\"a\":1}\n"),
+            5,
+        ),
+        (&["validate", "--seq"], Some(b"\x1e123\x1e456\n"), 5),
+    ]);
 
-    // `--from html`, `--seq` 0x1E framing + pre-RS drop, SQL `--slurpfile` multi-doc.
-    {
-        assert_eq!(
-            cli_ok(
-                &["--css", "--from", "html", "p text{}"],
-                Some(b"<div><p>hi</p></div>")
-            ),
-            "hi\n"
-        );
-    }
-
-    // RFC 7464 allows leading whitespace before 0x1E, but rejects unframed garbage and truncated numbers.
+    // RFC 7464 allows leading whitespace before 0x1E and skips truncated record in query mode.
     assert_eq!(
         cli_ok_raw(&["--jq", "--seq", "-c", "."], Some(b"  \n\x1e{\"a\":1}\n")).stdout,
         b"\x1e{\"a\":1}\n"
     );
-
-    cli_expect_raw(
-        &["--jq", "--seq", "-c", "."],
-        Some(b"junk-before-rs\x1e{\"a\":1}\n"),
-        5,
-    );
-
-    // RFC 7464: `validate --seq` rejects truncated numbers (exit 5), while query `--seq`
-    // recovers and skips the truncated record (RFC 7464 §2.3 / jq `--seq` parity).
-    cli_expect_raw(&["validate", "--seq"], Some(b"\x1e123\x1e456\n"), 5);
-    let seq_trunc = run_cli(&["--jq", "--seq", "-c", "."], Some(b"\x1e123\x1e456\n"));
-    assert_eq!(code_of(&seq_trunc), 0, "stderr={}", stderr_str(&seq_trunc));
+    let seq_trunc = cli_ok_raw(&["--jq", "--seq", "-c", "."], Some(b"\x1e123\x1e456\n"));
     assert_eq!(seq_trunc.stdout, b"\x1e456\n");
     assert!(
         stderr_str(&seq_trunc).contains("skipping corrupt RFC 7464 record"),
@@ -1332,7 +1227,7 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
                 "x",
                 slurp_nd.to_str().unwrap(),
                 "-c",
-                "SELECT $x AS vals",
+                "SELECT $x AS vals"
             ],
             None
         ),
@@ -1341,65 +1236,60 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
 
     // Bonus: `--explain` & `--explain-analyze` for `jq`, `nav`, and `peg`.
     let clean_nd = dir.write("clean.ndjson", "{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":4}\n");
-    let jq_ex_err = cli_err_code(
-        &[
-            "--jq",
-            "--explain",
-            "-c",
-            "select(.a > 0) | {b}",
-            clean_nd.to_str().unwrap(),
-        ],
-        None,
-        0,
-    );
-    assert!(jq_ex_err.contains("== jq Route =="), "{jq_ex_err}");
-    assert!(
-        jq_ex_err.contains("== jq Columnar Prefix =="),
-        "{jq_ex_err}"
-    );
-    assert!(jq_ex_err.contains("Scan["), "{jq_ex_err}");
-
-    let jq_ea_err = cli_err_code(
-        &[
-            "--jq",
-            "--explain-analyze",
-            "-c",
-            "select(.a > 0) | {b}",
-            clean_nd.to_str().unwrap(),
-        ],
-        None,
-        0,
-    );
-    assert!(jq_ea_err.contains("== jq Analyze =="), "{jq_ea_err}");
-    assert!(
-        jq_ea_err.contains("route=hybrid-columnar-prefix"),
-        "{jq_ea_err}"
-    );
-    assert!(jq_ea_err.contains("wall_ms="), "{jq_ea_err}");
-
-    let nav_err = cli_err_code(
-        &["--jsonpath", "--explain-analyze", "-c", "$.items[*]"],
-        Some(b"{\"items\":[10,20]}"),
-        0,
-    );
-    assert!(nav_err.contains("== jsonpath NavPlan =="), "{nav_err}");
-    assert!(nav_err.contains("== jsonpath Analyze =="), "{nav_err}");
-    assert!(nav_err.contains("docs=1 matched=2"), "{nav_err}");
-
-    let peg_err = cli_err_code(
-        &[
-            "--peg",
-            "--explain-analyze",
-            "-c",
-            "main <- { k: [a-z]+ '=' v: [0-9]+:int }",
-        ],
-        Some(b"age=42"),
-        0,
-    );
-    assert!(peg_err.contains("== peg Program =="), "{peg_err}");
-    assert!(peg_err.contains("captures=["), "{peg_err}");
-    assert!(peg_err.contains("== peg Analyze =="), "{peg_err}");
-    assert!(peg_err.contains("matches=1"), "{peg_err}");
+    for (args, stdin, needles) in [
+        (
+            vec![
+                "--jq",
+                "--explain",
+                "-c",
+                "select(.a > 0) | {b}",
+                clean_nd.to_str().unwrap(),
+            ],
+            None,
+            vec!["== jq Route ==", "== jq Columnar Prefix ==", "Scan["],
+        ),
+        (
+            vec![
+                "--jq",
+                "--explain-analyze",
+                "-c",
+                "select(.a > 0) | {b}",
+                clean_nd.to_str().unwrap(),
+            ],
+            None,
+            vec![
+                "== jq Analyze ==",
+                "route=hybrid-columnar-prefix",
+                "wall_ms=",
+            ],
+        ),
+        (
+            vec!["--jsonpath", "--explain-analyze", "-c", "$.items[*]"],
+            Some(&b"{\"items\":[10,20]}"[..]),
+            vec![
+                "== jsonpath NavPlan ==",
+                "== jsonpath Analyze ==",
+                "docs=1 matched=2",
+            ],
+        ),
+        (
+            vec![
+                "--peg",
+                "--explain-analyze",
+                "-c",
+                "main <- { k: [a-z]+ '=' v: [0-9]+:int }",
+            ],
+            Some(&b"age=42"[..]),
+            vec![
+                "== peg Program ==",
+                "captures=[",
+                "== peg Analyze ==",
+                "matches=1",
+            ],
+        ),
+    ] {
+        cli_err_contains(&args, stdin, 0, &needles);
+    }
 }
 
 #[test]
@@ -1918,73 +1808,57 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     );
 
     // 2. Tabular `for r in input` VM fallback on CSV, NDJSON, multi-file CSV, and Parquet.
-    assert_eq!(
-        cli_ok(
+    let recs_nd = dir.write("recs.ndjson", "{\"a\":1}\n{\"a\":2}\n");
+    let nd_arr = dir.write("arrs.ndjson", "[1,2]\n[3,4]\n");
+    let ab_s = ab_csv.to_str().unwrap();
+    let simple_s = simple.to_str().unwrap();
+    cli_ok_cases(&[
+        (
             &[
                 "--sq",
                 "-c",
                 "for r in input { yield f\"{r.a}:{r.b}\" }",
-                ab_csv.to_str().unwrap(),
+                ab_s,
             ],
-            None
+            None,
+            "\"1:x\"\n\"2:y\"\n",
         ),
-        "\"1:x\"\n\"2:y\"\n"
-    );
-
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--sq",
                 "-c",
                 "let prefix = 'hi:'; for r in input { yield f\"{prefix}{r.a}\" }",
-                ab_csv.to_str().unwrap(),
+                ab_s,
             ],
-            None
+            None,
+            "\"hi:1\"\n\"hi:2\"\n",
         ),
-        "\"hi:1\"\n\"hi:2\"\n"
-    );
-
-    assert_eq!(
-        cli_ok(
-            &[
-                "--sq",
-                "-c",
-                "for r in input { yield r.a }",
-                ab_csv.to_str().unwrap(),
-                ab_csv.to_str().unwrap(),
-            ],
-            None
+        (
+            &["--sq", "-c", "for r in input { yield r.a }", ab_s, ab_s],
+            None,
+            "1\n2\n1\n2\n",
         ),
-        "1\n2\n1\n2\n"
-    );
-
-    let recs_nd = dir.write("recs.ndjson", "{\"a\":1}\n{\"a\":2}\n");
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--sq",
                 "-c",
                 "for r in input { yield f\"{r.a}\" }",
                 recs_nd.to_str().unwrap(),
             ],
-            None
+            None,
+            "\"1\"\n\"2\"\n",
         ),
-        "\"1\"\n\"2\"\n"
-    );
-
-    let nd_arr = dir.write("arrs.ndjson", "[1,2]\n[3,4]\n");
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--sq",
                 "-c",
                 "for x in input { yield x * 2 }",
                 nd_arr.to_str().unwrap(),
             ],
-            None
+            None,
+            "2\n4\n6\n8\n",
         ),
-        "2\n4\n6\n8\n"
-    );
+    ]);
 
     if let Some(duckdb) = duckdb_bin() {
         let pq_file = dir.path("vm_fallback.parquet");
@@ -1999,12 +1873,10 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
             .status()
             .is_ok_and(|s| s.success())
         {
-            assert_eq!(cli_ok(&[
-                    "--sq",
-                    "-c",
-                    "for r in input { yield f\"{r.id}:{r.name}\" }",
-                    pq_file.to_str().unwrap(),
-                ], None), "\"1:alice\"\n\"2:bob\"\n");
+            assert_eq!(
+                cli_ok(&["--sq", "-c", "for r in input { yield f\"{r.id}:{r.name}\" }", pq_file.to_str().unwrap()], None),
+                "\"1:alice\"\n\"2:bob\"\n"
+            );
         }
     }
 
@@ -2040,12 +1912,13 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     assert_eq!(seq_skip_stdout.as_str(), "1\n3\n");
     assert!(seq_skip_stderr.contains("skipping corrupt RFC 7464 record"));
 
-    // 4. `stury check --sq` accurate RFC 7464 line numbers and multi-doc JSON support.
+    // 4-5. `stury check --sq` accurate line numbers & reject `--stream` under non-jq languages.
     let seq_lines = dir.write(
         "check_lines.json-seq",
         "\x1e{\"a\":1}\n\x1e{\"a\":2}\n\x1e{\"a\":3}\n",
     );
-    let chk_seq = cli_err_code(
+    let multi_json = dir.write("multi.json", "{\"a\":1}\n{\"a\":2}\n");
+    cli_err_contains(
         &[
             "check",
             "--sq",
@@ -2054,15 +1927,9 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
         ],
         None,
         1,
+        &[":3:6: error: no threes"],
     );
-    assert!(
-        chk_seq.as_str().contains(":3:6: error: no threes"),
-        "stderr: {}",
-        chk_seq.as_str()
-    );
-
-    let multi_json = dir.write("multi.json", "{\"a\":1}\n{\"a\":2}\n");
-    let chk_multi = cli_err_code(
+    cli_err_contains(
         &[
             "check",
             "--sq",
@@ -2071,107 +1938,51 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
         ],
         None,
         1,
+        &[":2:6: error: no twos"],
     );
-    assert!(
-        chk_multi.as_str().contains(":2:6: error: no twos"),
-        "stderr: {}",
-        chk_multi.as_str()
+    cli_err_contains(
+        &["--sq", "--stream", "input", simple_s],
+        None,
+        2,
+        &["--stream requires --jq"],
     );
+    cli_err_contains(
+        &["--sql", "--stream", "SELECT * FROM _", simple_s],
+        None,
+        2,
+        &["--stream requires --jq"],
+    );
+    cli_ok_raw(&["--stream", "-c", ".", simple_s], None);
 
-    // 5. Reject `--stream` under non-jq languages (exit 2) while keeping default/`--jq --stream` working.
-    for args in [
-        &["--sq", "--stream", "input", simple.to_str().unwrap()][..],
-        &[
-            "--sql",
-            "--stream",
-            "SELECT * FROM _",
-            simple.to_str().unwrap(),
-        ][..],
-    ] {
-        let out = cli_err_code(args, None, 2);
-        assert!(
-            out.as_str().contains("--stream requires --jq"),
-            "stderr: {}",
-            out.as_str()
-        );
-    }
-    cli_ok_raw(&["--stream", "-c", ".", simple.to_str().unwrap()], None);
-
-    // 6. `--to csv`/`--to tsv` on `sq` VM output AND `-e` on relational `yield false` with `--to csv`.
-    assert_eq!(
-        cli_ok(
-            &["--sq", "--to", "csv", "input", simple.to_str().unwrap()],
-            None
+    // 6-7. `--to csv`/`--to tsv`, `-e` exit codes, and `--args`/`--jsonargs` wired into `sq`.
+    cli_ok_cases(&[
+        (
+            &["--sq", "--to", "csv", "input", simple_s],
+            None,
+            "a,b\n1,hi\n",
         ),
-        "a,b\n1,hi\n"
-    );
-
-    assert_eq!(
-        cli_ok(
-            &["--sq", "--to", "tsv", "input", simple.to_str().unwrap()],
-            None
+        (
+            &["--sq", "--to", "tsv", "input", simple_s],
+            None,
+            "a\tb\n1\thi\n",
         ),
-        "a\tb\n1\thi\n"
-    );
-
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--sq",
                 "--to",
                 "csv",
                 "for r in input { yield { tag: f\"{r.a}:{r.b}\" } }",
-                ab_csv.to_str().unwrap(),
+                ab_s,
             ],
-            None
+            None,
+            "tag\n1:x\n2:y\n",
         ),
-        "tag\n1:x\n2:y\n"
-    );
-
-    cli_expect_raw(
-        &[
-            "--sq",
-            "--to",
-            "csv",
-            "-e",
-            "for r in input { yield false }",
-            ab_csv.to_str().unwrap(),
-        ],
-        None,
-        1,
-    );
-    cli_ok_raw(
-        &[
-            "--sq",
-            "--to",
-            "csv",
-            "-e",
-            "for r in input { yield true }",
-            ab_csv.to_str().unwrap(),
-        ],
-        None,
-    );
-    cli_expect_raw(
-        &[
-            "--sq",
-            "--to",
-            "csv",
-            "-e",
-            "for r in input { where false; yield true }",
-            ab_csv.to_str().unwrap(),
-        ],
-        None,
-        4,
-    );
-
-    // 7. `--args` / `--jsonargs` wired into `sq` `args.positional`.
-    assert_eq!(
-        cli_ok(&["--sq", "-n", "-c", "--args", "args", "foo", "bar"], None),
-        "{\"positional\":[\"foo\",\"bar\"]}\n"
-    );
-
-    assert_eq!(
-        cli_ok(
+        (
+            &["--sq", "-n", "-c", "--args", "args", "foo", "bar"],
+            None,
+            "{\"positional\":[\"foo\",\"bar\"]}\n",
+        ),
+        (
             &[
                 "--sq",
                 "-n",
@@ -2182,20 +1993,55 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
                 "\"hi\"",
                 "true",
             ],
-            None
+            None,
+            "[1,\"hi\",true]\n",
         ),
-        "[1,\"hi\",true]\n"
-    );
-
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--sq", "-n", "-c", "--arg", "k", "v", "--args", "args", "a", "b",
             ],
-            None
+            None,
+            "{\"k\":\"v\",\"positional\":[\"a\",\"b\"]}\n",
         ),
-        "{\"k\":\"v\",\"positional\":[\"a\",\"b\"]}\n"
-    );
+    ]);
+    cli_exit_cases(&[
+        (
+            &[
+                "--sq",
+                "--to",
+                "csv",
+                "-e",
+                "for r in input { yield false }",
+                ab_s,
+            ],
+            None,
+            1,
+        ),
+        (
+            &[
+                "--sq",
+                "--to",
+                "csv",
+                "-e",
+                "for r in input { yield true }",
+                ab_s,
+            ],
+            None,
+            0,
+        ),
+        (
+            &[
+                "--sq",
+                "--to",
+                "csv",
+                "-e",
+                "for r in input { where false; yield true }",
+                ab_s,
+            ],
+            None,
+            4,
+        ),
+    ]);
 
     // 8. YAML non-finite float keys in `JsonWriter::write_tree` preserve distinct names.
     let sb =
@@ -2203,13 +2049,11 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
             .unwrap();
     let tree = stury::formats::yaml::cst::parse_yaml_cst(sb).unwrap();
     let (tape, _, _) = stury::formats::yaml::cst::project_yaml_tape(&tree).unwrap();
-    let mut jw =
-        stury::formats::json::write::JsonWriter::new(stury::model::format::FormatId::Json, {
-            let mut __o = stury::model::write::WriteOptions::default();
-            __o.compact = true;
-            __o
-        })
-        .unwrap();
+    let mut jw = stury::formats::json::write::JsonWriter::new(
+        stury::model::format::FormatId::Json,
+        crate::common::compact_write_opts(),
+    )
+    .unwrap();
     let mut json_out = Vec::new();
     stury::model::write::FormatWriter::write_tree(&mut jw, &tape, None, &mut json_out).unwrap();
     assert_eq!(
@@ -2543,161 +2387,127 @@ fn cli_streaming_validate_nonroot_tape_pretty_incremental_lines_and_table_jq() {
 fn cli_all_formats_query_convert_and_sniff() {
     let dir = TempDir::new("all-formats");
 
-    // TOML: jq, sq, validate, fmt --to json, and stdin auto-sniffing.
+    // TOML, HCL, HTML5, INI, Dotenv, Java Properties, Lua table: query + validate + stdin sniff.
     let toml_src = "[server]\nhost = \"localhost\"\nport = 8080\n";
+    let html_src = "<!DOCTYPE html><html><body><div class=\"card\"><p>hello<br><img src=\"a.png\"><p>world</div></body></html>";
     let toml_file = dir.write("cfg.toml", toml_src);
-    assert_eq!(
-        cli_ok(
-            &["--jq", "-c", ".server.port", toml_file.to_str().unwrap()],
-            None
-        ),
-        "8080\n"
+    let hcl_file = dir.write("main.hcl", "region = \"us-east-1\"\nreplicas = 3\n");
+    let ini_file = dir.write("app.ini", "[db]\nhost = pg.local\nport = 5432\n");
+    let env_file = dir.write(".env", "APP_ENV=prod\nPORT=9000\n");
+    let prop_file = dir.write(
+        "app.properties",
+        "service.name = billing\nservice.port = 7070\n",
     );
+    let lua_file = dir.write("cfg.lua", "return { name = \"stury\", workers = 4 }\n");
 
-    assert_eq!(
-        cli_ok(
+    for f in [
+        &toml_file, &hcl_file, &ini_file, &env_file, &prop_file, &lua_file,
+    ] {
+        cli_ok_raw(&["validate", f.to_str().unwrap()], None);
+    }
+    cli_ok_cases(&[
+        (
+            &["--jq", "-c", ".server.port", toml_file.to_str().unwrap()],
+            None,
+            "8080\n",
+        ),
+        (
             &[
                 "--sq",
                 "-c",
                 "input.server.host",
                 toml_file.to_str().unwrap(),
             ],
-            None
+            None,
+            "\"localhost\"\n",
         ),
-        "\"localhost\"\n"
-    );
-
-    cli_ok_raw(&["validate", toml_file.to_str().unwrap()], None);
-
-    assert_eq!(
-        cli_ok(&["--jq", "-c", ".server.port"], Some(toml_src.as_bytes())),
-        "8080\n"
-    );
-
-    // HCL: jq, validate, fmt --to json.
-    let hcl_file = dir.write("main.hcl", "region = \"us-east-1\"\nreplicas = 3\n");
-    assert_eq!(
-        cli_ok(
+        (
+            &["--jq", "-c", ".server.port"],
+            Some(toml_src.as_bytes()),
+            "8080\n",
+        ),
+        (
             &["--jq", "-c", ".replicas", hcl_file.to_str().unwrap()],
-            None
+            None,
+            "3\n",
         ),
-        "3\n"
-    );
-    cli_expect_raw(&["validate", hcl_file.to_str().unwrap()], None, 0);
-
-    // HTML5: WHATWG tolerant parsing (unclosed <p>, void <br>/<img> that strict XML rejects) + stdin sniff.
-    let html_src = "<!DOCTYPE html><html><body><div class=\"card\"><p>hello<br><img src=\"a.png\"><p>world</div></body></html>";
-    assert_eq!(
-        cli_ok(
+        (
             &["--from", "html", "--css", "p text{}"],
-            Some(html_src.as_bytes())
+            Some(html_src.as_bytes()),
+            "hello\nworld\n",
         ),
-        "hello\nworld\n"
-    );
-
-    assert_eq!(
-        cli_ok(&["--css", "div.card p text{}"], Some(html_src.as_bytes())),
-        "hello\nworld\n"
-    );
-
-    // INI: jq, validate, fmt --to json.
-    let ini_file = dir.write("app.ini", "[db]\nhost = pg.local\nport = 5432\n");
-    assert_eq!(
-        cli_ok(
+        (
+            &["--css", "div.card p text{}"],
+            Some(html_src.as_bytes()),
+            "hello\nworld\n",
+        ),
+        (
             &["--jq", "-r", ".db.host", ini_file.to_str().unwrap()],
-            None
+            None,
+            "pg.local\n",
         ),
-        "pg.local\n"
-    );
-    cli_expect_raw(&["validate", ini_file.to_str().unwrap()], None, 0);
-
-    // Dotenv: `.env` basename auto-detection without `--from`.
-    let env_file = dir.write(".env", "APP_ENV=prod\nPORT=9000\n");
-    assert_eq!(
-        cli_ok(
+        (
             &["--jq", "-r", ".APP_ENV", env_file.to_str().unwrap()],
-            None
+            None,
+            "prod\n",
         ),
-        "prod\n"
-    );
-    cli_expect_raw(&["validate", env_file.to_str().unwrap()], None, 0);
-
-    // Java Properties: jq, validate, fmt --to json.
-    let prop_file = dir.write(
-        "app.properties",
-        "service.name = billing\nservice.port = 7070\n",
-    );
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--jq",
                 "-r",
                 ".\"service.name\"",
                 prop_file.to_str().unwrap(),
             ],
-            None
+            None,
+            "billing\n",
         ),
-        "billing\n"
-    );
-    cli_expect_raw(&["validate", prop_file.to_str().unwrap()], None, 0);
-
-    // Lua table: jq, validate, fmt --to json.
-    let lua_file = dir.write("cfg.lua", "return { name = \"stury\", workers = 4 }\n");
-    assert_eq!(
-        cli_ok(
+        (
             &["--jq", "-c", ".workers", lua_file.to_str().unwrap()],
-            None
+            None,
+            "4\n",
         ),
-        "4\n"
-    );
-    cli_expect_raw(&["validate", lua_file.to_str().unwrap()], None, 0);
+    ]);
 
-    // CBOR: JSON -> CBOR -> NDJSON + jq + validate.
+    // CBOR & MessagePack: JSON -> binary -> query + validate.
     let cbor_bytes = cli_ok_raw(
         &["fmt", "--from", "json", "--to", "cbor"],
         Some(b"{\"k\":\"v\",\"n\":42}"),
     )
     .stdout;
     assert!(!cbor_bytes.is_empty());
-
-    assert_eq!(
-        cli_ok(
-            &["fmt", "--from", "cbor", "--to", "ndjson"],
-            Some(&cbor_bytes)
-        )
-        .trim(),
-        "{\"k\":\"v\",\"n\":42}"
-    );
-
-    assert_eq!(
-        cli_ok(&["--jq", "-c", "--from", "cbor", ".n"], Some(&cbor_bytes)),
-        "42\n"
-    );
-    cli_expect_raw(&["validate", "--from", "cbor"], Some(&cbor_bytes), 0);
-
-    // MessagePack: JSON -> MsgPack -> JSON + jq + validate.
     let mp_bytes = cli_ok_raw(
         &["fmt", "--from", "json", "--to", "msgpack"],
         Some(b"{\"flag\":true,\"score\":99}"),
     )
     .stdout;
-    assert_eq!(
-        cli_ok(
-            &["--jq", "-c", "--from", "msgpack", ".score"],
-            Some(&mp_bytes)
+    cli_ok_cases(&[
+        (
+            &["fmt", "--from", "cbor", "--to", "ndjson"],
+            Some(&cbor_bytes),
+            "{\"k\":\"v\",\"n\":42}\n",
         ),
-        "99\n"
-    );
-    cli_expect_raw(&["validate", "--from", "msgpack"], Some(&mp_bytes), 0);
+        (
+            &["--jq", "-c", "--from", "cbor", ".n"],
+            Some(&cbor_bytes),
+            "42\n",
+        ),
+        (
+            &["--jq", "-c", "--from", "msgpack", ".score"],
+            Some(&mp_bytes),
+            "99\n",
+        ),
+    ]);
+    cli_exit_cases(&[
+        (&["validate", "--from", "cbor"], Some(&cbor_bytes), 0),
+        (&["validate", "--from", "msgpack"], Some(&mp_bytes), 0),
+    ]);
 
-    // Tabular seed CSV -> Arrow IPC, XLSX, ODS -> query via --sql, --jq, --sq, validate, fmt.
+    // Tabular seed CSV -> Arrow IPC, XLSX, ODS -> query via --sql, fmt, validate.
     let csv_file = dir.write(
         "sales.csv",
         "id,name,amt\n1,alice,10\n2,bob,25\n3,carol,15\n",
     );
-
-    // Arrow IPC round-trip + SQL + jq + stdin magic sniff (`ARROW1`).
-    let arrow_out = run_cli(
+    let arrow_out = cli_ok_raw(
         &[
             "--sql",
             "--to",
@@ -2707,10 +2517,9 @@ fn cli_all_formats_query_convert_and_sniff() {
         ],
         None,
     );
-    assert_eq!(code_of(&arrow_out), 0, "stderr: {}", stderr_str(&arrow_out));
     let arrow_file = dir.write("sales.arrow", &arrow_out.stdout);
-    assert_eq!(
-        cli_ok(
+    cli_ok_cases(&[
+        (
             &[
                 "--sql",
                 "--to",
@@ -2718,37 +2527,31 @@ fn cli_all_formats_query_convert_and_sniff() {
                 "SELECT name, amt FROM _ WHERE amt >= 15 ORDER BY id",
                 arrow_file.to_str().unwrap(),
             ],
-            None
+            None,
+            "name,amt\nbob,25\ncarol,15\n",
         ),
-        "name,amt\nbob,25\ncarol,15\n"
-    );
-
-    assert_eq!(
-        cli_ok(
+        (
             &["--sql", "-c", "SELECT SUM(amt) AS total FROM _"],
-            Some(&arrow_out.stdout)
+            Some(&arrow_out.stdout),
+            "{\"total\":50}\n",
         ),
-        "{\"total\":50}\n"
-    );
-    cli_expect_raw(&["validate", arrow_file.to_str().unwrap()], None, 0);
+    ]);
+    cli_ok_raw(&["validate", arrow_file.to_str().unwrap()], None);
 
-    // XLSX & ODS round-trip + SQL + fmt --to csv / --to json + jq + validate.
-    for (ext, fmt_name) in [("xlsx", "xlsx"), ("ods", "ods")] {
-        let sheet_file = dir.write(
-            &format!("sales.{ext}"),
-            &cli_ok_raw(
-                &[
-                    "--sql",
-                    "--to",
-                    fmt_name,
-                    "SELECT * FROM _",
-                    csv_file.to_str().unwrap(),
-                ],
-                None,
-            )
-            .stdout,
-        );
-
+    for ext in ["xlsx", "ods"] {
+        let bytes = cli_ok_raw(
+            &[
+                "--sql",
+                "--to",
+                ext,
+                "SELECT * FROM _",
+                csv_file.to_str().unwrap(),
+            ],
+            None,
+        )
+        .stdout;
+        let sheet_file = dir.write(&format!("sales.{ext}"), &bytes);
+        let sf = sheet_file.to_str().unwrap();
         assert_eq!(
             cli_ok(
                 &[
@@ -2756,26 +2559,15 @@ fn cli_all_formats_query_convert_and_sniff() {
                     "--to",
                     "csv",
                     "SELECT name FROM _ WHERE amt > 12 ORDER BY id",
-                    sheet_file.to_str().unwrap(),
+                    sf
                 ],
                 None
             ),
             "name\nbob\ncarol\n"
         );
-
-        assert!(
-            cli_ok(&["fmt", "--to", "csv", sheet_file.to_str().unwrap()], None).contains("alice")
-        );
-
-        assert!(
-            cli_ok(
-                &["fmt", "-c", "--to", "json", sheet_file.to_str().unwrap()],
-                None
-            )
-            .contains("\"bob\"")
-        );
-
-        cli_expect_raw(&["validate", sheet_file.to_str().unwrap()], None, 0);
+        cli_ok_contains(&["fmt", "--to", "csv", sf], None, &["alice"]);
+        cli_ok_contains(&["fmt", "-c", "--to", "json", sf], None, &["\"bob\""]);
+        cli_ok_raw(&["validate", sf], None);
     }
 }
 
@@ -4080,40 +3872,18 @@ fn cli_ux_limits_crlf_raw_input_and_tty_guards() {
         "\"alpha\"\n\"beta\"\n\"gamma\"\n"
     );
 
-    // `--max-depth` and `--max-nodes` enforced consistently across validate, fmt, and query.
     let deep_yaml = dir.write("deep.yaml", "a:\n  b:\n    c: 1\n");
-    cli_expect_raw(
-        &["validate", "--max-depth", "2", deep_yaml.to_str().unwrap()],
-        None,
-        5,
-    );
-    cli_expect_raw(
-        &["fmt", "--max-depth", "2", deep_yaml.to_str().unwrap()],
-        None,
-        5,
-    );
-    cli_expect_raw(
-        &["--jq", "--max-depth", "2", ".", deep_yaml.to_str().unwrap()],
-        None,
-        5,
-    );
-
     let many_json = dir.write("many.json", r#"{"a":1,"b":2,"c":3,"d":4}"#);
-    cli_expect_raw(
-        &["validate", "--max-nodes", "4", many_json.to_str().unwrap()],
-        None,
-        5,
-    );
-    cli_expect_raw(
-        &["fmt", "--max-nodes", "4", many_json.to_str().unwrap()],
-        None,
-        5,
-    );
-    cli_expect_raw(
-        &["--jq", "--max-nodes", "4", ".", many_json.to_str().unwrap()],
-        None,
-        5,
-    );
+    let dy = deep_yaml.to_str().unwrap();
+    let mj = many_json.to_str().unwrap();
+    cli_exit_cases(&[
+        (&["validate", "--max-depth", "2", dy], None, 5),
+        (&["fmt", "--max-depth", "2", dy], None, 5),
+        (&["--jq", "--max-depth", "2", ".", dy], None, 5),
+        (&["validate", "--max-nodes", "4", mj], None, 5),
+        (&["fmt", "--max-nodes", "4", mj], None, 5),
+        (&["--jq", "--max-nodes", "4", ".", mj], None, 5),
+    ]);
 
     // Real PTY tests on Unix: binary stdout refusal (exit 2) + `--force` override + TTY stdin refusal on `check`/`fmt`.
     #[cfg(unix)]
@@ -4320,8 +4090,7 @@ fn explain_ux_polish_contracts() {
         stderr_str(&sq_def)
     );
 
-    // 3. `--sql --explain` and relational `--sq --explain` print `== Optimizer Stats ==`.
-    let sql_err = cli_err_code(
+    cli_err_contains(
         &[
             "--sql",
             "--explain",
@@ -4330,16 +4099,14 @@ fn explain_ux_polish_contracts() {
         ],
         None,
         0,
+        &[
+            "== Logical Plan ==",
+            "== Optimized Physical Plan ==",
+            "== Optimizer Stats ==",
+            "predicates_pushed=",
+        ],
     );
-    assert!(sql_err.contains("== Logical Plan =="), "{sql_err}");
-    assert!(
-        sql_err.contains("== Optimized Physical Plan =="),
-        "{sql_err}"
-    );
-    assert!(sql_err.contains("== Optimizer Stats =="), "{sql_err}");
-    assert!(sql_err.contains("predicates_pushed="), "{sql_err}");
-
-    let sq_rel = cli_err_code(
+    cli_err_contains(
         &[
             "--sq",
             "--explain",
@@ -4348,11 +4115,7 @@ fn explain_ux_polish_contracts() {
         ],
         None,
         0,
-    );
-    assert!(
-        sq_rel.as_str().contains("== Optimizer Stats =="),
-        "{}",
-        sq_rel.as_str()
+        &["== Optimizer Stats =="],
     );
 
     // 4. Readable `NavPlan` formatting (`--css`, `--jsonpath`, `--xpath`) without raw Debug dumps.
@@ -4382,14 +4145,11 @@ fn explain_ux_polish_contracts() {
             "Child::key(\"items\")",
         ),
     ] {
-        let err = cli_err_code(&[flag, "--explain", query], None, 0);
-        assert!(
-            err.contains(expected_strategy),
-            "expected {expected_strategy} for {flag} `{query}`:\n{err}"
-        );
-        assert!(
-            err.contains(expected_step),
-            "expected {expected_step} for {flag} `{query}`:\n{err}"
+        let err = cli_err_contains(
+            &[flag, "--explain", query],
+            None,
+            0,
+            &[expected_strategy, expected_step],
         );
         assert!(
             !err.contains("NavPlan {")
@@ -4400,7 +4160,7 @@ fn explain_ux_polish_contracts() {
     }
 
     // 5. `--sql --explain-analyze` clearly distinguishes per-operator CPU time vs total wall time.
-    let ea_err = cli_err_code(
+    cli_err_contains(
         &[
             "--sql",
             "--explain-analyze",
@@ -4411,12 +4171,11 @@ fn explain_ux_polish_contracts() {
         ],
         None,
         0,
-    );
-    assert!(ea_err.contains("== Execution Profile =="), "{ea_err}");
-    assert!(ea_err.contains("CPU Time"), "{ea_err}");
-    assert!(
-        ea_err.contains("(wall; summed operator CPU time:"),
-        "{ea_err}"
+        &[
+            "== Execution Profile ==",
+            "CPU Time",
+            "(wall; summed operator CPU time:",
+        ],
     );
 }
 
@@ -4729,10 +4488,21 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         cli_ok(&["inspect", "-c", xlsx_p.to_str().unwrap()], None).contains("\"sheet_count\":2")
     );
 
-    // 5. `--expand-env` on Dotenv, CSV `--comment` & `--all-strings`, `--from toml:1.0`, `--to arrow:stream`.
+    // 5-9. `--expand-env`, CSV `--comment`/`--all-strings`, TOML 1.0 vs 1.1, Arrow stream, `--peg -R`, CSS `table{}`, `edit`, `--facts-policy warn`, `diff --stat`, batch `validate`, hints, `--help`.
     let env_f = dir.write("app.env", "BASE=hello\nGREET=${BASE}_world\n");
-    assert_eq!(
-        cli_ok(
+    let csv_cm = dir.write("cm.csv", "# comment\nid,zip\n1,00123\n");
+    let toml11 = dir.write("t11.toml", "a = {\n  x = 1,\n}\n");
+    let html_tbl = b"<table><thead><tr><th>Name</th><th>Age</th></tr></thead><tbody><tr><td>Ada</td><td>36</td></tr><tr><td>Bob</td><td>40</td></tr></tbody></table>";
+    let ed_f = dir.write("ed.json", "{\"a.b\": [1, 2], \"name\": \"old\"}\n");
+    let jc_warn = dir.write("w.jsonc", "// hi\n{\"a\": 1}\n");
+    let d1 = dir.write("d1.json", "{\"keep\":1,\"gone\":42}\n");
+    let d2 = dir.write("d2.json", "{\"keep\":1,\"added\":9}\n");
+    let bad1 = dir.write("bad1.json", "{\"a\": bad}");
+    let bad2 = dir.write("bad2.json", "{\"b\": [1,]}");
+    let xml_ns = b"<root xmlns=\"http://example.com/ns\"><item>hi</item></root>";
+
+    cli_ok_cases(&[
+        (
             &[
                 "--jq",
                 "-r",
@@ -4740,13 +4510,16 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
                 ".GREET",
                 env_f.to_str().unwrap(),
             ],
-            None
+            None,
+            "hello_world\n",
         ),
-        "hello_world\n"
-    );
-
-    let csv_cm = dir.write("cm.csv", "# comment\nid,zip\n1,00123\n");
-    let csv_out = cli_ok(
+        (
+            &["--peg", "-R", "-c", "main <- k:[a-z]+ '=' v:[0-9]+:int"],
+            Some(b"foo=1\nbar=2\n"),
+            "{\"k\":\"foo\",\"v\":1}\n{\"k\":\"bar\",\"v\":2}\n",
+        ),
+    ]);
+    cli_ok_contains(
         &[
             "--sql",
             "-c",
@@ -4757,52 +4530,37 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
             csv_cm.to_str().unwrap(),
         ],
         None,
+        &["\"00123\""],
     );
-    assert!(
-        csv_out.as_str().contains("\"00123\""),
-        "{}",
-        csv_out.as_str()
-    );
-
-    // TOML 1.0 rejects multiline inline tables, while default 1.1 accepts them.
-    let toml11 = dir.write("t11.toml", "a = {\n  x = 1,\n}\n");
-    cli_expect_raw(&["validate", toml11.to_str().unwrap()], None, 0);
-    cli_expect_raw(
-        &["validate", "--from", "toml:1.0", toml11.to_str().unwrap()],
-        None,
-        5,
-    );
-
+    cli_exit_cases(&[
+        (&["validate", toml11.to_str().unwrap()], None, 0),
+        (
+            &["validate", "--from", "toml:1.0", toml11.to_str().unwrap()],
+            None,
+            5,
+        ),
+    ]);
     assert!(
         !cli_ok_raw(&["fmt", "--to", "arrow:stream", c1.to_str().unwrap()], None)
             .stdout
             .starts_with(b"ARROW1"),
         "stream framing must not start with ARROW1"
     );
-
-    // 6. `--peg -R` line-by-line streaming.
-    assert_eq!(
-        cli_ok(
-            &["--peg", "-R", "-c", "main <- k:[a-z]+ '=' v:[0-9]+:int"],
-            Some(b"foo=1\nbar=2\n")
-        ),
-        "{\"k\":\"foo\",\"v\":1}\n{\"k\":\"bar\",\"v\":2}\n"
-    );
-
-    // 7. CSS `table{}` HTML table-to-rows extraction.
-    let html_tbl = b"<table><thead><tr><th>Name</th><th>Age</th></tr></thead><tbody><tr><td>Ada</td><td>36</td></tr><tr><td>Bob</td><td>40</td></tr></tbody></table>";
-    let ctbl_s = cli_ok(
+    cli_ok_contains(
         &["--css", "--from", "html", "-c", "table table{}"],
         Some(html_tbl),
+        &[
+            "{\"Name\":\"Ada\",\"Age\":\"36\"}",
+            "{\"Name\":\"Bob\",\"Age\":\"40\"}",
+        ],
     );
-    assert!(
-        ctbl_s.contains("{\"Name\":\"Ada\",\"Age\":\"36\"}")
-            && ctbl_s.contains("{\"Name\":\"Bob\",\"Age\":\"40\"}"),
-        "{ctbl_s}"
+    cli_ok_contains(
+        &["edit", "--create", ".extra = true", ed_f.to_str().unwrap()],
+        None,
+        &["\"extra\": true"],
     );
+    cli_ok_contains(&["edit", "--help"], None, &["EDIT GRAMMAR"]);
 
-    // 8. `edit --diff`, `."quoted"`, negative index `[-1]`, `--create`, and path-aware `did_you_mean`.
-    let ed_f = dir.write("ed.json", "{\"a.b\": [1, 2], \"name\": \"old\"}\n");
     let eds = cli_expect(
         &[
             "edit",
@@ -4818,40 +4576,6 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         eds.contains("---") && eds.contains("+++") && eds.contains("99"),
         "{eds}"
     );
-
-    assert!(
-        cli_ok(
-            &["edit", "--create", ".extra = true", ed_f.to_str().unwrap()],
-            None
-        )
-        .contains("\"extra\": true")
-    );
-
-    let ed_typo = cli_err_code(&["edit", ".naem = \"x\"", ed_f.to_str().unwrap()], None, 5);
-    assert!(
-        ed_typo.as_str().contains("did you mean 'name'"),
-        "{}",
-        ed_typo.as_str()
-    );
-
-    // 9. `--facts-policy warn`, `diff --stat` + removed values, batch `validate`, cross-dialect hints, XML xmlns hint, per-subcommand `--help`.
-    let jc_warn = dir.write("w.jsonc", "// hi\n{\"a\": 1}\n");
-    let fw_stderr = cli_err_code(
-        &[
-            "fmt",
-            "--to",
-            "json",
-            "--facts-policy",
-            "warn",
-            jc_warn.to_str().unwrap(),
-        ],
-        None,
-        0,
-    );
-    assert!(fw_stderr.contains("comment"), "{fw_stderr}");
-
-    let d1 = dir.write("d1.json", "{\"keep\":1,\"gone\":42}\n");
-    let d2 = dir.write("d2.json", "{\"keep\":1,\"added\":9}\n");
     let ds = cli_expect(
         &["diff", "--stat", d1.to_str().unwrap(), d2.to_str().unwrap()],
         None,
@@ -4863,42 +4587,44 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         "{ds}"
     );
 
-    let bad1 = dir.write("bad1.json", "{\"a\": bad}");
-    let bad2 = dir.write("bad2.json", "{\"b\": [1,]}");
-    let bv_err = cli_err_code(
+    cli_err_contains(
+        &["edit", ".naem = \"x\"", ed_f.to_str().unwrap()],
+        None,
+        5,
+        &["did you mean 'name'"],
+    );
+    cli_err_contains(
+        &[
+            "fmt",
+            "--to",
+            "json",
+            "--facts-policy",
+            "warn",
+            jc_warn.to_str().unwrap(),
+        ],
+        None,
+        0,
+        &["comment"],
+    );
+    cli_err_contains(
         &["validate", bad1.to_str().unwrap(), bad2.to_str().unwrap()],
         None,
         5,
+        &["bad1.json", "bad2.json", " | "],
     );
-    assert!(
-        bv_err.contains("bad1.json") && bv_err.contains("bad2.json") && bv_err.contains(" | "),
-        "{bv_err}"
+    cli_err_contains(
+        &["SELECT * FROM _", c1.to_str().unwrap()],
+        None,
+        3,
+        &["--sql"],
     );
-
-    let sq_hint = cli_err_code(&["SELECT * FROM _", c1.to_str().unwrap()], None, 3);
-    assert!(sq_hint.as_str().contains("--sql"), "{}", sq_hint.as_str());
-
-    let xml_ns = b"<root xmlns=\"http://example.com/ns\"><item>hi</item></root>";
-    let x_zero = cli_err_code(&["--xpath", "--from", "xml", "//item"], Some(xml_ns), 0);
-    assert!(
-        x_zero.as_str().contains("--xpath-ns"),
-        "{}",
-        x_zero.as_str()
+    cli_err_contains(
+        &["--xpath", "--from", "xml", "//item"],
+        Some(xml_ns),
+        0,
+        &["--xpath-ns"],
     );
-
-    let sub_h = cli_ok(&["edit", "--help"], None);
-    assert!(
-        sub_h.as_str().contains("EDIT GRAMMAR"),
-        "{}",
-        sub_h.as_str()
-    );
-
-    let bad_flag = cli_err_code(&["--compct-output"], None, 2);
-    assert!(
-        bad_flag.as_str().contains("--compact-output"),
-        "{}",
-        bad_flag.as_str()
-    );
+    cli_err_contains(&["--compct-output"], None, 2, &["--compact-output"]);
 }
 
 #[test]
@@ -5039,67 +4765,81 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
     // and report exit 5 on corrupt compressed streams.
     let big_nd: Vec<u8> = "{\"a\":1}\n".repeat(4096).into_bytes();
     let gz_p = dir.write("big.ndjson.gz", make_gzip(&big_nd));
-    cli_expect_raw(
-        &[
-            "--jq",
-            "--max-memory",
-            "1024",
-            "-c",
-            ".a",
-            gz_p.to_str().unwrap(),
-        ],
-        None,
-        5,
+    let zst_p = dir.write(
+        "big.ndjson.zst",
+        zstd::stream::encode_all(big_nd.as_slice(), 1).unwrap(),
     );
-
-    let zst_bytes = zstd::stream::encode_all(big_nd.as_slice(), 1).unwrap();
-    let zst_p = dir.write("big.ndjson.zst", &zst_bytes);
-    cli_expect_raw(
-        &[
-            "--jq",
-            "--max-memory",
-            "1024",
-            "-c",
-            ".a",
-            zst_p.to_str().unwrap(),
-        ],
-        None,
-        5,
-    );
-
     let mut lz4_bytes = Vec::new();
     stury::io::compress::compress_lz4_frame(&big_nd, &mut lz4_bytes).unwrap();
     let lz4_p = dir.write("big.ndjson.lz4", &lz4_bytes);
-    cli_expect_raw(
-        &[
-            "--jq",
-            "--max-memory",
-            "1024",
-            "-c",
-            ".a",
-            lz4_p.to_str().unwrap(),
-        ],
-        None,
-        5,
-    );
-
-    // Corrupt `.ndjson.gz` / `.ndjson.zst` must exit 5 (runtime), not 2 (usage).
     let bad_gz = dir.write(
         "bad.ndjson.gz",
         b"\x1F\x8B\x08\x00\x00\x00\x00\x00\x00\xFFbad!",
     );
-    cli_expect_raw(&["--jq", "-c", ".", bad_gz.to_str().unwrap()], None, 5);
     let bad_zst = dir.write("bad.ndjson.zst", b"\x28\xB5\x2F\xFD\x00\x00\xFF\xFFbad!");
-    cli_expect_raw(&["--jq", "-c", ".", bad_zst.to_str().unwrap()], None, 5);
-
-    // `fmt --diff -C` must NOT inject ANSI escapes into JSON before diffing.
     let clean_j = dir.write("clean.json", "{\n  \"a\": 1\n}\n");
-    assert!(cli_ok(&["fmt", "--diff", "-C", clean_j.to_str().unwrap()], None).is_empty());
-
-    // `--sq` & `check --sq` honor `--expand-env` (Dotenv) and `--from toml:1.0`.
     let env_f = dir.write("sq.env", "A=hello\nB=${A}_sq\n");
-    assert_eq!(
-        cli_ok(
+    let t11 = dir.write("sq_t11.toml", "a = {\n  x = 1,\n}\n");
+
+    for p in [&gz_p, &zst_p, &lz4_p] {
+        cli_expect_raw(
+            &[
+                "--jq",
+                "--max-memory",
+                "1024",
+                "-c",
+                ".a",
+                p.to_str().unwrap(),
+            ],
+            None,
+            5,
+        );
+    }
+    cli_exit_cases(&[
+        (&["--jq", "-c", ".", bad_gz.to_str().unwrap()], None, 5),
+        (&["--jq", "-c", ".", bad_zst.to_str().unwrap()], None, 5),
+        (
+            &[
+                "check",
+                "--sq",
+                "--expand-env",
+                "assert input.B == 'hello_sq'",
+                env_f.to_str().unwrap(),
+            ],
+            None,
+            0,
+        ),
+        (
+            &[
+                "--sq",
+                "--from",
+                "toml:1.0",
+                "input.a.x",
+                t11.to_str().unwrap(),
+            ],
+            None,
+            5,
+        ),
+        (
+            &[
+                "check",
+                "--sq",
+                "--from",
+                "toml:1.0",
+                "assert input.a.x == 1",
+                t11.to_str().unwrap(),
+            ],
+            None,
+            5,
+        ),
+    ]);
+    cli_ok_cases(&[
+        (
+            &["fmt", "--diff", "-C", clean_j.to_str().unwrap()],
+            None,
+            "",
+        ),
+        (
             &[
                 "--sq",
                 "-r",
@@ -5107,46 +4847,10 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
                 "input.B",
                 env_f.to_str().unwrap(),
             ],
-            None
+            None,
+            "hello_sq\n",
         ),
-        "hello_sq\n"
-    );
-
-    cli_ok_raw(
-        &[
-            "check",
-            "--sq",
-            "--expand-env",
-            "assert input.B == 'hello_sq'",
-            env_f.to_str().unwrap(),
-        ],
-        None,
-    );
-
-    let t11 = dir.write("sq_t11.toml", "a = {\n  x = 1,\n}\n");
-    cli_expect_raw(
-        &[
-            "--sq",
-            "--from",
-            "toml:1.0",
-            "input.a.x",
-            t11.to_str().unwrap(),
-        ],
-        None,
-        5,
-    );
-    cli_expect_raw(
-        &[
-            "check",
-            "--sq",
-            "--from",
-            "toml:1.0",
-            "assert input.a.x == 1",
-            t11.to_str().unwrap(),
-        ],
-        None,
-        5,
-    );
+    ]);
 
     // `--sheet` honored on `fmt --to json`, `validate`, and `--jsonpath` for XLSX.
     use stury::formats::sheet::{
@@ -5507,23 +5211,22 @@ fn dbsty_cli_lifecycle_sql_sq_inspect_export_and_verify() {
 
     assert!(cli_ok(&["db", "export", db_arg, "orders", "--table"], None).contains("(3 rows)"));
 
-    // 7. `stury inspect my.dbsty/` and `stury db status` (JSON + YAML).
-    let insp_s = cli_ok(&["inspect", "-c", &db_arg_slash], None);
-    assert!(
-        insp_s.contains("\"format\":\"dbsty\"")
-            && insp_s.contains("\"published_commit_seq\":3")
-            && insp_s.contains("\"name\":\"users\"")
-            && insp_s.contains("\"name\":\"orders\"")
-            && insp_s.contains("\"primary_key\":[\"id\"]")
-            && insp_s.contains("\"segment_count\":"),
-        "{insp_s}"
+    cli_ok_contains(
+        &["inspect", "-c", &db_arg_slash],
+        None,
+        &[
+            "\"format\":\"dbsty\"",
+            "\"published_commit_seq\":3",
+            "\"name\":\"users\"",
+            "\"name\":\"orders\"",
+            "\"primary_key\":[\"id\"]",
+            "\"segment_count\":",
+        ],
     );
-
-    let st_yaml = cli_ok(&["db", "status", db_arg, "--to", "yaml"], None);
-    assert!(
-        st_yaml.as_str().contains("published_commit_seq: 3"),
-        "{}",
-        st_yaml.as_str()
+    cli_ok_contains(
+        &["db", "status", db_arg, "--to", "yaml"],
+        None,
+        &["published_commit_seq: 3"],
     );
 
     // 8. Compact (budgeted + full) and verify clean -> corrupt detection (exit 5).
@@ -5531,15 +5234,15 @@ fn dbsty_cli_lifecycle_sql_sq_inspect_export_and_verify() {
         &["db", "compact", "-c", db_arg, "--budget-bytes", "8192"],
         None,
     );
-    assert!(cli_ok(&["db", "compact", "-c", db_arg], None).contains("\"merged_segments\":"));
-
-    let ver_ok = run_cli(&["db", "verify", "-c", db_arg], None);
-    assert_eq!(code_of(&ver_ok), 0, "stderr={}", stderr_str(&ver_ok));
-    assert!(
-        stdout_str(&ver_ok).contains("\"status\":\"ok\"")
-            && stdout_str(&ver_ok).contains("\"live_tables\":2"),
-        "{}",
-        stdout_str(&ver_ok)
+    cli_ok_contains(
+        &["db", "compact", "-c", db_arg],
+        None,
+        &["\"merged_segments\":"],
+    );
+    cli_ok_contains(
+        &["db", "verify", "-c", db_arg],
+        None,
+        &["\"status\":\"ok\"", "\"live_tables\":2"],
     );
 
     // Corrupt a live SEG-*.sty file -> `db verify` must exit 5!

@@ -30,43 +30,50 @@ use crate::sim_vfs::{
 // Shared Schema & Row Helpers
 // ============================================================================
 
+fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
+    ColumnSpec {
+        name: String::from(name),
+        logical_type,
+        nullable,
+    }
+}
+
+fn open_rw(vfs: &Arc<SimVfs>, opts: DbOptions) -> Result<Arc<DbEngine>, DbError> {
+    DbEngine::open(Arc::clone(vfs) as Arc<dyn StoreVfs>, opts)
+}
+
+fn reopen_rw(vfs: &Arc<SimVfs>, mut opts: DbOptions) -> Result<Arc<DbEngine>, DbError> {
+    opts.create_if_missing = false;
+    open_rw(vfs, opts)
+}
+
+fn open_ro(vfs: &Arc<SimVfs>) -> Result<Arc<DbEngine>, DbError> {
+    DbEngine::open_read_only(Arc::clone(vfs) as Arc<dyn StoreVfs>, DbOptions::read_only())
+}
+
+fn put_rows(
+    w: &mut stury::ops::store::WriteTx,
+    table: &str,
+    rows: impl IntoIterator<Item = Vec<ScalarValue>>,
+) {
+    for row in rows {
+        w.put(table, row).unwrap();
+    }
+}
+
 fn users_cols() -> Vec<ColumnSpec> {
     vec![
-        ColumnSpec {
-            name: String::from("id"),
-            logical_type: LogicalType::Int64,
-            nullable: false,
-        },
-        ColumnSpec {
-            name: String::from("name"),
-            logical_type: LogicalType::Utf8,
-            nullable: true,
-        },
-        ColumnSpec {
-            name: String::from("score"),
-            logical_type: LogicalType::Float64,
-            nullable: true,
-        },
+        col("id", LogicalType::Int64, false),
+        col("name", LogicalType::Utf8, true),
+        col("score", LogicalType::Float64, true),
     ]
 }
 
 fn blobs_cols() -> Vec<ColumnSpec> {
     vec![
-        ColumnSpec {
-            name: String::from("id"),
-            logical_type: LogicalType::Int64,
-            nullable: false,
-        },
-        ColumnSpec {
-            name: String::from("tag"),
-            logical_type: LogicalType::Utf8,
-            nullable: false,
-        },
-        ColumnSpec {
-            name: String::from("payload"),
-            logical_type: LogicalType::Utf8,
-            nullable: true,
-        },
+        col("id", LogicalType::Int64, false),
+        col("tag", LogicalType::Utf8, false),
+        col("payload", LogicalType::Utf8, true),
     ]
 }
 
@@ -195,7 +202,7 @@ fn run_crash_prefix_workload(
     opts: &DbOptions,
     oracle: &mut ShadowOracle,
 ) -> bool {
-    let Ok(db) = DbEngine::open(Arc::clone(vfs) as Arc<dyn StoreVfs>, opts.clone()) else {
+    let Ok(db) = open_rw(vfs, opts.clone()) else {
         return false;
     };
 
@@ -371,13 +378,10 @@ fn verify_crash_point(
     let durable_files = vfs.durable_file_names();
     let has_durable_current = durable_files.iter().any(|n| n == "CURRENT");
 
-    let mut reopen_opts = opts.clone();
-    reopen_opts.create_if_missing = false;
-
     if !has_durable_current {
         // Crashed during initial bootstrap before CURRENT became durable: reopen must return
         // a clean typed error (never panic!).
-        let res = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, reopen_opts);
+        let res = reopen_rw(&vfs, opts);
         assert!(
             matches!(
                 res,
@@ -391,12 +395,11 @@ fn verify_crash_point(
 
     // CURRENT is durable: recovery MUST succeed, preserve all durable commits, pass verify(),
     // and survive a subsequent write + flush_and_checkpoint + reopen cycle!
-    let db_rec = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, reopen_opts.clone())
-        .unwrap_or_else(|e| {
-            panic!(
-                "[{ctx}] recovery DbEngine::open failed after crash: {e}; durable_files={durable_files:?}"
-            )
-        });
+    let db_rec = reopen_rw(&vfs, opts).unwrap_or_else(|e| {
+        panic!(
+            "[{ctx}] recovery DbEngine::open failed after crash: {e}; durable_files={durable_files:?}"
+        )
+    });
     oracle.verify_and_adopt_recovery(&db_rec, ctx);
     ShadowOracle::assert_zero_leaks(&db_rec, &vfs, false, ctx);
 
@@ -423,11 +426,8 @@ fn verify_crash_point(
         .unwrap_or_else(|e| panic!("[{ctx}] post-crash close failed: {e}"));
     drop(db_rec);
 
-    let ro = DbEngine::open_read_only(
-        Arc::clone(&vfs) as Arc<dyn StoreVfs>,
-        DbOptions::read_only(),
-    )
-    .unwrap_or_else(|e| panic!("[{ctx}] post-crash read-only reopen failed: {e}"));
+    let ro =
+        open_ro(&vfs).unwrap_or_else(|e| panic!("[{ctx}] post-crash read-only reopen failed: {e}"));
     oracle.verify_and_adopt_recovery(&ro, ctx);
     ShadowOracle::assert_zero_leaks(&ro, &vfs, true, ctx);
 
@@ -457,11 +457,7 @@ pub fn run_exhaustive_crash_prefix_sweep() -> (u64, u64, usize) {
     );
 
     // Verify clean baseline reopen & zero leaks.
-    let base_ro = DbEngine::open_read_only(
-        Arc::clone(&base_vfs) as Arc<dyn StoreVfs>,
-        DbOptions::read_only(),
-    )
-    .expect("baseline read-only reopen");
+    let base_ro = open_ro(&base_vfs).expect("baseline read-only reopen");
     base_oracle.verify_and_adopt_recovery(&base_ro, "baseline");
     ShadowOracle::assert_zero_leaks(&base_ro, &base_vfs, true, "baseline");
     drop(base_ro);
@@ -515,10 +511,7 @@ fn reopen_after_fault_or_crash(
     ctx: &str,
 ) -> Arc<DbEngine> {
     vfs.clear_faults();
-    let mut reopen_opts = opts.clone();
-    reopen_opts.create_if_missing = false;
-    let db = DbEngine::open(Arc::clone(vfs) as Arc<dyn StoreVfs>, reopen_opts)
-        .unwrap_or_else(|e| panic!("[{ctx}] reopen failed: {e}"));
+    let db = reopen_rw(vfs, opts.clone()).unwrap_or_else(|e| panic!("[{ctx}] reopen failed: {e}"));
     oracle.verify_and_adopt_recovery(&db, ctx);
     ShadowOracle::assert_zero_leaks(&db, vfs, false, ctx);
     db
@@ -558,7 +551,7 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
     let mut oracle = ShadowOracle::new();
     let ctx_base = format!("dst_seed={seed_idx}({seed:#x}) dur={durability:?}");
 
-    let mut db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone())
+    let mut db = open_rw(&vfs, opts.clone())
         .unwrap_or_else(|e| panic!("[{ctx_base}] initial open failed: {e}"));
 
     // Bootstrap two initial tables (`items` and `blobs`).
@@ -610,7 +603,6 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
                     .with_crash_policy(CrashPolicy::Randomized)
                     .with_fault_schedule(
                         FaultSchedule::new()
-                            .with_max_consecutive_would_block(4)
                             .with_rule(FaultRule::probabilistic(
                                 OpKind::Write,
                                 250_000,
@@ -906,11 +898,8 @@ fn run_single_dst_seed(seed_idx: u64) -> (u64, u64) {
         .unwrap_or_else(|e| panic!("[{ctx_base}] final close failed: {e}"));
     drop(db);
 
-    let ro = DbEngine::open_read_only(
-        Arc::clone(&vfs) as Arc<dyn StoreVfs>,
-        DbOptions::read_only(),
-    )
-    .unwrap_or_else(|e| panic!("[{ctx_base}] final read-only reopen failed: {e}"));
+    let ro =
+        open_ro(&vfs).unwrap_or_else(|e| panic!("[{ctx_base}] final read-only reopen failed: {e}"));
     oracle.verify_and_adopt_recovery(&ro, &ctx_base);
     ShadowOracle::assert_zero_leaks(&ro, &vfs, true, &ctx_base);
 
@@ -941,7 +930,7 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     let opts = compact_opts(0xB17A_0701, Durability::Immediate);
     let mut oracle = ShadowOracle::new();
 
-    let db = DbEngine::open(Arc::clone(&base_vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+    let db = open_rw(&base_vfs, opts.clone()).unwrap();
     // Commit 1 + flush -> writes Slot 1 (gen 2) so BOTH CURRENT slots (0 and 1) are valid!
     exec_tracked_write(
         &db,
@@ -1039,23 +1028,17 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     let mut cases_checked = 0usize;
 
     // 1. CURRENT single-slot corruption -> MUST survive via ping-pong quorum!
-    // Slot 0 (offset 0..4096) has gen 1; Slot 1 (offset 4096..8192) has gen 2.
     {
         let s0 = Arc::new(base_vfs.clone_durable_snapshot());
         s0.corrupt_file_bit("CURRENT", 20, 0x01).unwrap();
-        let ro =
-            DbEngine::open_read_only(Arc::clone(&s0) as Arc<dyn StoreVfs>, DbOptions::read_only())
-                .expect("corrupting inactive slot 0 must survive via slot 1");
+        let ro = open_ro(&s0).expect("corrupting inactive slot 0 must survive via slot 1");
         let rtx = ro.begin_read().unwrap();
         assert!(rtx.get("t", &[ScalarValue::Int64(4)]).unwrap().is_some());
         cases_checked += 1;
 
         let s1 = Arc::new(base_vfs.clone_durable_snapshot());
         s1.corrupt_file_bit("CURRENT", 4096 + 20, 0x01).unwrap();
-        // Corrupting active slot 1 falls back to valid slot 0 (gen 1, before checkpoint);
-        // must open cleanly or detect missing earlier WAL without panicking.
-        let res =
-            DbEngine::open_read_only(Arc::clone(&s1) as Arc<dyn StoreVfs>, DbOptions::read_only());
+        let res = open_ro(&s1);
         assert!(
             res.is_ok()
                 || matches!(
@@ -1067,15 +1050,11 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
         );
         cases_checked += 1;
 
-        // Dual-slot corruption -> MUST fail cleanly with CorruptSuperblock!
         let s_both = Arc::new(base_vfs.clone_durable_snapshot());
         s_both.corrupt_file_bit("CURRENT", 20, 0xFF).unwrap();
         s_both.corrupt_file_bit("CURRENT", 4096 + 20, 0xFF).unwrap();
         assert!(matches!(
-            DbEngine::open_read_only(
-                Arc::clone(&s_both) as Arc<dyn StoreVfs>,
-                DbOptions::read_only()
-            ),
+            open_ro(&s_both),
             Err(DbError::CorruptSuperblock(_))
         ));
         cases_checked += 1;
@@ -1084,21 +1063,15 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     // 2. CURRENT ping-pong quorum when BOTH slots share the same live WAL (post-close gen 2 vs gen 3):
     {
         let v_clean = Arc::new(base_vfs.clone_durable_snapshot());
-        let mut o2 = opts.clone();
-        o2.create_if_missing = false;
-        let d = DbEngine::open(Arc::clone(&v_clean) as Arc<dyn StoreVfs>, o2).unwrap();
+        let d = reopen_rw(&v_clean, opts.clone()).unwrap();
         d.flush_and_checkpoint().unwrap();
         d.close().unwrap();
         drop(d);
 
-        // Corrupt slot 0 (gen 3 or 2) -> other slot survives cleanly!
         for slot_off in [16u64, 4096 + 16] {
             let v_one = Arc::new(v_clean.clone_durable_snapshot());
             v_one.corrupt_file_bit("CURRENT", slot_off, 0x80).unwrap();
-            let ro = DbEngine::open_read_only(
-                Arc::clone(&v_one) as Arc<dyn StoreVfs>,
-                DbOptions::read_only(),
-            );
+            let ro = open_ro(&v_one);
             assert!(
                 ro.is_ok() || matches!(ro, Err(DbError::MissingLiveSegment(_))),
                 "single-slot corruption at {slot_off} must not panic: {:?}",
@@ -1112,10 +1085,7 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     for &off in &[0u64, 8, 24, 48] {
         let vm = Arc::new(base_vfs.clone_durable_snapshot());
         if vm.corrupt_file_bit(&manifest_name, off, 0x40).is_ok() {
-            let res = DbEngine::open_read_only(
-                Arc::clone(&vm) as Arc<dyn StoreVfs>,
-                DbOptions::read_only(),
-            );
+            let res = open_ro(&vm);
             assert!(
                 matches!(
                     res,
@@ -1131,13 +1101,8 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     // 4. WAL interior bit-rot (in record 1 while record 2 is still CRC-valid) -> CorruptWalInterior!
     {
         let vw_int = Arc::new(base_vfs.clone_durable_snapshot());
-        // Byte 20 lies inside record 1 payload (after 16-byte WAL fragment header), keeping
-        // record 1's payload_len intact so `has_later_valid_record` finds valid record 2!
         vw_int.corrupt_file_bit(&wal_name, 20, 0x01).unwrap();
-        let res = DbEngine::open_read_only(
-            Arc::clone(&vw_int) as Arc<dyn StoreVfs>,
-            DbOptions::read_only(),
-        );
+        let res = open_ro(&vw_int);
         assert!(
             matches!(res, Err(DbError::CorruptWalInterior(_))),
             "WAL interior corruption must return CorruptWalInterior, got {:?}",
@@ -1152,11 +1117,8 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
         let vw_tail = Arc::new(base_vfs.clone_durable_snapshot());
         let wlen = vw_tail.durable_bytes(&wal_name).unwrap().len() as u64;
         vw_tail.corrupt_file_bit(&wal_name, wlen - 2, 0x01).unwrap();
-        let ro = DbEngine::open_read_only(
-            Arc::clone(&vw_tail) as Arc<dyn StoreVfs>,
-            DbOptions::read_only(),
-        )
-        .expect("torn tail on newest WAL must recover up to prior commit");
+        let ro =
+            open_ro(&vw_tail).expect("torn tail on newest WAL must recover up to prior commit");
         let rtx = ro.begin_read().unwrap();
         assert!(rtx.get("t", &[ScalarValue::Int64(3)]).unwrap().is_some());
         assert!(rtx.get("t", &[ScalarValue::Int64(4)]).unwrap().is_none());
@@ -1167,11 +1129,7 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     for &off in &[0u64, 16, 48, 200] {
         let vv = Arc::new(base_vfs.clone_durable_snapshot());
         if vv.corrupt_file_bit(&vlog_name, off, 0x10).is_ok() {
-            let ro = DbEngine::open_read_only(
-                Arc::clone(&vv) as Arc<dyn StoreVfs>,
-                DbOptions::read_only(),
-            )
-            .expect("read-only open defers VLOG read until get/verify");
+            let ro = open_ro(&vv).expect("read-only open defers VLOG read until get/verify");
             let vres = ro.verify();
             assert!(
                 matches!(
@@ -1194,11 +1152,8 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
             drop(rtx);
             drop(ro);
 
-            // RW open MUST reject committed VLog bit-rot and NEVER truncate it!
             let orig_len = vv.durable_bytes(&vlog_name).unwrap().len();
-            let mut rw_opts = opts.clone();
-            rw_opts.create_if_missing = false;
-            let rw_res = DbEngine::open(Arc::clone(&vv) as Arc<dyn StoreVfs>, rw_opts);
+            let rw_res = reopen_rw(&vv, opts.clone());
             assert!(
                 matches!(
                     rw_res,
@@ -1223,15 +1178,9 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
             let off = page_idx * 4096 + in_page;
             let vi = Arc::new(base_vfs.clone_durable_snapshot());
             vi.corrupt_file_bit(&index_name, off, 0x20).unwrap();
-            let open_res = DbEngine::open_read_only(
-                Arc::clone(&vi) as Arc<dyn StoreVfs>,
-                DbOptions::read_only(),
-            );
-            match open_res {
+            match open_ro(&vi) {
                 Err(DbError::ChecksumMismatch(_) | DbError::CorruptIndex(_)) => {}
                 Ok(ro) => {
-                    // If the bit landed in a free/unused page, verify() or get() may still pass
-                    // or reject cleanly — assert zero panics and verify if reachable!
                     let _ = ro.verify();
                     if let Ok(rtx) = ro.begin_read() {
                         let _ = rtx.get("t", &[ScalarValue::Int64(1)]);
@@ -1250,9 +1199,7 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     for &off in &[0u64, 12, sty_len / 2, sty_len - 16, sty_len - 4] {
         let vs = Arc::new(base_vfs.clone_durable_snapshot());
         vs.corrupt_file_bit(&sty_name, off, 0x80).unwrap();
-        let open_res =
-            DbEngine::open_read_only(Arc::clone(&vs) as Arc<dyn StoreVfs>, DbOptions::read_only());
-        match open_res {
+        match open_ro(&vs) {
             Err(DbError::Sty(_)) => {}
             Ok(ro) => {
                 assert!(
@@ -1288,12 +1235,9 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     }
     for (idx_i, &off) in sidx_offs.iter().enumerate() {
         let vx = Arc::new(base_vfs.clone_durable_snapshot());
-        let flips = (idx_i % 8) + 1;
-        let mask = ((1u16 << flips) - 1) as u8;
+        let mask = ((1u16 << ((idx_i % 8) + 1)) - 1) as u8;
         vx.corrupt_file_bit(&sidx_name, off, mask).unwrap();
-        let open_res =
-            DbEngine::open_read_only(Arc::clone(&vx) as Arc<dyn StoreVfs>, DbOptions::read_only());
-        match open_res {
+        match open_ro(&vx) {
             Err(DbError::CorruptSearch(_) | DbError::ChecksumMismatch(_)) => {}
             Ok(ro) => {
                 let vres = ro.verify();
@@ -1309,7 +1253,6 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
         }
         cases_checked += 1;
     }
-    // Forged header CRC with mismatched `doc_count` (offset 40..44) and `bound_sty_id` (offset 16..24):
     for (label, off, patch) in [
         ("doc_count", 40usize, 99u32.to_le_bytes().to_vec()),
         (
@@ -1324,8 +1267,7 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
         tampered[60..64].copy_from_slice(&crc.to_le_bytes());
         let vx = Arc::new(base_vfs.clone_durable_snapshot());
         vx.corrupt_durable_bytes(&sidx_name, 0, &tampered).unwrap();
-        let res =
-            DbEngine::open_read_only(Arc::clone(&vx) as Arc<dyn StoreVfs>, DbOptions::read_only());
+        let res = open_ro(&vx);
         assert!(
             matches!(res, Err(DbError::CorruptSearch(_))),
             "forged-CRC {label} mismatch in SRCH-.sidx must fail with CorruptSearch, got {:?}",
@@ -1337,9 +1279,7 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
     // 10. Orphan `SRCH-deadbeef00000001.sidx` test: read-only `verify()` rejects, RW reopen P5 sweeps!
     {
         let vo = Arc::new(base_vfs.clone_durable_snapshot());
-        let mut o_rw = opts.clone();
-        o_rw.create_if_missing = false;
-        let d = DbEngine::open(Arc::clone(&vo) as Arc<dyn StoreVfs>, o_rw.clone()).unwrap();
+        let d = reopen_rw(&vo, opts.clone()).unwrap();
         d.flush_and_checkpoint().unwrap();
         d.close().unwrap();
         drop(d);
@@ -1352,22 +1292,19 @@ pub fn run_bit_rot_corruption_sweep() -> usize {
         drop(f);
         assert!(vo.durable_file_names().iter().any(|n| n == orphan));
 
-        let ro =
-            DbEngine::open_read_only(Arc::clone(&vo) as Arc<dyn StoreVfs>, DbOptions::read_only())
-                .unwrap();
+        let ro = open_ro(&vo).unwrap();
         assert!(
             matches!(ro.verify(), Err(DbError::CorruptManifest(_))),
             "read-only verify() must reject orphan SRCH-.sidx file"
         );
         drop(ro);
 
-        let rw = DbEngine::open(Arc::clone(&vo) as Arc<dyn StoreVfs>, o_rw).unwrap();
+        let rw = reopen_rw(&vo, opts).unwrap();
         assert!(
             !vo.durable_file_names().iter().any(|n| n == orphan),
             "RW reopen P5 must sweep orphan SRCH-.sidx file"
         );
-        let rep = rw.verify().unwrap();
-        assert!(rep.verified_sidx_segments >= 1);
+        assert!(rw.verify().unwrap().verified_sidx_segments >= 1);
         rw.close().unwrap();
         cases_checked += 1;
     }
@@ -1386,7 +1323,7 @@ pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
     let vfs = Arc::new(SimVfs::new(0x4ACC_5151));
     let opts = compact_opts(0x4ACC_5151, Durability::Immediate);
     let mut oracle = ShadowOracle::new();
-    let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
+    let db = open_rw(&vfs, opts).unwrap();
 
     // Create table and insert initial inline + >1 KiB VLog rows.
     let v1_blob = large_payload("pinned_v1_blob", 1300);
@@ -1578,11 +1515,7 @@ pub fn run_mvcc_si_fcw_and_space_leak_campaign() {
     db.close().unwrap();
     drop(db);
 
-    let ro = DbEngine::open_read_only(
-        Arc::clone(&vfs) as Arc<dyn StoreVfs>,
-        DbOptions::read_only(),
-    )
-    .unwrap();
+    let ro = open_ro(&vfs).unwrap();
     oracle.verify_and_adopt_recovery(&ro, "mvcc_final_ro");
     ShadowOracle::assert_zero_leaks(&ro, &vfs, true, "mvcc_final_ro_leaks");
 }
@@ -1604,7 +1537,7 @@ pub fn run_acid_fault_and_rollover_campaign() {
         let vfs = Arc::new(SimVfs::new(0xD801_0001));
         let opts = compact_opts(0xD801_0001, Durability::Immediate);
         let mut oracle = ShadowOracle::new();
-        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+        let db = open_rw(&vfs, opts.clone()).unwrap();
         exec_tracked_write(
             &db,
             &mut oracle,
@@ -1658,9 +1591,7 @@ pub fn run_acid_fault_and_rollover_campaign() {
         db.close().unwrap();
         drop(db);
 
-        let mut ropts = opts.clone();
-        ropts.create_if_missing = false;
-        let db2 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ropts).unwrap();
+        let db2 = reopen_rw(&vfs, opts).unwrap();
         oracle.verify_and_adopt_recovery(&db2, "drop_reopen");
         db2.compact_all().unwrap();
         assert_eq!(db2.status().live_sty_segments, 1);
@@ -1674,7 +1605,7 @@ pub fn run_acid_fault_and_rollover_campaign() {
         let vfs = Arc::new(SimVfs::new(0xD801_0002));
         let opts = compact_opts(0xD801_0002, Durability::Immediate);
         let mut oracle = ShadowOracle::new();
-        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
+        let db = open_rw(&vfs, opts).unwrap();
         exec_tracked_write(
             &db,
             &mut oracle,
@@ -1749,7 +1680,7 @@ pub fn run_acid_fault_and_rollover_campaign() {
         let vfs = Arc::new(SimVfs::new(seed));
         let opts = compact_opts(seed, Durability::Immediate);
         let mut oracle = ShadowOracle::new();
-        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+        let db = open_rw(&vfs, opts.clone()).unwrap();
         exec_tracked_write(
             &db,
             &mut oracle,
@@ -1815,7 +1746,7 @@ pub fn run_acid_fault_and_rollover_campaign() {
         let vfs = Arc::new(SimVfs::new(0xD801_0200));
         let imm = compact_opts(0xD801_0200, Durability::Immediate);
         let mut oracle = ShadowOracle::new();
-        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, imm.clone()).unwrap();
+        let db = open_rw(&vfs, imm.clone()).unwrap();
         exec_tracked_write(
             &db,
             &mut oracle,
@@ -1837,10 +1768,7 @@ pub fn run_acid_fault_and_rollover_campaign() {
         db.close().unwrap();
         drop(db);
 
-        let mut buf_opts = compact_opts(0xD801_0200, Durability::Buffered);
-        buf_opts.create_if_missing = false;
-        let db_buf =
-            DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, buf_opts.clone()).unwrap();
+        let db_buf = reopen_rw(&vfs, compact_opts(0xD801_0200, Durability::Buffered)).unwrap();
         exec_tracked_write(
             &db_buf,
             &mut oracle,
@@ -1866,9 +1794,7 @@ pub fn run_acid_fault_and_rollover_campaign() {
         vfs.simulate_power_loss_with_policy(0x9999, CrashPolicy::ReorderSubset);
         drop(db_buf);
 
-        let mut imm_reopen = imm.clone();
-        imm_reopen.create_if_missing = false;
-        let db_imm = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, imm_reopen).unwrap();
+        let db_imm = reopen_rw(&vfs, imm).unwrap();
         oracle.verify_and_adopt_recovery(&db_imm, "buffered_to_immediate_reopen");
         // Write 2 Immediate WAL records and verify interior corruption is NOW strictly rejected!
         exec_tracked_write(
@@ -1902,13 +1828,7 @@ pub fn run_acid_fault_and_rollover_campaign() {
             .max()
             .unwrap();
         vfs.corrupt_file_bit(&wal, 20, 0x01).unwrap();
-        assert!(matches!(
-            DbEngine::open_read_only(
-                Arc::clone(&vfs) as Arc<dyn StoreVfs>,
-                DbOptions::read_only()
-            ),
-            Err(DbError::CorruptWalInterior(_))
-        ));
+        assert!(matches!(open_ro(&vfs), Err(DbError::CorruptWalInterior(_))));
     }
 
     // 5. DbTableSource snapshot-pinned-before-flush ExactEmpty handling.
@@ -1916,7 +1836,7 @@ pub fn run_acid_fault_and_rollover_campaign() {
         let vfs = Arc::new(SimVfs::new(0xD801_0300));
         let opts = compact_opts(0xD801_0300, Durability::Immediate);
         let mut oracle = ShadowOracle::new();
-        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
+        let db = open_rw(&vfs, opts).unwrap();
         exec_tracked_write(
             &db,
             &mut oracle,
@@ -1955,7 +1875,7 @@ pub fn run_acid_fault_and_rollover_campaign() {
         opts.manifest_rollover_bytes = 256; // triggers MANIFEST rollover on every checkpoint!
         opts.vlog_rollover_bytes = 2048; // triggers VLOG rollover every ~2 large rows!
         let mut oracle = ShadowOracle::new();
-        let mut db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+        let mut db = open_rw(&vfs, opts.clone()).unwrap();
         exec_tracked_write(
             &db,
             &mut oracle,
@@ -2024,31 +1944,15 @@ pub fn run_secidx_concurrency_and_unique_campaign() {
     let vfs = Arc::new(SimVfs::new(0x5EC1_0001));
     let opts = compact_opts(0x5EC1_0001, Durability::Immediate);
     let mut oracle = ShadowOracle::new();
-    let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+    let db = open_rw(&vfs, opts.clone()).unwrap();
 
     // 1. Create table with composite & single-col columns, insert initial rows with duplicate
     //    email to verify CreateIndex(Unique) aborts cleanly before WAL write.
     let emp_cols = vec![
-        ColumnSpec {
-            name: String::from("id"),
-            logical_type: LogicalType::Int64,
-            nullable: false,
-        },
-        ColumnSpec {
-            name: String::from("email"),
-            logical_type: LogicalType::Utf8,
-            nullable: true,
-        },
-        ColumnSpec {
-            name: String::from("dept"),
-            logical_type: LogicalType::Utf8,
-            nullable: true,
-        },
-        ColumnSpec {
-            name: String::from("rank"),
-            logical_type: LogicalType::Int64,
-            nullable: true,
-        },
+        col("id", LogicalType::Int64, false),
+        col("email", LogicalType::Utf8, true),
+        col("dept", LogicalType::Utf8, true),
+        col("rank", LogicalType::Int64, true),
     ];
     let emp = |id: i64, email: Option<&str>, dept: Option<&str>, rank: Option<i64>| {
         vec![
@@ -2353,21 +2257,9 @@ pub fn run_secidx_concurrency_and_unique_campaign() {
 pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
     let emp_cols = || {
         vec![
-            ColumnSpec {
-                name: String::from("id"),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: String::from("email"),
-                logical_type: LogicalType::Utf8,
-                nullable: true,
-            },
-            ColumnSpec {
-                name: String::from("tag"),
-                logical_type: LogicalType::Utf8,
-                nullable: true,
-            },
+            col("id", LogicalType::Int64, false),
+            col("email", LogicalType::Utf8, true),
+            col("tag", LogicalType::Utf8, true),
         ]
     };
 
@@ -2376,47 +2268,44 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         let vfs = Arc::new(SimVfs::new(0x8340_0001));
         let mut opts = compact_opts(0x8340_0001, Durability::Immediate);
         opts.manifest_rollover_bytes = 1; // force rollover on every flush!
-        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+        let db = open_rw(&vfs, opts.clone()).unwrap();
         let mut w = db.begin_write().unwrap();
         w.create_table("t1", emp_cols(), vec![0]).unwrap();
         let iid1 = w
             .create_index("t1", "i1", vec![1], IndexKind::Unique)
             .unwrap();
         assert_eq!(iid1, 1);
-        w.put(
+        put_rows(
+            &mut w,
             "t1",
-            vec![
+            [vec![
                 ScalarValue::Int64(10),
                 ScalarValue::Utf8(String::from("collide@x.com")),
                 ScalarValue::Utf8(String::from("a")),
-            ],
-        )
-        .unwrap();
+            ]],
+        );
         w.commit().unwrap();
         db.flush_and_checkpoint().unwrap();
 
-        // Drop i1 and flush (triggers manifest rollover while stale id=1 keys remain in SecIdx B+Tree).
         db.drop_index("i1").unwrap();
         db.flush_and_checkpoint().unwrap();
         db.close().unwrap();
         drop(db);
 
-        let mut ropts = opts;
-        ropts.create_if_missing = false;
-        let db2 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ropts).unwrap();
+        let db2 = reopen_rw(&vfs, opts).unwrap();
         let mut w2 = db2.begin_write().unwrap();
         w2.create_table("t2", emp_cols(), vec![0]).unwrap();
         w2.create_index("t2", "i2", vec![1], IndexKind::Unique)
             .unwrap();
-        w2.put(
+        put_rows(
+            &mut w2,
             "t2",
-            vec![
+            [vec![
                 ScalarValue::Int64(99),
                 ScalarValue::Utf8(String::from("collide@x.com")),
                 ScalarValue::Utf8(String::from("b")),
-            ],
-        )
-        .unwrap();
+            ]],
+        );
         w2.commit().unwrap();
         let i2_def = db2
             .list_indexes()
@@ -2449,13 +2338,12 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
     {
         let vfs = Arc::new(SimVfs::new(0x8340_0002));
         let mut opts = compact_opts(0x8340_0002, Durability::Immediate);
-        opts.memtable_flush_bytes = 64 * 1024 * 1024; // prevent step_maintenance from flushing
+        opts.memtable_flush_bytes = 64 * 1024 * 1024;
         opts.wal_checkpoint_bytes = 64 * 1024 * 1024;
         opts.l0_compaction_trigger = 2;
         opts.auto_maintenance_mult = 0;
-        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+        let db = open_rw(&vfs, opts.clone()).unwrap();
 
-        // Create t0 with 2 flushed L0 segments so step_maintenance picks t0 for compaction.
         let mut w = db.begin_write().unwrap();
         w.create_table("t0", users_cols(), vec![0]).unwrap();
         w.put("t0", user_row(1, Some("a"), Some(1.0))).unwrap();
@@ -2466,7 +2354,6 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         w.commit().unwrap();
         db.flush_and_checkpoint().unwrap();
 
-        // Commit uncheckpointed DDL (CreateTable + CreateIndex) WITHOUT flushing!
         let mut w = db.begin_write().unwrap();
         w.create_table("t_ddl", emp_cols(), vec![0]).unwrap();
         w.create_index("t_ddl", "idx_ddl", vec![1], IndexKind::Unique)
@@ -2482,38 +2369,35 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         .unwrap();
         w.commit().unwrap();
 
-        // Trigger compact_table_inner on t0 (ckpt = None) while DDL is pending in WAL!
         let cstats = db.step_maintenance(65_536).unwrap();
         assert!(
             cstats.merged_segments >= 2,
             "expected t0 compaction during step_maintenance"
         );
-        // Immediate verify MUST pass (zero dup table_id / dup index_id).
         db.verify().unwrap();
 
-        // Crash reopen with Durability::Buffered (triggers dur_changed flip with ckpt = None!).
         vfs.simulate_power_loss_with_policy(0x8340_C001, CrashPolicy::DropAllUnsynced);
         drop(db);
         let mut ropts = opts;
-        ropts.create_if_missing = false;
         ropts.durability = Durability::Buffered;
-        let db2 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ropts.clone()).unwrap();
+        let db2 = reopen_rw(&vfs, ropts.clone()).unwrap();
         db2.verify().unwrap();
         let rtx = db2.begin_read().unwrap();
-        let hits = rtx
-            .get_by_index(
+        assert_eq!(
+            rtx.get_by_index(
                 "t_ddl",
                 "idx_ddl",
                 &[ScalarValue::Utf8(String::from("ddl@x.com"))],
             )
-            .unwrap();
-        assert_eq!(hits.len(), 1);
+            .unwrap()
+            .len(),
+            1
+        );
         drop(rtx);
 
-        // Crash again and reopen after dur_changed flip -> MUST STILL PASS!
         vfs.simulate_power_loss_with_policy(0x8340_C002, CrashPolicy::DropAllUnsynced);
         drop(db2);
-        let db3 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ropts).unwrap();
+        let db3 = reopen_rw(&vfs, ropts).unwrap();
         db3.verify().unwrap();
         db3.close().unwrap();
     }
@@ -2525,7 +2409,7 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         let mut opts = compact_opts(0x8340_0004, Durability::Buffered);
         opts.vlog_threshold_bytes = 64;
         opts.l0_compaction_trigger = 2;
-        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
+        let db = open_rw(&vfs, opts).unwrap();
         {
             let mut w = db.begin_write().unwrap();
             w.create_table("mt", blobs_cols(), vec![0]).unwrap();
@@ -2590,7 +2474,7 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         opts.memtable_flush_bytes = 64 * 1024 * 1024;
         opts.wal_checkpoint_bytes = 64 * 1024 * 1024;
         opts.auto_maintenance_mult = 0;
-        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts.clone()).unwrap();
+        let db = open_rw(&vfs, opts.clone()).unwrap();
         let mut w = db.begin_write().unwrap();
         w.create_table("vonly", blobs_cols(), vec![0]).unwrap();
         w.create_index("vonly", "v_idx", vec![1], IndexKind::Secondary)
@@ -2613,9 +2497,7 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
         db.close().unwrap();
         drop(db);
 
-        let mut ropts = opts;
-        ropts.create_if_missing = false;
-        let db2 = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, ropts).unwrap();
+        let db2 = reopen_rw(&vfs, opts).unwrap();
         db2.compact_all().unwrap();
         assert_eq!(
             db2.status().live_vlog_segments,
@@ -2630,26 +2512,18 @@ pub fn run_index_id_ddl_mvcc_and_enospc_campaign() {
     {
         let vfs = Arc::new(SimVfs::new(0x8340_0012));
         let opts = compact_opts(0x8340_0012, Durability::Immediate);
-        let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
+        let db = open_rw(&vfs, opts).unwrap();
         let typed_cols = vec![
-            ColumnSpec {
-                name: String::from("id"),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: String::from("price"),
-                logical_type: LogicalType::Decimal {
+            col("id", LogicalType::Int64, false),
+            col(
+                "price",
+                LogicalType::Decimal {
                     precision: 10,
                     scale: 2,
                 },
-                nullable: true,
-            },
-            ColumnSpec {
-                name: String::from("code"),
-                logical_type: LogicalType::Utf8,
-                nullable: true,
-            },
+                true,
+            ),
+            col("code", LogicalType::Utf8, true),
         ];
         let mut w = db.begin_write().unwrap();
         w.create_table("items", typed_cols.clone(), vec![0])
@@ -2817,24 +2691,12 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
     let vfs = Arc::new(SimVfs::new(0x51D7_2026));
     let mut opts = compact_opts(0x51D7_2026, Durability::Immediate);
     opts.vlog_threshold_bytes = 256;
-    let db = DbEngine::open(Arc::clone(&vfs) as Arc<dyn StoreVfs>, opts).unwrap();
+    let db = open_rw(&vfs, opts).unwrap();
 
     let cols = vec![
-        ColumnSpec {
-            name: String::from("id"),
-            logical_type: LogicalType::Int64,
-            nullable: false,
-        },
-        ColumnSpec {
-            name: String::from("title"),
-            logical_type: LogicalType::Utf8,
-            nullable: true,
-        },
-        ColumnSpec {
-            name: String::from("body"),
-            logical_type: LogicalType::Utf8,
-            nullable: true,
-        },
+        col("id", LogicalType::Int64, false),
+        col("title", LogicalType::Utf8, true),
+        col("body", LogicalType::Utf8, true),
     ];
     let doc = |id: i64, title: &str, body: &str| {
         vec![
@@ -2847,31 +2709,33 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
     // Segment 1 (pre-populated BEFORE Search index exists -> exercises backfill on CreateIndex!).
     let mut w = db.begin_write().unwrap();
     w.create_table("docs", cols, vec![0]).unwrap();
-    w.put("docs", doc(1, "rust storage", "columnar engine fast"))
-        .unwrap();
-    w.put(
+    put_rows(
+        &mut w,
         "docs",
-        doc(2, "python notes", "rust rust mentioned in body"),
-    )
-    .unwrap();
-    w.put("docs", doc(3, "tie doc", "alpha beta")).unwrap();
-    w.put("docs", doc(4, "tie doc", "alpha beta")).unwrap();
+        [
+            doc(1, "rust storage", "columnar engine fast"),
+            doc(2, "python notes", "rust rust mentioned in body"),
+            doc(3, "tie doc", "alpha beta"),
+            doc(4, "tie doc", "alpha beta"),
+        ],
+    );
     w.commit().unwrap();
     db.flush_and_checkpoint().unwrap();
 
     // Segment 2 (disjoint vocabulary + one VLog row > 256B!).
     let mut w = db.begin_write().unwrap();
-    w.put("docs", doc(5, "zig compiler", "manual memory safety"))
-        .unwrap();
-    w.put(
+    put_rows(
+        &mut w,
         "docs",
-        doc(
-            6,
-            "vlog giant",
-            &format!("rust columnar {}", "x".repeat(400)),
-        ),
-    )
-    .unwrap();
+        [
+            doc(5, "zig compiler", "manual memory safety"),
+            doc(
+                6,
+                "vlog giant",
+                &format!("rust columnar {}", "x".repeat(400)),
+            ),
+        ],
+    );
     w.commit().unwrap();
     db.flush_and_checkpoint().unwrap();
 
@@ -3047,37 +2911,25 @@ pub fn run_sidx_search_bm25f_sql_zero_io_and_mvcc_campaign() {
     w.create_table(
         "vdocs",
         vec![
-            ColumnSpec {
-                name: String::from("id"),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-            },
-            ColumnSpec {
-                name: String::from("payload"),
-                logical_type: LogicalType::Variant,
-                nullable: true,
-            },
+            col("id", LogicalType::Int64, false),
+            col("payload", LogicalType::Variant, true),
         ],
         vec![0],
     )
     .unwrap();
-    // Len 20 (header 0x51 = 'Q'), len 40 (header 0xA1 invalid UTF-8!), len 160 (long string).
-    w.put(
-        "vdocs",
-        vec![ScalarValue::Int64(1), var_str("alpha beta gamma 123")],
-    )
-    .unwrap();
-    w.put(
-        "vdocs",
-        vec![
-            ScalarValue::Int64(2),
-            var_str("delta needle forty chars variant string!"),
-        ],
-    )
-    .unwrap();
     let long_s = format!("omega needle {}", "padding ".repeat(20));
-    w.put("vdocs", vec![ScalarValue::Int64(3), var_str(&long_s)])
-        .unwrap();
+    put_rows(
+        &mut w,
+        "vdocs",
+        [
+            vec![ScalarValue::Int64(1), var_str("alpha beta gamma 123")],
+            vec![
+                ScalarValue::Int64(2),
+                var_str("delta needle forty chars variant string!"),
+            ],
+            vec![ScalarValue::Int64(3), var_str(&long_s)],
+        ],
+    );
     w.commit().unwrap();
     db.create_index("vdocs", "idx_vdocs_srch", vec![1], IndexKind::Search)
         .unwrap();

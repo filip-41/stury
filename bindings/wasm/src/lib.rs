@@ -577,17 +577,15 @@ pub fn merge_bytes(
     check_input_cap(ours, max_input_bytes)?;
     check_input_cap(theirs, max_input_bytes)?;
     let fmt = resolve_format_or_sniff(ours, format)?;
-    let strat = match strategy.to_ascii_lowercase().as_str() {
-        "" | "strict" | "fail" => ConflictStrategy::Fail,
-        "ours" => ConflictStrategy::Ours,
-        "theirs" => ConflictStrategy::Theirs,
-        "conflict-markers" | "markers" => ConflictStrategy::Markers,
-        other => {
-            return Err(err_json(
+    let strat = if strategy.is_empty() {
+        ConflictStrategy::Fail
+    } else {
+        ConflictStrategy::from_name(strategy).ok_or_else(|| {
+            err_json(
                 "usage",
-                &format!("unknown merge strategy '{other}'"),
-            ));
-        }
+                &format!("unknown merge strategy '{}'", strategy.to_ascii_lowercase()),
+            )
+        })?
     };
     let opts = MergeOptions {
         strategy: strat,
@@ -721,19 +719,12 @@ pub fn schema_codegen(
 ) -> Result<String, JsValue> {
     check_input_cap(schema, max_input_bytes)?;
     let (doc, _) = load_schema_doc(schema, dialect)?;
-    let tgt = match target.to_ascii_lowercase().as_str() {
-        "rust" | "rs" => CodegenTarget::Rust,
-        "typescript" | "ts" => CodegenTarget::TypeScript,
-        "python" | "py" => CodegenTarget::Python,
-        "sql" | "ddl" => CodegenTarget::SqlDdl,
-        "json-schema" | "jsonschema" | "json" => CodegenTarget::JsonSchema202012,
-        other => {
-            return Err(err_json(
-                "usage",
-                &format!("unknown codegen target '{other}'"),
-            ));
-        }
-    };
+    let tgt = CodegenTarget::from_name(target).ok_or_else(|| {
+        err_json(
+            "usage",
+            &format!("unknown codegen target '{}'", target.to_ascii_lowercase()),
+        )
+    })?;
     let mut opts = CodegenOptions::default();
     if !name.is_empty() {
         opts.root_name = name.to_owned();
@@ -754,16 +745,18 @@ pub fn schema_diff_json(
     check_input_cap(new_schema, max_input_bytes)?;
     let (old_doc, _) = load_schema_doc(old_schema, dialect)?;
     let (new_doc, _) = load_schema_doc(new_schema, dialect)?;
-    let compat = match mode.to_ascii_lowercase().as_str() {
-        "" | "backward" => CompatMode::Backward,
-        "forward" => CompatMode::Forward,
-        "full" => CompatMode::Full,
-        other => {
-            return Err(err_json(
+    let compat = if mode.is_empty() {
+        CompatMode::Backward
+    } else {
+        CompatMode::from_name(mode).ok_or_else(|| {
+            err_json(
                 "usage",
-                &format!("unknown compat mode '{other}' (expected backward, forward, or full)"),
-            ));
-        }
+                &format!(
+                    "unknown compat mode '{}' (expected backward, forward, or full)",
+                    mode.to_ascii_lowercase()
+                ),
+            )
+        })?
     };
     let rep = analyze_impact(&old_doc, &new_doc, compat, &SubsumptionOptions::default());
     Ok(rep.to_json_string(None))

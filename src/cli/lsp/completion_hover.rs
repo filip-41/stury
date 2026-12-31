@@ -9,27 +9,26 @@ use std::fmt::Write as _;
 use stury::formats::dispatch::{ReadOptions, with_doc_tape};
 use stury::model::columnar::ScalarValue as SV;
 use stury::model::format::FormatId as F;
-use stury::model::{NodeKind, SourceError, TreeTape, node_flags};
+use stury::model::{NodeKind, SourceError, TreeTape};
 use stury::ops::edit::EditSession;
+use stury::ops::schema::{SchemaDoc, SchemaPathInfo};
 
 use super::DocEntry;
 use super::position::{CursorContext, format_path, node_kind_str, resolve_cursor_context};
 use super::schema_ctx::{
-    LoadedSchema, ResolvedSchemaInfo, format_scalar_display, format_value_for_format,
+    format_lit_display, format_scalar_display, format_value_for_format, resolve_schema_path,
+    type_summary,
 };
 use crate::cli::input::{s_obj, sb, sf, ss};
 use crate::cli::io::json_quote;
 
 const MAX_COMPLETION_ITEMS: usize = 120;
 
-/// Builds LSP `CompletionItem[]` at `byte_off` in `doc`, combining schema properties/values with
-/// document sibling-key fallback.
-pub(super) fn build_completions(
+fn project_and_resolve_ctx<'a>(
     doc: &DocEntry,
     byte_off: usize,
-    schema: Option<&LoadedSchema>,
-    session: Option<&EditSession>,
-) -> Vec<SV> {
+    session: Option<&'a EditSession>,
+) -> (Option<TreeTape<'a>>, CursorContext) {
     let projected = session.and_then(|s| {
         s.project_tape()
             .ok()
@@ -43,30 +42,42 @@ pub(super) fn build_completions(
             .as_ref()
             .map(|(tree, tape, prov)| (*tree, tape, prov.as_slice())),
     );
+    (projected.map(|(_, tape, _)| tape), ctx)
+}
+
+/// Builds LSP `CompletionItem[]` at `byte_off` in `doc`, combining schema properties/values with
+/// document sibling-key fallback.
+pub(super) fn build_completions(
+    doc: &DocEntry,
+    byte_off: usize,
+    schema: Option<&SchemaDoc>,
+    session: Option<&EditSession>,
+) -> Vec<SV> {
+    let (projected_tape, ctx) = project_and_resolve_ctx(doc, byte_off, session);
     let mut items = Vec::new();
     let mut emitted_labels = BTreeSet::new();
 
-    if let Some(loaded) = schema {
+    let mut container_info = None;
+    if let Some(sdoc) = schema {
         if ctx.in_value {
-            if let Some(info) = loaded.view.resolve_path(&ctx.exact_path) {
+            if let Some(info) = resolve_schema_path(sdoc, &ctx.exact_path) {
                 emit_value_completions(&info, doc.format, &ctx, &mut emitted_labels, &mut items);
             }
-        } else if let Some(info) = loaded.view.resolve_path(&ctx.container_path) {
+        } else if let Some(info) = resolve_schema_path(sdoc, &ctx.container_path) {
             emit_property_completions(&info, doc.format, &ctx, &mut emitted_labels, &mut items);
+            container_info = Some(info);
         }
     }
 
     // Sibling-key fallback when no schema is loaded or schema is open (allows extra keys).
     let allow_sibling_fallback = !ctx.in_value
-        && schema.is_none_or(|s| {
-            s.view
-                .resolve_path(&ctx.container_path)
-                .is_none_or(|info| info.additional_properties_allowed != Some(false))
-        });
+        && container_info
+            .as_ref()
+            .is_none_or(|info| info.additional_properties_allowed != Some(false));
 
     if allow_sibling_fallback && items.len() < MAX_COMPLETION_ITEMS {
         let mut seen = BTreeSet::new();
-        if let Some((_, ref tape, _)) = projected {
+        if let Some(ref tape) = projected_tape {
             collect_sibling_keys(tape, &mut seen);
         } else {
             let ro = ReadOptions::default();
@@ -111,8 +122,15 @@ pub(super) fn build_completions(
     items
 }
 
+fn md_doc(value: String) -> (Box<str>, SV) {
+    sf(
+        "documentation",
+        s_obj(vec![ss("kind", "markdown"), ss("value", value)]),
+    )
+}
+
 fn emit_property_completions(
-    info: &ResolvedSchemaInfo,
+    info: &SchemaPathInfo,
     fmt: F,
     ctx: &CursorContext,
     emitted: &mut BTreeSet<String>,
@@ -143,10 +161,7 @@ fn emit_property_completions(
             ss("sortText", sort_text),
         ];
         if let Some(doc_md) = format_property_doc(prop) {
-            fields.push(sf(
-                "documentation",
-                s_obj(vec![ss("kind", "markdown"), ss("value", doc_md)]),
-            ));
+            fields.push(md_doc(doc_md));
         }
         if prop.deprecated {
             fields.push(sb("deprecated", true));
@@ -157,7 +172,7 @@ fn emit_property_completions(
 }
 
 fn emit_value_completions(
-    info: &ResolvedSchemaInfo,
+    info: &SchemaPathInfo,
     fmt: F,
     ctx: &CursorContext,
     emitted: &mut BTreeSet<String>,
@@ -187,22 +202,19 @@ fn emit_value_completions(
             ss("sortText", format!("{sort_pri}_{label}")),
         ];
         if let Some(ref desc) = info.description {
-            fields.push(sf(
-                "documentation",
-                s_obj(vec![ss("kind", "markdown"), ss("value", desc.clone())]),
-            ));
+            fields.push(md_doc(desc.clone()));
         }
         items.push(s_obj(fields));
     };
 
     if let Some(ref c) = info.const_val {
-        push_val(c, 21, "const", '0'); // Constant
+        push_val(&c.to_scalar(), 21, "const", '0'); // Constant
     }
     for ev in &info.enum_vals {
-        push_val(ev, 20, "enum", '1'); // EnumMember
+        push_val(&ev.to_scalar(), 20, "enum", '1'); // EnumMember
     }
     if let Some(ref d) = info.default {
-        push_val(d, 12, "default", '2'); // Value
+        push_val(&d.to_scalar(), 12, "default", '2'); // Value
     }
     if info.types.iter().any(|t| t == "boolean") {
         push_val(&SV::Bool(true), 12, "boolean", '3');
@@ -230,8 +242,8 @@ fn format_key_insert_text(key: &str, fmt: F, in_quotes: bool) -> String {
     }
 }
 
-fn format_property_detail(prop: &ResolvedSchemaInfo, required: bool) -> String {
-    let ty = prop.type_summary();
+fn format_property_detail(prop: &SchemaPathInfo, required: bool) -> String {
+    let ty = type_summary(prop);
     let req = if required { "required" } else { "optional" };
     if prop.deprecated {
         format!("{ty} ({req}, deprecated)")
@@ -240,7 +252,7 @@ fn format_property_detail(prop: &ResolvedSchemaInfo, required: bool) -> String {
     }
 }
 
-fn format_property_doc(prop: &ResolvedSchemaInfo) -> Option<String> {
+fn format_property_doc(prop: &SchemaPathInfo) -> Option<String> {
     let mut md = String::new();
     if let Some(ref title) = prop.title {
         let _ = writeln!(md, "**{title}**\n");
@@ -252,7 +264,7 @@ fn format_property_doc(prop: &ResolvedSchemaInfo) -> Option<String> {
         if !md.is_empty() {
             md.push('\n');
         }
-        let _ = write!(md, "Default: `{}`", format_scalar_display(d));
+        let _ = write!(md, "Default: `{}`", format_lit_display(d));
     }
     if !prop.enum_vals.is_empty() {
         if !md.is_empty() {
@@ -262,7 +274,7 @@ fn format_property_doc(prop: &ResolvedSchemaInfo) -> Option<String> {
             .enum_vals
             .iter()
             .take(12)
-            .map(format_scalar_display)
+            .map(format_lit_display)
             .collect();
         let _ = write!(md, "Allowed values: {}", vals.join(", "));
     }
@@ -270,59 +282,59 @@ fn format_property_doc(prop: &ResolvedSchemaInfo) -> Option<String> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
+fn format_node_summary(
+    kind: &str,
+    path: &str,
+    byte_len: Option<usize>,
+    children_count: Option<usize>,
+) -> String {
+    let mut md = format!("**{kind}** at `{path}`");
+    if let Some(len) = byte_len {
+        let _ = write!(md, " ({len} bytes)");
+    }
+    if let Some(clen) = children_count {
+        let _ = write!(md, " — {clen} children");
+    }
+    md
+}
+
 /// Builds Markdown `Hover` content at `byte_off` in `doc`.
 pub(super) fn build_hover(
     doc: &DocEntry,
     byte_off: usize,
-    schema: Option<&LoadedSchema>,
+    schema: Option<&SchemaDoc>,
     session: Option<&EditSession>,
 ) -> Option<String> {
-    let projected = session.and_then(|s| {
-        s.project_tape()
-            .ok()
-            .map(|(tape, _, prov)| (s.tree(), tape, prov))
-    });
-    let ctx = resolve_cursor_context(
-        &doc.text,
-        doc.format,
-        byte_off,
-        projected
-            .as_ref()
-            .map(|(tree, tape, prov)| (*tree, tape, prov.as_slice())),
-    );
+    let (projected_tape, ctx) = project_and_resolve_ctx(doc, byte_off, session);
     let path_str = format_path(&ctx.exact_path);
 
-    if let Some(loaded) = schema
-        && let Some(info) = loaded.view.resolve_path(&ctx.exact_path)
+    if let Some(sdoc) = schema
+        && let Some(info) = resolve_schema_path(sdoc, &ctx.exact_path)
     {
         return Some(render_schema_hover(&path_str, &info, &ctx));
     }
 
     // Fallback to CST/tape structural hover when no schema matches.
     if let Some(kind) = ctx.node_kind {
-        let mut md = format!("**{kind}** at `{path_str}`");
-        if let Some(len) = ctx.node_len {
-            let _ = write!(md, " ({len} bytes)");
-        }
-        if let Some(clen) = ctx.children_count {
-            let _ = write!(md, " — {clen} children");
-        }
-        return Some(md);
+        return Some(format_node_summary(
+            kind,
+            &path_str,
+            ctx.node_len,
+            ctx.children_count,
+        ));
     }
 
     let format_tape_hit = |tape: &TreeTape<'_>| {
         find_node_at_offset(tape, byte_off).map(|(nid, path, kind, val_len)| {
-            let mut md = format!("**{kind}** at `{path}`");
-            if let Some(len) = val_len {
-                let _ = write!(md, " ({len} bytes)");
-            }
-            if let Some(clen) = tape.container_len(nid as u32) {
-                let _ = write!(md, " — {clen} children");
-            }
-            md
+            format_node_summary(
+                kind,
+                &path,
+                val_len,
+                tape.container_len(nid as u32).map(|n| n as usize),
+            )
         })
     };
-    if let Some((_, ref tape, _)) = projected {
+    if let Some(ref tape) = projected_tape {
         return format_tape_hit(tape);
     }
 
@@ -334,9 +346,9 @@ pub(super) fn build_hover(
     .flatten()
 }
 
-fn render_schema_hover(path: &str, info: &ResolvedSchemaInfo, ctx: &CursorContext) -> String {
+fn render_schema_hover(path: &str, info: &SchemaPathInfo, ctx: &CursorContext) -> String {
     let mut md = String::new();
-    let ty = info.type_summary();
+    let ty = type_summary(info);
     let _ = write!(md, "**`{path}`** (`{ty}`)");
     if let Some(req) = info.required {
         md.push_str(if req {
@@ -392,14 +404,14 @@ fn render_schema_hover(path: &str, info: &ResolvedSchemaInfo, ctx: &CursorContex
         constraints.push("`uniqueItems`: `true`".into());
     }
     if let Some(ref c) = info.const_val {
-        constraints.push(format!("`const`: `{}`", format_scalar_display(c)));
+        constraints.push(format!("`const`: `{}`", format_lit_display(c)));
     }
     if !info.enum_vals.is_empty() {
         let vals: Vec<String> = info
             .enum_vals
             .iter()
             .take(16)
-            .map(|v| format!("`{}`", format_scalar_display(v)))
+            .map(|v| format!("`{}`", format_lit_display(v)))
             .collect();
         constraints.push(format!("`enum`: {}", vals.join(" | ")));
     }
@@ -408,7 +420,7 @@ fn render_schema_hover(path: &str, info: &ResolvedSchemaInfo, ctx: &CursorContex
     }
 
     if let Some(ref d) = info.default {
-        let _ = write!(md, "\n\n**Default:** `{}`", format_scalar_display(d));
+        let _ = write!(md, "\n\n**Default:** `{}`", format_lit_display(d));
     }
 
     if let Some(kind) = ctx.node_kind {
@@ -431,20 +443,12 @@ pub(super) fn find_node_at_offset(
     }
     let mut best: Option<(usize, &'static str, Option<usize>)> = None;
     for (idx, n) in nodes.iter().enumerate() {
-        let kind_enum = n.kind();
-        let kind = node_kind_str(kind_enum);
-        let is_inline_typed = kind_enum.is_some_and(NodeKind::is_inline_typed);
-        if !n.is_container() && (n.flags() & node_flags::IN_ARENA) == 0 && !is_inline_typed {
-            let start = (n.lo() & ((1u64 << 40) - 1)) as usize;
-            let len = n.n() as usize;
-            let skip_zero_len = len == 0
-                && matches!(
-                    kind_enum,
-                    Some(NodeKind::True | NodeKind::False | NodeKind::Null | NodeKind::Number)
-                );
-            if !skip_zero_len && byte_off >= start && byte_off <= start.saturating_add(len) {
-                best = Some((idx, kind, Some(len)));
-            }
+        let kind = node_kind_str(n.kind());
+        if let Some((start, end)) = super::tape_leaf_span(*n)
+            && byte_off >= start
+            && byte_off <= end
+        {
+            best = Some((idx, kind, Some(end - start)));
         }
         if best.is_none() && idx == 0 {
             best = Some((idx, kind, None));

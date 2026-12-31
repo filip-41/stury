@@ -613,7 +613,7 @@ pub(crate) fn compile_verify_schema_bytes(
     lo.max_nodes = opts.max_nodes.unwrap_or(lo.max_nodes);
     lo.assert_format = opts.schema_format_assert;
     let resolved = match dialect {
-        Some(other) => super::schema::parse_schema_dialect_name(other).ok_or_else(|| {
+        Some(other) => stury::ops::schema::SchemaDialect::from_name(other).ok_or_else(|| {
             E::usage(format!(
                 "stury: unknown verification schema dialect '{other}' (expected json-schema, sql-ddl, xsd, or dtd)"
             ))

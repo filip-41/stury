@@ -647,3 +647,203 @@ pub fn build_i64_parquet_with_meta_rows(
     finish_parquet(&mut file, &schema, &rg, declared_num_rows);
     file
 }
+
+/// Fluent builder for synthesizing Apache Parquet files in integration tests without repeating
+/// `b"PAR1"` header/offset/footer boilerplate.
+pub struct ParquetFileBuilder {
+    pub buf: Vec<u8>,
+}
+
+impl Default for ParquetFileBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ParquetFileBuilder {
+    pub fn new() -> Self {
+        Self {
+            buf: b"PAR1".to_vec(),
+        }
+    }
+
+    pub fn pos(&self) -> i64 {
+        self.buf.len() as i64
+    }
+
+    pub fn push_raw(&mut self, bytes: &[u8]) -> (i64, i32) {
+        let off = self.pos();
+        self.buf.extend_from_slice(bytes);
+        (off, bytes.len() as i32)
+    }
+
+    pub fn push_page(&mut self, header: &[u8], payload: &[u8]) -> (i64, i32) {
+        let off = self.pos();
+        self.buf.extend_from_slice(header);
+        self.buf.extend_from_slice(payload);
+        (off, (header.len() + payload.len()) as i32)
+    }
+
+    pub fn push_v1_page(&mut self, payload: &[u8], num_values: i32, encoding: i32) -> (i64, i32) {
+        let hdr = data_page_v1_header(
+            payload.len() as i32,
+            payload.len() as i32,
+            num_values,
+            encoding,
+        );
+        self.push_page(&hdr, payload)
+    }
+
+    pub fn push_v1_page_sized(
+        &mut self,
+        uncomp: i32,
+        payload: &[u8],
+        num_values: i32,
+        encoding: i32,
+    ) -> (i64, i32) {
+        let hdr = data_page_v1_header(uncomp, payload.len() as i32, num_values, encoding);
+        self.push_page(&hdr, payload)
+    }
+
+    pub fn push_v2_page(
+        &mut self,
+        payload: &[u8],
+        num_values: i32,
+        num_nulls: i32,
+        encoding: i32,
+        def_len: i32,
+        is_compressed: Option<bool>,
+    ) -> (i64, i32) {
+        let hdr = data_page_v2_header(
+            payload.len() as i32,
+            payload.len() as i32,
+            num_values,
+            num_nulls,
+            num_values,
+            encoding,
+            def_len,
+            0,
+            is_compressed,
+        );
+        self.push_page(&hdr, payload)
+    }
+
+    pub fn push_dict_page(&mut self, payload: &[u8], num_values: i32) -> (i64, i32) {
+        let hdr = dict_page_header(payload.len() as i32, payload.len() as i32, num_values);
+        self.push_page(&hdr, payload)
+    }
+
+    pub fn push_bloom_filter(&mut self, union_tags: [i16; 3], bitset: &[u8]) -> (i64, i32) {
+        let mut bh = ThriftWriter::new();
+        let mut bl = 0i16;
+        bh.field_i32(&mut bl, 1, bitset.len() as i32);
+        for (fid, tag) in [
+            (2i16, union_tags[0]),
+            (3, union_tags[1]),
+            (4, union_tags[2]),
+        ] {
+            bh.field(&mut bl, fid, 12);
+            let mut ul = 0i16;
+            bh.field(&mut ul, tag, 12);
+            bh.stop();
+            bh.stop();
+        }
+        bh.stop();
+        self.push_page(&bh.0, bitset)
+    }
+
+    pub fn push_offset_index(&mut self, locs: &[(i64, i32, i64)]) -> (i64, i32) {
+        let bytes = encode_offset_index(locs);
+        self.push_raw(&bytes)
+    }
+
+    pub fn push_column_index(
+        &mut self,
+        null_pages: &[bool],
+        mins: &[Vec<u8>],
+        maxs: &[Vec<u8>],
+        boundary_order: i32,
+        null_counts: Option<&[i64]>,
+    ) -> (i64, i32) {
+        let bytes = encode_column_index(null_pages, mins, maxs, boundary_order, null_counts);
+        self.push_raw(&bytes)
+    }
+
+    pub fn finish(
+        mut self,
+        schema: &[ColSchema<'_>],
+        row_groups: &[RowGroupSpec<'_>],
+        file_num_rows: i64,
+    ) -> Vec<u8> {
+        finish_parquet(&mut self.buf, schema, row_groups, file_num_rows);
+        self.buf
+    }
+
+    pub fn finish_single_col(
+        mut self,
+        schema: ColSchema<'_>,
+        cc: ColChunkSpec<'_>,
+        rg_total_bytes: i64,
+        rg_num_rows: i64,
+        file_num_rows: i64,
+    ) -> Vec<u8> {
+        finish_single_col_parquet(
+            &mut self.buf,
+            schema,
+            cc,
+            rg_total_bytes,
+            rg_num_rows,
+            file_num_rows,
+        );
+        self.buf
+    }
+}
+
+/// Builds a single-column, single-page Parquet file with customizable schema, codec, encoding,
+/// uncompressed size, payload, and optional column-chunk statistics.
+#[allow(clippy::too_many_arguments)]
+pub fn build_single_page_parquet(
+    schema: ColSchema<'_>,
+    codec: i32,
+    encoding: i32,
+    uncomp_size: i32,
+    page_header: &[u8],
+    payload: &[u8],
+    num_rows: i64,
+    stats: Option<ColStats<'_>>,
+) -> Vec<u8> {
+    let mut b = ParquetFileBuilder::new();
+    let (off, total) = b.push_page(page_header, payload);
+    let encs = [encoding];
+    let mut cc = ColChunkSpec::plain(
+        schema.name,
+        schema.phys_type,
+        num_rows,
+        off,
+        i64::from(total),
+    );
+    cc.encodings = &encs;
+    cc.codec = codec;
+    cc.total_uncompressed = i64::from(uncomp_size);
+    cc.stats = stats;
+    b.finish_single_col(schema, cc, i64::from(total), num_rows, num_rows)
+}
+
+/// Builds a single-column `RLE_DICTIONARY` UTF-8 Parquet file.
+pub fn build_utf8_dict_parquet(
+    col_name: &str,
+    entries: &[&[u8]],
+    data_payload: &[u8],
+    num_rows: i64,
+) -> Vec<u8> {
+    let mut b = ParquetFileBuilder::new();
+    let dict_payload = encode_plain_byte_array(entries);
+    let (dict_off, _) = b.push_dict_page(&dict_payload, entries.len() as i32);
+    let (data_off, _) = b.push_v1_page(data_payload, num_rows as i32, 8);
+    let total = b.pos() - dict_off;
+    let mut cc = ColChunkSpec::plain(col_name, 6, num_rows, data_off, total);
+    cc.encodings = &[8];
+    cc.file_offset = dict_off;
+    cc.dict_page_offset = Some(dict_off);
+    b.finish_single_col(ColSchema::utf8(col_name, 0), cc, total, num_rows, num_rows)
+}

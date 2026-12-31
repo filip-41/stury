@@ -15,7 +15,10 @@ use crate::ir::{
 use crate::model::columnar::ScalarValue;
 
 use super::ast::*;
-use super::check::lookup_builtin_sig;
+use super::check::{
+    arg_accepts_seq, builtin_seq_mask, def_seq_mask, expr_is_seq, lookup_builtin_sig,
+    resolve_static_callee,
+};
 
 /// Lowers any checked `sq` program directly into [`JqProgram`] (`EvalDialect::Sq`).
 pub(crate) fn try_lower_to_vm(
@@ -145,16 +148,6 @@ fn intern<T: PartialEq>(list: &mut Vec<T>, val: T) -> u32 {
     let id = list.len() as u32;
     list.push(val);
     id
-}
-
-fn def_arg_is_seq(dd: &DefDecl, i: usize) -> bool {
-    dd.params
-        .get(i)
-        .is_some_and(|p| matches!(p.ty, Some(TypeExpr::Seq)))
-}
-
-fn builtin_arg_is_seq(seq_mask: u32, i: usize) -> bool {
-    (seq_mask & (1 << 31)) != 0 || (i < 31 && ((seq_mask >> i) & 1) != 0)
 }
 
 struct Frame {
@@ -670,57 +663,27 @@ impl<'a> VmCompiler<'a> {
     }
 
     fn is_seq_expr(&self, expr: &Expr) -> bool {
-        match &expr.kind {
-            ExprKind::ProjectAll(_) | ExprKind::For(_) | ExprKind::Group(_) => true,
-            ExprKind::Ident(n) => n == "inputs" || self.is_seq_local(n),
-            ExprKind::Field { base, .. }
-            | ExprKind::Index { base, .. }
-            | ExprKind::Slice { base, .. }
-            | ExprKind::FactStep { base, .. } => self.is_seq_expr(base),
-            ExprKind::Call { callee, args } => {
-                if let Some(name) = self.resolve_static_call_name(callee) {
-                    if matches!(name.as_str(), "search" | "zip") {
-                        return true;
-                    }
-                    if let Some(dd) = self.def_meta.get(&name) {
-                        return self.def_returns_seq.contains(&dd.name)
-                            || args
-                                .iter()
-                                .enumerate()
-                                .any(|(i, a)| self.is_seq_expr(a) && !def_arg_is_seq(dd, i));
-                    }
-                    if let Some(sig) = lookup_builtin_sig(&name) {
-                        return sig.returns_seq
-                            || args.iter().enumerate().any(|(i, a)| {
-                                self.is_seq_expr(a) && !builtin_arg_is_seq(sig.seq_mask, i)
-                            });
-                    }
-                }
-                args.iter().any(|a| self.is_seq_expr(a))
+        expr_is_seq(expr, &|n| self.is_seq_local(n), &|callee| {
+            let Some(name) = self.resolve_static_call_name(callee) else {
+                return (0, false);
+            };
+            if let Some(dd) = self.def_meta.get(&name) {
+                (def_seq_mask(dd), self.def_returns_seq.contains(&dd.name))
+            } else if let Some(sig) = lookup_builtin_sig(&name) {
+                (builtin_seq_mask(sig), sig.returns_seq)
+            } else {
+                (0, false)
             }
-            _ => false,
-        }
+        })
     }
 
     fn resolve_static_call_name(&self, callee: &Expr) -> Option<String> {
-        match &callee.kind {
-            ExprKind::Ident(n) if self.lookup_local(n).is_none() => Some(n.clone()),
-            ExprKind::Field {
-                base,
-                name,
-                optional: false,
-            } => {
-                let ExprKind::Ident(alias) = &base.kind else {
-                    return None;
-                };
-                if self.std_aliases.contains_key(alias) {
-                    return Some(name.clone());
-                }
-                let qn = alloc::format!("{alias}.{name}");
-                self.def_ids.contains_key(&qn).then_some(qn)
-            }
-            _ => None,
-        }
+        resolve_static_callee(
+            callee,
+            self.std_aliases,
+            |n| self.lookup_local(n).is_some(),
+            |qn| self.def_ids.contains_key(qn),
+        )
     }
 
     fn compile_collect_array(&mut self, expr: &Expr) {
@@ -1044,6 +1007,18 @@ impl<'a> VmCompiler<'a> {
         finalize(self, acc);
     }
 
+    fn fold_acc_load(c: &mut Self, acc: u16) {
+        c.op_r(Op::AccLoad, acc);
+    }
+
+    fn fold_step_builtin(c: &mut Self, acc: u16, bi: &str) {
+        let item = c.store_temp();
+        c.op_r(Op::AccLoad, acc);
+        c.load(item);
+        c.builtin(bi, 2);
+        c.op_r(Op::AccStep, acc);
+    }
+
     fn compile_call(&mut self, callee: &Expr, args: &[Expr]) {
         if let Some(name) = self.resolve_static_call_name(callee) {
             if args.len() == 1 {
@@ -1058,9 +1033,7 @@ impl<'a> VmCompiler<'a> {
                                 c.op_r(Op::AccStep, acc);
                                 c.op_r(Op::Break, lbl.unwrap());
                             },
-                            |c, acc| {
-                                c.op_r(Op::AccLoad, acc);
-                            },
+                            Self::fold_acc_load,
                         );
                         return;
                     }
@@ -1072,9 +1045,7 @@ impl<'a> VmCompiler<'a> {
                             |c, acc, _| {
                                 c.op_r(Op::AccStep, acc);
                             },
-                            |c, acc| {
-                                c.op_r(Op::AccLoad, acc);
-                            },
+                            Self::fold_acc_load,
                         );
                         return;
                     }
@@ -1087,9 +1058,7 @@ impl<'a> VmCompiler<'a> {
                                 c.op(Op::Pop);
                                 let _ = c.inc_acc(acc);
                             },
-                            |c, acc| {
-                                c.op_r(Op::AccLoad, acc);
-                            },
+                            Self::fold_acc_load,
                         );
                         return;
                     }
@@ -1098,13 +1067,7 @@ impl<'a> VmCompiler<'a> {
                             a0,
                             ScalarValue::Absent,
                             false,
-                            |c, acc, _| {
-                                let item = c.store_temp();
-                                c.op_r(Op::AccLoad, acc);
-                                c.load(item);
-                                c.builtin("__sq_sum_step", 2);
-                                c.op_r(Op::AccStep, acc);
-                            },
+                            |c, acc, _| Self::fold_step_builtin(c, acc, "__sq_sum_step"),
                             |c, acc| {
                                 c.op_r(Op::AccLoad, acc);
                                 c.builtin("__sq_sum_fin", 1);
@@ -1122,16 +1085,8 @@ impl<'a> VmCompiler<'a> {
                             a0,
                             ScalarValue::Null,
                             false,
-                            |c, acc, _| {
-                                let item = c.store_temp();
-                                c.op_r(Op::AccLoad, acc);
-                                c.load(item);
-                                c.builtin(step_bi, 2);
-                                c.op_r(Op::AccStep, acc);
-                            },
-                            |c, acc| {
-                                c.op_r(Op::AccLoad, acc);
-                            },
+                            |c, acc, _| Self::fold_step_builtin(c, acc, step_bi),
+                            Self::fold_acc_load,
                         );
                         return;
                     }
@@ -1177,9 +1132,7 @@ impl<'a> VmCompiler<'a> {
                                 c.op_r(Op::Break, lbl.unwrap());
                                 c.patch_here(j_skip2);
                             },
-                            |c, acc| {
-                                c.op_r(Op::AccLoad, acc);
-                            },
+                            Self::fold_acc_load,
                         );
                         return;
                     }
@@ -1187,14 +1140,15 @@ impl<'a> VmCompiler<'a> {
                 }
             }
             if let Some(&fid) = self.def_ids.get(&name) {
-                let dd = self.def_meta[&name].clone();
+                let mask = def_seq_mask(&self.def_meta[&name]);
                 self.emit(Instr::new(Op::MakeValClosure, fid));
-                self.compile_call_args(args, |i| def_arg_is_seq(&dd, i));
+                self.compile_call_args(args, |i| arg_accepts_seq(mask, i));
                 self.op_r(Op::CallValClosure, args.len() as u16);
                 return;
             }
             if let Some(sig) = lookup_builtin_sig(&name) {
-                self.compile_call_args(args, |i| builtin_arg_is_seq(sig.seq_mask, i));
+                let mask = builtin_seq_mask(sig);
+                self.compile_call_args(args, |i| arg_accepts_seq(mask, i));
                 self.builtin(&name, args.len() as u16);
                 return;
             }
@@ -2170,20 +2124,12 @@ fn lower_struct_pat(pat: &Pattern, pool: &mut Vec<SqStructPat>) -> u32 {
     let node = match &pat.kind {
         PatternKind::Wildcard | PatternKind::Bind(_) => SqStructPat::Any,
         PatternKind::Absent | PatternKind::Lit(Literal::Absent) => SqStructPat::Absent,
-        PatternKind::Lit(l) => SqStructPat::LitJson(match l {
-            Literal::Null => String::from("null"),
-            Literal::Bool(b) => b.to_string(),
-            Literal::Int(i) => i.to_string(),
-            Literal::BigInt(s) => s.clone(),
-            Literal::Float(f) if f.is_finite() => f.to_string(),
-            Literal::Float(_) => String::from("null"),
-            Literal::Str(s) => {
-                let mut out = String::with_capacity(s.len() + 2);
-                crate::lang::jq::write_json_escaped(s, &mut out);
-                out
-            }
-            Literal::Absent => unreachable!(),
-        }),
+        PatternKind::Lit(Literal::BigInt(s)) => SqStructPat::LitJson(s.clone()),
+        PatternKind::Lit(l) => {
+            let mut out = String::new();
+            crate::model::write::format_scalar_json(&l.to_scalar().unwrap(), &mut out);
+            SqStructPat::LitJson(out)
+        }
         PatternKind::PatLit(PatternLit::Glob(g)) => SqStructPat::Glob(g.clone()),
         PatternKind::PatLit(PatternLit::Regex { source, flags, .. }) => SqStructPat::Regex {
             source: source.clone(),
