@@ -8,9 +8,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
-#[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::common::cli::{
     LspClient, cli_err, cli_err_code, cli_expect, cli_expect_raw, cli_ok, cli_ok_contains,
