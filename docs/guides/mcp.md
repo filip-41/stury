@@ -95,7 +95,7 @@ printf '%s\n' \
 The first two replies look like this (followed by the full tool list for `id: 3`):
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"stury","version":"0.7.0"}}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"stury","version":"0.7.1"}}}
 {"jsonrpc":"2.0","id":2,"result":{}}
 ```
 

@@ -260,7 +260,7 @@ FORMAT OPTIONS:
                                Safe sandboxed XML XInclude 1.0 expansion
     --dtd                      Validate XML against external/internal DTD
   Markdown:
-    --md-view VIEW             Markdown tabular view: sections, tables, code, links
+    --md-view VIEW             Markdown tabular view: sections, tables, code, links, tasks, frontmatter, chunks
   CSV / TSV:
     --header / --no-header     Force CSV/TSV header row on or off
     --delimiter CHAR           CSV/TSV field delimiter (e.g. ',', ';', '\\t', tab)
@@ -850,7 +850,7 @@ OPTIONS:
   --with-attrs         Materialize XML attributes as @name keys
   --xinclude, --xinclude-base DIR  Safe sandboxed XML XInclude 1.0 expansion
   --yaml-schema / --out-yaml-schema MODE  YAML schema dialect: core, json, failsafe, 1.1
-  --md-view VIEW       Markdown tabular view: sections, tables, code, links
+  --md-view VIEW       Markdown tabular view: sections, tables, code, links, tasks, frontmatter, chunks
   --dups POLICY        Duplicate key handling: default, last, first, all, refuse
   --redact /PTR        Redact RFC 6901 JSON Pointer fields as \"[REDACTED]\" (repeatable)
   --out-delimiter CHAR CSV/TSV output field delimiter override

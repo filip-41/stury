@@ -2973,7 +2973,7 @@ dependencies = [
 
 [[package]]
 name = "stury"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64 0.22.1",
  "lexopt",
@@ -2990,7 +2990,7 @@ dependencies = [
 
 [[package]]
 name = "stury-bench"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "apache-avro",
  "arrow-array 59.3.3",
@@ -3033,7 +3033,7 @@ dependencies = [
 
 [[package]]
 name = "stury-derive"
-version = "0.7.0"
+version = "0.7.1"
 
 [[package]]
 name = "syn"

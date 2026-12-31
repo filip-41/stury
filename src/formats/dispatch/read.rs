@@ -19,7 +19,6 @@ use alloc::string::String;
     all(feature = "__columnar", feature = "fmt-markdown")
 ))]
 use alloc::sync::Arc;
-#[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
 use alloc::vec::Vec;
 
@@ -117,17 +116,22 @@ pub fn parse_markdown_frontmatter_json(
 }
 
 /// Scans and reads a Markdown [`crate::host::ReadAt`] source into columnar batches using
-/// [`ReadOptions`], automatically parsing YAML/TOML/JSON frontmatter into JSON for the
-/// `Sections` view.
+/// Prepares the shared scan index and options for a Markdown relational table view.
 #[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
 #[doc(hidden)]
-pub fn read_markdown_table_read_at(
-    reader: Arc<dyn crate::host::ReadAt>,
+pub fn prepare_markdown_table_plan(
+    reader: &dyn crate::host::ReadAt,
     opts: &ReadOptions,
     all_sheets: bool,
-    exec: &dyn Executor,
     cancel: &dyn CancelToken,
-) -> Result<fmts::markdown::MarkdownTableResult, SourceError> {
+) -> Result<
+    (
+        Arc<fmts::markdown::MarkdownIndex>,
+        fmts::markdown::MarkdownOptions,
+        fmts::markdown::MarkdownTableOptions,
+    ),
+    SourceError,
+> {
     let view = opts
         .md_view
         .and_then(fmts::markdown::MarkdownView::from_u8)
@@ -140,11 +144,14 @@ pub fn read_markdown_table_read_at(
         });
     let md_opts = markdown_options(opts, true);
     let index = Arc::new(
-        fmts::markdown::scan_markdown_read_at(reader.as_ref(), &md_opts, cancel)
+        fmts::markdown::scan_markdown_read_at(reader, &md_opts, cancel)
             .map_err(SourceError::from)?,
     );
-    let frontmatter_override = if view == fmts::markdown::MarkdownView::Sections {
-        parse_markdown_frontmatter_json(reader.as_ref(), &index, opts)
+    let frontmatter_override = if matches!(
+        view,
+        fmts::markdown::MarkdownView::Sections | fmts::markdown::MarkdownView::Frontmatter
+    ) {
+        parse_markdown_frontmatter_json(reader, &index, opts)
     } else {
         None
     };
@@ -156,6 +163,23 @@ pub fn read_markdown_table_read_at(
         max_section_bytes: None,
         frontmatter_override,
     };
+    Ok((index, md_opts, tbl_opts))
+}
+
+/// Scans a Markdown [`ReadAt`] source into columnar batches using the active view and
+/// [`ReadOptions`], automatically parsing YAML/TOML/JSON frontmatter into JSON for the
+/// `Sections` view.
+#[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
+#[doc(hidden)]
+pub fn read_markdown_table_read_at(
+    reader: Arc<dyn crate::host::ReadAt>,
+    opts: &ReadOptions,
+    all_sheets: bool,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<fmts::markdown::MarkdownTableResult, SourceError> {
+    let (index, md_opts, tbl_opts) =
+        prepare_markdown_table_plan(reader.as_ref(), opts, all_sheets, cancel)?;
     fmts::markdown::read_markdown_table_batches_with_index(
         reader, index, &md_opts, &tbl_opts, exec, cancel,
     )
@@ -196,6 +220,130 @@ fn yaml_dup_policy(opts: &ReadOptions) -> fmts::yaml::cst::DuplicateKeyPolicy {
     opts.duplicates
         .map(fmts::yaml::cst::DuplicateKeyPolicy::from_u8)
         .unwrap_or_default()
+}
+
+/// Splits multi-document YAML on column-0 `---` markers for parallel validation when no `%`
+/// directives, aliases (`*`), BOMs, or standalone `\r` line breaks are present (preserving
+/// cross-document `StreamBudget` alias accounting and directive scoping).
+#[cfg(feature = "fmt-yaml")]
+fn split_yaml_docs_for_parallel(bytes: &[u8]) -> Option<Vec<(usize, usize)>> {
+    if bytes.starts_with(b"%")
+        || bytes.starts_with(b"\xEF\xBB\xBF")
+        || memchr::memchr(b'*', bytes).is_some()
+    {
+        return None;
+    }
+    let mut starts = alloc::vec![0usize];
+    let mut pos = 0usize;
+    while let Some(nl) = memchr::memchr(b'\n', &bytes[pos..]) {
+        let line_end = pos + nl;
+        let check_end = if line_end > pos && bytes[line_end - 1] == b'\r' {
+            line_end - 1
+        } else {
+            line_end
+        };
+        if memchr::memchr(b'\r', &bytes[pos..check_end]).is_some() {
+            return None;
+        }
+        let line_start = line_end + 1;
+        pos = line_start;
+        if line_start >= bytes.len() {
+            break;
+        }
+        let rest = &bytes[line_start..];
+        if rest[0] == b'%' || rest.starts_with(b"\xEF\xBB\xBF") {
+            return None;
+        }
+        if rest.starts_with(b"---")
+            && rest
+                .get(3)
+                .is_none_or(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            starts.push(line_start);
+        }
+    }
+    if pos < bytes.len() && memchr::memchr(b'\r', &bytes[pos..]).is_some() {
+        return None;
+    }
+    if starts.len() < 2 {
+        return None;
+    }
+    let mut docs = Vec::with_capacity(starts.len());
+    for i in 0..starts.len() {
+        let end = starts.get(i + 1).copied().unwrap_or(bytes.len());
+        docs.push((starts[i], end));
+    }
+    Some(docs)
+}
+
+#[cfg(feature = "fmt-yaml")]
+fn validate_yaml_bytes(
+    bytes: &[u8],
+    fmt: F,
+    opts: &ReadOptions,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<(), SourceError> {
+    let depth = opts.max_depth.unwrap_or(128);
+    let dups = yaml_dup_policy(opts);
+    let schema = yaml_schema(opts);
+    let seed = dispatch_hash_seed(bytes);
+    if bytes.len() >= 128 * 1024
+        && exec.parallelism() > 1
+        && let Some(docs) = split_yaml_docs_for_parallel(bytes)
+    {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        let next = AtomicUsize::new(0);
+        let stop = AtomicUsize::new(docs.len());
+        let first_err: crate::host::SyncLock<Option<(usize, SourceError)>> =
+            crate::host::SyncLock::new(None);
+        let workers = exec.parallelism().min(docs.len());
+        exec.run_parallel(workers, &|_, _| {
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= docs.len() || idx >= stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if cancel.is_cancelled() {
+                    stop.fetch_min(idx, Ordering::Relaxed);
+                    first_err.with(|slot| {
+                        if slot.as_ref().is_none_or(|(ci, _)| idx < *ci) {
+                            *slot = Some((idx, se(fmt, K::Cancelled, "cancelled")));
+                        }
+                    });
+                    break;
+                }
+                let (s, e) = docs[idx];
+                if let Err(mut info) =
+                    fmts::yaml::cst::validate_yaml_with_depth_schema_dups_and_seed_offset(
+                        &bytes[s..e],
+                        depth,
+                        dups,
+                        schema,
+                        seed,
+                    )
+                {
+                    info.offset = info.offset.saturating_add(s);
+                    let err = yaml_err(fmt, info);
+                    stop.fetch_min(idx, Ordering::Relaxed);
+                    first_err.with(|slot| {
+                        if slot.as_ref().is_none_or(|(ci, _)| idx < *ci) {
+                            *slot = Some((idx, err));
+                        }
+                    });
+                    break;
+                }
+            }
+        });
+        if let Some((_, err)) = first_err.into_inner() {
+            return Err(err);
+        }
+        return Ok(());
+    }
+    fmts::yaml::cst::validate_yaml_with_depth_schema_dups_and_seed_offset(
+        bytes, depth, dups, schema, seed,
+    )
+    .map_err(|e| yaml_err(fmt, e))
 }
 
 #[cfg(feature = "fmt-config")]
@@ -462,6 +610,67 @@ fn with_doc_tape_dyn(
             .map_err(|(e, off)| ed_at(fmt, e, off))?;
             invoke(&t, None)
         }
+        #[cfg(feature = "fmt-config")]
+        F::Hcl if !opts.preserve_facts => {
+            let t = fmts::hcl::parse_hcl_tape_with_limits_offset(bytes, hcl_limits(opts))
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
+            invoke(&t, None)
+        }
+        #[cfg(feature = "fmt-config")]
+        F::Ini if !opts.preserve_facts => {
+            let o = fmts::ini::IniOptions {
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            let t = fmts::ini::parse_ini_tape_with_options_offset(bytes, o)
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
+            invoke(&t, None)
+        }
+        #[cfg(feature = "fmt-config")]
+        F::Properties if !opts.preserve_facts => {
+            let o = fmts::properties::PropertiesOptions {
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            let t = fmts::properties::parse_properties_tape_with_options_offset(bytes, o)
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
+            invoke(&t, None)
+        }
+        #[cfg(feature = "fmt-config")]
+        F::Dotenv if !opts.preserve_facts && !opts.dotenv_expand => {
+            let o = fmts::dotenv::DotenvOptions {
+                expand: false,
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            if let Some(res) = fmts::dotenv::parse_dotenv_tape_fast_offset(bytes, o) {
+                let t = res.map_err(|(e, off)| ed_at(fmt, e, off))?;
+                return invoke(&t, None);
+            }
+            Err(se(fmt, K::Unsupported, "dotenv expansion requires cst"))
+        }
+        #[cfg(feature = "fmt-config")]
+        F::Lua if !opts.preserve_facts => {
+            let o = fmts::lua::LuaOptions {
+                max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+                max_nodes: opts.max_nodes.unwrap_or(0),
+                ..Default::default()
+            };
+            if let Some(res) = fmts::lua::parse_lua_tape_fast_offset(bytes, o) {
+                let t = res.map_err(|(e, off)| ed_at(fmt, e, off))?;
+                return invoke(&t, None);
+            }
+            #[cfg(feature = "cst")]
+            {
+                let tree = fmts::lua::parse_lua_cst_with_options_offset(source_buf(fmt, bytes)?, o)
+                    .map_err(|(e, off)| ed_at(fmt, e, off))?;
+                let (t, fa, _) =
+                    fmts::lua::project_lua_tape_with_options(&tree, o).map_err(|e| ed(fmt, e))?;
+                invoke(&t, fa.as_ref())
+            }
+            #[cfg(not(feature = "cst"))]
+            Err(se(fmt, K::Unsupported, "feature not enabled: cst"))
+        }
         #[cfg(all(feature = "fmt-config", feature = "cst"))]
         F::Toml | F::Dotenv | F::Ini | F::Hcl | F::Properties | F::Lua => {
             macro_rules! project_config_cst {
@@ -562,7 +771,7 @@ fn with_doc_tape_dyn(
                 })?;
                 fmts::protobuf::parse_wire_typed_with_options(bytes, &schema, msg, po)?
             } else {
-                fmts::protobuf::parse_wire_with_options(bytes, po)?
+                fmts::protobuf::parse_wire_tape_with_options(bytes, po)?
             };
             invoke(&t, None)
         }
@@ -581,7 +790,7 @@ fn with_doc_tape_dyn(
                         .map_err(|e| ed(fmt, e))?;
                 return invoke(&t, fa.as_ref());
             }
-            let t = fmts::protobuf::parse_textproto_with_options(bytes, po)?;
+            let t = fmts::protobuf::parse_textproto_tape_with_options(bytes, po)?;
             invoke(&t, None)
         }
         #[cfg(feature = "fmt-sheet")]
@@ -600,6 +809,34 @@ fn with_doc_tape_dyn(
             )
             .map_err(|e| retag_src(fmt, e))?;
             invoke(&t, None)
+        }
+        #[cfg(feature = "fmt-json")]
+        F::Jsonc | F::Json5 if !opts.preserve_facts => {
+            let md = opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH);
+            let mn = opts.max_nodes.unwrap_or(0);
+            if fmt == F::Jsonc {
+                let t = fmts::json::validate_ext::parse_jsonc_tape(bytes, md, mn)
+                    .map_err(|e| retag_src(fmt, e))?;
+                return invoke(&t, None);
+            }
+            if let Some(res) = fmts::json::validate_ext::parse_json5_tape_fast(bytes, md, mn) {
+                let t = res.map_err(|e| retag_src(fmt, e))?;
+                return invoke(&t, None);
+            }
+            #[cfg(feature = "cst")]
+            {
+                let tree = fmts::json::cst::parse_json_cst_with_depth_offset(
+                    source_buf(fmt, bytes)?,
+                    fmts::json::cst::JsonDialect::Json5,
+                    md,
+                )
+                .map_err(|(e, off)| ed_at(fmt, e, off))?;
+                let (t, fa, _) =
+                    fmts::json::cst::project_json_tape(&tree).map_err(|e| ed(fmt, e))?;
+                invoke(&t, fa.as_ref())
+            }
+            #[cfg(not(feature = "cst"))]
+            Err(se(fmt, K::Unsupported, "feature not enabled: cst"))
         }
         _ => {
             #[cfg(all(feature = "fmt-json", feature = "cst"))]
@@ -949,6 +1186,56 @@ pub fn validate_bytes(
         )
         .map_err(|(e, off)| ed_at(fmt, e, off)),
         #[cfg(feature = "fmt-config")]
+        F::Ini if !has_node_cap => {
+            let o = fmts::ini::IniOptions::default();
+            fmts::ini::validate_ini_with_options_offset(bytes, o)
+                .map_err(|(e, off)| ed_at(fmt, e, off))
+        }
+        #[cfg(feature = "fmt-config")]
+        F::Properties if !has_node_cap => {
+            let o = fmts::properties::PropertiesOptions::default();
+            fmts::properties::validate_properties_with_options_offset(bytes, o)
+                .map_err(|(e, off)| ed_at(fmt, e, off))
+        }
+        #[cfg(feature = "fmt-config")]
+        F::Dotenv if !has_node_cap && !opts.dotenv_expand => {
+            let o = fmts::dotenv::DotenvOptions::default();
+            fmts::dotenv::validate_dotenv_with_options_offset(bytes, o)
+                .map_err(|(e, off)| ed_at(fmt, e, off))
+        }
+        #[cfg(feature = "fmt-html")]
+        F::Html => {
+            let mut ho = fmts::html::HtmlParseOptions::default();
+            if let Some(d) = opts.max_depth {
+                ho.max_depth = d;
+            }
+            if let Some(n) = opts.max_nodes {
+                ho.max_nodes = n;
+            }
+            fmts::html::validate_html_with_options(bytes, &ho).map_err(|e| {
+                let k = match e {
+                    fmts::html::HtmlError::DepthExceeded => K::Corrupt,
+                    fmts::html::HtmlError::NodeLimitExceeded
+                    | fmts::html::HtmlError::OutOfMemory => K::OutOfMemory,
+                    fmts::html::HtmlError::InvalidOption(_) => K::InvalidArgument,
+                    _ => K::Corrupt,
+                };
+                se(fmt, k, &format!("{e}"))
+            })
+        }
+        #[cfg(feature = "fmt-config")]
+        F::Lua if !has_node_cap => {
+            let o = fmts::lua::LuaOptions {
+                max_depth: opts.max_depth.unwrap_or(crate::model::DEFAULT_MAX_DEPTH),
+                max_nodes: 0,
+                ..Default::default()
+            };
+            if let Some(res) = fmts::lua::validate_lua_fast_offset(bytes, o) {
+                return res.map_err(|(e, off)| ed_at(fmt, e, off));
+            }
+            for_each_doc_tape_dyn(bytes, fmt, opts, &mut |_, _| true)
+        }
+        #[cfg(feature = "fmt-config")]
         F::Hcl => fmts::hcl::validate_with_limits_offset(bytes, hcl_limits(opts))
             .map_err(|(e, off)| ed_at(fmt, e, off)),
         #[cfg(feature = "fmt-xml")]
@@ -963,16 +1250,7 @@ pub fn validate_bytes(
                 .map_err(SourceError::from)
         }
         #[cfg(feature = "fmt-yaml")]
-        F::Yaml if !has_node_cap => {
-            fmts::yaml::cst::validate_yaml_with_depth_schema_dups_and_seed_offset(
-                bytes,
-                opts.max_depth.unwrap_or(128),
-                yaml_dup_policy(opts),
-                yaml_schema(opts),
-                dispatch_hash_seed(bytes),
-            )
-            .map_err(|e| yaml_err(fmt, e))
-        }
+        F::Yaml if !has_node_cap => validate_yaml_bytes(bytes, fmt, opts, exec, cancel),
         #[cfg(feature = "fmt-logfmt")]
         F::Logfmt => fmts::logfmt::validate_logfmt_with_options(bytes, logfmt_options(opts)),
         #[cfg(feature = "fmt-binary")]
@@ -987,19 +1265,16 @@ pub fn validate_bytes(
                 .map_err(SourceError::from)
         }
         #[cfg(feature = "fmt-protobuf")]
-        F::Textproto => fmts::protobuf::parse_textproto_with_options(bytes, protobuf_options(opts))
-            .map(|_| ())
-            .map_err(|e| e.into_source_error(fmt.name())),
+        F::Textproto => {
+            fmts::protobuf::validate_textproto_with_options(bytes, protobuf_options(opts))
+                .map_err(|e| e.into_source_error(fmt.name()))
+        }
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
             let r = open_sheet(bytes, fmt)?;
             let so = sheet_read_options(&r, opts);
-            if opts.sheet.is_some() {
-                r.read_sheet(&so).map(|_| ())
-            } else {
-                r.read_workbook(&so).map(|_| ())
-            }
-            .map_err(|e| retag_src(fmt, e))
+            r.validate(&so, opts.sheet.is_none())
+                .map_err(|e| retag_src(fmt, e))
         }
         #[cfg(feature = "fmt-sty")]
         F::Sty => {
@@ -1012,6 +1287,11 @@ pub fn validate_bytes(
         #[cfg(feature = "fmt-sqlite")]
         F::Sqlite => fmts::sqlite::validate_sqlite_bytes(bytes, opts.sheet.as_deref(), cancel)
             .map_err(|e| retag_src(fmt, e)),
+        #[cfg(feature = "fmt-csv")]
+        F::Csv | F::Tsv => {
+            fmts::csv::validate_with_options(bytes, csv_options_for(fmt, opts), exec, cancel)
+                .map_err(|e| retag_src(fmt, e))
+        }
         #[cfg(feature = "__columnar")]
         f if f.caps().flags.contains(C::READ_TABLE) && !f.caps().flags.contains(C::READ_TREE) => {
             read_table_batches(bytes, fmt, opts, exec, cancel).map(|_| ())
@@ -1195,9 +1475,14 @@ pub(crate) fn read_table_batches(
         }
         #[cfg(feature = "fmt-sqlite")]
         F::Sqlite => {
-            let (names, schema, batches) =
-                fmts::sqlite::read_sqlite_batches(rd(), opts.sheet.as_deref(), cancel)
-                    .map_err(|e| retag_src(fmt, e))?;
+            let (names, schema, batches) = fmts::sqlite::read_sqlite_batches_projected(
+                rd(),
+                opts.sheet.as_deref(),
+                None,
+                exec,
+                cancel,
+            )
+            .map_err(|e| retag_src(fmt, e))?;
             Ok(TableBatches {
                 names,
                 schema,

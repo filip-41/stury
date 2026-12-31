@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "stury"
-version = "0.7.0"
+version = "0.7.1"
 description = "High-performance multi-format data engine, lossless CST editor, and zero-copy Arrow query library"
 readme = "README.md"
 requires-python = ">=3.9"

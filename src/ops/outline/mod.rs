@@ -385,6 +385,8 @@ fn is_outline_table_format_enabled(format: FormatId, allow_sheet: bool) -> bool 
         FormatId::Sty => true,
         #[cfg(feature = "fmt-sqlite")]
         FormatId::Sqlite => true,
+        #[cfg(feature = "fmt-logfmt")]
+        FormatId::Logfmt => true,
         #[cfg(feature = "fmt-sheet")]
         FormatId::Xlsx | FormatId::Ods => allow_sheet,
         _ => {

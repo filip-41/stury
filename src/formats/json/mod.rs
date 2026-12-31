@@ -79,9 +79,9 @@ pub use cursor::{
 };
 #[allow(unused_imports)]
 pub(crate) use gaps::MemberGaps;
-#[doc(hidden)]
-pub use ndjson::validate_stream_with_tier;
 pub use ndjson::{Framing, PrefilterMode, StreamOptions, StreamStats, validate_stream};
+#[doc(hidden)]
+pub use ndjson::{read_at_delimited_chunk, validate_stream_read_at, validate_stream_with_tier};
 pub use parallel::{build_parallel, validate_parallel};
 #[doc(hidden)]
 pub use parallel::{
@@ -138,11 +138,11 @@ cursor_tier_fn!(ct_skip_value(p: *const u8, base: *const u8, end: *const u8, dk:
 /// `(closing_quote_pos, Some(&str))` when unescaped (already UTF-8 validated) or
 /// `(closing_quote_pos, None)` when escapes require decoding.
 #[inline]
-pub(super) fn cursor_scan_string(
+pub(super) fn cursor_scan_string_flags(
     src: &[u8],
     start: usize,
     tier: crate::kern::IsaTier,
-) -> Result<(usize, Option<&str>), crate::model::ParseError> {
+) -> Result<(usize, u16), crate::model::ParseError> {
     use crate::model::{MAX_SCALAR_LEN, ParseError, ParseErrorKind, node_flags};
 
     let base = src.as_ptr();
@@ -158,12 +158,7 @@ pub(super) fn cursor_scan_string(
                 |q| ct_scan_escaped(tier, q, end),
                 |q| ct_scan_utf8(tier, q, end),
             ) {
-                Ok(k) => {
-                    return Ok((
-                        start + k,
-                        Some(core::str::from_utf8_unchecked(&src[start..start + k])),
-                    ));
-                }
+                Ok(k) => return Ok((start + k, node_flags::PURE_ASCII)),
                 Err(Some(sr)) => sr,
                 Err(None) => ct_scan_long(tier, p0, p0.add(16), end),
             }
@@ -180,8 +175,17 @@ pub(super) fn cursor_scan_string(
     if end_pos - start > MAX_SCALAR_LEN {
         return Err(ParseError::new(start, ParseErrorKind::NodeLimitExceeded));
     }
-    let unescaped = if (sr.flags() & node_flags::NEEDS_DECODE) == 0 {
-        // SAFETY: The string scanners above strictly validated RFC 8259 UTF-8 on `start..end_pos`.
+    Ok((end_pos, sr.flags()))
+}
+
+pub(super) fn cursor_scan_string(
+    src: &[u8],
+    start: usize,
+    tier: crate::kern::IsaTier,
+) -> Result<(usize, Option<&str>), crate::model::ParseError> {
+    let (end_pos, flags) = cursor_scan_string_flags(src, start, tier)?;
+    let unescaped = if (flags & crate::model::node_flags::NEEDS_DECODE) == 0 {
+        // SAFETY: `cursor_scan_string_flags` strictly validated RFC 8259 UTF-8 on `start..end_pos`.
         Some(unsafe { core::str::from_utf8_unchecked(&src[start..end_pos]) })
     } else {
         None

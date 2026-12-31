@@ -480,7 +480,6 @@ pub(crate) fn run_fmt(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
         let in_f = src.detect_format(eff.from, fp);
         let md_table_view = in_f == F::Markdown && eff.md_view.is_some();
         let markup_to_markdown = eff.to == Some(OutputFormat::Markdown)
-            && eff.max_width.is_none()
             && !md_table_view
             && in_f.caps().flags.contains(C::MARKUP_TREE);
         if is_table_output(&eff) && !markup_to_markdown {

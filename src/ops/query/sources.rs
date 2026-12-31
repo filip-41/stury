@@ -2619,6 +2619,20 @@ pub struct SheetTableSource {
 
 #[cfg(feature = "fmt-sheet")]
 impl SheetTableSource {
+    /// Opens an `.xlsx`/`.xlsm`/`.ods` workbook from an already-opened
+    /// [`crate::formats::sheet::SheetReader`] without re-decompressing the archive.
+    pub fn from_reader(
+        reader: &crate::formats::sheet::SheetReader<'_>,
+        opts: &crate::formats::sheet::SheetReadOptions,
+    ) -> Result<Self, EngineError> {
+        let (sh, batches) = reader.read_batches(opts).map_err(SourceError::from)?;
+        let schema =
+            TableSchema::from_pairs(sh.columns.into_iter().map(|c| (c.name, c.logical_type)));
+        Ok(Self {
+            inner: BatchTableSource::new(schema, batches),
+        })
+    }
+
     /// Opens an `.xlsx`/`.xlsm`/`.ods` workbook from `bytes` with explicit
     /// [`crate::formats::sheet::SheetReadOptions`] (enabling `--sheet` selection and
     /// `--eval-formulas`).
@@ -2810,13 +2824,13 @@ impl DynMorselSource<'static> for LogfmtDynSource {
     }
     #[inline]
     fn suggested_parallelism(&self) -> usize {
-        1
+        self.0.suggested_parallelism()
     }
     fn new_cursor<'a>(&'a self) -> Box<dyn DynMorselCursor<'static> + 'a>
     where
         'static: 'a,
     {
-        Box::new(LogfmtDynCursor(self.0.new_cursor()))
+        Box::new(LogfmtDynCursor(self.0.new_morsel_cursor()))
     }
 }
 
@@ -3011,6 +3025,107 @@ impl TableSource for SqliteTableSource {
     }
 }
 
+/// Lazy parallel [`TableSource`] backed by [`crate::formats::markdown::MarkdownMorselSource`].
+/// Preserves column projection pushdown and multi-morsel parallelism across all Markdown views.
+#[cfg(feature = "fmt-markdown")]
+pub struct MarkdownTableSource {
+    reader: Arc<dyn crate::host::ReadAt>,
+    index: Arc<crate::formats::markdown::MarkdownIndex>,
+    md_opts: crate::formats::markdown::MarkdownOptions,
+    tbl_opts: crate::formats::markdown::MarkdownTableOptions,
+    table_schema: TableSchema,
+    row_hint: Option<usize>,
+}
+
+#[cfg(feature = "fmt-markdown")]
+impl MarkdownTableSource {
+    /// Opens a lazy parallel Markdown [`TableSource`] from `reader` and
+    /// [`crate::formats::dispatch::ReadOptions`].
+    pub fn from_read_at(
+        reader: Arc<dyn crate::host::ReadAt>,
+        ro: &crate::formats::dispatch::ReadOptions,
+        all_sheets: bool,
+    ) -> Result<Self, EngineError> {
+        let (index, md_opts, tbl_opts) = crate::formats::dispatch::prepare_markdown_table_plan(
+            reader.as_ref(),
+            ro,
+            all_sheets,
+            &crate::host::NeverCancel,
+        )?;
+        let (table_schema, row_hint) = if let Some((names, schema)) =
+            crate::formats::markdown::MarkdownMorselSource::fixed_view_schema(tbl_opts.view)
+        {
+            let hint = match tbl_opts.view {
+                crate::formats::markdown::MarkdownView::Code => Some(index.code_blocks.len()),
+                crate::formats::markdown::MarkdownView::Tasks => Some(index.tasks.len()),
+                crate::formats::markdown::MarkdownView::Frontmatter => {
+                    Some(usize::from(index.frontmatter.is_some()))
+                }
+                crate::formats::markdown::MarkdownView::Links => {
+                    usize::try_from(index.stats.links.saturating_add(index.stats.images)).ok()
+                }
+                _ => None,
+            };
+            (TableSchema::from_pairs(names.into_iter().zip(schema)), hint)
+        } else {
+            let probe = crate::formats::markdown::MarkdownMorselSource::open(
+                Arc::clone(&reader),
+                Arc::clone(&index),
+                md_opts,
+                tbl_opts.clone(),
+                Some(Vec::new()),
+                &crate::host::NeverCancel,
+            )?;
+            let ts = TableSchema::from_pairs(
+                probe
+                    .column_names()
+                    .iter()
+                    .cloned()
+                    .zip(probe.full_schema().iter().cloned()),
+            );
+            (ts, probe.row_count_hint())
+        };
+        Ok(Self {
+            reader,
+            index,
+            md_opts,
+            tbl_opts,
+            table_schema,
+            row_hint,
+        })
+    }
+}
+
+#[cfg(feature = "fmt-markdown")]
+impl TableSource for MarkdownTableSource {
+    fn table_schema(&self) -> TableSchema {
+        self.table_schema.clone()
+    }
+    fn row_count_hint(&self) -> Option<usize> {
+        self.row_hint
+    }
+    fn open_source(
+        &self,
+        projection: Option<&[usize]>,
+        predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        _budget: Option<Arc<dyn BudgetAccount>>,
+        _exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        check_cancel(cancel)?;
+        let src = crate::formats::markdown::MarkdownMorselSource::open(
+            Arc::clone(&self.reader),
+            Arc::clone(&self.index),
+            self.md_opts,
+            self.tbl_opts.clone(),
+            projection.map(<[usize]>::to_vec),
+            cancel,
+        )?;
+        Ok(wrap_filtered(src, predicates, dynamic_filter))
+    }
+}
+
 fn read_all_from_read_at(reader: &dyn crate::host::ReadAt) -> Result<Vec<u8>, EngineError> {
     crate::ops::read_all_bounded(reader, None).map_err(|e| match e {
         crate::ops::ReadAllError::Io(io) => EngineError::from(io),
@@ -3102,17 +3217,9 @@ pub fn table_source_from_read_at(
             )?))
         }
         #[cfg(feature = "fmt-markdown")]
-        F::Markdown => {
-            let res = crate::formats::dispatch::read_markdown_table_read_at(
-                reader,
-                ro,
-                false,
-                &crate::host::InlineExecutor,
-                &crate::host::NeverCancel,
-            )?;
-            let schema = TableSchema::from_pairs(res.names.into_iter().zip(res.schema));
-            Ok(Arc::new(BatchTableSource::new(schema, res.batches)))
-        }
+        F::Markdown => Ok(Arc::new(MarkdownTableSource::from_read_at(
+            reader, ro, false,
+        )?)),
         _ => {
             let bytes = read_all_from_read_at(reader.as_ref())?;
             let mut docs: Vec<(String, Arc<dyn TableSource>)> = Vec::new();

@@ -4,12 +4,12 @@
 #![forbid(unsafe_code)]
 
 use alloc::borrow::Cow;
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::host::ByteWrite;
+use crate::model::cst::helpers::AdaptiveNameIndex;
 use crate::model::facts::{FactMask, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::hex_nibble;
@@ -18,7 +18,9 @@ use crate::model::write::{
     FormatWriter, WriteError, WriteOptions, WriteReport, emit_comments_with, for_each_obj_pair,
     present_facts, write_f64_json_bytes, write_quoted_escaped_str_sink,
 };
-use crate::model::{MAX_SCALAR_LEN, NodeKind, TreeTape, node_flags};
+use crate::model::{
+    DemandSink, MAX_SCALAR_LEN, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, node_flags,
+};
 
 use super::{ProtobufError, ProtobufOptions};
 
@@ -32,7 +34,15 @@ pub(crate) enum TpNum {
 
 /// Validates `.textproto` UTF-8 bytes strictly.
 pub fn validate_textproto(bytes: &[u8]) -> Result<(), ProtobufError> {
-    let _ = parse_textproto_with_options(bytes, ProtobufOptions::default())?;
+    validate_textproto_with_options(bytes, ProtobufOptions::default())
+}
+
+/// Validates `.textproto` UTF-8 bytes strictly under `opts` without building a [`TreeTape`].
+pub(crate) fn validate_textproto_with_options(
+    bytes: &[u8],
+    opts: ProtobufOptions,
+) -> Result<(), ProtobufError> {
+    let _ = parse_tp_entries(bytes, opts)?;
     Ok(())
 }
 
@@ -46,23 +56,56 @@ pub fn parse_textproto_with_options(
     bytes: &[u8],
     opts: ProtobufOptions,
 ) -> Result<TreeTape<'static>, ProtobufError> {
-    let src = core::str::from_utf8(bytes)
-        .map_err(|e| ProtobufError::InvalidUtf8(e.valid_up_to() as u64))?;
-    let mut entry_cap = (bytes.len() / 16).clamp(16, 65_536);
+    let (entries, head, len) = parse_tp_entries(bytes, opts)?;
+    let mut tb = TapeBuilder::with_capacity(entries.len().saturating_mul(2).saturating_add(2));
+    emit_tp_msg_out(&entries, head, len, &mut tb)?;
+    Ok(tb.finish()?)
+}
+
+/// Parses `.textproto` bytes directly into a zero-copy [`TreeTape<'a>`].
+pub(crate) fn parse_textproto_tape_with_options<'a>(
+    bytes: &'a [u8],
+    opts: ProtobufOptions,
+) -> Result<TreeTape<'a>, ProtobufError> {
+    let (entries, head, len) = parse_tp_entries(bytes, opts)?;
+    let mut sink =
+        TapeSink::with_capacity(bytes, entries.len().saturating_mul(2).saturating_add(2));
+    let mut regs = sink.init_regs();
+    let res = {
+        let mut out = DirectTpSink {
+            base: bytes.as_ptr() as usize,
+            src_len: bytes.len(),
+            sink: &mut sink,
+            regs: &mut regs,
+        };
+        emit_tp_msg_out(&entries, head, len, &mut out)
+    };
+    sink.finish_regs(regs);
+    res?;
+    Ok(sink.finish(bytes.len() as u64)?)
+}
+
+fn parse_tp_entries<'a>(
+    bytes: &'a [u8],
+    opts: ProtobufOptions,
+) -> Result<(Vec<TpEntry<'a>>, u32, u32), ProtobufError> {
+    if !crate::kern::utf8::validate_utf8(bytes) {
+        let off = core::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), |_| 0);
+        return Err(ProtobufError::InvalidUtf8(off as u64));
+    }
+    let mut entry_cap = (bytes.len() / 16).clamp(16, 1 << 20);
     if opts.max_nodes > 0 {
         entry_cap = entry_cap.min(opts.max_nodes);
     }
     let mut p = TpParser {
-        b: src.as_bytes(),
+        b: bytes,
         pos: 0,
         opts,
         nodes: 0,
         entries: Vec::with_capacity(entry_cap),
     };
     let (head, len) = p.parse_message_body(None, 0)?;
-    let mut tb = TapeBuilder::with_capacity(p.entries.len().saturating_mul(2).saturating_add(2));
-    emit_tp_msg(&p.entries, head, len, &mut tb);
-    Ok(tb.finish()?)
+    Ok((p.entries, head, len))
 }
 
 const TP_NONE: u32 = u32::MAX;
@@ -113,10 +156,8 @@ impl<'a> TpParser<'a> {
             match self.b[self.pos] {
                 b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
                 b'#' => {
-                    self.pos += 1;
-                    while self.pos < self.b.len() && self.b[self.pos] != b'\n' {
-                        self.pos += 1;
-                    }
+                    self.pos = memchr::memchr(b'\n', &self.b[self.pos + 1..])
+                        .map_or(self.b.len(), |r| self.pos + 1 + r);
                 }
                 _ => break,
             }
@@ -488,21 +529,24 @@ pub(crate) fn scan_quoted_textproto_str(
 ) -> Result<usize, &'static str> {
     let mut i = start + 1;
     while i < b.len() {
+        let Some(rel) = memchr::memchr3(q, b'\\', b'\n', &b[i..]) else {
+            return Err("unterminated string literal");
+        };
+        if memchr::memchr(b'\r', &b[i..i + rel]).is_some() {
+            return Err("unterminated string literal");
+        }
+        i += rel;
         let c = b[i];
         if c == q {
             return Ok(i + 1);
         }
-        if c == b'\n' || c == b'\r' {
+        if c == b'\n' {
             return Err("unterminated string literal");
         }
-        if c == b'\\' {
-            if i + 1 >= b.len() {
-                return Err("unterminated escape sequence");
-            }
-            i += 2;
-        } else {
-            i += 1;
+        if i + 1 >= b.len() {
+            return Err("unterminated escape sequence");
         }
+        i += 2;
     }
     Err("unterminated string literal")
 }
@@ -654,29 +698,222 @@ fn parse_hex_n(b: &[u8], max: usize, exact: bool) -> Result<(u32, usize), &'stat
     Ok((val, used))
 }
 
-fn emit_tp_val(entries: &[TpEntry<'_>], v: &TpVal<'_>, tb: &mut TapeBuilder) {
-    match v {
-        TpVal::Bool(b) => tb.bool(*b),
-        TpVal::Int(i) => tb.i64(*i),
-        TpVal::Uint(u) => tb.u64(*u),
-        TpVal::Float(f) => tb.f64(*f),
-        TpVal::String(s) => tb.str(s),
-        TpVal::Bytes(b) => tb.bytes(b),
-        TpVal::List(items) => {
-            tb.begin_array();
-            for it in items {
-                emit_tp_val(entries, it, tb);
-            }
-            tb.end_array();
+trait TpTapeOut {
+    fn open(&mut self, k: NodeKind) -> Result<(), ProtobufError>;
+    fn close(&mut self, k: NodeKind) -> Result<(), ProtobufError>;
+    fn key(&mut self, k: &str) -> Result<(), ProtobufError>;
+    fn bool(&mut self, v: bool) -> Result<(), ProtobufError>;
+    fn i64(&mut self, v: i64) -> Result<(), ProtobufError>;
+    fn u64(&mut self, v: u64) -> Result<(), ProtobufError>;
+    fn f64(&mut self, v: f64) -> Result<(), ProtobufError>;
+    fn str(&mut self, s: &str) -> Result<(), ProtobufError>;
+    fn bytes(&mut self, b: &[u8]) -> Result<(), ProtobufError>;
+}
+
+impl TpTapeOut for TapeBuilder {
+    #[inline]
+    fn open(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
+        if k == NodeKind::Object {
+            self.begin_object();
+        } else {
+            self.begin_array();
         }
-        TpVal::Msg { head, len } => emit_tp_msg(entries, *head, *len, tb),
+        Ok(())
+    }
+    #[inline]
+    fn close(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
+        if k == NodeKind::Object {
+            self.end_object();
+        } else {
+            self.end_array();
+        }
+        Ok(())
+    }
+    #[inline]
+    fn key(&mut self, k: &str) -> Result<(), ProtobufError> {
+        self.key(k);
+        Ok(())
+    }
+    #[inline]
+    fn bool(&mut self, v: bool) -> Result<(), ProtobufError> {
+        self.bool(v);
+        Ok(())
+    }
+    #[inline]
+    fn i64(&mut self, v: i64) -> Result<(), ProtobufError> {
+        self.i64(v);
+        Ok(())
+    }
+    #[inline]
+    fn u64(&mut self, v: u64) -> Result<(), ProtobufError> {
+        self.u64(v);
+        Ok(())
+    }
+    #[inline]
+    fn f64(&mut self, v: f64) -> Result<(), ProtobufError> {
+        self.f64(v);
+        Ok(())
+    }
+    #[inline]
+    fn str(&mut self, s: &str) -> Result<(), ProtobufError> {
+        self.str(s);
+        Ok(())
+    }
+    #[inline]
+    fn bytes(&mut self, b: &[u8]) -> Result<(), ProtobufError> {
+        self.bytes(b);
+        Ok(())
     }
 }
 
-fn emit_tp_msg(entries: &[TpEntry<'_>], head: u32, len: u32, tb: &mut TapeBuilder) {
-    tb.begin_object();
+struct DirectTpSink<'a, 'src> {
+    base: usize,
+    src_len: usize,
+    sink: &'a mut TapeSink<'src>,
+    regs: &'a mut <TapeSink<'src> as DemandSink>::Regs,
+}
+
+impl<'src> DirectTpSink<'_, 'src> {
+    #[inline(always)]
+    fn chk(
+        &mut self,
+        (nr, act): (<TapeSink<'src> as DemandSink>::Regs, SinkAction),
+    ) -> Result<(), ProtobufError> {
+        *self.regs = nr;
+        (act == SinkAction::Continue)
+            .then_some(())
+            .ok_or(ProtobufError::LimitExceeded(0, "tape node limit exceeded"))
+    }
+    #[inline]
+    fn emit_str(&mut self, s: &str, role: NodeRole) -> Result<(), ProtobufError> {
+        let b = s.as_bytes();
+        let fl = if b.is_ascii() {
+            node_flags::PURE_ASCII
+        } else {
+            0
+        };
+        let p = b.as_ptr() as usize;
+        let r = if !b.is_empty()
+            && p >= self.base
+            && p.saturating_add(b.len()) <= self.base.saturating_add(self.src_len)
+            && b.len() <= MAX_SCALAR_LEN
+        {
+            self.sink.on_scalar(
+                *self.regs,
+                (p - self.base) as u64,
+                b.len() as u32,
+                NodeKind::String,
+                role,
+                fl,
+            )
+        } else {
+            self.sink
+                .on_scalar_bytes(*self.regs, b, NodeKind::String, role, fl)
+        };
+        self.chk(r)
+    }
+}
+
+impl TpTapeOut for DirectTpSink<'_, '_> {
+    #[inline]
+    fn open(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
+        let r = self.sink.on_open(*self.regs, 0, k, NodeRole::Value);
+        self.chk(r)
+    }
+    #[inline]
+    fn close(&mut self, k: NodeKind) -> Result<(), ProtobufError> {
+        let r = self.sink.on_close(*self.regs, 0, k);
+        self.chk(r)
+    }
+    #[inline]
+    fn key(&mut self, k: &str) -> Result<(), ProtobufError> {
+        self.emit_str(k, NodeRole::Key)
+    }
+    #[inline]
+    fn bool(&mut self, v: bool) -> Result<(), ProtobufError> {
+        let r = self.sink.on_scalar(
+            *self.regs,
+            0,
+            0,
+            if v { NodeKind::True } else { NodeKind::False },
+            NodeRole::Value,
+            0,
+        );
+        self.chk(r)
+    }
+    #[inline]
+    fn i64(&mut self, v: i64) -> Result<(), ProtobufError> {
+        let r =
+            self.sink
+                .on_typed_scalar(*self.regs, v as u64, 0, NodeKind::Int, NodeRole::Value, 0);
+        self.chk(r)
+    }
+    #[inline]
+    fn u64(&mut self, v: u64) -> Result<(), ProtobufError> {
+        let r = self
+            .sink
+            .on_typed_scalar(*self.regs, v, 0, NodeKind::Uint, NodeRole::Value, 0);
+        self.chk(r)
+    }
+    #[inline]
+    fn f64(&mut self, v: f64) -> Result<(), ProtobufError> {
+        let r = self.sink.on_typed_scalar(
+            *self.regs,
+            v.to_bits(),
+            0,
+            NodeKind::Float,
+            NodeRole::Value,
+            0,
+        );
+        self.chk(r)
+    }
+    #[inline]
+    fn str(&mut self, s: &str) -> Result<(), ProtobufError> {
+        self.emit_str(s, NodeRole::Value)
+    }
+    #[inline]
+    fn bytes(&mut self, b: &[u8]) -> Result<(), ProtobufError> {
+        let r = self
+            .sink
+            .on_scalar_bytes(*self.regs, b, NodeKind::Bytes, NodeRole::Value, 0);
+        self.chk(r)
+    }
+}
+
+fn emit_tp_val_out<O: TpTapeOut>(
+    entries: &[TpEntry<'_>],
+    v: &TpVal<'_>,
+    out: &mut O,
+) -> Result<(), ProtobufError> {
+    match v {
+        TpVal::Bool(b) => out.bool(*b),
+        TpVal::Int(i) => out.i64(*i),
+        TpVal::Uint(u) => out.u64(*u),
+        TpVal::Float(f) => out.f64(*f),
+        TpVal::String(s) => out.str(s),
+        TpVal::Bytes(b) => out.bytes(b),
+        TpVal::List(items) => {
+            out.open(NodeKind::Array)?;
+            for it in items {
+                emit_tp_val_out(entries, it, out)?;
+            }
+            out.close(NodeKind::Array)
+        }
+        TpVal::Msg { head, len } => emit_tp_msg_out(entries, *head, *len, out),
+    }
+}
+
+fn emit_tp_msg_out<O: TpTapeOut>(
+    entries: &[TpEntry<'_>],
+    head: u32,
+    len: u32,
+    out: &mut O,
+) -> Result<(), ProtobufError> {
+    out.open(NodeKind::Object)?;
     let n = len as usize;
-    // Fast path: small messages with distinct keys avoid BTreeMap and order Vec allocations.
+    if n == 0 {
+        return out.close(NodeKind::Object);
+    }
     if n <= 16 {
         let mut idxs = [0u32; 16];
         let mut cur = head;
@@ -685,57 +922,65 @@ fn emit_tp_msg(entries: &[TpEntry<'_>], head: u32, len: u32, tb: &mut TapeBuilde
             cur = entries[cur as usize].next;
         }
         let mut has_dup = false;
-        for i in 0..n {
+        'chk: for i in 0..n {
             let ki = entries[idxs[i] as usize].key;
-            for j in (i + 1)..n {
-                if ki == entries[idxs[j] as usize].key {
+            for &j in &idxs[(i + 1)..n] {
+                if ki == entries[j as usize].key {
                     has_dup = true;
-                    break;
+                    break 'chk;
                 }
-            }
-            if has_dup {
-                break;
             }
         }
         if !has_dup {
             for &idx in &idxs[..n] {
                 let e = &entries[idx as usize];
-                tb.key(e.key);
-                emit_tp_val(entries, &e.val, tb);
+                out.key(e.key)?;
+                emit_tp_val_out(entries, &e.val, out)?;
             }
-            tb.end_object();
-            return;
+            return out.close(NodeKind::Object);
         }
     }
-    use alloc::collections::btree_map::Entry;
-    let mut grouped: BTreeMap<&str, Vec<&TpVal<'_>>> = BTreeMap::new();
-    let mut order: Vec<&str> = Vec::new();
+    // Flat insertion-ordered grouping using AdaptiveNameIndex (avoids BTreeMap<str, Vec> churn).
+    let mut keys: Vec<(&str, u32, u32, bool)> = Vec::new();
+    let mut next_in_grp: Vec<u32> = Vec::with_capacity(n);
+    let mut flat_idxs: Vec<u32> = Vec::with_capacity(n);
+    let mut index = AdaptiveNameIndex::new();
     let mut cur = head;
     while cur != TP_NONE {
         let e = &entries[cur as usize];
-        match grouped.entry(e.key) {
-            Entry::Vacant(slot) => {
-                order.push(e.key);
-                slot.insert(alloc::vec![&e.val]);
-            }
-            Entry::Occupied(mut slot) => slot.get_mut().push(&e.val),
+        let fi = flat_idxs.len() as u32;
+        flat_idxs.push(cur);
+        next_in_grp.push(TP_NONE);
+        if let Some(gi) = index.find(keys.len(), e.key.as_bytes(), |i| keys[i].0.as_bytes()) {
+            let tail = keys[gi].2;
+            next_in_grp[tail as usize] = fi;
+            keys[gi].2 = fi;
+            keys[gi].3 = true;
+        } else {
+            keys.push((e.key, fi, fi, false));
+            index.record(keys.len(), |i| keys[i].0.as_bytes());
         }
         cur = e.next;
     }
-    for k in order {
-        tb.key(k);
-        let vals = &grouped[k];
-        if vals.len() == 1 {
-            emit_tp_val(entries, vals[0], tb);
+    for (k, ghead, _, multi) in keys {
+        out.key(k)?;
+        if !multi {
+            emit_tp_val_out(
+                entries,
+                &entries[flat_idxs[ghead as usize] as usize].val,
+                out,
+            )?;
         } else {
-            tb.begin_array();
-            for v in vals {
-                emit_tp_val(entries, v, tb);
+            out.open(NodeKind::Array)?;
+            let mut g = ghead;
+            while g != TP_NONE {
+                emit_tp_val_out(entries, &entries[flat_idxs[g as usize] as usize].val, out)?;
+                g = next_in_grp[g as usize];
             }
-            tb.end_array();
+            out.close(NodeKind::Array)?;
         }
     }
-    tb.end_object();
+    out.close(NodeKind::Object)
 }
 
 /// Checks whether `name` is a valid textproto field identifier, numeric field key (`1`),

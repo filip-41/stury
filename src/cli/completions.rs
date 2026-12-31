@@ -126,7 +126,7 @@ impl VK {
             Self::XmlMixed => Some("preserve text structured"),
             Self::YamlSchema => Some("core json failsafe 1.1"),
             Self::SchemaDraft => Some("4 6 7 2019-09 2020-12"),
-            Self::MdView => Some("sections tables code links"),
+            Self::MdView => Some("sections tables code links tasks frontmatter chunks"),
             _ => None,
         }
     }

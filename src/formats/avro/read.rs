@@ -3,9 +3,8 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::sync::Arc;
-use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::{sync::Arc, vec, vec::Vec};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::host::{ByteRead, CancelToken, NeverCancel, ReadAt};
 use crate::model::SourceError;
@@ -118,6 +117,7 @@ fn col_type_at(meta: &AvroFileMeta, idx: usize) -> &AvroType {
 /// [`read_avro_file`].
 struct BlockReaderState {
     offset: u64,
+    end_offset: u64,
     cumulative: usize,
     zero_byte_elems: usize,
     comp_buf: Vec<u8>,
@@ -141,6 +141,7 @@ impl BlockReaderState {
     fn new(start_offset: u64, opts: &AvroReadOptions) -> Self {
         Self {
             offset: start_offset,
+            end_offset: u64::MAX,
             cumulative: 0,
             zero_byte_elems: 0,
             comp_buf: Vec::new(),
@@ -346,13 +347,25 @@ impl BlockReaderState {
                 }
                 self.finish_empty_active(plan.is_empty_proj())?;
             }
-            if self.done {
+            if self.done || self.offset >= self.end_offset {
+                self.done = true;
                 return Ok(false);
             }
             if !self.fetch_next_block_src(&mut StreamBlockSrc(reader), meta, plan, opts, cancel)? {
                 return Ok(false);
             }
         }
+    }
+
+    fn reset_range(&mut self, start_offset: u64, end_offset: u64, seq_base: u64) {
+        self.offset = start_offset;
+        self.end_offset = end_offset;
+        self.ra_file_pos = start_offset;
+        self.ra_pos = 0;
+        self.ra_end = 0;
+        self.active = None;
+        self.seq = seq_base;
+        self.done = false;
     }
 
     fn next_batch_from_read_at(
@@ -376,7 +389,8 @@ impl BlockReaderState {
                 }
                 self.finish_empty_active(plan.is_empty_proj())?;
             }
-            if self.done {
+            if self.done || self.offset >= self.end_offset {
+                self.done = true;
                 return Ok(false);
             }
             if let Some(full) = slice_src {
@@ -533,18 +547,99 @@ impl<R: ByteRead> AvroStreamReader<R> {
     }
 }
 
-/// [`ReadAt`]-backed Avro OCF [`MorselSource`].
+/// Scans Avro OCF block boundaries without decompressing payloads so [`AvroFileSource`] can
+/// decode block ranges in parallel. Falls back to a single morsel on any malformed/truncated
+/// header or excessive block count so normal decoding produces the exact canonical error.
+fn index_avro_morsels(reader: &dyn ReadAt, meta: &AvroFileMeta) -> Vec<(u64, u64)> {
+    const MAX_INDEXED_BLOCKS: usize = 65_536;
+    let file_len = reader.len();
+    if file_len <= meta.data_offset || file_len.saturating_sub(meta.data_offset) < 64 * 1024 {
+        return vec![(meta.data_offset, u64::MAX)];
+    }
+    let slice_opt = reader.as_slice();
+    let mut hdr = [0u8; 20];
+    let mut starts = Vec::new();
+    let mut off = meta.data_offset;
+    while off < file_len {
+        if starts.len() >= MAX_INDEXED_BLOCKS {
+            return vec![(meta.data_offset, u64::MAX)];
+        }
+        starts.push(off);
+        let avail = ((file_len - off) as usize).min(hdr.len());
+        let buf: &[u8] = if let Some(s) = slice_opt {
+            let i = off as usize;
+            &s[i..i + avail]
+        } else {
+            if reader.read_exact_at(off, &mut hdr[..avail]).is_err() {
+                return vec![(meta.data_offset, u64::MAX)];
+            }
+            &hdr[..avail]
+        };
+        let mut p = 0usize;
+        let Some(raw_c) = crate::model::wire::read_uleb128(buf, &mut p) else {
+            return vec![(meta.data_offset, u64::MAX)];
+        };
+        let Some(raw_l) = crate::model::wire::read_uleb128(buf, &mut p) else {
+            return vec![(meta.data_offset, u64::MAX)];
+        };
+        let count = crate::model::wire::zigzag_decode_64(raw_c);
+        let byte_len = crate::model::wire::zigzag_decode_64(raw_l);
+        if count < 0 || byte_len < 0 {
+            return vec![(meta.data_offset, u64::MAX)];
+        }
+        let Some(next) = off
+            .checked_add(p as u64)
+            .and_then(|v| v.checked_add(byte_len as u64))
+            .and_then(|v| v.checked_add(16))
+        else {
+            return vec![(meta.data_offset, u64::MAX)];
+        };
+        if next > file_len {
+            return vec![(meta.data_offset, u64::MAX)];
+        }
+        off = next;
+    }
+    if starts.len() <= 1 {
+        return vec![(meta.data_offset, u64::MAX)];
+    }
+    let per_morsel = (starts.len() / 16).max(1);
+    let mut ranges = Vec::with_capacity(starts.len().div_ceil(per_morsel));
+    let mut i = 0usize;
+    while i < starts.len() {
+        let end_idx = (i + per_morsel).min(starts.len());
+        let end_off = starts.get(end_idx).copied().unwrap_or(file_len);
+        ranges.push((starts[i], end_off));
+        i = end_idx;
+    }
+    ranges
+}
+
+/// One block-range morsel claimed from [`AvroFileSource`].
+#[derive(Debug, Clone, Copy)]
+pub struct AvroMorsel {
+    start_off: u64,
+    end_off: u64,
+    seq_base: u64,
+    initialized: bool,
+}
+
+/// [`ReadAt`]-backed parallel Avro OCF [`MorselSource`].
 pub struct AvroFileSource {
     reader: Arc<dyn ReadAt>,
     meta: Arc<AvroFileMeta>,
     opts: AvroReadOptions,
     plan: ProjPlan,
-    claimed: AtomicBool,
+    morsels: Vec<(u64, u64)>,
+    next_morsel: AtomicUsize,
+    total_decompressed: AtomicUsize,
+    total_zero_byte_elems: AtomicUsize,
 }
 
 /// Worker state for [`AvroFileSource`].
 pub struct AvroWorkerState {
     inner: BlockReaderState,
+    charged_decompressed: usize,
+    charged_zero_byte_elems: usize,
 }
 
 impl AvroFileSource {
@@ -561,12 +656,16 @@ impl AvroFileSource {
         opts: AvroReadOptions,
     ) -> Result<Self, AvroError> {
         let plan = ProjPlan::build(&meta, opts.projection.as_deref())?;
+        let morsels = index_avro_morsels(reader.as_ref(), &meta);
         Ok(Self {
             reader,
             meta,
             opts,
             plan,
-            claimed: AtomicBool::new(false),
+            morsels,
+            next_morsel: AtomicUsize::new(0),
+            total_decompressed: AtomicUsize::new(0),
+            total_zero_byte_elems: AtomicUsize::new(0),
         })
     }
 
@@ -586,7 +685,7 @@ impl AvroFileSource {
 }
 
 impl MorselSource<'static> for AvroFileSource {
-    type Morsel = ();
+    type Morsel = AvroMorsel;
     type WorkerState = AvroWorkerState;
 
     #[inline]
@@ -596,29 +695,44 @@ impl MorselSource<'static> for AvroFileSource {
 
     #[inline]
     fn suggested_parallelism(&self) -> usize {
-        1
+        self.morsels.len().clamp(1, 16)
     }
 
     #[inline]
     fn claim_morsel(&self) -> Option<Self::Morsel> {
-        (!self.claimed.swap(true, Ordering::AcqRel)).then_some(())
+        let idx = self.next_morsel.fetch_add(1, Ordering::Relaxed);
+        let &(start_off, end_off) = self.morsels.get(idx)?;
+        Some(AvroMorsel {
+            start_off,
+            end_off,
+            seq_base: (idx as u64) << 32,
+            initialized: false,
+        })
     }
 
     #[inline]
     fn new_worker_state(&self) -> Self::WorkerState {
         AvroWorkerState {
             inner: BlockReaderState::new(self.meta.data_offset, &self.opts),
+            charged_decompressed: 0,
+            charged_zero_byte_elems: 0,
         }
     }
 
     fn next_batch(
         &self,
-        _morsel: &mut Self::Morsel,
+        morsel: &mut Self::Morsel,
         state: &mut Self::WorkerState,
         out: &mut VectorBatch<'static>,
         cancel: &dyn CancelToken,
     ) -> Result<bool, SourceError> {
-        state
+        if !morsel.initialized {
+            state
+                .inner
+                .reset_range(morsel.start_off, morsel.end_off, morsel.seq_base);
+            morsel.initialized = true;
+        }
+        let produced = state
             .inner
             .next_batch_from_read_at(
                 self.reader.as_ref(),
@@ -628,7 +742,32 @@ impl MorselSource<'static> for AvroFileSource {
                 out,
                 cancel,
             )
-            .map_err(SourceError::from)
+            .map_err(SourceError::from)?;
+        let d_comp = state
+            .inner
+            .cumulative
+            .saturating_sub(state.charged_decompressed);
+        if d_comp > 0 {
+            state.charged_decompressed = state.inner.cumulative;
+            let prev = self.total_decompressed.fetch_add(d_comp, Ordering::Relaxed);
+            if prev.saturating_add(d_comp) > self.opts.max_cumulative_bytes {
+                return Err(SourceError::from(AvroError::OutOfMemory));
+            }
+        }
+        let d_zero = state
+            .inner
+            .zero_byte_elems
+            .saturating_sub(state.charged_zero_byte_elems);
+        if d_zero > 0 {
+            state.charged_zero_byte_elems = state.inner.zero_byte_elems;
+            let prev = self
+                .total_zero_byte_elems
+                .fetch_add(d_zero, Ordering::Relaxed);
+            if prev.saturating_add(d_zero) > super::codec::MAX_ZERO_BYTE_ELEMS {
+                return Err(SourceError::from(AvroError::OutOfMemory));
+            }
+        }
+        Ok(produced)
     }
 }
 

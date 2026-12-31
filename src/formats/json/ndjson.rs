@@ -6,13 +6,20 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::formats::json::common::{CANCEL_CHECK_INTERVAL, ParseOptions, is_ws};
 use crate::formats::json::gaps::MemberGaps;
 use crate::formats::json::parser::{parse_with_gaps, parse_with_tier, validate_ndjson_chunk};
-use crate::host::{CancelToken, Executor, SyncLock};
+use crate::host::{CancelToken, Executor, ReadAt, SyncLock};
 use crate::io::{RecordFraming, snap_chunk_end as io_snap_chunk_end};
 use crate::kern::{IsaTier, detect_tier};
-use crate::model::{ParseError, ParseErrorKind, ValidateSink};
+use crate::model::{ParseError, ParseErrorKind, SourceError, SourceErrorKind, ValidateSink};
 
 /// Default target chunk size (`1 MiB`) for parallel NDJSON / RFC 7464 streams.
 pub(super) const DEFAULT_STREAM_CHUNK_SIZE: usize = 1 << 20;
+
+/// Tail overhang read alongside each non-final `ReadAt` chunk so typical NDJSON lines terminate
+/// inside the initial `pread` without a second syscall or buffer reallocation.
+pub(super) const READ_AT_TAIL_OVERHANG: usize = 4096;
+
+/// Maximum buffered bytes for one snapped NDJSON / RFC 7464 stream chunk (`64 MiB`).
+pub(crate) const MAX_STREAM_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) const RFC7464_RS: u8 = 0x1E;
 const WAVE_CHUNKS_PER_WORKER: usize = 4;
@@ -845,4 +852,315 @@ pub fn validate_stream(
     cancel: &dyn CancelToken,
 ) -> Result<StreamStats, ParseError> {
     validate_stream_with_tier(src, framing, opts, detect_tier(), executor, cancel)
+}
+
+/// Shared `ReadAt` chunk boundary snapper used by both `validate_stream_read_at` and
+/// `NdjsonReadAtSource::load_snapped_chunk`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn find_read_at_chunk_bounds<B>(
+    raw_start: u64,
+    raw_end: u64,
+    file_len: u64,
+    lead: usize,
+    want: usize,
+    framing: Framing,
+    opts: StreamOptions<'_>,
+    cancel: &dyn CancelToken,
+    buf_state: &mut B,
+    slice_of: impl Fn(&B) -> &[u8],
+    mut grow: impl FnMut(&mut B) -> Result<bool, SourceError>,
+) -> Result<Option<(usize, usize)>, SourceError> {
+    let is_rs = framing == Framing::Rfc7464;
+    let (delim, skip) = (if is_rs { RFC7464_RS } else { b'\n' }, usize::from(!is_rs));
+    let start_in = if raw_start == 0 {
+        loop {
+            if let Some(s) = stream_start_offset(slice_of(buf_state), framing, opts, cancel)? {
+                break s;
+            }
+            if !grow(buf_state)? {
+                return Ok(None);
+            }
+        }
+    } else {
+        let buf = slice_of(buf_state);
+        let end = (if is_rs { lead + want } else { want }).min(buf.len());
+        let Some(p) = memchr::memchr(delim, &buf[..end]) else {
+            return Ok(None);
+        };
+        p + skip
+    };
+    let mut from = (lead + want).saturating_sub(skip);
+    let end_in = if raw_end >= file_len {
+        slice_of(buf_state).len()
+    } else {
+        loop {
+            let buf = slice_of(buf_state);
+            if let Some(rel) = memchr::memchr(delim, &buf[from..]) {
+                break from + rel + skip;
+            }
+            from = buf.len();
+            if !grow(buf_state)? {
+                break from;
+            }
+        }
+    };
+    Ok((end_in > start_in).then_some((start_in, end_in)))
+}
+
+/// Reads and snaps one `[raw_start, raw_end)` delimited (`\n` / `0x1E`) chunk from `reader` into
+/// reusable `buf`, returning `Some((read_base, start_in, end_in))` when the chunk owns >= 1 byte.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn read_at_delimited_chunk(
+    reader: &dyn ReadAt,
+    raw_start: u64,
+    raw_end: u64,
+    file_len: u64,
+    framing: Framing,
+    opts: StreamOptions<'_>,
+    cancel: &dyn CancelToken,
+    buf: &mut Vec<u8>,
+) -> Result<Option<(u64, usize, usize)>, SourceError> {
+    if raw_start >= file_len {
+        return Ok(None);
+    }
+    let skip = usize::from(framing != Framing::Rfc7464);
+    let read_base = raw_start.saturating_sub(skip as u64);
+    let lead = (raw_start - read_base) as usize;
+    let want = (raw_end - raw_start) as usize;
+    let max_avail = usize::try_from(file_len - read_base).unwrap_or(usize::MAX);
+    let overhang = (usize::from(raw_end < file_len) * READ_AT_TAIL_OVERHANG)
+        .min(MAX_STREAM_RECORD_BYTES.saturating_sub(lead.saturating_add(want)));
+    let init_len = lead
+        .saturating_add(want)
+        .saturating_add(overhang)
+        .min(max_avail);
+
+    let mut state = (buf, 0usize);
+    let mut step = 8192usize;
+    let mut grow_to =
+        |st: &mut (&mut Vec<u8>, usize), target: Option<usize>| -> Result<bool, SourceError> {
+            let raw_next = target
+                .unwrap_or_else(|| {
+                    let n = st.1.saturating_add(step);
+                    step = step.saturating_mul(2);
+                    n
+                })
+                .min(max_avail);
+            if raw_next <= st.1 {
+                return Ok(false);
+            }
+            if raw_next > MAX_STREAM_RECORD_BYTES
+                && (target.is_some() || st.1 >= MAX_STREAM_RECORD_BYTES)
+            {
+                return Err(SourceError::new(
+                    "json",
+                    SourceErrorKind::OutOfMemory,
+                    "NDJSON record exceeds MAX_STREAM_RECORD_BYTES",
+                ));
+            }
+            let next = raw_next.min(MAX_STREAM_RECORD_BYTES);
+            let old = st.1;
+            if next > st.0.len() {
+                st.0.try_reserve(next - st.0.len()).map_err(|_| {
+                    SourceError::new("json", SourceErrorKind::OutOfMemory, "NDJSON chunk OOM")
+                })?;
+                st.0.resize(next, 0);
+            }
+            reader
+                .read_exact_at(read_base + old as u64, &mut st.0[old..next])
+                .map_err(|e| SourceError::new("json", SourceErrorKind::Io(e), "ReadAt failed"))?;
+            st.1 = next;
+            Ok(true)
+        };
+    grow_to(&mut state, Some(init_len))?;
+    Ok(find_read_at_chunk_bounds(
+        raw_start,
+        raw_end,
+        file_len,
+        lead,
+        want,
+        framing,
+        opts,
+        cancel,
+        &mut state,
+        |st| &st.0[..st.1],
+        |st| grow_to(st, None),
+    )?
+    .map(|(s, e)| (read_base, s, e)))
+}
+
+/// Bounded-RAM parallel NDJSON / RFC 7464 validator reading chunks directly from [`ReadAt`]
+/// without materializing the entire file in memory.
+#[doc(hidden)]
+pub fn validate_stream_read_at(
+    reader: &dyn ReadAt,
+    framing: Framing,
+    opts: StreamOptions<'_>,
+    executor: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<StreamStats, SourceError> {
+    if framing == Framing::Concatenated {
+        return Err(SourceError::new(
+            "json",
+            SourceErrorKind::Unsupported,
+            "ReadAt parallel validation requires NDJSON or RFC 7464 framing",
+        ));
+    }
+    if opts.limit == Some(0) {
+        return Ok(StreamStats::default());
+    }
+    if opts.limit.is_some() {
+        return Err(SourceError::new(
+            "json",
+            SourceErrorKind::Unsupported,
+            "ReadAt parallel validation does not support record limits",
+        ));
+    }
+    if let Some(slice) = reader.as_slice() {
+        return validate_stream(slice, framing, opts, executor, cancel).map_err(SourceError::from);
+    }
+    let file_len = reader.len();
+    if file_len == 0 {
+        return Ok(StreamStats::default());
+    }
+    let tier = detect_tier().clamp_supported();
+    let record_opts = per_record_parse_options(opts);
+    let no_prefilter = matches!(
+        opts.prefilter,
+        PrefilterMode::Strict | PrefilterMode::RelaxedSkip { needles: &[] }
+    );
+    let chunk_bytes = if opts.chunk_size == DEFAULT_STREAM_CHUNK_SIZE {
+        (file_len / 128).clamp(120 * 1024, 512 * 1024)
+    } else {
+        opts.chunk_size.clamp(4096, MAX_STREAM_RECORD_BYTES - 1) as u64
+    };
+    let num_chunks = usize::try_from(file_len.div_ceil(chunk_bytes)).unwrap_or(usize::MAX);
+    let max_w = if opts.max_workers == 0 {
+        executor.parallelism()
+    } else {
+        opts.max_workers.min(executor.parallelism())
+    };
+    let workers = max_w.min(num_chunks).max(1);
+    let (next_chunk, stop_off, total_emitted, total_skipped) = (
+        AtomicUsize::new(0),
+        AtomicU64::new(u64::MAX),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    );
+    let first_err: SyncLock<Option<SourceError>> = SyncLock::new(None);
+    let record_err = |err: SourceError, off: u64| {
+        let err = if err.offset.is_some() {
+            err
+        } else {
+            err.with_offset(off)
+        };
+        let eff_off = err.offset.unwrap_or(off);
+        stop_off.fetch_min(eff_off, Ordering::Relaxed);
+        first_err.with(|slot| {
+            let replace = match slot.as_ref() {
+                None => true,
+                Some(cur) => {
+                    let cur_off = cur.offset.unwrap_or(u64::MAX);
+                    eff_off < cur_off
+                        || (eff_off == cur_off
+                            && matches!(cur.kind, SourceErrorKind::Cancelled)
+                            && !matches!(err.kind, SourceErrorKind::Cancelled))
+                }
+            };
+            if replace {
+                *slot = Some(err);
+            }
+        });
+    };
+
+    executor.run_parallel(workers, &|_, _| {
+        let init_cap = (chunk_bytes.min(file_len) as usize)
+            .saturating_add(READ_AT_TAIL_OVERHANG + 1)
+            .min(usize::try_from(file_len).unwrap_or(usize::MAX));
+        let mut buf: Vec<u8> = Vec::with_capacity(init_cap);
+        let mut gaps = MemberGaps::new();
+        let (mut local_emitted, mut local_skipped) = (0u64, 0u64);
+        loop {
+            let idx = next_chunk.fetch_add(1, Ordering::Relaxed);
+            if idx >= num_chunks {
+                break;
+            }
+            let raw_start = (idx as u64).saturating_mul(chunk_bytes);
+            if raw_start >= file_len || raw_start >= stop_off.load(Ordering::Relaxed) {
+                break;
+            }
+            if cancel.is_cancelled() {
+                record_err(
+                    SourceError::from(ParseError::from_u64(raw_start, ParseErrorKind::Cancelled)),
+                    raw_start,
+                );
+                break;
+            }
+            let raw_end = raw_start.saturating_add(chunk_bytes).min(file_len);
+            let (read_base, start_in, end_in) = match read_at_delimited_chunk(
+                reader, raw_start, raw_end, file_len, framing, opts, cancel, &mut buf,
+            ) {
+                Ok(Some(b)) => b,
+                Ok(None) => continue,
+                Err(e) => {
+                    record_err(e, raw_start);
+                    break;
+                }
+            };
+            gaps.reset();
+            let slice = &buf[start_in..end_in];
+            let abs_base = read_base.saturating_add(start_in as u64);
+            let (em, sk, err) = if framing == Framing::Ndjson && no_prefilter {
+                let (e, er) = validate_ndjson_chunk(
+                    slice,
+                    0..slice.len(),
+                    0,
+                    &mut gaps,
+                    tier,
+                    record_opts,
+                    None,
+                    cancel,
+                );
+                (e, 0, er)
+            } else {
+                let out = validate_delimited_chunk(
+                    slice,
+                    idx,
+                    0,
+                    slice.len(),
+                    framing,
+                    record_opts,
+                    None,
+                    opts.prefilter,
+                    tier,
+                    &mut gaps,
+                    cancel,
+                );
+                (out.emitted, out.skipped_prefilter, out.trailing_error)
+            };
+            if let Some(mut e) = err {
+                e.offset = e.offset.saturating_add(abs_base);
+                let off = e.offset;
+                record_err(SourceError::from(e), off);
+                break;
+            }
+            local_emitted = local_emitted.saturating_add(em);
+            local_skipped = local_skipped.saturating_add(sk);
+        }
+        if local_emitted > 0 {
+            total_emitted.fetch_add(local_emitted, Ordering::Relaxed);
+        }
+        if local_skipped > 0 {
+            total_skipped.fetch_add(local_skipped, Ordering::Relaxed);
+        }
+    });
+
+    if let Some(err) = first_err.into_inner() {
+        return Err(err);
+    }
+    Ok(StreamStats {
+        emitted: total_emitted.load(Ordering::Relaxed),
+        skipped_prefilter: total_skipped.load(Ordering::Relaxed),
+    })
 }

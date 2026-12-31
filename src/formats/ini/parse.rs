@@ -7,9 +7,10 @@ use alloc::{borrow::Cow, vec, vec::Vec};
 use super::{IniOptions, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::{
-    AdaptiveNameIndex, CstTapeProjector, check_node_limit, decode_common_esc, decode_quoted_value,
-    dedup_entries_by_key, eol_len, finish_root_object_cst, is_hws, parse_hex_u32, push_hws_trivia,
-    push_src_leaf, push_src_tok, quoted_fact_style, scan_line_tail, scan_quoted_kv_val,
+    AdaptiveNameIndex, CstTapeProjector, DirectKvTape, check_direct_utf8, check_node_limit,
+    decode_common_esc, decode_quoted_value, dedup_entries_by_key, emit_kv_tape, eol_len,
+    finish_root_object_cst, is_hws, parse_hex_u32, push_hws_trivia, push_src_leaf, push_src_tok,
+    quoted_fact_style, scan_line_tail, scan_quoted_kv_val, scan_quoted_token,
     skip_blank_and_comment_lines, start_root_object_cst, trim_hws_end,
 };
 use crate::model::cst::layout::EditError as EE;
@@ -282,6 +283,236 @@ fn project_ini_member(p: &mut CstTapeProjector<'_>, mn: NodeId) -> Result<(), EE
         p.str_val(off, raw, NR::Value, 0, vcid)?;
     }
     Ok(())
+}
+
+/// Fast zero-CST validator for INI bytes.
+pub(crate) fn validate_ini_with_options_offset(
+    src: &[u8],
+    opts: IniOptions,
+) -> Result<(), (EE, usize)> {
+    parse_ini_direct::<true>(src, opts).map(|_| ())
+}
+
+/// Direct zero-CST [`TreeTape`] parser for INI bytes.
+pub(crate) fn parse_ini_tape_with_options_offset<'a>(
+    src: &'a [u8],
+    opts: IniOptions,
+) -> Result<TreeTape<'a>, (EE, usize)> {
+    parse_ini_direct::<false>(src, opts).map(|t| t.unwrap())
+}
+
+fn parse_ini_direct<'a, const VALIDATE_ONLY: bool>(
+    src: &'a [u8],
+    opts: IniOptions,
+) -> Result<Option<TreeTape<'a>>, (EE, usize)> {
+    check_direct_utf8(src)?;
+    let (n, mut pos, mut count) = (
+        src.len(),
+        usize::from(src.starts_with(&[0xEF, 0xBB, 0xBF])) * 3,
+        0usize,
+    );
+    type IniSpanEntry<'b> = (&'b [u8], usize, (usize, usize), u8);
+    type IniSecEntry<'b> = ((usize, usize), Vec<IniSpanEntry<'b>>);
+    let (mut globals, mut gkeys, mut gidx): (
+        Vec<IniSpanEntry<'a>>,
+        Vec<&'a [u8]>,
+        AdaptiveNameIndex,
+    ) = (Vec::new(), Vec::new(), AdaptiveNameIndex::new());
+    let (mut secs, mut sidx): (Vec<IniSecEntry<'a>>, AdaptiveNameIndex) =
+        (Vec::new(), AdaptiveNameIndex::new());
+    let mut cur_sec: Option<usize> = None;
+    let skip_tail = |mut i: usize| -> Result<usize, EE> {
+        while i < n && is_hws(src[i]) {
+            i += 1;
+        }
+        if i < n && matches!(src[i], b';' | b'#') {
+            i = memchr::memchr2(b'\n', b'\r', &src[i..]).map_or(n, |r| i + r);
+        } else if i < n && !matches!(src[i], b'\n' | b'\r') {
+            return Err(EE::SyntaxError);
+        }
+        if i < n && matches!(src[i], b'\n' | b'\r') {
+            i += eol_len(src, i);
+        }
+        Ok(i)
+    };
+    while pos < n {
+        loop {
+            while pos < n && is_hws(src[pos]) {
+                pos += 1;
+            }
+            if pos < n && matches!(src[pos], b'\n' | b'\r' | b';' | b'#') {
+                pos = skip_tail(pos).map_err(|e| (e, pos))?;
+            } else {
+                break;
+            }
+        }
+        if pos >= n {
+            break;
+        }
+        check_node_limit(&mut count, opts.max_nodes).map_err(|e| (e, pos))?;
+        let ch = src[pos];
+        if ch == b'[' {
+            let mut nlo = pos + 1;
+            while nlo < n && is_hws(src[nlo]) {
+                nlo += 1;
+            }
+            let (nhi, p) = scan_name(src, nlo, |c| c == b']').map_err(|e| (e, nlo))?;
+            pos = skip_tail(p + 1).map_err(|e| (e, p + 1))?;
+            let sb = &src[nlo..nhi];
+            if gidx.find(gkeys.len(), sb, |i| gkeys[i]).is_some() {
+                return Err((EE::SyntaxError, nlo));
+            }
+            cur_sec = Some(
+                if let Some(i) = sidx.find(secs.len(), sb, |i| &src[secs[i].0.0..secs[i].0.1]) {
+                    i
+                } else {
+                    let idx = secs.len();
+                    secs.push(((nlo, nhi), Vec::new()));
+                    sidx.record(secs.len(), |i| &src[secs[i].0.0..secs[i].0.1]);
+                    idx
+                },
+            );
+            continue;
+        }
+        if ch < 0x20 || ch == 0x7F {
+            return Err((EE::SyntaxError, pos));
+        }
+        let klo = pos;
+        let (khi, p) = scan_name(src, klo, |c| matches!(c, b'=' | b':')).map_err(|e| (e, klo))?;
+        let mut vlo = p + 1;
+        while vlo < n && is_hws(src[vlo]) {
+            vlo += 1;
+        }
+        let (fl, vhi) = if vlo < n && matches!(src[vlo], b'"' | b'\'') {
+            let q = src[vlo];
+            let vp = scan_quoted_token(src, vlo, true, decode_esc).map_err(|e| (e, vlo))?;
+            pos = skip_tail(vp + 1).map_err(|e| (e, vp + 1))?;
+            (
+                if q == b'"' {
+                    TF::DOUBLE_QUOTED
+                } else {
+                    TF::SINGLE_QUOTED
+                },
+                vp + 1,
+            )
+        } else {
+            let (mut line_lo, mut seg_lo, mut q, mut cont, mut prior, mut seg_ws) =
+                (vlo, vlo, vlo, false, false, vlo > p + 1);
+            let hi = 'scan: loop {
+                while q < n && !matches!(src[q], b'\n' | b'\r') {
+                    let c = src[q];
+                    if matches!(c, b';' | b'#') {
+                        let aws = if q > seg_lo {
+                            is_hws(src[q - 1])
+                        } else {
+                            seg_ws
+                        };
+                        let is_c = if c == b';' {
+                            aws || (!prior && q == seg_lo)
+                        } else {
+                            aws && (prior
+                                || q > seg_lo
+                                || q + 1 >= n
+                                || is_hws(src[q + 1])
+                                || matches!(src[q + 1], b'\n' | b'\r'))
+                        };
+                        if is_c {
+                            break 'scan trim_hws_end(src, line_lo, q).max(vlo);
+                        }
+                    } else if (c < 0x20 && c != b'\t') || c == 0x7F {
+                        return Err((EE::SyntaxError, q));
+                    }
+                    q += 1;
+                }
+                if q < n && q > seg_lo && src[q - 1] == b'\\' {
+                    (cont, prior, line_lo) = (true, prior | (q - 1 > seg_lo), q + eol_len(src, q));
+                    let mut s = line_lo;
+                    while s < n && is_hws(src[s]) {
+                        s += 1;
+                    }
+                    (seg_lo, seg_ws, q) = (s, s > line_lo, s);
+                    continue;
+                }
+                break trim_hws_end(src, line_lo, q).max(vlo);
+            };
+            pos = skip_tail(hi).map_err(|e| (e, hi))?;
+            (if cont { FLAG_CONT } else { 0 }, hi)
+        };
+        let kb = &src[klo..khi];
+        if let Some(si) = cur_sec {
+            if !VALIDATE_ONLY || opts.duplicates == Duplicates::Refuse {
+                secs[si].1.push((kb, klo, (vlo, vhi), fl));
+            }
+        } else {
+            if sidx
+                .find(secs.len(), kb, |i| &src[secs[i].0.0..secs[i].0.1])
+                .is_some()
+            {
+                return Err((EE::SyntaxError, klo));
+            }
+            if gidx.find(gkeys.len(), kb, |i| gkeys[i]).is_none() {
+                gkeys.push(kb);
+                gidx.record(gkeys.len(), |i| gkeys[i]);
+            }
+            if !VALIDATE_ONLY || opts.duplicates == Duplicates::Refuse {
+                globals.push((kb, klo, (vlo, vhi), fl));
+            }
+        }
+    }
+    if VALIDATE_ONLY {
+        if opts.duplicates == Duplicates::Refuse {
+            dedup_entries_by_key(globals, opts.duplicates, |e| e.0).map_err(|e| (e, n))?;
+            for (_, ms) in secs {
+                dedup_entries_by_key(ms, opts.duplicates, |e| e.0).map_err(|e| (e, n))?;
+            }
+        }
+        return Ok(None);
+    }
+    let kept_globals =
+        dedup_entries_by_key(globals, opts.duplicates, |e| e.0).map_err(|e| (e, n))?;
+    let (mut kept_secs, mut est) = (Vec::with_capacity(secs.len()), kept_globals.len() * 2 + 2);
+    for (sp, ms) in secs {
+        let km = dedup_entries_by_key(ms, opts.duplicates, |e| e.0).map_err(|e| (e, n))?;
+        est += km.len() * 2 + 2;
+        kept_secs.push((sp, km));
+    }
+    let emit_m =
+        |w: &mut DirectKvTape<'a>, (kb, kl, (vl, vh), fl): IniSpanEntry<'a>| -> Result<(), EE> {
+            w.str_cow(kl, &Cow::Borrowed(kb), NR::Key)?;
+            let raw = &src[vl..vh];
+            if (fl & (TF::SINGLE_QUOTED | TF::DOUBLE_QUOTED | FLAG_CONT)) != 0 {
+                let off = vl + usize::from((fl & (TF::SINGLE_QUOTED | TF::DOUBLE_QUOTED)) != 0);
+                w.str_cow(off, &decode_ini_value(raw, fl)?, NR::Value)
+            } else if raw == b"true" || raw == b"false" {
+                w.scalar(
+                    vl,
+                    raw.len(),
+                    if raw == b"true" { NK::True } else { NK::False },
+                    NR::Value,
+                    0,
+                )
+            } else if let Some(nfl) = is_ini_number(raw) {
+                w.scalar(vl, raw.len(), NK::Number, NR::Value, nfl)
+            } else {
+                w.str_cow(vl, &Cow::Borrowed(raw), NR::Value)
+            }
+        };
+    emit_kv_tape(src, est, |w| {
+        w.open_obj(0)?;
+        for m in kept_globals {
+            emit_m(w, m)?;
+        }
+        for ((sl, sh), ms) in kept_secs {
+            w.str_cow(sl, &Cow::Borrowed(&src[sl..sh]), NR::Key)?;
+            w.open_obj(sl)?;
+            for m in ms {
+                emit_m(w, m)?;
+            }
+            w.close_obj(sh)?;
+        }
+        w.close_obj(n)
+    })
+    .map(Some)
 }
 
 /// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from an INI [`CstTree`].

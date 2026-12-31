@@ -577,8 +577,11 @@ impl BlockSink for CstSpanSink<'_> {
             && let Some(header) = ot.header
         {
             let parent_block = self.active_parent_block();
-            let end = ot.byte_end.max(self.abs(end_byte)).min(self.src.len());
-            let final_end = ot.byte_end.max(ot.delim_end).min(end);
+            let final_end = ot
+                .byte_end
+                .max(ot.delim_end)
+                .max(self.abs(end_byte))
+                .min(self.src.len());
             self.blocks.push(BlockRec {
                 start: ot.byte_start,
                 end: final_end,

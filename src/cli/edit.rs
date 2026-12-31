@@ -1002,9 +1002,10 @@ pub(crate) fn run_cst_edit_loop(
     }
     let tf = match o.to {
         Some(OutputFormat::Format(f)) => Some(f),
-        Some(OutputFormat::Raw | OutputFormat::Table | OutputFormat::Markdown) => {
+        Some(OutputFormat::Markdown) => Some(F::Markdown),
+        Some(OutputFormat::Raw | OutputFormat::Table) => {
             return Err(E::usage(
-                "stury: edit/patch does not support '--to raw', '--to table', or '--to markdown'",
+                "stury: edit/patch does not support '--to raw' or '--to table'",
             ));
         }
         None => None,

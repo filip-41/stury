@@ -126,7 +126,7 @@ macro_rules! for_each_cli_flag {
             ("with-attrs", None, None, "Materialize XML attributes as @name keys"),
             ("yaml-schema", None, YamlSchema, "YAML schema dialect"),
             ("out-yaml-schema", None, YamlSchema, "Output YAML schema dialect"),
-            ("md-view", None, MdView, "Markdown tabular view (sections, tables, code, links)"),
+            ("md-view", None, MdView, "Markdown tabular view (sections, tables, code, links, tasks, frontmatter, chunks)"),
             ("proto", None, File, ".proto schema file for protobuf wire"),
             ("proto-message", None, Any, "Root message name in --proto schema"),
             ("all-sheets", None, None, "Read all XLSX/ODS worksheets"),

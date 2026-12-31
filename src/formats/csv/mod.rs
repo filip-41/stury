@@ -30,15 +30,112 @@ pub use write::CsvBatchWriter;
 
 /// Validates raw CSV/TSV bytes using default [`CsvOptions`].
 pub fn validate(src: &[u8]) -> Result<(), CsvError> {
-    read_csv_batches(
+    validate_with_options(
         src,
         CsvOptions::default(),
-        None,
-        Vec::new(),
         &crate::host::InlineExecutor,
         &crate::host::NeverCancel,
     )
-    .map(|_| ())
+}
+
+/// Validates RFC 4180 CSV/TSV bytes (UTF-8, dialect, quoting, and strict column-count check)
+/// without allocating or decoding `VectorBatch` columns.
+pub fn validate_with_options(
+    src: &[u8],
+    opts: CsvOptions,
+    exec: &dyn crate::host::Executor,
+    cancel: &dyn crate::host::CancelToken,
+) -> Result<(), CsvError> {
+    if cancel.is_cancelled() {
+        return Err(CsvError::Cancelled);
+    }
+    if !crate::kern::utf8::validate_utf8(src) {
+        let offset = core::str::from_utf8(src).map_or_else(|e| e.valid_up_to(), |_| 0);
+        return Err(CsvError::InvalidUtf8 { offset });
+    }
+    let sniff_opts = CsvOptions {
+        all_strings: true,
+        ..opts
+    };
+    let schema = sniff_csv(src, &sniff_opts)?;
+    let expected = schema.columns.len();
+    let data = &src[schema.data_start..];
+    if expected == 0 || data.is_empty() {
+        return Ok(());
+    }
+    if sniff_opts.comment.is_none()
+        && data.len() <= crate::model::MAX_SCALAR_LEN
+        && memchr::memchr(schema.quote, data).is_none()
+    {
+        if !sniff_opts.reject_errors {
+            return Ok(());
+        }
+        return validate_quote_free_rows(
+            data,
+            schema.data_start,
+            schema.delimiter,
+            expected,
+            cancel,
+        );
+    }
+    read_csv_batches_with_schema(src, schema, sniff_opts, Some(&[]), Vec::new(), exec, cancel)
+        .map(|_| ())
+}
+
+fn validate_quote_free_rows(
+    data: &[u8],
+    base_off: usize,
+    delim: u8,
+    expected: usize,
+    cancel: &dyn crate::host::CancelToken,
+) -> Result<(), CsvError> {
+    let tier = crate::kern::ClampedTier::detect();
+    let mut off = 0usize;
+    let mut row_start = 0usize;
+    let mut delims = 0usize;
+    while off < data.len() {
+        if (off & 0xFFFF) == 0 && cancel.is_cancelled() {
+            return Err(CsvError::Cancelled);
+        }
+        let masks = crate::kern::csv::scan_csv_block_quote_free_clamped(data, off, delim, tier);
+        let mut nl = masks.nl;
+        if nl == 0 {
+            delims += masks.delim.count_ones() as usize;
+        } else {
+            let mut prev_bit = 0u32;
+            while nl != 0 {
+                let b = nl.trailing_zeros();
+                let seg_mask = ((1u64 << b) - 1) & !((1u64 << prev_bit) - 1);
+                let found = delims + (masks.delim & seg_mask).count_ones() as usize + 1;
+                if found != expected {
+                    return Err(CsvError::ColumnCountMismatch {
+                        offset: base_off + row_start,
+                        expected,
+                        found,
+                    });
+                }
+                row_start = off + b as usize + 1;
+                delims = 0;
+                prev_bit = b + 1;
+                nl &= nl - 1;
+            }
+            if prev_bit < 64 {
+                delims = (masks.delim & !((1u64 << prev_bit) - 1)).count_ones() as usize;
+            }
+        }
+        off += 64;
+    }
+    if row_start < data.len() {
+        let found = delims + 1;
+        if found != expected {
+            return Err(CsvError::ColumnCountMismatch {
+                offset: base_off + row_start,
+                expected,
+                found,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Default parallel morsel chunk size (`2 MiB`).

@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::io::{self, BufReader, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -497,31 +497,67 @@ fn compile_jq_cli(
     })
 }
 
-fn map_jq_out(o: &stury::ops::query::JqStreamOutcome, out: &mut OutWriter) -> OptExit {
+enum JqStop {
+    BrokenPipe,
+    Halt {
+        code: u8,
+        stderr_msg: Option<String>,
+    },
+    Err(E),
+}
+
+fn classify_jq_outcome(o: &stury::ops::query::JqStreamOutcome) -> Option<JqStop> {
     if o.broken_pipe {
-        return Ok(Some(RunExit::BrokenPipe));
+        return Some(JqStop::BrokenPipe);
     }
     if o.halted {
-        if let Some(ref e) = o.error
-            && !e.message.is_empty()
-        {
-            let _ = io::stderr().lock().write_all(e.message.as_bytes());
-        }
-        let _ = out.flush_final();
-        return Ok(Some(RunExit::Code(o.exit_code.max(0) as u8)));
+        let stderr_msg = o
+            .error
+            .as_ref()
+            .filter(|e| !e.message.is_empty())
+            .map(|e| e.message.clone());
+        return Some(JqStop::Halt {
+            code: o.exit_code.max(0) as u8,
+            stderr_msg,
+        });
     }
     if let Some(ref e) = o.error {
-        let _ = out.flush_final();
         if cancel::is_cancelled() {
-            return Err(cancel::cancelled_error());
+            return Some(JqStop::Err(cancel::cancelled_error()));
         }
         let mut cli_err = E::with_code(e.exit_code.max(0) as u8, format!("{e}"));
         if e.kind == JqEvalErrorKind::Memory || e.message.contains("memory limit exceeded") {
             cli_err = cli_err.with_hint("pass --max-memory <bytes> to raise the VM memory cap");
         }
-        return Err(cli_err);
+        return Some(JqStop::Err(cli_err));
     }
-    Ok(None)
+    None
+}
+
+fn finish_jq_stop(stop: JqStop, out: &mut OutWriter) -> OptExit {
+    match stop {
+        JqStop::BrokenPipe => Ok(Some(RunExit::BrokenPipe)),
+        JqStop::Halt { code, stderr_msg } => {
+            if let Some(msg) = stderr_msg {
+                let _ = io::stderr().lock().write_all(msg.as_bytes());
+            }
+            if let Err(e) = out.flush_final() {
+                return map_write_err(WriteError::Io(e)).map(Some);
+            }
+            Ok(Some(RunExit::Code(code)))
+        }
+        JqStop::Err(cli_err) => {
+            let _ = out.flush_final();
+            Err(cli_err)
+        }
+    }
+}
+
+fn map_jq_out(o: &stury::ops::query::JqStreamOutcome, out: &mut OutWriter) -> OptExit {
+    match classify_jq_outcome(o) {
+        Some(stop) => finish_jq_stop(stop, out),
+        None => Ok(None),
+    }
 }
 
 const MAX_VM_CHUNK_BYTES: usize = 1 << 30;
@@ -1266,6 +1302,124 @@ impl JqInputSource for CliLazyInputStream<'_> {
     }
 }
 
+fn program_uses_global(p: &stury::ir::JqProgram, name: &str) -> bool {
+    let Some(gid) = p.globals.iter().position(|g| g == name) else {
+        return false;
+    };
+    p.code
+        .iter()
+        .any(|ins| ins.op == Op::LoadGlobal && ins.imm32 as usize == gid)
+}
+
+fn program_uses_filename(p: &stury::ir::JqProgram) -> bool {
+    program_uses_global(p, "FILENAME")
+        || p.code
+            .iter()
+            .any(|ins| ins.op == Op::Embed || p.builtin_name(*ins) == Some("input_filename"))
+}
+
+fn program_has_order_sensitive_builtin(p: &stury::ir::JqProgram) -> bool {
+    p.code.iter().any(|ins| {
+        ins.op == Op::Embed
+            || matches!(
+                p.builtin_name(*ins),
+                Some("input_line_number" | "uuid_v4" | "uuid_v7" | "now")
+            )
+    })
+}
+
+fn count_newlines_up_to(reader: &dyn stury::host::ReadAt, abs_off: u64) -> i64 {
+    if let Some(slice) = reader.as_slice() {
+        let end = (abs_off as usize).min(slice.len());
+        return memchr::memchr_iter(b'\n', &slice[..end]).count() as i64;
+    }
+    let mut buf = [0u8; 64 * 1024];
+    let (mut off, mut count) = (0u64, 0i64);
+    while off < abs_off {
+        let want = ((abs_off - off) as usize).min(buf.len());
+        if reader.read_exact_at(off, &mut buf[..want]).is_err() {
+            break;
+        }
+        count += memchr::memchr_iter(b'\n', &buf[..want]).count() as i64;
+        off += want as u64;
+    }
+    count
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_jq_row_into(
+    eng: &QueryEngine,
+    sess: &mut JqSession<'static>,
+    h: ValueHandle,
+    st: &mut VmStore<'_>,
+    cfg: JqRunConfig,
+    chunk: usize,
+    clock: &MonotonicClock,
+    paths: &[String],
+    vars: &BTreeMap<String, ScalarValue>,
+    env_map: &BTreeMap<String, String>,
+    fname: Option<String>,
+    fidx: i64,
+    ln: i64,
+    doc_idx: i64,
+    extra: Vec<ValueHandle>,
+    next_input: Option<&mut dyn JqInputSource>,
+    fmt: &mut HandleFormatter,
+    out: &mut OutWriter,
+    debug_out: Option<&mut Vec<String>>,
+) -> stury::ops::query::JqStreamOutcome {
+    let mut ni_wrap = next_input;
+    let loader = FsModuleLoader;
+    let meta = |n: &str| {
+        let r: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let opts = JqCompileOptions {
+            search_paths: &r,
+            loader: Some(&loader),
+            ..Default::default()
+        };
+        stury::lang::jq::inspect_module_meta(n, &opts).map_err(|e| format!("{e}"))
+    };
+    let row_vars = if vars.is_empty() {
+        BTreeMap::new()
+    } else {
+        vars.iter()
+            .map(|(k, v)| (k.clone(), st.from_scalar(v)))
+            .collect()
+    };
+    let mut hooks = JqRuntimeHooks {
+        clock: Some(clock),
+        cancel: Some(cancel::token()),
+        env: if env_map.is_empty() {
+            BTreeMap::new()
+        } else {
+            env_map.clone()
+        },
+        vars: row_vars,
+        extra_inputs: extra,
+        next_input: ni_wrap.as_mut().map(|s| s as &mut dyn JqInputSource),
+        input_filename: fname,
+        input_line_number: ln,
+        doc_index: doc_idx,
+        file_index: fidx,
+        modulemeta_hook: Some(&meta),
+        ..Default::default()
+    };
+    let outcome = eng.eval_jq_stream(sess, h, st, cfg, &mut hooks, chunk, |vh, s| {
+        fmt.emit(vh, s, out)
+    });
+    if !hooks.debug_out.is_empty() {
+        if let Some(dst) = debug_out {
+            dst.extend(hooks.debug_out);
+        } else {
+            let mut se = io::stderr().lock();
+            for l in &hooks.debug_out {
+                let _ = writeln!(se, "{l}");
+            }
+        }
+    }
+    outcome
+}
+
 struct JqRunner {
     eng: QueryEngine,
     c: CompiledJq,
@@ -1274,6 +1428,7 @@ struct JqRunner {
     vars: BTreeMap<String, ScalarValue>,
     paths: Vec<String>,
     env_map: BTreeMap<String, String>,
+    uses_filename: bool,
     cfg: JqRunConfig,
     clock: MonotonicClock,
     fmt: HandleFormatter,
@@ -1293,12 +1448,13 @@ impl JqRunner {
         out_f: F,
         wopts: stury::model::write::WriteOptions,
     ) -> Result<Self, E> {
-        vars.retain(|k, _| c.program.globals.iter().any(|g| g == k));
-        let env_map = if c.program.globals.iter().any(|g| g == "ENV") {
+        vars.retain(|k, _| program_uses_global(&c.program, k));
+        let env_map = if program_uses_global(&c.program, "ENV") {
             env::vars().collect()
         } else {
             BTreeMap::new()
         };
+        let uses_filename = program_uses_filename(&c.program);
         let fmt = HandleFormatter::for_cli(o, out_f, wopts).map_err(E::use_err)?;
         let chunk = if o.unbuffered { 1 } else { 64 };
         let sess = JqSession::from_owned(Arc::new(c.program.clone()));
@@ -1310,6 +1466,7 @@ impl JqRunner {
             vars,
             paths,
             env_map,
+            uses_filename,
             cfg: jq_cfg(o),
             clock: MonotonicClock::new(),
             fmt,
@@ -1329,60 +1486,31 @@ impl JqRunner {
         next_input: Option<&mut dyn JqInputSource>,
         out: &mut OutWriter,
     ) -> Result<(Option<RunExit>, usize), E> {
-        let mut ni_wrap = next_input;
-        let loader = FsModuleLoader;
-        let meta = |n: &str| {
-            let r: Vec<&str> = self.paths.iter().map(String::as_str).collect();
-            let opts = JqCompileOptions {
-                search_paths: &r,
-                loader: Some(&loader),
-                ..Default::default()
-            };
-            stury::lang::jq::inspect_module_meta(n, &opts).map_err(|e| format!("{e}"))
-        };
-        let vars = if self.vars.is_empty() {
-            BTreeMap::new()
-        } else {
-            self.vars
-                .iter()
-                .map(|(k, v)| (k.clone(), st.from_scalar(v)))
-                .collect()
-        };
-        let (fname, fidx, ln) = ctx.map_or((None, 0, 1), |c| (Some(c.0.into()), c.1, c.2));
-        let mut hooks = JqRuntimeHooks {
-            clock: Some(&self.clock),
-            cancel: Some(cancel::token()),
-            env: if self.env_map.is_empty() {
-                BTreeMap::new()
-            } else {
-                self.env_map.clone()
-            },
-            vars,
-            extra_inputs: extra,
-            next_input: ni_wrap.as_mut().map(|s| s as &mut dyn JqInputSource),
-            input_filename: fname,
-            input_line_number: ln,
-            doc_index: self.doc_idx,
-            file_index: fidx,
-            modulemeta_hook: Some(&meta),
-            ..Default::default()
-        };
-        let o = self.eng.eval_jq_stream(
+        let (fname, fidx, ln) = ctx.map_or((None, 0, 1), |c| {
+            (self.uses_filename.then(|| c.0.into()), c.1, c.2)
+        });
+        let o = eval_jq_row_into(
+            &self.eng,
             &mut self.sess,
             h,
             st,
             self.cfg,
-            &mut hooks,
             self.chunk,
-            |vh, s| self.fmt.emit(vh, s, out),
+            &self.clock,
+            &self.paths,
+            &self.vars,
+            &self.env_map,
+            fname,
+            fidx,
+            ln,
+            self.doc_idx,
+            extra,
+            next_input,
+            &mut self.fmt,
+            out,
+            None,
         );
         self.doc_idx += 1;
-        if !hooks.debug_out.is_empty() {
-            let mut se = io::stderr().lock();
-            for l in &hooks.debug_out {
-                let _ = writeln!(se, "{l}");
-            }
-        }
         self.emitted += o.emitted;
         if o.last_truthy.is_some() {
             self.last_truthy = o.last_truthy;
@@ -1401,6 +1529,16 @@ impl JqRunner {
         let res = self.eval_in_store(h, &mut st, ctx, extra, None, out);
         self.vm_store.put(st);
         res
+    }
+
+    fn run_one_markup_tape(
+        &mut self,
+        tape: &TreeTape<'_>,
+        ctx: Option<DocCtx<'_>>,
+        out: &mut OutWriter,
+    ) -> OptExit {
+        self.run_one_owned(|st| (st.from_markup_tape(tape, 0), Vec::new()), ctx, out)
+            .map(|(e, _)| e)
     }
 
     fn run_one_scalar(
@@ -2014,6 +2152,343 @@ fn map_jq_query_err(ctx: &str, e: QueryError) -> E {
     }
 }
 
+/// Wave-parallel chunked `jq-vm` execution for single-file seekable NDJSON inputs when
+/// `hybrid-columnar-prefix` does not apply. Preserves exact document order and error semantics.
+#[allow(clippy::too_many_arguments)]
+fn try_run_ndjson_jq_parallel(
+    o: &CliOptions,
+    project_cfg: Option<&ProjectConfig>,
+    eng: &QueryEngine,
+    clock: &MonotonicClock,
+    c: &CompiledJq,
+    vars: &BTreeMap<String, ScalarValue>,
+    paths: &[String],
+    out_f: F,
+    wopts: &stury::model::write::WriteOptions,
+    ex: &LazyExecutor,
+    out: &mut OutWriter,
+    t0: Instant,
+) -> Result<Option<RunExit>, E> {
+    if o.files.len() != 1
+        || o.files[0] == "-"
+        || o.threads == Some(1)
+        || o.explain_config
+        || o.slurp
+        || o.null_input
+        || o.raw_input
+        || o.unbuffered
+        || o.dups != CliDupsPolicy::Default
+        || o.max_memory.is_some()
+        || o.max_nodes.is_some()
+        || is_table_output(o)
+        || !o.with_tables.is_empty()
+        || !matches!(out_f, F::Json | F::Ndjson | F::Rfc7464)
+        || QuarantineGuard::is_enabled(o)
+        || program_uses_global(&c.program, "DOCINDEX")
+        || program_has_order_sensitive_builtin(&c.program)
+    {
+        return Ok(None);
+    }
+    let fp = Some(o.files[0].as_str());
+    let eff = resolve_opt_for_file(o, project_cfg, fp);
+    if eff
+        .from
+        .or_else(|| detect_format_from_path(fp))
+        .is_none_or(|f| f == F::Ndjson)
+        && eff.max_memory.is_none()
+        && eff.max_nodes.is_none()
+        && eff.dups == CliDupsPolicy::Default
+        && let Ok(mut src) = open_input_cli(fp, &eff)
+        && let InputSource::Random {
+            ref reader,
+            ref name,
+            len,
+            ..
+        } = src
+        && len >= 256 * 1024
+    {
+        let (reader, name) = (Arc::clone(reader), name.clone());
+        if src.detect_format(eff.from, fp) != F::Ndjson {
+            return Ok(None);
+        }
+        let executor = ex.select(Some(len));
+        let max_w = executor.parallelism();
+        if max_w <= 1 {
+            return Ok(None);
+        }
+        let chunk_bytes = (len / 128).clamp(128 * 1024, 512 * 1024);
+        let num_chunks = usize::try_from(len.div_ceil(chunk_bytes)).unwrap_or(usize::MAX);
+        let workers = max_w.min(num_chunks).max(1);
+        let wave_cap = (workers * 4).min(num_chunks);
+        let po = jopts(eff.max_depth, false);
+        let so = fjson::StreamOptions {
+            parse: fjson::ParseOptions {
+                allow_bom: true,
+                ..po
+            },
+            ..Default::default()
+        };
+        let env_map: BTreeMap<String, String> = if program_uses_global(&c.program, "ENV") {
+            env::vars().collect()
+        } else {
+            BTreeMap::new()
+        };
+        let uses_filename = program_uses_filename(&c.program);
+        let prog = Arc::new(c.program.clone());
+        let cfg = jq_cfg(o);
+        let mut live_vars = vars.clone();
+        live_vars.retain(|k, _| program_uses_global(&c.program, k));
+
+        struct ParseFail {
+            abs_line_start: u64,
+            line: Vec<u8>,
+            offset: u64,
+            kind: ParseErrorKind,
+        }
+        enum ChunkFail {
+            Parse(ParseFail),
+            Stop(JqStop),
+        }
+        struct ChunkSlot {
+            ready: bool,
+            bytes: Vec<u8>,
+            debug: Vec<String>,
+            inputs: u64,
+            emitted: u64,
+            last_truthy: Option<bool>,
+            fail: Option<ChunkFail>,
+        }
+        struct WorkerState {
+            sess: JqSession<'static>,
+            vm_store: ReusableVmStore,
+            fmt: HandleFormatter,
+            local_out: OutWriter,
+            read_buf: Vec<u8>,
+        }
+
+        const MAX_KEEP_BUF: usize = 2 * 1024 * 1024;
+        let mut worker_states = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let fmt = HandleFormatter::for_cli(o, out_f, wopts.clone()).map_err(E::use_err)?;
+            worker_states.push(Mutex::new(WorkerState {
+                sess: JqSession::from_owned(Arc::clone(&prog)),
+                vm_store: ReusableVmStore::new(),
+                fmt,
+                local_out: OutWriter::to_vec(64 * 1024),
+                read_buf: Vec::with_capacity((chunk_bytes as usize) + 4096),
+            }));
+        }
+        let slots: Vec<Mutex<ChunkSlot>> = (0..wave_cap)
+            .map(|_| {
+                Mutex::new(ChunkSlot {
+                    ready: false,
+                    bytes: Vec::with_capacity(64 * 1024),
+                    debug: Vec::new(),
+                    inputs: 0,
+                    emitted: 0,
+                    last_truthy: None,
+                    fail: None,
+                })
+            })
+            .collect();
+
+        let (mut total_in, mut total_em, mut last_truthy) = (0u64, 0u64, None::<bool>);
+        let mut wave_start = 0usize;
+        while wave_start < num_chunks {
+            let wave_len = (num_chunks - wave_start).min(wave_cap);
+            let next_rel = AtomicUsize::new(0);
+            let stop_rel = AtomicUsize::new(wave_len);
+
+            executor.run_parallel(workers, &|wid, _| {
+                let mut ws = worker_states[wid].lock().unwrap();
+                loop {
+                    let rel = next_rel.fetch_add(1, Ordering::Relaxed);
+                    if rel >= wave_len || rel >= stop_rel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let idx = wave_start + rel;
+                    let raw_start = (idx as u64).saturating_mul(chunk_bytes);
+                    let raw_end = raw_start.saturating_add(chunk_bytes).min(len);
+                    let (mut inputs, mut emitted, mut l_truthy, mut fail) =
+                        (0u64, 0u64, None, None);
+                    let mut debug = Vec::new();
+
+                    match fjson::read_at_delimited_chunk(
+                        reader.as_ref(),
+                        raw_start,
+                        raw_end,
+                        len,
+                        fjson::Framing::Ndjson,
+                        so,
+                        cancel::token(),
+                        &mut ws.read_buf,
+                    ) {
+                        Ok(Some((read_base, start_in, end_in))) => {
+                            let WorkerState {
+                                sess,
+                                vm_store,
+                                fmt,
+                                local_out,
+                                read_buf,
+                            } = &mut *ws;
+                            let slice = &read_buf[start_in..end_in];
+                            let mut pos = 0usize;
+                            while pos < slice.len() {
+                                if rel >= stop_rel.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                if cancel::is_cancelled() {
+                                    stop_rel.fetch_min(rel, Ordering::Relaxed);
+                                    fail = Some(ChunkFail::Stop(JqStop::Err(
+                                        cancel::cancelled_error(),
+                                    )));
+                                    break;
+                                }
+                                let line_rel = pos;
+                                let end = memchr::memchr(b'\n', &slice[pos..])
+                                    .map_or(slice.len(), |i| pos + i);
+                                let raw_line = &slice[pos..end];
+                                pos = (end + 1).min(slice.len());
+                                let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+                                if line.iter().all(u8::is_ascii_whitespace) {
+                                    continue;
+                                }
+                                inputs += 1;
+                                let tape = match fjson::build_with_options(line, po) {
+                                    Ok(t) => t,
+                                    Err(e) => {
+                                        stop_rel.fetch_min(rel, Ordering::Relaxed);
+                                        fail = Some(ChunkFail::Parse(ParseFail {
+                                            abs_line_start: read_base
+                                                .saturating_add((start_in + line_rel) as u64),
+                                            line: line.to_vec(),
+                                            offset: e.offset,
+                                            kind: e.kind,
+                                        }));
+                                        break;
+                                    }
+                                };
+                                let (mut st, h) =
+                                    vm_store.bind_tape_with_facts(sess, line, &tape, None);
+                                let o_ev = eval_jq_row_into(
+                                    eng,
+                                    sess,
+                                    h,
+                                    &mut st,
+                                    cfg,
+                                    64,
+                                    clock,
+                                    paths,
+                                    &live_vars,
+                                    &env_map,
+                                    uses_filename.then(|| name.clone()),
+                                    0,
+                                    1,
+                                    0,
+                                    Vec::new(),
+                                    None,
+                                    fmt,
+                                    local_out,
+                                    Some(&mut debug),
+                                );
+                                vm_store.unbind_tape(sess, st, line.len());
+                                emitted += o_ev.emitted;
+                                if o_ev.last_truthy.is_some() {
+                                    l_truthy = o_ev.last_truthy;
+                                }
+                                if let Some(stop) = classify_jq_outcome(&o_ev) {
+                                    stop_rel.fetch_min(rel, Ordering::Relaxed);
+                                    fail = Some(ChunkFail::Stop(stop));
+                                    break;
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            stop_rel.fetch_min(rel, Ordering::Relaxed);
+                            fail = Some(ChunkFail::Stop(JqStop::Err(map_source_err(&name, e))));
+                        }
+                    }
+
+                    {
+                        let mut slot = slots[rel].lock().unwrap();
+                        slot.bytes.clear();
+                        ws.local_out.swap_vec(&mut slot.bytes);
+                        slot.debug = debug;
+                        slot.inputs = inputs;
+                        slot.emitted = emitted;
+                        slot.last_truthy = l_truthy;
+                        slot.fail = fail;
+                        slot.ready = true;
+                    }
+                    if ws.read_buf.capacity() > MAX_KEEP_BUF {
+                        ws.read_buf = Vec::with_capacity((chunk_bytes as usize) + 4096);
+                    }
+                }
+            });
+
+            for slot_mx in slots.iter().take(wave_len) {
+                let mut ch = slot_mx.lock().unwrap();
+                if !ch.ready {
+                    break;
+                }
+                ch.ready = false;
+                if !ch.debug.is_empty() {
+                    let mut se = io::stderr().lock();
+                    for l in ch.debug.drain(..) {
+                        let _ = writeln!(se, "{l}");
+                    }
+                }
+                if !ch.bytes.is_empty() {
+                    if let Err(e) = out.write_all(&ch.bytes) {
+                        return map_write_err(WriteError::Io(e)).map(Some);
+                    }
+                    ch.bytes.clear();
+                    if ch.bytes.capacity() > MAX_KEEP_BUF {
+                        ch.bytes = Vec::with_capacity(64 * 1024);
+                    }
+                }
+                total_in += ch.inputs;
+                total_em += ch.emitted;
+                if ch.last_truthy.is_some() {
+                    last_truthy = ch.last_truthy;
+                }
+                if let Some(fail) = ch.fail.take() {
+                    match fail {
+                        ChunkFail::Parse(pf) => {
+                            let _ = out.flush_final();
+                            let ln = 1 + count_newlines_up_to(reader.as_ref(), pf.abs_line_start);
+                            return Err(jline_err(&name, ln, &pf.line, pf.offset, pf.kind));
+                        }
+                        ChunkFail::Stop(stop) => {
+                            let ex_code =
+                                finish_jq_stop(stop, out)?.unwrap_or(RunExit::Code(EXIT_OK));
+                            emit_analyze(
+                                o,
+                                "jq",
+                                &format!(
+                                    "route=jq-vm-parallel inputs={total_in} outputs={total_em}"
+                                ),
+                                t0,
+                            );
+                            return Ok(Some(ex_code));
+                        }
+                    }
+                }
+            }
+            wave_start += wave_len;
+        }
+        emit_analyze(
+            o,
+            "jq",
+            &format!("route=jq-vm-parallel inputs={total_in} outputs={total_em}"),
+            t0,
+        );
+        return Ok(Some(finish_out(out, o.exit_status, total_em, last_truthy)?));
+    }
+    Ok(None)
+}
+
 pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res {
     let (flt, lbl) = resolve_filter(o)?;
     let (out_f, wopts) = build_write_options(o);
@@ -2126,6 +2601,25 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
         .code
         .iter()
         .any(|ins| matches!(ins.op, Op::FactStep | Op::WithFacts));
+    if !uses_in
+        && !uses_facts
+        && let Some(ex_res) = try_run_ndjson_jq_parallel(
+            o,
+            project_cfg,
+            &eng,
+            &clock,
+            &c,
+            &vars,
+            &sp,
+            out_f,
+            &wopts,
+            &ex,
+            &mut out,
+            t0,
+        )?
+    {
+        return Ok(ex_res);
+    }
     let mut r = JqRunner::new(o, eng, c, vars, sp, out_f, wopts)?;
     if o.null_input && !uses_in {
         if let (Some(ex), _) =
@@ -2242,11 +2736,7 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
                         Some(stury::model::NodeKind::Document | stury::model::NodeKind::Element)
                     )
                 {
-                    return r.run_one_scalar(
-                        &t.to_scalar(0),
-                        Some(DocCtx(ctx.0, ctx.1, idx)),
-                        &mut out,
-                    );
+                    return r.run_one_markup_tape(t, Some(DocCtx(ctx.0, ctx.1, idx)), &mut out);
                 }
                 r.run_one_tape(t.src(), t, Some(DocCtx(ctx.0, ctx.1, idx)), &mut out)
             })

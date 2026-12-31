@@ -12,7 +12,8 @@ use alloc::{
 use super::{LuaOptions, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::{
-    CstTapeProjector, dedup_entries_by_key, eol_len, hex_nibble, record_token_comments_to_facts,
+    AdaptiveNameIndex, CstTapeProjector, dedup_entries_by_key, eol_len, hex_nibble,
+    record_token_comments_to_facts,
 };
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::{SourceBuf, SpanRef};
@@ -23,7 +24,10 @@ use crate::model::cst::tree::{
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::{FactKind, FactStyle, TreeFacts};
 use crate::model::write::{write_f64_json_bytes, write_i64_bytes, write_u64_bytes};
-use crate::model::{NodeKind as NK, NodeRole as NR, TreeTape};
+use crate::model::{
+    DemandSink, MAX_SCALAR_LEN, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, TreeTape,
+    ValidateSink, node_flags,
+};
 
 pub(crate) const FLAG_LONG_STR: u8 = TF::BLOCK_SCALAR;
 const MAX_ALIAS_NODES: usize = 1_000_000;
@@ -94,6 +98,23 @@ pub enum LuaNumber {
 /// Parses a Lua numeric literal (decimal, scientific, hex integer, hex float, or non-finite
 /// expression `0/0`, `1/0`, `-1/0`, `math.huge`, `-math.huge`).
 pub fn parse_lua_number(raw: &[u8]) -> Result<LuaNumber, EE> {
+    if !raw.is_empty()
+        && raw.len() <= 18
+        && raw[0].is_ascii_digit()
+        && !(raw.len() >= 2 && raw[0] == b'0' && matches!(raw[1], b'x' | b'X'))
+    {
+        let (mut v, mut all_d) = (0u64, true);
+        for &b in raw {
+            if !b.is_ascii_digit() {
+                all_d = false;
+                break;
+            }
+            v = v * 10 + u64::from(b - b'0');
+        }
+        if all_d {
+            return Ok(LuaNumber::Int(v as i64));
+        }
+    }
     let s = core::str::from_utf8(raw)
         .map_err(|_| EE::SyntaxError)?
         .trim();
@@ -636,6 +657,691 @@ fn lex_lua_inner(b: &[u8], err_pos: &mut usize) -> Result<Vec<LTok>, EE> {
 /// Parses `src` into a lossless Lua [`CstTree`] with default options.
 pub fn parse_lua_cst(src: SourceBuf) -> Result<CstTree, EE> {
     parse_lua_cst_with_options(src, LuaOptions::default())
+}
+
+const FLAG_HAS_ESC: u8 = 1 << 7;
+#[derive(Clone, Copy)]
+struct STok {
+    tk: TK,
+    flags: u8,
+    start: usize,
+    end: usize,
+}
+
+struct LuaStreamLexer<'a> {
+    b: &'a [u8],
+    pos: usize,
+    cur: STok,
+    peek: Option<STok>,
+    tmp: Vec<u8>,
+}
+
+impl<'a> LuaStreamLexer<'a> {
+    fn new(b: &'a [u8]) -> Result<Self, (EE, usize)> {
+        let mut pos = usize::from(b.starts_with(&[0xEF, 0xBB, 0xBF])) * 3;
+        if b[pos..].starts_with(b"#!") {
+            pos = memchr::memchr2(b'\n', b'\r', &b[pos..]).map_or(b.len(), |r| pos + r);
+            if pos < b.len() {
+                pos += eol_len(b, pos);
+            }
+        }
+        let mut lex = Self {
+            b,
+            pos,
+            cur: STok {
+                tk: TK::EOF,
+                flags: 0,
+                start: b.len(),
+                end: b.len(),
+            },
+            peek: None,
+            tmp: Vec::new(),
+        };
+        lex.cur = lex.scan_one()?;
+        Ok(lex)
+    }
+    #[inline]
+    fn word(&self, t: STok) -> &'a [u8] {
+        &self.b[t.start..t.end]
+    }
+    #[inline]
+    fn is_p(&self, t: STok, ch: u8) -> bool {
+        t.tk == TK::PUNCT && self.b[t.start] == ch
+    }
+    #[inline]
+    fn peek_tok(&mut self) -> Result<STok, (EE, usize)> {
+        if let Some(p) = self.peek {
+            return Ok(p);
+        }
+        let p = self.scan_one()?;
+        self.peek = Some(p);
+        Ok(p)
+    }
+    #[inline]
+    fn bump(&mut self) -> Result<STok, (EE, usize)> {
+        let prev = self.cur;
+        self.cur = match self.peek.take() {
+            Some(p) => p,
+            None => self.scan_one()?,
+        };
+        Ok(prev)
+    }
+    fn skip_ws_comments(&mut self) -> Result<(), (EE, usize)> {
+        let (b, n) = (self.b, self.b.len());
+        while self.pos < n {
+            if is_lua_ws(b[self.pos]) {
+                self.pos += 1;
+            } else if b[self.pos..].starts_with(b"--") {
+                let s = self.pos;
+                self.pos += 2;
+                if let Some((eq, olen)) = match_long_open(b, self.pos) {
+                    self.pos = find_long_close(b, self.pos + olen, eq)
+                        .ok_or((EE::SyntaxError, s))?
+                        + eq
+                        + 2;
+                } else {
+                    self.pos =
+                        memchr::memchr2(b'\n', b'\r', &b[self.pos..]).map_or(n, |r| self.pos + r);
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn scan_one(&mut self) -> Result<STok, (EE, usize)> {
+        self.skip_ws_comments()?;
+        let (b, n, start) = (self.b, self.b.len(), self.pos);
+        if start >= n {
+            return Ok(STok {
+                tk: TK::EOF,
+                flags: 0,
+                start: n,
+                end: n,
+            });
+        }
+        let ch = b[start];
+        let (tk, flags, end) = match ch {
+            b'{' | b'}' | b']' | b',' | b';' => (TK::PUNCT, 0, start + 1),
+            b'=' if b.get(start + 1) != Some(&b'=') => (TK::PUNCT, 0, start + 1),
+            b'[' => match match_long_open(b, start) {
+                Some((eq, olen)) => (
+                    TK::STRING,
+                    FLAG_LONG_STR,
+                    find_long_close(b, start + olen, eq).ok_or((EE::SyntaxError, start))? + eq + 2,
+                ),
+                None => (TK::PUNCT, 0, start + 1),
+            },
+            b'"' | b'\'' => {
+                let (mut p, mut has_esc) = (start + 1, false);
+                while p < n {
+                    let Some(rel) = memchr::memchr2(ch, b'\\', &b[p..]) else {
+                        return Err((EE::SyntaxError, start));
+                    };
+                    if memchr::memchr2(b'\n', b'\r', &b[p..p + rel]).is_some() {
+                        return Err((EE::SyntaxError, start));
+                    }
+                    p += rel;
+                    if b[p] == ch {
+                        break;
+                    }
+                    has_esc = true;
+                    self.tmp.clear();
+                    p += decode_lua_escape(b, p, &mut self.tmp).map_err(|e| (e, start))?;
+                }
+                if p >= n || b[p] != ch {
+                    return Err((EE::SyntaxError, start));
+                }
+                let fl = if ch == b'"' {
+                    TF::DOUBLE_QUOTED
+                } else {
+                    TF::SINGLE_QUOTED
+                } | if has_esc { FLAG_HAS_ESC } else { 0 };
+                (TK::STRING, fl, p + 1)
+            }
+            b'0'..=b'9' | b'+' | b'-' | b'.' => (
+                TK::NUMBER,
+                0,
+                scan_number_end(b, start).map_err(|e| (e, start))?,
+            ),
+            c if is_ident_start(c) => {
+                if b[start..].starts_with(b"math.huge")
+                    && !b.get(start + 9).is_some_and(|&x| is_ident_cont(x))
+                {
+                    (TK::NUMBER, 0, start + 9)
+                } else {
+                    let mut p = start + 1;
+                    while p < n && is_ident_cont(b[p]) {
+                        p += 1;
+                    }
+                    let tk = match &b[start..p] {
+                        b"true" | b"false" => TK::BOOL,
+                        b"nil" => TK::NULL,
+                        _ => TK::IDENT,
+                    };
+                    (tk, 0, p)
+                }
+            }
+            _ => return Err((EE::SyntaxError, start)),
+        };
+        self.pos = end;
+        Ok(STok {
+            tk,
+            flags,
+            start,
+            end,
+        })
+    }
+}
+
+/// Fast-path zero-CST Lua validator (`return { ... }`, `{ ... }`, or top-level assignments).
+pub(crate) fn validate_lua_fast_offset(
+    src: &[u8],
+    opts: LuaOptions,
+) -> Option<Result<(), (EE, usize)>> {
+    parse_lua_stream_fast(src, opts, &mut ValidateSink).map(|r| r.map(|_| ()))
+}
+
+/// Fast-path single-pass zero-CST Lua [`TreeTape`] parser; returns `None` on aliases, mixed
+/// tables, or duplicate keys to fall back seamlessly to the CST projector.
+pub(crate) fn parse_lua_tape_fast_offset<'a>(
+    src: &'a [u8],
+    opts: LuaOptions,
+) -> Option<Result<TreeTape<'a>, (EE, usize)>> {
+    let mut sink = if opts.max_nodes > 0 {
+        TapeSink::with_max_nodes(src, opts.max_nodes.saturating_mul(2).max(16))
+    } else {
+        TapeSink::new(src)
+    };
+    let res = parse_lua_stream_fast(src, opts, &mut sink)?;
+    Some(res.and_then(|rc| {
+        sink.finish(rc as u64)
+            .map_err(|_| (EE::Limit(CstLimitError::NodeLimitExceeded), src.len()))
+    }))
+}
+
+fn parse_lua_stream_fast<S: DemandSink>(
+    src: &[u8],
+    opts: LuaOptions,
+    sink: &mut S,
+) -> Option<Result<usize, (EE, usize)>> {
+    if !crate::kern::utf8::validate_utf8(src) {
+        return Some(Err((
+            EE::Limit(CstLimitError::InvalidUtf8),
+            core::str::from_utf8(src).map_or_else(|e| e.valid_up_to(), |_| 0),
+        )));
+    }
+    let mut regs = sink.init_regs();
+    let res = parse_lua_stream_inner(src, opts, sink, &mut regs);
+    sink.finish_regs(regs);
+    res
+}
+
+fn parse_lua_stream_inner<S: DemandSink>(
+    src: &[u8],
+    opts: LuaOptions,
+    sink: &mut S,
+    regs: &mut S::Regs,
+) -> Option<Result<usize, (EE, usize)>> {
+    let mut lex = match LuaStreamLexer::new(src) {
+        Ok(l) => l,
+        Err(e) => return Some(Err(e)),
+    };
+    macro_rules! tri {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            }
+        };
+    }
+    macro_rules! emit {
+        ($pos:expr, $call:expr) => {
+            if !S::IS_NOOP {
+                let (nr, act) = $call;
+                *regs = nr;
+                if act == SinkAction::Abort {
+                    return Some(Err((EE::Limit(CstLimitError::NodeLimitExceeded), $pos)));
+                }
+            }
+        };
+    }
+    let (mut used, mut depth) = (0usize, 0usize);
+    macro_rules! bump {
+        ($pos:expr) => {
+            if opts.max_nodes != 0 {
+                used += 1;
+                if used > opts.max_nodes {
+                    return Some(Err((EE::Limit(CstLimitError::NodeLimitExceeded), $pos)));
+                }
+            }
+        };
+    }
+    if lex.cur.tk == TK::EOF {
+        emit!(0, sink.on_open(*regs, 0, NK::Object, NR::Value));
+        emit!(0, sink.on_close(*regs, 0, NK::Object));
+        return Some(Ok(0));
+    }
+    if lex.is_p(lex.cur, b';') || (lex.cur.tk == TK::IDENT && lex.word(lex.cur) == b"local") {
+        return None;
+    }
+
+    enum LFrame {
+        TopAssigns {
+            kb: usize,
+            idx: AdaptiveNameIndex,
+        },
+        Obj {
+            kb: usize,
+            idx: AdaptiveNameIndex,
+            sep: bool,
+        },
+        Arr {
+            sep: bool,
+        },
+    }
+    let (mut frames, mut keys, mut kbuf, mut want_val) = (
+        Vec::<LFrame>::with_capacity(16),
+        Vec::<Cow<'_, [u8]>>::new(),
+        Vec::new(),
+        false,
+    );
+    if lex.cur.tk == TK::IDENT && lex.word(lex.cur) == b"return" {
+        tri!(lex.bump());
+        want_val = true;
+    } else if lex.is_p(lex.cur, b'{') {
+        want_val = true;
+    } else if lex.cur.tk == TK::IDENT && !is_lua_keyword(lex.word(lex.cur)) {
+        depth = 1;
+        if opts.max_depth != 0 && depth > opts.max_depth {
+            return Some(Err((
+                EE::Limit(CstLimitError::DepthExceeded),
+                lex.cur.start,
+            )));
+        }
+        emit!(0, sink.on_open(*regs, 0, NK::Object, NR::Value));
+        frames.push(LFrame::TopAssigns {
+            kb: 0,
+            idx: AdaptiveNameIndex::default(),
+        });
+    } else {
+        return Some(Err((EE::SyntaxError, lex.cur.start)));
+    }
+
+    loop {
+        if want_val {
+            want_val = false;
+            let t = lex.cur;
+            bump!(t.start);
+            if lex.is_p(t, b'{') {
+                depth += 1;
+                if opts.max_depth != 0 && depth > opts.max_depth {
+                    return Some(Err((EE::Limit(CstLimitError::DepthExceeded), t.start)));
+                }
+                tri!(lex.bump());
+                if lex.is_p(lex.cur, b'}') {
+                    emit!(
+                        t.start,
+                        sink.on_open(*regs, t.start as u64, NK::Object, NR::Value)
+                    );
+                    emit!(
+                        lex.cur.start,
+                        sink.on_close(*regs, lex.cur.start as u64, NK::Object)
+                    );
+                    tri!(lex.bump());
+                    depth -= 1;
+                    continue;
+                }
+                let keyed = lex.is_p(lex.cur, b'[')
+                    || (lex.cur.tk == TK::IDENT && !is_lua_keyword(lex.word(lex.cur)) && {
+                        let pk = tri!(lex.peek_tok());
+                        lex.is_p(pk, b'=')
+                    });
+                if keyed {
+                    emit!(
+                        t.start,
+                        sink.on_open(*regs, t.start as u64, NK::Object, NR::Value)
+                    );
+                    frames.push(LFrame::Obj {
+                        kb: keys.len(),
+                        idx: AdaptiveNameIndex::default(),
+                        sep: false,
+                    });
+                } else {
+                    emit!(
+                        t.start,
+                        sink.on_open(*regs, t.start as u64, NK::Array, NR::Value)
+                    );
+                    frames.push(LFrame::Arr { sep: false });
+                }
+                continue;
+            }
+            match t.tk {
+                TK::NULL => emit!(
+                    t.start,
+                    sink.on_scalar(*regs, t.start as u64, 0, NK::Null, NR::Value, 0)
+                ),
+                TK::BOOL => emit!(
+                    t.start,
+                    sink.on_scalar(
+                        *regs,
+                        t.start as u64,
+                        0,
+                        if lex.word(t) == b"true" {
+                            NK::True
+                        } else {
+                            NK::False
+                        },
+                        NR::Value,
+                        0
+                    )
+                ),
+                TK::NUMBER => match tri!(parse_lua_number(lex.word(t)).map_err(|e| (e, t.start))) {
+                    LuaNumber::Int(v) => emit!(
+                        t.start,
+                        sink.on_typed_scalar(*regs, v as u64, 0, NK::Int, NR::Value, 0)
+                    ),
+                    LuaNumber::Uint(v) => emit!(
+                        t.start,
+                        sink.on_typed_scalar(*regs, v, 0, NK::Uint, NR::Value, 0)
+                    ),
+                    LuaNumber::Float(f) => emit!(
+                        t.start,
+                        sink.on_typed_scalar(*regs, f.to_bits(), 0, NK::Float, NR::Value, 0)
+                    ),
+                },
+                TK::STRING => {
+                    if (t.flags & (FLAG_LONG_STR | FLAG_HAS_ESC)) == 0 {
+                        let (lo, hi) = (t.start + 1, t.end - 1);
+                        if hi - lo > MAX_SCALAR_LEN {
+                            return Some(Err((
+                                EE::Limit(CstLimitError::NodeLimitExceeded),
+                                t.start,
+                            )));
+                        }
+                        if !S::IS_NOOP {
+                            let fl = if src[lo..hi].is_ascii() {
+                                node_flags::PURE_ASCII
+                            } else {
+                                0
+                            };
+                            emit!(
+                                t.start,
+                                sink.on_scalar(
+                                    *regs,
+                                    lo as u64,
+                                    (hi - lo) as u32,
+                                    NK::String,
+                                    NR::Value,
+                                    fl
+                                )
+                            );
+                        }
+                    } else {
+                        let dec = tri!(
+                            decode_lua_string(lex.word(t), t.flags & !FLAG_HAS_ESC)
+                                .map_err(|e| (e, t.start))
+                        );
+                        if dec.len() > MAX_SCALAR_LEN {
+                            return Some(Err((
+                                EE::Limit(CstLimitError::NodeLimitExceeded),
+                                t.start,
+                            )));
+                        }
+                        if !S::IS_NOOP {
+                            let fl = if dec.is_ascii() {
+                                node_flags::PURE_ASCII
+                            } else {
+                                0
+                            };
+                            emit!(
+                                t.start,
+                                sink.on_scalar_bytes(*regs, &dec, NK::String, NR::Value, fl)
+                            );
+                        }
+                    }
+                }
+                TK::IDENT if !is_lua_keyword(lex.word(t)) => return None,
+                _ => return Some(Err((EE::SyntaxError, t.start))),
+            }
+            tri!(lex.bump());
+            continue;
+        }
+        let Some(top) = frames.last_mut() else {
+            while lex.is_p(lex.cur, b';') {
+                tri!(lex.bump());
+            }
+            return Some(if lex.cur.tk == TK::EOF {
+                Ok(src.len())
+            } else {
+                Err((EE::SyntaxError, lex.cur.start))
+            });
+        };
+        match top {
+            LFrame::TopAssigns { kb, idx } => {
+                while lex.is_p(lex.cur, b';') {
+                    tri!(lex.bump());
+                }
+                if lex.cur.tk == TK::EOF {
+                    keys.truncate(*kb);
+                    frames.pop();
+                    emit!(
+                        src.len(),
+                        sink.on_close(*regs, src.len() as u64, NK::Object)
+                    );
+                    return Some(Ok(src.len()));
+                }
+                if lex.cur.tk == TK::IDENT && matches!(lex.word(lex.cur), b"return" | b"local") {
+                    return None;
+                }
+                if lex.cur.tk != TK::IDENT || is_lua_keyword(lex.word(lex.cur)) {
+                    return Some(Err((EE::SyntaxError, lex.cur.start)));
+                }
+                let kt = lex.cur;
+                if kt.end - kt.start > MAX_SCALAR_LEN {
+                    return Some(Err((EE::Limit(CstLimitError::NodeLimitExceeded), kt.start)));
+                }
+                bump!(kt.start);
+                tri!(lex.bump());
+                if !lex.is_p(lex.cur, b'=') {
+                    return Some(Err((EE::SyntaxError, lex.cur.start)));
+                }
+                tri!(lex.bump());
+                if !S::IS_NOOP {
+                    let kw = lex.word(kt);
+                    if idx
+                        .find_from(*kb, keys.len(), kw, |i| keys[i].as_ref())
+                        .is_some()
+                    {
+                        return None;
+                    }
+                    keys.push(Cow::Borrowed(kw));
+                    idx.record_from(*kb, keys.len(), |i| keys[i].as_ref());
+                    let fl = if kw.is_ascii() {
+                        node_flags::PURE_ASCII
+                    } else {
+                        0
+                    };
+                    emit!(
+                        kt.start,
+                        sink.on_scalar(
+                            *regs,
+                            kt.start as u64,
+                            (kt.end - kt.start) as u32,
+                            NK::String,
+                            NR::Key,
+                            fl
+                        )
+                    );
+                }
+                want_val = true;
+            }
+            LFrame::Obj { kb, idx, sep } => {
+                if *sep {
+                    if lex.is_p(lex.cur, b',') || lex.is_p(lex.cur, b';') {
+                        tri!(lex.bump());
+                        *sep = false;
+                    } else if !lex.is_p(lex.cur, b'}') {
+                        return Some(Err((EE::SyntaxError, lex.cur.start)));
+                    }
+                }
+                if lex.is_p(lex.cur, b'}') {
+                    let (cp, kbv) = (lex.cur.start, *kb);
+                    tri!(lex.bump());
+                    keys.truncate(kbv);
+                    frames.pop();
+                    depth -= 1;
+                    emit!(cp, sink.on_close(*regs, cp as u64, NK::Object));
+                    continue;
+                }
+                bump!(lex.cur.start);
+                if lex.is_p(lex.cur, b'[') {
+                    tri!(lex.bump());
+                    let kt = lex.cur;
+                    if !matches!(kt.tk, TK::STRING | TK::NUMBER | TK::BOOL) {
+                        return Some(Err((EE::SyntaxError, kt.start)));
+                    }
+                    tri!(lex.bump());
+                    if !lex.is_p(lex.cur, b']') {
+                        return Some(Err((EE::SyntaxError, lex.cur.start)));
+                    }
+                    tri!(lex.bump());
+                    if !lex.is_p(lex.cur, b'=') {
+                        return Some(Err((EE::SyntaxError, lex.cur.start)));
+                    }
+                    tri!(lex.bump());
+                    let kcow: Cow<'_, [u8]> = match kt.tk {
+                        TK::BOOL => Cow::Borrowed(lex.word(kt)),
+                        TK::STRING if (kt.flags & (FLAG_LONG_STR | FLAG_HAS_ESC)) == 0 => {
+                            Cow::Borrowed(&src[kt.start + 1..kt.end - 1])
+                        }
+                        TK::STRING => tri!(
+                            decode_lua_string(lex.word(kt), kt.flags & !FLAG_HAS_ESC)
+                                .map_err(|e| (e, kt.start))
+                        ),
+                        TK::NUMBER => {
+                            kbuf.clear();
+                            match tri!(parse_lua_number(lex.word(kt)).map_err(|e| (e, kt.start))) {
+                                LuaNumber::Int(v) => write_i64_bytes(v, &mut kbuf),
+                                LuaNumber::Uint(v) => write_u64_bytes(v, &mut kbuf),
+                                LuaNumber::Float(f) if f.is_finite() => {
+                                    write_f64_json_bytes(f, &mut kbuf)
+                                }
+                                _ => return Some(Err((EE::SyntaxError, kt.start))),
+                            }
+                            Cow::Owned(kbuf.clone())
+                        }
+                        _ => unreachable!(),
+                    };
+                    if kcow.len() > MAX_SCALAR_LEN {
+                        return Some(Err((EE::Limit(CstLimitError::NodeLimitExceeded), kt.start)));
+                    }
+                    if !S::IS_NOOP {
+                        if idx
+                            .find_from(*kb, keys.len(), &kcow, |i| keys[i].as_ref())
+                            .is_some()
+                        {
+                            return None;
+                        }
+                        let fl = if kcow.is_ascii() {
+                            node_flags::PURE_ASCII
+                        } else {
+                            0
+                        };
+                        if kt.tk == TK::STRING && (kt.flags & (FLAG_LONG_STR | FLAG_HAS_ESC)) == 0 {
+                            emit!(
+                                kt.start,
+                                sink.on_scalar(
+                                    *regs,
+                                    (kt.start + 1) as u64,
+                                    (kt.end - kt.start - 2) as u32,
+                                    NK::String,
+                                    NR::Key,
+                                    fl
+                                )
+                            );
+                        } else {
+                            emit!(
+                                kt.start,
+                                sink.on_scalar_bytes(*regs, &kcow, NK::String, NR::Key, fl)
+                            );
+                        }
+                        keys.push(kcow);
+                        idx.record_from(*kb, keys.len(), |i| keys[i].as_ref());
+                    }
+                } else if lex.cur.tk == TK::IDENT
+                    && !is_lua_keyword(lex.word(lex.cur))
+                    && lex.peek_tok().is_ok_and(|pk| lex.is_p(pk, b'='))
+                {
+                    let kt = lex.cur;
+                    if kt.end - kt.start > MAX_SCALAR_LEN {
+                        return Some(Err((EE::Limit(CstLimitError::NodeLimitExceeded), kt.start)));
+                    }
+                    tri!(lex.bump());
+                    tri!(lex.bump());
+                    if !S::IS_NOOP {
+                        let kw = lex.word(kt);
+                        if idx
+                            .find_from(*kb, keys.len(), kw, |i| keys[i].as_ref())
+                            .is_some()
+                        {
+                            return None;
+                        }
+                        keys.push(Cow::Borrowed(kw));
+                        idx.record_from(*kb, keys.len(), |i| keys[i].as_ref());
+                        let fl = if kw.is_ascii() {
+                            node_flags::PURE_ASCII
+                        } else {
+                            0
+                        };
+                        emit!(
+                            kt.start,
+                            sink.on_scalar(
+                                *regs,
+                                kt.start as u64,
+                                (kt.end - kt.start) as u32,
+                                NK::String,
+                                NR::Key,
+                                fl
+                            )
+                        );
+                    }
+                } else {
+                    return None;
+                }
+                *sep = true;
+                want_val = true;
+            }
+            LFrame::Arr { sep } => {
+                if *sep {
+                    if lex.is_p(lex.cur, b',') || lex.is_p(lex.cur, b';') {
+                        tri!(lex.bump());
+                        *sep = false;
+                    } else if !lex.is_p(lex.cur, b'}') {
+                        return Some(Err((EE::SyntaxError, lex.cur.start)));
+                    }
+                }
+                if lex.is_p(lex.cur, b'}') {
+                    let cp = lex.cur.start;
+                    tri!(lex.bump());
+                    frames.pop();
+                    depth -= 1;
+                    emit!(cp, sink.on_close(*regs, cp as u64, NK::Array));
+                    continue;
+                }
+                if lex.is_p(lex.cur, b'[')
+                    || (lex.cur.tk == TK::IDENT
+                        && !is_lua_keyword(lex.word(lex.cur))
+                        && lex.peek_tok().is_ok_and(|pk| lex.is_p(pk, b'=')))
+                {
+                    return None;
+                }
+                bump!(lex.cur.start);
+                *sep = true;
+                want_val = true;
+            }
+        }
+    }
 }
 
 /// Strictly iterative lossless Lua 5.4 data-table CST parser with depth & node budgets.

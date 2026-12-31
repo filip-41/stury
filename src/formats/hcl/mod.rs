@@ -15,7 +15,10 @@ use crate::model::cst::driver::CstEditDriver;
 
 pub use edit::{HclAlignmentPolicy, HclCstAdapter};
 pub use parse::{parse_hcl_cst, parse_hcl_cst_with_limits, validate};
-pub(crate) use parse::{parse_hcl_cst_with_limits_offset, validate_with_limits_offset};
+pub(crate) use parse::{
+    parse_hcl_cst_with_limits_offset, parse_hcl_tape_with_limits_offset,
+    validate_with_limits_offset,
+};
 pub use project::project_hcl_tape;
 pub use write::{HclWriter, write_hcl};
 

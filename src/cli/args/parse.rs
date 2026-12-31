@@ -1060,7 +1060,7 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
                 o.md_view = Some(
                     stury::formats::markdown::MarkdownView::from_name(&raw).ok_or_else(|| {
                         uerr(format!(
-                            "--md-view: expected sections, tables, code, or links, got '{raw}'"
+                            "--md-view: expected sections, tables, code, links, tasks, frontmatter, or chunks, got '{raw}'"
                         ))
                     })?,
                 );

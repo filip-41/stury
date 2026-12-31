@@ -15,10 +15,13 @@ use crate::model::format::Duplicates;
 
 #[doc(hidden)]
 pub use parse::decode_properties_text;
-pub(crate) use parse::parse_properties_cst_with_options_offset;
 pub use parse::{
     parse_properties_cst, parse_properties_cst_with_options, project_properties_tape,
     project_properties_tape_with_options,
+};
+pub(crate) use parse::{
+    parse_properties_cst_with_options_offset, parse_properties_tape_with_options_offset,
+    validate_properties_with_options_offset,
 };
 pub use write::PropertiesWriter;
 

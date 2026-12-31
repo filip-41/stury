@@ -5,6 +5,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::super::clf::{DetectedLogFormat, sniff_log_format};
 use super::super::parse::{
@@ -42,6 +43,9 @@ pub struct LogfmtProjectedReader {
     max_rows: Option<usize>,
     budget: Option<Arc<dyn BudgetAccount>>,
     pub(super) detected: DetectedLogFormat,
+    chunk_bytes: u64,
+    num_morsels: usize,
+    next_morsel: AtomicUsize,
 }
 
 impl LogfmtProjectedReader {
@@ -109,6 +113,13 @@ impl LogfmtProjectedReader {
             && predicates
                 .iter()
                 .all(|p| supports_raw_byte_predicate(p, &proj_schema));
+        let total = reader.len();
+        let (chunk_bytes, num_morsels) = if max_rows.is_some() || total < 256 * 1024 {
+            (total.max(1), 1)
+        } else {
+            let cb = (total / 64).clamp(128 * 1024, 512 * 1024);
+            (cb, usize::try_from(total.div_ceil(cb)).unwrap_or(1).max(1))
+        };
         Self {
             reader,
             opts,
@@ -127,6 +138,9 @@ impl LogfmtProjectedReader {
             max_rows,
             budget: None,
             detected,
+            chunk_bytes,
+            num_morsels,
+            next_morsel: AtomicUsize::new(0),
         }
     }
 
@@ -153,7 +167,13 @@ impl LogfmtProjectedReader {
         self.raw_pred_active
     }
 
-    /// Creates a sequential streaming cursor over this reader.
+    /// Suggested worker parallelism for [`Self::new_morsel_cursor`].
+    #[inline]
+    pub fn suggested_parallelism(&self) -> usize {
+        self.num_morsels.clamp(1, 16)
+    }
+
+    /// Creates a sequential streaming cursor over the entire reader (`0..len`).
     pub fn new_cursor(&self) -> LogfmtProjectedCursor<'_> {
         LogfmtProjectedCursor {
             src: self,
@@ -164,6 +184,29 @@ impl LogfmtProjectedReader {
             rows_scanned: 0,
             batch_seq: 0,
             started: false,
+            morsel_mode: false,
+            has_morsel: true,
+            morsel_seq: 0,
+            prev_pack_bytes: vec![0; self.proj_schema.len()],
+        }
+    }
+
+    /// Creates a parallel work-stealing cursor that claims newline-aligned byte morsels.
+    /// Always uses atomic morsel claiming (even when `num_morsels == 1`) so shared multi-worker
+    /// `UnionMorselSource` / `ConcatMorselSource` scans never duplicate rows.
+    pub fn new_morsel_cursor(&self) -> LogfmtProjectedCursor<'_> {
+        LogfmtProjectedCursor {
+            src: self,
+            offset: 0,
+            total: 0,
+            carry: Vec::new(),
+            carry_pos: 0,
+            rows_scanned: 0,
+            batch_seq: 0,
+            started: false,
+            morsel_mode: true,
+            has_morsel: false,
+            morsel_seq: 0,
             prev_pack_bytes: vec![0; self.proj_schema.len()],
         }
     }
@@ -194,22 +237,128 @@ pub struct LogfmtProjectedCursor<'a> {
     rows_scanned: usize,
     batch_seq: u64,
     started: bool,
+    morsel_mode: bool,
+    has_morsel: bool,
+    morsel_seq: u64,
     prev_pack_bytes: Vec<usize>,
 }
 
+fn find_next_nl_read_at(
+    reader: &dyn ReadAt,
+    from: u64,
+    limit: u64,
+    cancel: &dyn CancelToken,
+) -> Result<Option<u64>, SourceError> {
+    if from >= limit {
+        return Ok(None);
+    }
+    if cancel.is_cancelled() {
+        return Err(cancelled_err());
+    }
+    if let Some(full) = reader.as_slice() {
+        let s = from as usize;
+        let e = (limit as usize).min(full.len());
+        return Ok(memchr::memchr(b'\n', &full[s..e]).map(|p| from + p as u64));
+    }
+    let mut buf = [0u8; 8192];
+    let mut pos = from;
+    while pos < limit {
+        if cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
+        let want = ((limit - pos) as usize).min(buf.len());
+        reader
+            .read_exact_at(pos, &mut buf[..want])
+            .map_err(|e| SourceError::new("logfmt", SourceErrorKind::Io(e), "read failed"))?;
+        if let Some(p) = memchr::memchr(b'\n', &buf[..want]) {
+            return Ok(Some(pos + p as u64));
+        }
+        pos += want as u64;
+    }
+    Ok(None)
+}
+
 impl LogfmtProjectedCursor<'_> {
+    fn claim_next_morsel(&mut self, cancel: &dyn CancelToken) -> Result<bool, SourceError> {
+        let file_len = self.src.reader.len();
+        loop {
+            if cancel.is_cancelled() {
+                return Err(cancelled_err());
+            }
+            let idx = self.src.next_morsel.fetch_add(1, Ordering::Relaxed);
+            if idx >= self.src.num_morsels {
+                self.has_morsel = false;
+                return Ok(false);
+            }
+            let raw_start = (idx as u64).saturating_mul(self.src.chunk_bytes);
+            if raw_start >= file_len {
+                continue;
+            }
+            let raw_end = raw_start.saturating_add(self.src.chunk_bytes).min(file_len);
+            let start = if raw_start == 0 {
+                0
+            } else {
+                let Some(nl) =
+                    find_next_nl_read_at(self.src.reader.as_ref(), raw_start - 1, raw_end, cancel)?
+                else {
+                    continue;
+                };
+                nl + 1
+            };
+            let end = if raw_end >= file_len {
+                file_len
+            } else {
+                find_next_nl_read_at(self.src.reader.as_ref(), raw_end - 1, file_len, cancel)?
+                    .map_or(file_len, |nl| nl + 1)
+            };
+            if end <= start {
+                continue;
+            }
+            self.offset = start;
+            self.total = end;
+            self.carry.clear();
+            self.carry_pos = 0;
+            self.started = start > 0;
+            self.morsel_seq = idx as u64;
+            self.batch_seq = 0;
+            self.has_morsel = true;
+            return Ok(true);
+        }
+    }
+
     /// Decodes the next batch of up to `BATCH_SIZE` rows into `out`, returning `Ok(false)` at EOF.
     pub fn next_batch(
         &mut self,
         out: &mut OwnedBatch,
         cancel: &dyn CancelToken,
     ) -> Result<bool, SourceError> {
-        if self.src.max_rows.is_some_and(|m| self.rows_scanned >= m) {
-            return Ok(false);
+        loop {
+            if self.src.max_rows.is_some_and(|m| self.rows_scanned >= m) {
+                return Ok(false);
+            }
+            if !self.has_morsel || (self.offset >= self.total && self.carry_pos >= self.carry.len())
+            {
+                if self.morsel_mode && self.claim_next_morsel(cancel)? {
+                    continue;
+                }
+                return Ok(false);
+            }
+            let produced = self.next_batch_in_range(out, cancel)?;
+            if produced {
+                return Ok(true);
+            }
+            if !self.morsel_mode {
+                return Ok(false);
+            }
+            self.has_morsel = false;
         }
-        if self.offset >= self.total && self.carry_pos >= self.carry.len() {
-            return Ok(false);
-        }
+    }
+
+    fn next_batch_in_range(
+        &mut self,
+        out: &mut OwnedBatch,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
         let max_batch = BATCH_SIZE;
         let mut builders: Vec<ProjColBuilder> = self
             .src
@@ -223,11 +372,12 @@ impl LogfmtProjectedCursor<'_> {
 
         if let Some(full) = self.src.reader.as_slice() {
             let start = self.offset as usize;
-            if start < full.len() {
+            let end = (self.total as usize).min(full.len());
+            if start < end {
                 let strip_bom = !self.started;
                 self.started = true;
                 let consumed = self.drain_chunk(
-                    &full[start..],
+                    &full[start..end],
                     start as u64,
                     strip_bom,
                     &mut builders,
@@ -346,12 +496,20 @@ impl LogfmtProjectedCursor<'_> {
             }
             columns.push(cv);
         }
+        let (batch_seq, batch_sub_seq) = if self.morsel_mode {
+            (
+                self.morsel_seq,
+                u32::try_from(self.batch_seq).unwrap_or(u32::MAX),
+            )
+        } else {
+            (self.batch_seq, 0)
+        };
         *out = OwnedBatch {
             columns,
             sel: None,
             raw_len: nrows,
-            batch_seq: self.batch_seq,
-            batch_sub_seq: 0,
+            batch_seq,
+            batch_sub_seq,
             outlier_mask: None,
             outlier_rows: None,
         };

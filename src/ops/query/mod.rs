@@ -35,6 +35,8 @@ pub use sources::AvroTableSource;
 pub use sources::CsvTableSource;
 #[cfg(feature = "fmt-logfmt")]
 pub use sources::LogfmtTableSource;
+#[cfg(feature = "fmt-markdown")]
+pub use sources::MarkdownTableSource;
 #[cfg(feature = "fmt-json")]
 pub use sources::NdjsonTableSource;
 #[cfg(feature = "fmt-orc")]

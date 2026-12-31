@@ -368,9 +368,14 @@ impl FormatId {
                 D::All,
                 None,
             ),
-            Self::Html => mk_caps(MK | CST | COM | RT | WT | WP | WS, XML_FACTS, D::All, None),
+            Self::Html => mk_caps(
+                MK | CST | COM | RT | WT | WB | WP | WS,
+                XML_FACTS,
+                D::All,
+                None,
+            ),
             Self::Markdown => mk_caps(
-                SR | MK | CST | COM | RT | RTB | WT | WB | WP | WS,
+                SR | PAR | MK | CST | COM | RT | RTB | WT | WB | WP | WS,
                 MARKDOWN_FACTS,
                 D::All,
                 None,
@@ -400,7 +405,7 @@ impl FormatId {
             ),
             Self::Sty => mk_caps(PAR | TAB | NFF | NB | NT | RTB | WB, F::NONE, D::Last, None),
             Self::Logfmt => mk_caps(
-                SR | TAB | MD | RT | RTB | WT | WB | WS | WA,
+                SR | PAR | TAB | MD | RT | RTB | WT | WB | WS | WA,
                 F::NONE,
                 D::Last,
                 Some(RecordFraming::Newline),
@@ -412,8 +417,13 @@ impl FormatId {
                 D::All,
                 None,
             ),
-            Self::Sqlite => mk_caps(RT | RTB | TAB | NB | WB, F::NONE, D::Last, None),
-            Self::Avro => mk_caps(SR | TAB | NFF | NB | NT | RTB | WB, F::NONE, D::Last, None),
+            Self::Sqlite => mk_caps(PAR | RT | RTB | TAB | NB | WB, F::NONE, D::Last, None),
+            Self::Avro => mk_caps(
+                SR | PAR | TAB | NFF | NB | NT | RTB | WB,
+                F::NONE,
+                D::Last,
+                None,
+            ),
         }
     }
 

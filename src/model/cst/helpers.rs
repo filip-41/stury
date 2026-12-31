@@ -802,6 +802,119 @@ pub(crate) fn push_src_tok(
     Ok(())
 }
 
+/// Lightweight zero-CST `TapeSink` wrapper shared by direct INI/Dotenv/Properties parsers.
+#[cfg(feature = "fmt-config")]
+pub(crate) struct DirectKvTape<'a> {
+    src_len: u64,
+    sink: crate::model::TapeSink<'a>,
+    regs: <crate::model::TapeSink<'a> as crate::model::DemandSink>::Regs,
+}
+
+#[cfg(feature = "fmt-config")]
+impl<'a> DirectKvTape<'a> {
+    pub(crate) fn new(src: &'a [u8], cap: usize) -> Self {
+        use crate::model::DemandSink as _;
+        let mut sink = crate::model::TapeSink::with_capacity(src, cap);
+        let regs = sink.init_regs();
+        Self {
+            src_len: src.len() as u64,
+            sink,
+            regs,
+        }
+    }
+    #[inline(always)]
+    fn chk(
+        &mut self,
+        (r, a): (
+            <crate::model::TapeSink<'a> as crate::model::DemandSink>::Regs,
+            crate::model::SinkAction,
+        ),
+    ) -> Result<(), EE> {
+        self.regs = r;
+        (a == crate::model::SinkAction::Continue)
+            .then_some(())
+            .ok_or(EE::Limit(
+                crate::model::diag::CstLimitError::NodeLimitExceeded,
+            ))
+    }
+    #[inline]
+    pub(crate) fn open_obj(&mut self, off: usize) -> Result<(), EE> {
+        use crate::model::DemandSink as _;
+        let r = self.sink.on_open(
+            self.regs,
+            off as u64,
+            crate::model::NodeKind::Object,
+            crate::model::NodeRole::Value,
+        );
+        self.chk(r)
+    }
+    #[inline]
+    pub(crate) fn close_obj(&mut self, off: usize) -> Result<(), EE> {
+        use crate::model::DemandSink as _;
+        let r = self
+            .sink
+            .on_close(self.regs, off as u64, crate::model::NodeKind::Object);
+        self.chk(r)
+    }
+    #[inline]
+    pub(crate) fn scalar(
+        &mut self,
+        off: usize,
+        len: usize,
+        k: crate::model::NodeKind,
+        role: crate::model::NodeRole,
+        fl: u16,
+    ) -> Result<(), EE> {
+        use crate::model::{DemandSink as _, MAX_SCALAR_LEN};
+        if len > MAX_SCALAR_LEN {
+            return Err(EE::Limit(
+                crate::model::diag::CstLimitError::NodeLimitExceeded,
+            ));
+        }
+        let r = self
+            .sink
+            .on_scalar(self.regs, off as u64, len as u32, k, role, fl);
+        self.chk(r)
+    }
+    #[inline]
+    #[allow(clippy::ptr_arg)]
+    pub(crate) fn str_cow(
+        &mut self,
+        off: usize,
+        val: &alloc::borrow::Cow<'_, [u8]>,
+        role: crate::model::NodeRole,
+    ) -> Result<(), EE> {
+        use crate::model::{DemandSink as _, MAX_SCALAR_LEN, NodeKind, node_flags};
+        let fl = if val.is_ascii() {
+            node_flags::PURE_ASCII
+        } else {
+            0
+        };
+        let r = if matches!(val, alloc::borrow::Cow::Borrowed(_)) && val.len() <= MAX_SCALAR_LEN {
+            self.sink.on_scalar(
+                self.regs,
+                off as u64,
+                val.len() as u32,
+                NodeKind::String,
+                role,
+                fl,
+            )
+        } else {
+            self.sink
+                .on_scalar_bytes(self.regs, val, NodeKind::String, role, fl)
+        };
+        self.chk(r)
+    }
+    pub(crate) fn finish(mut self, res: Result<(), EE>) -> Result<crate::model::TreeTape<'a>, EE> {
+        use crate::model::DemandSink as _;
+        self.sink.finish_regs(self.regs);
+        res?;
+        self.sink
+            .finish(self.src_len)
+            .map_err(|_| EE::Limit(crate::model::diag::CstLimitError::NodeLimitExceeded))
+    }
+}
+
 /// Shared CST-to-`TreeTape` + `TreeFacts` + `TapeProvenance` builder for JSON/config/proto projectors.
 #[cfg(any(feature = "fmt-json", feature = "fmt-config", feature = "fmt-protobuf"))]
 pub(crate) struct CstTapeProjector<'t> {
@@ -1013,6 +1126,10 @@ mod config {
         fn scan_line_tail(b: &mut CstBuilder, i: usize, comments: &[u8]) -> Result<usize, EE> = { let i = push_hws_trivia(b, i)?; let s = b.source_bytes(); if i < s.len() && comments.contains(&s[i]) { push_line_comment_trivia(b, i) } else if i < s.len() && !matches!(s[i], b'\n' | b'\r') { Err(EE::SyntaxError) } else { push_eol_trivia(b, i) } };
         fn skip_blank_and_comment_lines(b: &mut CstBuilder, mut pos: usize, comments: &[u8]) -> Result<usize, EE> = { let n = b.source_bytes().len(); while pos < n { pos = push_hws_trivia(b, pos)?; let ch = b.source_bytes().get(pos).copied(); if ch.is_some_and(|c| matches!(c, b'\n' | b'\r') || comments.contains(&c)) { pos = scan_line_tail(b, pos, comments)?; } else { break; } } Ok(pos) };
         fn scan_quoted_token(b: &[u8], val_lo: usize, reject_ctrl: bool, decode_esc: impl Fn(&[u8], usize) -> Result<(char, usize), EE>) -> Result<usize, EE> = { let (q, mut vp, n) = (b[val_lo], val_lo + 1, b.len()); while vp < n && b[vp] != q { if q == b'"' && b[vp] == b'\\' { vp += decode_esc(b, vp)?.1; } else if reject_ctrl && ((b[vp] < 0x20 && b[vp] != b'\t') || b[vp] == 0x7F) { return Err(EE::SyntaxError); } else { vp += 1; } } (vp < n).then_some(vp).ok_or(EE::SyntaxError) };
+        #[cfg(feature = "fmt-config")]
+        fn check_direct_utf8(src: &[u8]) -> Result<(), (EE, usize)> = if crate::kern::utf8::validate_utf8(src) { Ok(()) } else { Err((EE::Limit(CstLimitError::InvalidUtf8), core::str::from_utf8(src).map_or_else(|e| e.valid_up_to(), |_| 0))) };
+        #[cfg(feature = "fmt-config")]
+        fn emit_kv_tape<'a>(src: &'a [u8], est: usize, f: impl FnOnce(&mut DirectKvTape<'a>) -> Result<(), EE>) -> Result<crate::model::TreeTape<'a>, (EE, usize)> = { let mut w = DirectKvTape::new(src, est); let res = f(&mut w); w.finish(res).map_err(|e| (e, src.len())) };
         fn decode_common_esc(b: &[u8], i: usize) -> Option<Result<(char, usize), EE>> = match *b.get(i + 1)? { b'n' => Some(Ok(('\n', 2))), b'r' => Some(Ok(('\r', 2))), b't' => Some(Ok(('\t', 2))), b'0' => Some(Ok(('\0', 2))), b'b' => Some(Ok(('\u{0008}', 2))), b'f' => Some(Ok(('\u{000C}', 2))), b'u' => Some(decode_unicode_escape(b, i)), _ => None };
         fn decode_quoted_value<'a>(raw: &'a [u8], q: u8, decode_esc: impl Fn(&[u8], usize) -> Result<(char, usize), EE>) -> Result<Cow<'a, [u8]>, EE> = { let inner = raw.strip_prefix(&[q]).and_then(|s| s.strip_suffix(&[q])).ok_or(EE::SyntaxError)?; if q != b'"' || !inner.contains(&b'\\') { return Ok(Cow::Borrowed(inner)); } let (mut out, mut i, mut cbuf) = (Vec::with_capacity(inner.len()), 0, [0u8; 4]); while i < inner.len() { if inner[i] == b'\\' { let (ch, step) = decode_esc(inner, i)?; out.extend_from_slice(ch.encode_utf8(&mut cbuf).as_bytes()); i += step; } else { out.push(inner[i]); i += 1; } } Ok(Cow::Owned(out)) };
         fn start_root_object_cst(fmt: crate::model::cst::FormatId, src: SourceBuf) -> Result<(CstBuilder, usize, usize), EE> = { let n = src.len(); let mut b = CstBuilder::new(fmt, src); b.start_node(SK::ROOT, 0, 0)?; b.start_node(SK::OBJECT, 0, 0)?; let pos = push_utf8_bom_trivia(&mut b)?; Ok((b, n, pos)) };

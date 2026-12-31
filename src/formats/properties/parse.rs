@@ -7,8 +7,9 @@ use alloc::{borrow::Cow, vec::Vec};
 use super::{PropertiesOptions, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::{
-    CstTapeProjector, decode_unicode_escape, dedup_entries_by_key, eol_len, next_utf8_char,
-    push_eol_trivia, push_line_comment_trivia, push_src_leaf, push_src_tok, push_utf8_bom_trivia,
+    CstTapeProjector, check_direct_utf8, decode_unicode_escape, dedup_entries_by_key, emit_kv_tape,
+    eol_len, next_utf8_char, push_eol_trivia, push_line_comment_trivia, push_src_leaf,
+    push_src_tok, push_utf8_bom_trivia,
 };
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::SourceBuf;
@@ -166,6 +167,126 @@ fn parse_properties_cst_inner(
     push_src_tok(&mut builder, TK::EOF, 0, n, n, (l0, l1, l1))?;
     builder.finish_node()?;
     Ok(builder.finish()?)
+}
+
+/// Fast zero-CST validator for Java `.properties` bytes.
+pub(crate) fn validate_properties_with_options_offset(
+    src: &[u8],
+    opts: PropertiesOptions,
+) -> Result<(), (EE, usize)> {
+    parse_properties_direct::<true>(src, opts).map(|_| ())
+}
+
+/// Direct zero-CST [`TreeTape`] parser for Java `.properties` bytes.
+pub(crate) fn parse_properties_tape_with_options_offset<'a>(
+    src: &'a [u8],
+    opts: PropertiesOptions,
+) -> Result<TreeTape<'a>, (EE, usize)> {
+    parse_properties_direct::<false>(src, opts).map(|t| t.unwrap())
+}
+
+fn parse_properties_direct<'a, const VALIDATE_ONLY: bool>(
+    src: &'a [u8],
+    opts: PropertiesOptions,
+) -> Result<Option<TreeTape<'a>>, (EE, usize)> {
+    check_direct_utf8(src)?;
+    let (n, mut pos, mut count) = (
+        src.len(),
+        usize::from(src.starts_with(&[0xEF, 0xBB, 0xBF])) * 3,
+        0usize,
+    );
+    type PropSpanEntry<'b> = (Cow<'b, [u8]>, usize, (usize, usize));
+    let mut entries: Vec<PropSpanEntry<'a>> = Vec::new();
+    let skip_sep = |mut i: usize| -> usize {
+        loop {
+            while i < n && is_prop_ws(src[i]) {
+                i += 1;
+            }
+            if i + 1 < n && src[i] == b'\\' && matches!(src[i + 1], b'\n' | b'\r') {
+                i += 1 + eol_len(src, i + 1);
+            } else {
+                return i;
+            }
+        }
+    };
+    while pos < n {
+        while pos < n {
+            while pos < n && is_prop_ws(src[pos]) {
+                pos += 1;
+            }
+            if pos < n && matches!(src[pos], b'\n' | b'\r') {
+                pos += eol_len(src, pos);
+            } else if pos < n && matches!(src[pos], b'#' | b'!') {
+                pos = memchr::memchr2(b'\n', b'\r', &src[pos..]).map_or(n, |r| pos + r);
+                if pos < n {
+                    pos += eol_len(src, pos);
+                }
+            } else {
+                break;
+            }
+        }
+        if pos >= n {
+            break;
+        }
+        if opts.max_nodes != 0 {
+            count += 1;
+            if count > opts.max_nodes {
+                return Err((EE::Limit(CstLimitError::NodeLimitExceeded), pos));
+            }
+        }
+        let key_lo = pos;
+        let key_hi = scan_prop_span(src, key_lo, true).map_err(|e| (e, key_lo))?;
+        let after_ws = skip_sep(key_hi);
+        let val_lo = if after_ws < n && matches!(src[after_ws], b'=' | b':') {
+            skip_sep(after_ws + 1)
+        } else {
+            after_ws
+        };
+        let val_hi = scan_prop_span(src, val_lo, false).map_err(|e| (e, val_lo))?;
+        pos = if val_hi < n && matches!(src[val_hi], b'\n' | b'\r') {
+            val_hi + eol_len(src, val_hi)
+        } else {
+            val_hi
+        };
+        if VALIDATE_ONLY {
+            if memchr::memchr(b'\\', &src[key_lo..key_hi]).is_some() {
+                decode_properties_text(&src[key_lo..key_hi]).map_err(|e| (e, key_lo))?;
+            }
+            if memchr::memchr(b'\\', &src[val_lo..val_hi]).is_some() {
+                decode_properties_text(&src[val_lo..val_hi]).map_err(|e| (e, val_lo))?;
+            }
+            if opts.duplicates == crate::model::format::Duplicates::Refuse {
+                entries.push((
+                    decode_properties_text(&src[key_lo..key_hi]).map_err(|e| (e, key_lo))?,
+                    key_lo,
+                    (val_lo, val_hi),
+                ));
+            }
+        } else {
+            entries.push((
+                decode_properties_text(&src[key_lo..key_hi]).map_err(|e| (e, key_lo))?,
+                key_lo,
+                (val_lo, val_hi),
+            ));
+        }
+    }
+    if VALIDATE_ONLY {
+        if opts.duplicates == crate::model::format::Duplicates::Refuse {
+            dedup_entries_by_key(entries, opts.duplicates, |e| e.0.as_ref()).map_err(|e| (e, n))?;
+        }
+        return Ok(None);
+    }
+    let kept =
+        dedup_entries_by_key(entries, opts.duplicates, |e| e.0.as_ref()).map_err(|e| (e, n))?;
+    emit_kv_tape(src, kept.len().saturating_mul(2).saturating_add(2), |w| {
+        w.open_obj(0)?;
+        for (dk, kl, (vl, vh)) in kept {
+            w.str_cow(kl, &dk, NR::Key)?;
+            w.str_cow(vl, &decode_properties_text(&src[vl..vh])?, NR::Value)?;
+        }
+        w.close_obj(n)
+    })
+    .map(Some)
 }
 
 /// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from a `.properties` [`CstTree`].

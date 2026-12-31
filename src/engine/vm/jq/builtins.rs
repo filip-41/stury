@@ -424,6 +424,36 @@ fn eval_length(input: VH, store: &mut VmStore<'_>) -> Result<VH, String> {
 }
 
 fn eval_keys(input: VH, sorted: bool, store: &mut VmStore<'_>) -> Result<VH, String> {
+    if let Some((tid, nidx)) = input.as_tree_node()
+        && let Some(kind) = store
+            .tape_view(tid)
+            .and_then(|tv| tv.nodes.get(nidx as usize))
+            .and_then(|n| n.kind())
+    {
+        match kind {
+            crate::model::NodeKind::Array => {
+                if let Some(len) = store.tape_view(tid).and_then(|tv| tv.container_len(nidx)) {
+                    return Ok(store.alloc_array((0..len as i64).map(VH::from_i64).collect()));
+                }
+            }
+            crate::model::NodeKind::Object => {
+                let pairs = store
+                    .tape_view(tid)
+                    .map_or_else(Vec::new, |tv| tv.object_pairs(nidx as usize));
+                let mut ks: Vec<VH> = pairs
+                    .into_iter()
+                    .map(|(k, _)| store.tree_node_to_handle(tid, k))
+                    .collect();
+                if sorted {
+                    crate::model::sort_by_cold(&mut ks, &mut |a, b| {
+                        store.str_bytes(a).cmp(store.str_bytes(b))
+                    });
+                }
+                return Ok(store.alloc_array(ks));
+            }
+            _ => {}
+        }
+    }
     let ip = promote_container(input, store)?;
     match arena_kind(ip, store) {
         Some(ASK::Array(v)) => {

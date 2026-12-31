@@ -2676,11 +2676,9 @@ fn list_cont_stairs_type7_bq_html_cross_link_type1_bq_fence() {
         (1, "Top Heading")
     );
     assert!(scan_def(b"- item\n\n  para\n---\n").headings.is_empty());
-    assert!(
-        scan_def(b"- item\n\n  | a | b |\n  | - | - |\n  | 1 | 2 |\n")
-            .tables
-            .is_empty()
-    );
+    let nested_tbls = scan_def(b"- item\n\n  | a | b |\n  | - | - |\n  | 1 | 2 |\n").tables;
+    assert_eq!(nested_tbls.len(), 1);
+    assert!(nested_tbls[0].nested);
 
     let stairs: String = (0..140)
         .map(|i| format!("{}- item\n", " ".repeat(i)))

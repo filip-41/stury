@@ -712,6 +712,7 @@ impl StagingArena {
             src,
             src.is_ascii(),
             self.utf8.is_ascii(),
+            self.projected_tape_nodes.min(self.max_nodes),
             self.max_nodes,
             self.max_arena_bytes,
         );
@@ -957,10 +958,11 @@ impl<'src> TapeOut<'src> {
         src: &'src [u8],
         src_is_ascii: bool,
         arena_is_ascii: bool,
+        cap: usize,
         max_nodes: usize,
         max_arena_bytes: usize,
     ) -> Self {
-        let mut sink = TapeSink::new(src);
+        let mut sink = TapeSink::with_capacity(src, cap);
         let regs = sink.init_regs();
         Self {
             sink,

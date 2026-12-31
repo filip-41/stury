@@ -132,6 +132,23 @@ pub struct CodeBlockSpan {
     pub(crate) first_line_lead_spaces: u8,
 }
 
+/// Indexed GFM task list item span (`- [ ]` / `- [x]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSpan {
+    /// `true` for `- [x]` / `- [X]`, `false` for `- [ ]`.
+    pub checked: bool,
+    /// Start byte offset of the task line.
+    pub byte_start: u64,
+    /// Exclusive end byte offset of the task line.
+    pub byte_end: u64,
+    /// 1-based line number of the task item.
+    pub line: u32,
+    /// Container nesting depth (`0` for top-level list).
+    pub depth: u16,
+    /// Active enclosing section index in [`MarkdownIndex::headings`], if any.
+    pub section_idx: Option<usize>,
+}
+
 /// Indexed GFM pipe table span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableSpan {
@@ -151,6 +168,8 @@ pub struct TableSpan {
     pub line_end: u32,
     /// Active enclosing section index in [`MarkdownIndex::headings`], if any.
     pub section_idx: Option<usize>,
+    /// `true` when this table is nested inside a blockquote or list container (`depth > 0`).
+    pub nested: bool,
 }
 
 /// Document-level structural statistics gathered in a single streaming pass.
@@ -186,6 +205,8 @@ pub struct MarkdownIndex {
     pub code_blocks: Vec<CodeBlockSpan>,
     /// GFM pipe tables in document order.
     pub tables: Vec<TableSpan>,
+    /// GFM task list items (`- [ ]` / `- [x]`) in document order.
+    pub tasks: Vec<TaskSpan>,
     /// Aggregate document statistics.
     pub stats: MarkdownStats,
     /// Compact outer-to-inner container prefix-strip opcodes referenced by [`CodeBlockSpan`].
@@ -623,6 +644,14 @@ impl BlockSink for IndexBlockSink {
     fn on_task_item(&mut self, _item_id: u32, checked: bool, meta: LineMeta) {
         self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
         let sec = self.active_section();
+        self.index.tasks.push(TaskSpan {
+            checked,
+            byte_start: meta.byte_start,
+            byte_end: meta.byte_end,
+            line: meta.line_num,
+            depth: u16::try_from(self.cur_depth).unwrap_or(u16::MAX),
+            section_idx: sec,
+        });
         if checked {
             self.index.stats.tasks_checked += 1;
             if let Some(si) = sec {
@@ -856,10 +885,6 @@ impl BlockSink for IndexBlockSink {
     ) -> Result<(), MarkdownError> {
         self.record_block(depth, meta, self.para_line_count > 1);
         self.reset_para();
-        if depth != 0 {
-            self.open_table = None;
-            return Ok(());
-        }
         let col_count =
             parse_table_delim(delim_line).map_or(0, |a| a.len().min(u16::MAX as usize) as u16);
         let section_idx = self.active_section();
@@ -876,6 +901,7 @@ impl BlockSink for IndexBlockSink {
                 line_start: meta.line_num,
                 line_end: meta.line_num,
                 section_idx,
+                nested: depth != 0,
             },
             saw_header: false,
         });
@@ -1116,6 +1142,11 @@ pub fn scan_markdown_read_at(
             tb.byte_end += start_off;
             tb.line_start += line_shift;
             tb.line_end += line_shift;
+        }
+        for tk in &mut s.index.tasks {
+            tk.byte_start += start_off;
+            tk.byte_end += start_off;
+            tk.line += line_shift;
         }
         s.max_lines_seen = s.max_lines_seen.saturating_add(line_shift);
         s

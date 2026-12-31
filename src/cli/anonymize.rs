@@ -132,9 +132,15 @@ pub(crate) fn run_anonymize(o: &CliOptions) -> Res {
                 to_fmt.name()
             )));
         }
-        Some(OutputFormat::Raw | OutputFormat::Table | OutputFormat::Markdown) => {
+        Some(OutputFormat::Markdown) if fmt != FormatId::Markdown => {
+            return Err(CliError::usage(format!(
+                "stury: anonymize does not support cross-format conversion ({} to markdown)",
+                fmt.name()
+            )));
+        }
+        Some(OutputFormat::Raw | OutputFormat::Table) => {
             return Err(CliError::usage(
-                "stury: anonymize does not support raw/table/markdown output format",
+                "stury: anonymize does not support raw or table output format",
             ));
         }
         _ if fmt == FormatId::Rfc7464 => anon

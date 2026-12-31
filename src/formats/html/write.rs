@@ -19,9 +19,9 @@ use crate::model::write::{
 use crate::model::{NodeKind, NodeRole, TreeTape, node_flags, node_ns};
 
 #[cfg(feature = "__columnar")]
-use crate::model::columnar::ScalarValue;
+use crate::model::columnar::{ScalarValue, VectorBatch};
 #[cfg(feature = "__columnar")]
-use crate::model::write::scalar_to_tape;
+use crate::model::write::{BatchColLayout, FormatBatchWriter, format_scalar_json, scalar_to_tape};
 
 const FLUSH_THRESHOLD: usize = 32 * 1024;
 const MAX_SCALAR_DEPTH: usize = 512;
@@ -997,6 +997,136 @@ fn serialize_data_tape(
         }
     }
     Ok(())
+}
+
+/// Streaming columnar HTML `<table>` writer implementing [`FormatBatchWriter`].
+#[cfg(feature = "__columnar")]
+pub struct HtmlBatchWriter {
+    opts: WriteOptions,
+    cols: BatchColLayout,
+    started: bool,
+    finished: bool,
+    bytes_written: u64,
+}
+
+#[cfg(feature = "__columnar")]
+impl HtmlBatchWriter {
+    /// Creates a new [`HtmlBatchWriter`] from shared [`WriteOptions`].
+    pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
+        validate_indent(&opts)?;
+        Ok(Self {
+            opts,
+            cols: BatchColLayout::default(),
+            started: false,
+            finished: false,
+            bytes_written: 0,
+        })
+    }
+
+    fn write_header_if_needed(&mut self, out: &mut dyn ByteWrite) -> Result<(), WriteError> {
+        if self.started {
+            return Ok(());
+        }
+        let mut buf = BufferedWriteSink::new(out, &self.opts, FLUSH_THRESHOLD, FLUSH_THRESHOLD);
+        buf.push_bytes(b"<table><thead><tr>")?;
+        for &ci in &self.cols.order {
+            buf.push_bytes(b"<th>")?;
+            buf.emit_buf(|v| {
+                let _ = escape_html(v, self.cols.names[ci].as_bytes(), false, true, false);
+            })?;
+            buf.push_bytes(b"</th>")?;
+        }
+        buf.push_bytes(b"</tr></thead><tbody>")?;
+        buf.flush()?;
+        self.bytes_written += buf.written;
+        self.started = true;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "__columnar")]
+impl FormatBatchWriter for HtmlBatchWriter {
+    #[inline]
+    fn format(&self) -> FormatId {
+        FormatId::Html
+    }
+
+    fn begin(
+        &mut self,
+        column_names: &[&str],
+        schema: &[crate::model::columnar::LogicalType],
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), WriteError> {
+        let ncols = column_names.len().max(schema.len());
+        self.cols
+            .ensure_validated(column_names, ncols, self.opts.sort_keys, |_| Ok(()))?;
+        if !self.cols.order.is_empty() {
+            self.write_header_if_needed(out)?;
+        }
+        Ok(())
+    }
+
+    fn write_batch(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), WriteError> {
+        let ncols = batch.columns.len();
+        self.cols
+            .ensure_validated(&[], ncols, self.opts.sort_keys, |_| Ok(()))?;
+        if self.cols.order.is_empty() {
+            return Ok(());
+        }
+        self.write_header_if_needed(out)?;
+        let mut buf = BufferedWriteSink::new(out, &self.opts, FLUSH_THRESHOLD, FLUSH_THRESHOLD);
+        let sel = batch.sel.as_deref();
+        let mut tmp = alloc::string::String::new();
+        for row in 0..batch.len() {
+            let phys = sel.map_or(row, |s| s[row] as usize);
+            buf.push_bytes(b"<tr>")?;
+            for &ci in &self.cols.order {
+                buf.push_bytes(b"<td>")?;
+                if let Some(col) = batch.columns.get(ci)
+                    && col.is_valid(phys)
+                {
+                    match col.slice_row_scalar(phys) {
+                        ScalarValue::Null => {}
+                        ScalarValue::Utf8(s) => {
+                            buf.emit_buf(|v| {
+                                let _ = escape_html(v, s.as_bytes(), false, true, false);
+                            })?;
+                        }
+                        other => {
+                            tmp.clear();
+                            format_scalar_json(&other, &mut tmp);
+                            buf.emit_buf(|v| {
+                                let _ = escape_html(v, tmp.as_bytes(), false, true, false);
+                            })?;
+                        }
+                    }
+                }
+                buf.push_bytes(b"</td>")?;
+            }
+            buf.push_bytes(b"</tr>")?;
+        }
+        buf.flush()?;
+        self.bytes_written += buf.written;
+        Ok(())
+    }
+
+    fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {
+        if !self.finished {
+            self.finished = true;
+            if self.started {
+                let mut buf =
+                    BufferedWriteSink::new(out, &self.opts, FLUSH_THRESHOLD, FLUSH_THRESHOLD);
+                buf.push_bytes(b"</tbody></table>\n")?;
+                buf.flush()?;
+                self.bytes_written += buf.written;
+            }
+        }
+        finish_report(out, self.bytes_written)
+    }
 }
 
 #[cfg(test)]

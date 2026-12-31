@@ -326,8 +326,12 @@ pub(crate) fn validate_option_matrix(o: &mut CliOptions) -> Result<(), CliError>
             && o.schema_path.is_none()
             && !matches!(o.subcommand, Subcommand::Schema(Some(_)))
             => "--proto-message requires --proto <FILE>, --schema <FILE>, or 'schema'";
-        o.md_view.is_some() && !matches!(o.subcommand, Subcommand::Query | Subcommand::Fmt)
-            => "--md-view is only supported with query or 'fmt'";
+        o.md_view.is_some()
+            && !matches!(
+                o.subcommand,
+                Subcommand::Query | Subcommand::Fmt | Subcommand::Db(Some(super::DbSubcmd::Import))
+            )
+            => "--md-view is only supported with query, 'fmt', or 'db import'";
         o.md_view.is_some() && matches!(o.lang, QueryLang::XPath | QueryLang::Css)
             => "--md-view cannot be combined with --xpath or --css";
         o.md_view.is_some_and(|v| v != stury::formats::markdown::MarkdownView::Tables)

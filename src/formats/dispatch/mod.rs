@@ -31,7 +31,9 @@ pub use read::{
 };
 #[cfg(all(feature = "__columnar", feature = "fmt-markdown"))]
 #[doc(hidden)]
-pub use read::{parse_markdown_frontmatter_json, read_markdown_table_read_at};
+pub use read::{
+    parse_markdown_frontmatter_json, prepare_markdown_table_plan, read_markdown_table_read_at,
+};
 pub(crate) use stream::{
     StreamConvertError, StreamConvertOutcome, try_convert_stream, validate_stream_dyn,
 };

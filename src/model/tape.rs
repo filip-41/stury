@@ -527,26 +527,40 @@ impl<'src> TreeTape<'src> {
         strip_ws_leaf: bool,
         sort_children: bool,
     ) -> (Result<Vec<MarkupField<'a>>, Vec<u8>>, bool) {
-        let m = self.collect_markup_entries(idx, is_doc, fallback_tag);
-        let (mut all_text, mut non_ws_text) = (Vec::new(), Vec::new());
-        let need_all = !is_doc && !strip_ws_leaf && m.attrs.is_empty() && m.children.is_empty();
-        for ti in m.text_nodes {
-            let n = self.nodes[ti];
-            if let Some(raw) = self.raw_bytes(n) {
-                if need_all {
-                    all_text.extend_from_slice(raw);
-                }
-                if !n.is_ws_only() {
-                    non_ws_text.extend_from_slice(raw);
-                }
+        // Zero-allocation fast path for simple leaf elements (`<tag/>` or `<tag>text</tag>`).
+        if !is_doc && let Some(&parent) = self.nodes.get(idx) {
+            let span = parent.n() as usize;
+            if span == 2 {
+                return (Err(Vec::new()), false);
+            }
+            if span == 3
+                && let Some(&tn) = self.nodes.get(idx + 2)
+                && tn.kind() == Some(NodeKind::Text)
+            {
+                let text = if strip_ws_leaf && tn.is_ws_only() {
+                    Vec::new()
+                } else {
+                    self.raw_bytes(tn).unwrap_or(&[]).to_vec()
+                };
+                return (Err(text), false);
             }
         }
-        if m.attrs.is_empty() && m.children.is_empty() {
-            return (
-                Err(if need_all { all_text } else { non_ws_text }),
-                m.has_comment,
-            );
+        let m = self.collect_markup_entries(idx, is_doc, fallback_tag);
+        let is_leaf = m.attrs.is_empty() && m.children.is_empty();
+        let need_all = !is_doc && !strip_ws_leaf && is_leaf;
+        let mut text = Vec::new();
+        for ti in m.text_nodes {
+            let n = self.nodes[ti];
+            if (need_all || !n.is_ws_only())
+                && let Some(raw) = self.raw_bytes(n)
+            {
+                text.extend_from_slice(raw);
+            }
         }
+        if is_leaf {
+            return (Err(text), m.has_comment);
+        }
+        let non_ws_text = text;
         let mut children = m.children;
         if sort_children {
             children.sort_by(|a, b| a.0.cmp(b.0));

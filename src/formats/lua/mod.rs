@@ -15,11 +15,13 @@ use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{CstTree, NodeId};
 use crate::model::format::Duplicates;
 
-pub(crate) use parse::parse_lua_cst_with_options_offset;
 #[doc(hidden)]
 pub use parse::{LuaNumber, decode_lua_string, parse_lua_number};
 pub use parse::{
     parse_lua_cst, parse_lua_cst_with_options, project_lua_tape, project_lua_tape_with_options,
+};
+pub(crate) use parse::{
+    parse_lua_cst_with_options_offset, parse_lua_tape_fast_offset, validate_lua_fast_offset,
 };
 pub use write::LuaWriter;
 

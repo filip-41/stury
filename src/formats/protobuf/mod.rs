@@ -28,6 +28,8 @@ pub use proto::{
 pub use textproto::{
     TextprotoWriter, parse_textproto, parse_textproto_with_options, validate_textproto,
 };
+pub(crate) use textproto::{parse_textproto_tape_with_options, validate_textproto_with_options};
+pub(crate) use wire::parse_wire_tape_with_options;
 pub use wire::{
     ProtobufWriter, encode_wire_schemaless, encode_wire_schemaless_with_options, encode_wire_typed,
     encode_wire_typed_with_options, parse_wire, parse_wire_typed, parse_wire_typed_with_options,

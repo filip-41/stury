@@ -167,6 +167,16 @@ pub fn parse_html_with_options<'src>(
     })
 }
 
+/// Validates an HTML5 document under `opts` (running the full WHATWG tokenizer & tree builder
+/// with depth/node/arena limits) without materializing the final `TreeTape`/`TreeFacts`.
+pub(crate) fn validate_html_with_options(
+    src: &[u8],
+    opts: &HtmlParseOptions,
+) -> Result<(), HtmlError> {
+    let _ = tree_builder::parse_document(src, opts)?;
+    Ok(())
+}
+
 /// Parses an HTML5 fragment in the context of `context_tag` in the HTML namespace (e.g.
 /// `"body"`, `"tbody"`, `"div"`), per WHATWG §13.4.
 pub fn parse_html_fragment<'src>(

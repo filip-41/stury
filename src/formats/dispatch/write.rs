@@ -208,6 +208,8 @@ pub fn make_batch_writer(
         F::Yaml => bx!(fmts::yaml::write::YamlBatchWriter::new(opts)),
         #[cfg(feature = "fmt-xml")]
         F::Xml => bx!(fmts::xml::write::XmlBatchWriter::new(opts)),
+        #[cfg(feature = "fmt-html")]
+        F::Html => bx!(fmts::html::write::HtmlBatchWriter::new(opts)),
         #[cfg(feature = "fmt-markdown")]
         F::Markdown => bx!(fmts::markdown::write::MarkdownBatchWriter::new(opts)),
         #[cfg(feature = "fmt-parquet")]

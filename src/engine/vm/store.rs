@@ -262,6 +262,18 @@ impl<'a> TapeView<'a> {
         keep_pairs: bool,
     ) -> Option<(Vec<(u32, u32)>, usize, bool)> {
         const SMALL: usize = 16;
+        const EMPTY: u32 = u32::MAX;
+        const MAX_PROBE: usize = 64;
+        let seed = (self.nodes.as_ptr() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ (self.nodes.len() as u64);
+        #[inline]
+        fn hash_k(b: &[u8], seed: u64) -> usize {
+            let mut h = seed ^ (b.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for &x in b {
+                h = (h ^ u64::from(x)).wrapping_mul(0x1000_0000_01b3);
+            }
+            (h ^ (h >> 33)) as usize
+        }
         let &node = self
             .nodes
             .get(obj_idx)
@@ -272,39 +284,77 @@ impl<'a> TapeView<'a> {
         let (mut cur, mut count, mut has_dups) = (obj_idx + 1, 0usize, false);
         let (mut small, mut out) = ([0u32; SMALL], Vec::<(u32, u32)>::new());
         let (mut ta, mut tb) = (Vec::new(), Vec::new());
-        let mut seen: Option<BTreeMap<Cow<'a, [u8]>, usize>> = None;
-        let insert = |map: &mut BTreeMap<Cow<'a, [u8]>, usize>,
-                      k,
-                      ki,
-                      vi,
-                      c: &mut usize,
-                      d: &mut bool,
-                      o: &mut Vec<(u32, u32)>| {
-            if let Some(&pos) = map.get(&k) {
-                *d = true;
-                if keep_pairs {
-                    o[pos].1 = vi;
+        let (mut slots, mut keys): (Vec<u32>, Vec<Cow<'a, [u8]>>) = (Vec::new(), Vec::new());
+        let mut fallback: Option<BTreeMap<Cow<'a, [u8]>, usize>> = None;
+        let rehash = |slots: &mut Vec<u32>, keys: &[Cow<'a, [u8]>]| {
+            let cap = (slots.len() * 2).max(64);
+            slots.clear();
+            slots.resize(cap, EMPTY);
+            let mask = cap - 1;
+            for (i, k) in keys.iter().enumerate() {
+                let mut p = hash_k(k, seed) & mask;
+                while slots[p] != EMPTY {
+                    p = (p + 1) & mask;
                 }
-            } else {
-                map.insert(k, *c);
-                if keep_pairs {
-                    o.push((ki, vi));
-                }
-                *c += 1;
+                slots[p] = i as u32;
             }
         };
         while cur + 1 < end {
             let (ki, vi) = (cur as u32, (cur + 1) as u32);
-            if let Some(map) = &mut seen {
-                insert(
-                    map,
-                    self.key_cow(self.nodes[cur]),
-                    ki,
-                    vi,
-                    &mut count,
-                    &mut has_dups,
-                    &mut out,
-                );
+            if let Some(map) = &mut fallback {
+                let k = self.key_cow(self.nodes[cur]);
+                if let Some(&pos) = map.get(&k) {
+                    has_dups = true;
+                    if keep_pairs {
+                        out[pos].1 = vi;
+                    }
+                } else {
+                    map.insert(k, count);
+                    if keep_pairs {
+                        out.push((ki, vi));
+                    }
+                    count += 1;
+                }
+            } else if !slots.is_empty() {
+                if (keys.len() + 1) * 10 >= slots.len() * 7 {
+                    rehash(&mut slots, &keys);
+                }
+                let k = self.key_cow(self.nodes[cur]);
+                let mask = slots.len() - 1;
+                let (mut p, mut probes) = (hash_k(&k, seed) & mask, 0usize);
+                loop {
+                    let s = slots[p];
+                    if s == EMPTY {
+                        if probes > MAX_PROBE {
+                            let mut map: BTreeMap<_, _> =
+                                keys.drain(..).enumerate().map(|(i, x)| (x, i)).collect();
+                            map.insert(k, count);
+                            if keep_pairs {
+                                out.push((ki, vi));
+                            }
+                            count += 1;
+                            slots.clear();
+                            fallback = Some(map);
+                            break;
+                        }
+                        slots[p] = count as u32;
+                        keys.push(k);
+                        if keep_pairs {
+                            out.push((ki, vi));
+                        }
+                        count += 1;
+                        break;
+                    }
+                    if keys[s as usize].as_ref() == k.as_ref() {
+                        has_dups = true;
+                        if keep_pairs {
+                            out[s as usize].1 = vi;
+                        }
+                        break;
+                    }
+                    p = (p + 1) & mask;
+                    probes += 1;
+                }
             } else if let Some(pos) = small[..count].iter().position(|&ok| {
                 self.keys_eq(self.nodes[ok as usize], self.nodes[cur], &mut ta, &mut tb)
             }) {
@@ -319,21 +369,12 @@ impl<'a> TapeView<'a> {
                 }
                 count += 1;
             } else {
-                let mut map: BTreeMap<_, _> = small[..count]
-                    .iter()
-                    .enumerate()
-                    .map(|(p, &ok)| (self.key_cow(self.nodes[ok as usize]), p))
-                    .collect();
-                insert(
-                    &mut map,
-                    self.key_cow(self.nodes[cur]),
-                    ki,
-                    vi,
-                    &mut count,
-                    &mut has_dups,
-                    &mut out,
-                );
-                seen = Some(map);
+                keys.reserve(64);
+                for &ok in &small[..count] {
+                    keys.push(self.key_cow(self.nodes[ok as usize]));
+                }
+                rehash(&mut slots, &keys);
+                continue;
             }
             cur = tape_next_sibling(self.nodes, cur + 1);
         }
@@ -1516,6 +1557,154 @@ impl<'src> VmStore<'src> {
     #[inline]
     pub fn mark_shared(&mut self, val: ValueHandle) {
         self.arena.mark_shared(val);
+    }
+
+    /// Projects an XML/HTML markup [`TreeTape`] node (`Document`/`Element`) directly into
+    /// [`VmStore`] handles iteratively (stack-safe to depth 1024) without an intermediate
+    /// `ScalarValue` tree.
+    pub fn from_markup_tape(&mut self, tape: &TreeTape<'_>, root_idx: usize) -> ValueHandle {
+        use crate::model::{DocElemRoots, MarkupField};
+        enum Pending {
+            Child(VH, usize),
+            Children(VH, Vec<usize>),
+        }
+        enum Frame {
+            Obj {
+                entries: Vec<(VH, VH)>,
+                pending: Vec<Pending>,
+                active_key: VH,
+            },
+            Arr {
+                items: Vec<VH>,
+                pending: Vec<usize>,
+            },
+        }
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut cur_idx = Some(root_idx);
+        let mut cur_val: Option<VH> = None;
+
+        loop {
+            if let Some(mut idx) = cur_idx.take() {
+                if stack.len() >= 1024 {
+                    cur_val = Some(VH::NULL);
+                    continue;
+                }
+                let Some(&n) = tape.nodes().get(idx) else {
+                    cur_val = Some(VH::NULL);
+                    continue;
+                };
+                let is_doc = match n.kind() {
+                    Some(NK::Document) => match tape.doc_element_roots(idx) {
+                        DocElemRoots::Single(el) => {
+                            idx = el;
+                            false
+                        }
+                        DocElemRoots::Empty => {
+                            cur_val = Some(VH::NULL);
+                            continue;
+                        }
+                        DocElemRoots::Multi => true,
+                    },
+                    Some(NK::Element) => false,
+                    Some(NK::Text | NK::Attr) => {
+                        cur_val = Some(self.alloc_owned_str(tape.raw_bytes(n).unwrap_or(&[])));
+                        continue;
+                    }
+                    _ => {
+                        cur_val = Some(VH::NULL);
+                        continue;
+                    }
+                };
+                match tape
+                    .collect_markup_fields(idx, is_doc, Some(&[]), false, false)
+                    .0
+                {
+                    Err(t) => cur_val = Some(self.alloc_owned_str(&t)),
+                    Ok(fields) => {
+                        let mut entries = Vec::with_capacity(fields.len());
+                        let mut pending = Vec::new();
+                        for f in fields {
+                            match f {
+                                MarkupField::Attr { key, raw, .. } => {
+                                    entries.push((
+                                        self.alloc_owned_str(key.as_bytes()),
+                                        self.alloc_owned_str(raw),
+                                    ));
+                                }
+                                MarkupField::Text(t) => {
+                                    entries.push((
+                                        self.alloc_owned_str(b"#text"),
+                                        self.alloc_owned_str(&t),
+                                    ));
+                                }
+                                MarkupField::Child(tag, ci) => {
+                                    pending.push(Pending::Child(self.alloc_owned_str(tag), ci));
+                                }
+                                MarkupField::Children(tag, mut list) => {
+                                    list.reverse();
+                                    pending
+                                        .push(Pending::Children(self.alloc_owned_str(tag), list));
+                                }
+                            }
+                        }
+                        pending.reverse();
+                        stack.push(Frame::Obj {
+                            entries,
+                            pending,
+                            active_key: VH::NULL,
+                        });
+                    }
+                }
+                continue;
+            }
+            let Some(top) = stack.last_mut() else {
+                return cur_val.unwrap_or(VH::NULL);
+            };
+            match top {
+                Frame::Obj {
+                    entries,
+                    pending,
+                    active_key,
+                } => {
+                    if let Some(v) = cur_val.take() {
+                        entries.push((*active_key, v));
+                    }
+                    match pending.pop() {
+                        Some(Pending::Child(k, ci)) => {
+                            *active_key = k;
+                            cur_idx = Some(ci);
+                        }
+                        Some(Pending::Children(k, list)) => {
+                            *active_key = k;
+                            let cap = list.len();
+                            stack.push(Frame::Arr {
+                                items: Vec::with_capacity(cap),
+                                pending: list,
+                            });
+                        }
+                        None => {
+                            let Some(Frame::Obj { entries, .. }) = stack.pop() else {
+                                unreachable!()
+                            };
+                            cur_val = Some(self.alloc_object(entries));
+                        }
+                    }
+                }
+                Frame::Arr { items, pending } => {
+                    if let Some(v) = cur_val.take() {
+                        items.push(v);
+                    }
+                    if let Some(ci) = pending.pop() {
+                        cur_idx = Some(ci);
+                    } else {
+                        let Some(Frame::Arr { items, .. }) = stack.pop() else {
+                            unreachable!()
+                        };
+                        cur_val = Some(self.alloc_array(items));
+                    }
+                }
+            }
+        }
     }
 
     /// Converts an owned [`ScalarValue`] into a [`ValueHandle`] losslessly.

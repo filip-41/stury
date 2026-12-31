@@ -76,15 +76,77 @@ fn read_content_xml(archive: &ZipArchive<'_>, limits: &SheetLimits) -> Result<Ve
         .ok_or(SheetError::InvalidFormat("ODS archive missing content.xml"))
 }
 
-/// Decompresses `content.xml` once and lists all `<table:table>` worksheets using a zero-alloc
-/// well-formedness XML tag scanner.
+/// Decompresses `content.xml` once and lists all `<table:table>` worksheets.
 pub(crate) fn open_ods_content(
     archive: &ZipArchive<'_>,
     limits: &SheetLimits,
 ) -> Result<(Vec<u8>, Vec<SheetInfo>), SheetError> {
     let bytes = read_content_xml(archive, limits)?;
-    let sheets = list_ods_sheets_bytes(&bytes, limits)?;
+    if !crate::kern::utf8::validate_utf8(&bytes) {
+        return Err(SheetError::InvalidXml("XML payload is not valid UTF-8"));
+    }
+    let sheets = match try_list_ods_sheets_fast(&bytes, limits) {
+        Some(sheets) => sheets,
+        None => list_ods_sheets_bytes(&bytes, limits)?,
+    };
     Ok((bytes, sheets))
+}
+
+/// Fast `<table:table>` sheet discovery for standard single/multi-table ODS files without
+/// `<style:style>` hidden-table rules or nested tables. Falls back to [`list_ods_sheets_bytes`]
+/// whenever anything outside the canonical structure is seen.
+fn try_list_ods_sheets_fast(bytes: &[u8], limits: &SheetLimits) -> Option<Vec<SheetInfo>> {
+    let ss_pos = find_bytes(bytes, b"<office:spreadsheet>")?;
+    let prefix = &bytes[..ss_pos];
+    if find_bytes(prefix, b"style:style").is_some() {
+        return None;
+    }
+    let prefix_depth = scan_prefix_depth(prefix, limits.max_xml_depth, |name| {
+        !matches!(xml_local_name(name), "table" | "style" | "table-properties")
+    })?;
+    if prefix_depth.saturating_add(2) > limits.max_xml_depth {
+        return None;
+    }
+    let mut s = trim_xml_ws_start(&bytes[ss_pos + 20..]);
+    let mut sheets = Vec::new();
+    while !s.starts_with(b"</office:spreadsheet>") {
+        let mut sname: Option<&[u8]> = None;
+        let mut complex = false;
+        let after_open = open_tag(s, b"<table:table", true, |k, v| {
+            match k {
+                b"table:name" => {
+                    if memchr::memchr(b'&', v).is_some() {
+                        complex = true;
+                    } else {
+                        sname = Some(v);
+                    }
+                }
+                b"table:display" | b"table:style-name" => complex = true,
+                _ => {}
+            }
+            Some(())
+        })?;
+        if complex {
+            return None;
+        }
+        let close_rel = find_bytes(after_open, b"</table:table>")?;
+        let index = sheets.len();
+        let name = match sname {
+            Some(v) => String::from(core::str::from_utf8(v).ok()?),
+            None => alloc::format!("Sheet{}", index + 1),
+        };
+        sheets.push(SheetInfo {
+            name,
+            path: String::from("content.xml"),
+            index,
+            hidden: false,
+        });
+        s = trim_xml_ws_start(&after_open[close_rel + 14..]);
+    }
+    let tail = trim_xml_ws_start(s.strip_prefix(b"</office:spreadsheet>")?);
+    let tail = trim_xml_ws_start(tail.strip_prefix(b"</office:body>")?);
+    let tail = trim_xml_ws_start(tail.strip_prefix(b"</office:document-content>")?);
+    tail.is_empty().then_some(sheets)
 }
 
 /// Zero-per-cell-allocation XML well-formedness & `<table:table>` sheet-discovery scanner over
@@ -175,8 +237,9 @@ fn try_read_ods_batches_fast(
     sheet_name: &str,
     hdr: bool,
     lim: &SheetLimits,
+    utf8_checked: bool,
 ) -> Result<Option<(SheetSchema, Vec<OwnedBatch>)>, SheetError> {
-    if core::str::from_utf8(xml_bytes).is_err() {
+    if !utf8_checked && !crate::kern::utf8::validate_utf8(xml_bytes) {
         return Err(SheetError::InvalidXml("XML payload is not valid UTF-8"));
     }
     if lim.max_xml_depth < 5 || sheet_idx != 0 {
@@ -206,17 +269,34 @@ fn try_read_ods_batches_fast(
 
     loop {
         s = trim_xml_ws_start(s);
-        if s.starts_with(b"</table:table>") {
+        if let Some(after_tbl_end) = s.strip_prefix(b"</table:table>") {
+            let tail = trim_xml_ws_start(after_tbl_end);
+            let ok_tail = tail
+                .strip_prefix(b"</office:spreadsheet>")
+                .map(trim_xml_ws_start)
+                .and_then(|t| t.strip_prefix(b"</office:body>"))
+                .map(trim_xml_ws_start)
+                .and_then(|t| t.strip_prefix(b"</office:document-content>"))
+                .map(trim_xml_ws_start)
+                .is_some_and(<[u8]>::is_empty);
+            if !ok_tail {
+                return Ok(None);
+            }
             break;
         }
         let mut bad_row_attr = false;
-        let Some(after_row) = open_tag(s, b"<table:table-row", true, |k, v| {
-            if k == b"table:number-rows-repeated" && v != b"1" {
-                bad_row_attr = true;
-            }
-            Some(())
-        }) else {
-            return Ok(None);
+        let after_row = if let Some(rest) = s.strip_prefix(b"<table:table-row>") {
+            rest
+        } else {
+            let Some(rest) = open_tag(s, b"<table:table-row", true, |k, v| {
+                if k == b"table:number-rows-repeated" && v != b"1" {
+                    bad_row_attr = true;
+                }
+                Some(())
+            }) else {
+                return Ok(None);
+            };
+            rest
         };
         if bad_row_attr || row as usize >= lim.max_rows {
             return Ok(None);
@@ -354,7 +434,7 @@ fn try_read_ods_batches_fast(
 /// Reads an ODS sheet from already-decompressed `content.xml` directly into Arrow batches,
 /// falling back to full DOM parsing on sparse/repeated/formula/complex cells.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn read_ods_batches_bytes(
+pub(crate) fn read_ods_batches_bytes_checked(
     xml_bytes: &[u8],
     sheet_idx: usize,
     sheet_name: &str,
@@ -362,10 +442,12 @@ pub(crate) fn read_ods_batches_bytes(
     header_row: Option<u32>,
     flags: SheetParseFlags,
     lim: &SheetLimits,
+    utf8_checked: bool,
 ) -> Result<(SheetSchema, Vec<OwnedBatch>), SheetError> {
     if header_row.unwrap_or(0) == 0
         && !flags.any_transform()
-        && let Some(res) = try_read_ods_batches_fast(xml_bytes, sheet_idx, sheet_name, hdr, lim)?
+        && let Some(res) =
+            try_read_ods_batches_fast(xml_bytes, sheet_idx, sheet_name, hdr, lim, utf8_checked)?
     {
         return Ok(res);
     }
@@ -863,7 +945,7 @@ mod tests {
 <office:body><office:spreadsheet><table:table table:name="Real"><table:table-row><table:table-cell office:value-type="string"><text:p>REAL</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body>
 </office:document-content>"#;
         let lim = SheetLimits::default();
-        let (_, batches) = read_ods_batches_bytes(
+        let (_, batches) = read_ods_batches_bytes_checked(
             xml,
             0,
             "Real",
@@ -871,6 +953,7 @@ mod tests {
             None,
             SheetParseFlags::default(),
             &lim,
+            false,
         )
         .unwrap();
         assert_eq!(batches.len(), 1);
@@ -887,7 +970,7 @@ mod tests {
             max_xml_depth: 8,
             ..SheetLimits::default()
         };
-        let res = read_ods_batches_bytes(
+        let res = read_ods_batches_bytes_checked(
             deep_xml,
             0,
             "S",
@@ -895,11 +978,12 @@ mod tests {
             None,
             SheetParseFlags::default(),
             &lim,
+            false,
         );
         assert!(matches!(res, Err(SheetError::LimitExceeded(_))));
 
         let bad_utf8 = b"<office:spreadsheet>\xFF</office:spreadsheet>";
-        let res2 = read_ods_batches_bytes(
+        let res2 = read_ods_batches_bytes_checked(
             bad_utf8,
             0,
             "S",
@@ -907,6 +991,7 @@ mod tests {
             None,
             SheetParseFlags::default(),
             &SheetLimits::default(),
+            false,
         );
         assert!(matches!(res2, Err(SheetError::InvalidXml(_))));
     }

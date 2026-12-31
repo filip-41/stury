@@ -8,8 +8,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::formats::json::common::ParseOptions;
 use crate::formats::json::gaps::MemberGaps;
 use crate::formats::json::ndjson::{
-    DEFAULT_STREAM_CHUNK_SIZE, Framing, PrefilterMode, RFC7464_RS, StreamOptions,
-    per_record_parse_options, snap_chunk_end, stream_start_offset,
+    DEFAULT_STREAM_CHUNK_SIZE, Framing, MAX_STREAM_RECORD_BYTES, PrefilterMode,
+    READ_AT_TAIL_OVERHANG, StreamOptions, find_read_at_chunk_bounds, per_record_parse_options,
+    snap_chunk_end, stream_start_offset,
 };
 use crate::formats::json::parser::{ProjectBatchArgs, project_ndjson_batch};
 use crate::host::{CancelToken, NeverCancel, ReadAt, SyncLock};
@@ -20,13 +21,6 @@ use crate::model::columnar::{
     MAX_BUFFER_CHUNK_BYTES, ProjectionPlan, TrackedBuf, VectorBatch,
 };
 use crate::model::{ParseError, SourceError, SourceErrorKind};
-
-/// Tail overhang read alongside each non-final `ReadAt` chunk so typical NDJSON lines terminate
-/// inside the initial `pread` without a second syscall or buffer reallocation.
-const READ_AT_TAIL_OVERHANG: usize = 4096;
-
-/// Maximum buffered bytes for one snapped NDJSON / RFC 7464 stream chunk (`64 MiB`).
-pub(crate) const MAX_STREAM_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
 /// Options governing [`NdjsonSource`] and [`NdjsonReadAtSource`].
 #[derive(Debug, Clone, Copy)]
@@ -525,8 +519,7 @@ impl NdjsonReadAtSource {
         if m.raw_start >= self.file_len {
             return Ok(None);
         }
-        let is_rs = self.common.framing == Framing::Rfc7464;
-        let (delim, skip) = (if is_rs { RFC7464_RS } else { b'\n' }, usize::from(!is_rs));
+        let skip = usize::from(self.common.framing != Framing::Rfc7464);
         let so = StreamOptions {
             parse: ParseOptions {
                 allow_bom: self.allow_bom,
@@ -605,49 +598,25 @@ impl NdjsonReadAtSource {
             grow(g, Some(init_len))?;
         }
 
-        let start_in = if m.raw_start == 0 {
-            loop {
-                let buf = slice_sub.unwrap_or_else(|| &guard.as_ref().unwrap().buf);
-                if let Some(s) = stream_start_offset(buf, self.common.framing, so, &NeverCancel)? {
-                    break s;
-                }
-                let Some(g) = guard.as_mut() else {
-                    return Ok(None);
-                };
-                if !grow(g, None)? {
-                    return Ok(None);
-                }
-            }
-        } else {
-            let buf = slice_sub.unwrap_or_else(|| &guard.as_ref().unwrap().buf);
-            let end = (if is_rs { lead + want } else { want }).min(buf.len());
-            let Some(p) = memchr::memchr(delim, &buf[..end]) else {
-                return Ok(None);
-            };
-            p + skip
-        };
-
-        let mut from = (lead + want).saturating_sub(skip);
-        let end_in = if m.raw_end >= self.file_len {
-            slice_sub.map_or_else(|| guard.as_ref().unwrap().buf.len(), <[u8]>::len)
-        } else {
-            loop {
-                let buf = slice_sub.unwrap_or_else(|| &guard.as_ref().unwrap().buf);
-                if let Some(rel) = memchr::memchr(delim, &buf[from..]) {
-                    break from + rel + skip;
-                }
-                from = buf.len();
-                let Some(g) = guard.as_mut() else {
-                    break from;
-                };
-                if !grow(g, None)? {
-                    break from;
-                }
-            }
-        };
-        if end_in <= start_in {
+        let Some((start_in, end_in)) = find_read_at_chunk_bounds(
+            m.raw_start,
+            m.raw_end,
+            self.file_len,
+            lead,
+            want,
+            self.common.framing,
+            so,
+            &NeverCancel,
+            &mut guard,
+            |g| slice_sub.unwrap_or_else(|| &g.as_ref().unwrap().buf),
+            |g| match g.as_mut() {
+                Some(inner) => grow(inner, None),
+                None => Ok(false),
+            },
+        )?
+        else {
             return Ok(None);
-        }
+        };
         let len = end_in - start_in;
         if let Some(sub) = slice_sub {
             if len > MAX_STREAM_RECORD_BYTES {

@@ -83,7 +83,7 @@ fn load_source_table(
         o_src.md_view = Some(
             stury::formats::markdown::MarkdownView::from_name(trimmed).ok_or_else(|| {
                 E::usage(format!(
-                    "stury: invalid pipeline source.md_view '{}' (expected sections, tables, code, or links)",
+                    "stury: invalid pipeline source.md_view '{}' (expected sections, tables, code, links, tasks, frontmatter, or chunks)",
                     trimmed.to_ascii_lowercase()
                 ))
             })?,

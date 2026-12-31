@@ -113,7 +113,7 @@ use crate::model::{
 
 use dates::{format_date32_iso, format_timestamp_us_iso};
 use formula::recalculate_workbook;
-use ods::{open_ods_content, parse_ods_content_xml, read_ods_batches_bytes};
+use ods::{open_ods_content, parse_ods_content_xml, read_ods_batches_bytes_checked};
 use xlsx::{parse_workbook_meta, read_xlsx_single_sheet, read_xlsx_workbook};
 
 pub use formula::{BinaryOp, CellRef, Expr, UnaryOp, eval_expr, parse_formula};
@@ -1186,7 +1186,7 @@ impl<'a> SheetReader<'a> {
                 }
                 SheetFormat::Ods => {
                     let bytes = self.ods_content_checked(&opts.limits)?;
-                    return read_ods_batches_bytes(
+                    return read_ods_batches_bytes_checked(
                         bytes,
                         idx,
                         &self.sheets[idx].name,
@@ -1194,12 +1194,65 @@ impl<'a> SheetReader<'a> {
                         opts.header_row,
                         flags,
                         &opts.limits,
+                        true,
                     );
                 }
             }
         }
         let sheet = self.read_sheet(opts)?;
         sheet_to_batches_with_options(&sheet, opts)
+    }
+
+    /// Validates all worksheets (or the single selected worksheet) using the streaming batch path
+    /// whenever formula evaluation is not requested, avoiding full DOM workbook materialization.
+    pub fn validate(&self, opts: &SheetReadOptions, all_sheets: bool) -> Result<(), SheetError> {
+        if opts.evaluate_formulas && !opts.values_only {
+            return if all_sheets {
+                self.read_workbook(opts).map(|_| ())
+            } else {
+                self.read_sheet(opts).map(|_| ())
+            };
+        }
+        if !all_sheets {
+            return self.read_batches(opts).map(|_| ());
+        }
+        let flags = SheetParseFlags::from_opts(opts);
+        if self.format == SheetFormat::Ods && self.sheets.len() > 1 {
+            let bytes = self.ods_content_checked(&opts.limits)?;
+            return parse_ods_content_xml(bytes, None, flags, &opts.limits).map(|_| ());
+        }
+        for (idx, info) in self.sheets.iter().enumerate() {
+            if opts.skip_hidden_sheets && info.hidden {
+                continue;
+            }
+            match self.format {
+                SheetFormat::Xlsx => {
+                    xlsx::read_xlsx_batches(
+                        &self.archive,
+                        info,
+                        opts.date_1904_override.unwrap_or(self.date_1904),
+                        opts.has_header,
+                        opts.header_row,
+                        flags,
+                        &opts.limits,
+                    )?;
+                }
+                SheetFormat::Ods => {
+                    let bytes = self.ods_content_checked(&opts.limits)?;
+                    read_ods_batches_bytes_checked(
+                        bytes,
+                        idx,
+                        &info.name,
+                        opts.has_header,
+                        opts.header_row,
+                        flags,
+                        &opts.limits,
+                        true,
+                    )?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Builds a [`SheetTableSource`] over the selected worksheet.

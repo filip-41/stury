@@ -140,7 +140,7 @@ Send an object with `"op"` and operation fields (optional `"id"` is echoed back)
 Responses from `stury serve --stdio`:
 
 ```json
-{"id":1,"ok":true,"version":"0.7.0","isa":"arm64-neon"}
+{"id":1,"ok":true,"version":"0.7.1","isa":"arm64-neon"}
 {"id":2,"ok":true,"results":[["api","worker","scheduler"]],"cached":false}
 {"id":3,"ok":true,"results":[["api","worker","scheduler"]],"cached":true}
 ```
@@ -168,7 +168,7 @@ Wrap parameters in `"method"` and `"params"`, with `"jsonrpc": "2.0"`:
 Responses:
 
 ```json
-{"jsonrpc":"2.0","id":1,"result":{"version":"0.7.0","isa":"arm64-neon"}}
+{"jsonrpc":"2.0","id":1,"result":{"version":"0.7.1","isa":"arm64-neon"}}
 {"jsonrpc":"2.0","id":2,"result":{"results":["worker","scheduler"],"cached":false}}
 {"jsonrpc":"2.0","id":3,"result":{"valid":false,"error_count":1,"errors":[{"instance_path":"/port","schema_path":"#node/2","rule":"minimum","message":"minimum"}],"cached":false}}
 {"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"unknown operation 'unknown_op'"}}

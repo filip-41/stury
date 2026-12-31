@@ -1194,6 +1194,191 @@ pub(super) fn delete_node(tree: &mut CstTree, nid: NodeId) -> Result<(), EditErr
     }
 }
 
+fn insert_table_row(
+    tree: &mut CstTree,
+    nid: NodeId,
+    pos: Position,
+    spec: InsertSpec,
+) -> Result<NodeId, EditError> {
+    let table_nid = if is_kind(tree, nid, SK_TABLE) {
+        nid
+    } else if is_kind(tree, nid, SK_TABLE_BODY) {
+        tree.parent_of(nid)
+    } else {
+        return Err(EditError::InvalidTarget);
+    };
+    let head_nid = first_direct_child_of_kind(tree, table_nid, SK_TABLE_HEAD)
+        .ok_or(EditError::InvalidTarget)?;
+    let head_row =
+        first_direct_child_of_kind(tree, head_nid, SK_TABLE_ROW).ok_or(EditError::InvalidTarget)?;
+    let headers: Vec<String> = tree
+        .children_of(head_row)
+        .iter()
+        .filter_map(|c| c.as_node())
+        .filter(|&n| is_kind(tree, n, SK_TABLE_CELL))
+        .map(|n| String::from(node_text_string(tree, n).trim()))
+        .collect();
+    if headers.is_empty() {
+        return Err(EditError::InvalidTarget);
+    }
+    let cells: Vec<String> = match spec {
+        InsertSpec::Item(ValueSpec::Array(items)) => {
+            let mut out = Vec::with_capacity(headers.len());
+            for i in 0..headers.len() {
+                let s = items
+                    .get(i)
+                    .map(value_spec_to_string)
+                    .transpose()?
+                    .unwrap_or_default();
+                out.push(s);
+            }
+            out
+        }
+        InsertSpec::Item(ValueSpec::Object(members)) => {
+            let mut out = vec![String::new(); headers.len()];
+            for (k, v) in members {
+                let s = value_spec_to_string(&v)?;
+                if let Some(idx) = headers
+                    .iter()
+                    .position(|h| h == &k || h.eq_ignore_ascii_case(&k))
+                {
+                    out[idx] = s;
+                }
+            }
+            out
+        }
+        _ => return Err(EditError::UnspellableValue),
+    };
+    let eol = detect_eol(tree.source().as_bytes());
+    let mut row_bytes = Vec::new();
+    row_bytes.extend_from_slice(b"|");
+    for c in &cells {
+        row_bytes.extend_from_slice(b" ");
+        row_bytes.extend_from_slice(&escape_table_cell(c));
+        row_bytes.extend_from_slice(b" |");
+    }
+
+    let existing_body = first_direct_child_of_kind(tree, table_nid, SK_TABLE_BODY);
+    let mut new_row = NodeId::NONE;
+    if let Some(body_nid) = existing_body {
+        let kids = tree.children_of(body_nid);
+        let row_slots: Vec<usize> = kids
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                c.as_node()
+                    .filter(|&n| is_kind(tree, n, SK_TABLE_ROW))
+                    .map(|_| i)
+            })
+            .collect();
+        let mut insert_slot = match pos {
+            Position::First => row_slots.first().copied().unwrap_or(0),
+            Position::Last => row_slots.last().map_or(kids.len(), |&s| s + 1),
+            Position::At(i) => row_slots
+                .get(i)
+                .copied()
+                .unwrap_or_else(|| row_slots.last().map_or(kids.len(), |&s| s + 1)),
+            Position::Before(anchor) => kids
+                .iter()
+                .position(|&c| c == anchor)
+                .ok_or(EditError::NotFound)?,
+            Position::After(anchor) => kids
+                .iter()
+                .position(|&c| c == anchor)
+                .map(|i| i + 1)
+                .ok_or(EditError::NotFound)?,
+        };
+        let after_row = matches!(pos, Position::Last | Position::After(_))
+            || (matches!(pos, Position::At(i) if i >= row_slots.len()));
+        if after_row
+            && let Some(next_tok) = kids.get(insert_slot).and_then(|c| c.as_token())
+            && tree
+                .token_bytes(next_tok)
+                .iter()
+                .all(|&b| matches!(b, b'\r' | b'\n'))
+        {
+            insert_slot += 1;
+        }
+        let needs_lead_eol = insert_slot > 0 && {
+            let prev_ends_nl = match kids[insert_slot - 1].as_token() {
+                Some(t) => tree.token_bytes(t).ends_with(b"\n"),
+                None => kids[insert_slot - 1]
+                    .as_node()
+                    .is_some_and(|n| node_text_string(tree, n).ends_with('\n')),
+            };
+            !prev_ends_nl
+        };
+        let needs_trail_eol = insert_slot < kids.len() || !needs_lead_eol;
+        BatchEditor::run(tree, |ed| {
+            let mut spliced = Vec::with_capacity(3);
+            if needs_lead_eol {
+                spliced.push(ChildId::token(ed.alloc_synth_token(
+                    TK::SCALAR,
+                    0,
+                    eol,
+                    &[],
+                    &[],
+                )?)?);
+            }
+            let tok = ChildId::token(ed.alloc_synth_token(TK::TEXT, 0, &row_bytes, &[], &[])?)?;
+            let rn = ed.alloc_synth_node(SK_TABLE_ROW, 0, 0, &[tok])?;
+            spliced.push(ChildId::node(rn)?);
+            if needs_trail_eol {
+                spliced.push(ChildId::token(ed.alloc_synth_token(
+                    TK::SCALAR,
+                    0,
+                    eol,
+                    &[],
+                    &[],
+                )?)?);
+            }
+            ed.splice_children(body_nid, insert_slot..insert_slot, spliced);
+            new_row = rn;
+            Ok(())
+        })?;
+    } else {
+        let head_slot = tree
+            .children_of(table_nid)
+            .iter()
+            .position(|c| c.as_node() == Some(head_nid))
+            .ok_or(EditError::InvalidTarget)?;
+        let insert_slot = tree.children_of(table_nid).len();
+        let needs_lead_eol =
+            !node_text_string(tree, table_nid).ends_with('\n') && head_slot < insert_slot;
+        BatchEditor::run(tree, |ed| {
+            let mut body_children = Vec::with_capacity(3);
+            if needs_lead_eol {
+                body_children.push(ChildId::token(ed.alloc_synth_token(
+                    TK::SCALAR,
+                    0,
+                    eol,
+                    &[],
+                    &[],
+                )?)?);
+            }
+            let tok = ChildId::token(ed.alloc_synth_token(TK::TEXT, 0, &row_bytes, &[], &[])?)?;
+            let rn = ed.alloc_synth_node(SK_TABLE_ROW, 0, 0, &[tok])?;
+            body_children.push(ChildId::node(rn)?);
+            body_children.push(ChildId::token(ed.alloc_synth_token(
+                TK::SCALAR,
+                0,
+                eol,
+                &[],
+                &[],
+            )?)?);
+            let bn = ed.alloc_synth_node(SK_TABLE_BODY, 0, 0, &body_children)?;
+            ed.splice_children(
+                table_nid,
+                insert_slot..insert_slot,
+                vec![ChildId::node(bn)?],
+            );
+            new_row = rn;
+            Ok(())
+        })?;
+    }
+    Ok(new_row)
+}
+
 pub(crate) fn apply_md_insert(
     tree: &mut CstTree,
     target: MdTarget,
@@ -1217,6 +1402,7 @@ pub(crate) fn apply_md_insert(
                     _ => insert_section(tree, nid, pos, spec),
                 },
                 SK_SECTION => insert_section(tree, nid, pos, spec),
+                SK_TABLE | SK_TABLE_BODY => insert_table_row(tree, nid, pos, spec),
                 SK_LINK | SK_TASK_CHECK | SK_LIST_ITEM => match spec {
                     InsertSpec::Member { key, value } => {
                         let attr = key.strip_prefix('@').unwrap_or(&key);

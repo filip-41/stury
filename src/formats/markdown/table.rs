@@ -28,6 +28,12 @@ use super::block::{
     BlockMachine, BlockSink, LineMeta, RefDefCollectSink, run_block_machine_read_at,
     split_table_row,
 };
+use super::chunk::{
+    DEFAULT_MAX_CHUNK_BYTES, FIELD_CODE_IDENTIFIERS, FIELD_DOC_TITLE, FIELD_FRONTMATTER_META,
+    FIELD_FRONTMATTER_TAGS, FIELD_HEADING_BREADCRUMB, FIELD_LINK_ANCHORS, FIELD_PROSE_BODY,
+    FIELD_SECTION_HEADING, FIELD_TABLE_HEADERS_CELLS, MarkdownSectionChunk,
+    chunk_markdown_with_index,
+};
 use super::frontmatter::summarize_frontmatter;
 use super::inline::{RefLinkMap, sanitize_nul_cow};
 use super::inline_fast::{
@@ -55,6 +61,12 @@ pub enum MarkdownView {
     Code,
     /// One row per Markdown link, autolink, or image.
     Links,
+    /// One row per GFM task list item (`- [ ]` / `- [x]`).
+    Tasks,
+    /// One row per document summarizing leading YAML/TOML/JSON frontmatter (0 rows if absent).
+    Frontmatter,
+    /// Leaf-scoped 9-field BM25F structural section chunks (from `chunk_markdown_with_index`).
+    Chunks,
 }
 
 impl MarkdownView {
@@ -67,6 +79,9 @@ impl MarkdownView {
             1 => Some(Self::Tables),
             2 => Some(Self::Code),
             3 => Some(Self::Links),
+            4 => Some(Self::Tasks),
+            5 => Some(Self::Frontmatter),
+            6 => Some(Self::Chunks),
             _ => None,
         }
     }
@@ -80,10 +95,14 @@ impl MarkdownView {
             Self::Tables => 1,
             Self::Code => 2,
             Self::Links => 3,
+            Self::Tasks => 4,
+            Self::Frontmatter => 5,
+            Self::Chunks => 6,
         }
     }
 
-    /// Parses a CLI `--md-view` name (`sections`, `tables`, `code`, `links`).
+    /// Parses a CLI `--md-view` name (`sections`, `tables`, `code`, `links`, `tasks`,
+    /// `frontmatter`, `chunks`).
     #[must_use]
     pub fn from_name(s: &str) -> Option<Self> {
         if s.eq_ignore_ascii_case("sections") || s.eq_ignore_ascii_case("section") {
@@ -94,6 +113,12 @@ impl MarkdownView {
             Some(Self::Code)
         } else if s.eq_ignore_ascii_case("links") || s.eq_ignore_ascii_case("link") {
             Some(Self::Links)
+        } else if s.eq_ignore_ascii_case("tasks") || s.eq_ignore_ascii_case("task") {
+            Some(Self::Tasks)
+        } else if s.eq_ignore_ascii_case("frontmatter") || s.eq_ignore_ascii_case("fm") {
+            Some(Self::Frontmatter)
+        } else if s.eq_ignore_ascii_case("chunks") || s.eq_ignore_ascii_case("chunk") {
+            Some(Self::Chunks)
         } else {
             None
         }
@@ -108,6 +133,9 @@ impl MarkdownView {
             Self::Tables => "tables",
             Self::Code => "code",
             Self::Links => "links",
+            Self::Tasks => "tasks",
+            Self::Frontmatter => "frontmatter",
+            Self::Chunks => "chunks",
         }
     }
 }
@@ -257,6 +285,51 @@ const ALL_SHEETS_PROVENANCE_COLS: &[(&str, LogicalType)] = &[
     ("_table_idx", LogicalType::Int64),
     ("_section_slug", LogicalType::Utf8),
     ("_section_heading", LogicalType::Utf8),
+];
+
+const TASKS_COLS: &[(&str, LogicalType)] = &[
+    ("task_idx", LogicalType::Int64),
+    ("checked", LogicalType::Bool),
+    ("text", LogicalType::Utf8),
+    ("section_idx", LogicalType::Int64),
+    ("section_slug", LogicalType::Utf8),
+    ("heading_path", LogicalType::Utf8),
+    ("line", LogicalType::Int64),
+    ("depth", LogicalType::Int32),
+];
+
+const FRONTMATTER_COLS: &[(&str, LogicalType)] = &[
+    ("format", LogicalType::Utf8),
+    ("title", LogicalType::Utf8),
+    ("tags", LogicalType::Utf8),
+    ("keys", LogicalType::Utf8),
+    ("json", LogicalType::Utf8),
+    ("raw", LogicalType::Utf8),
+    ("byte_start", LogicalType::Int64),
+    ("byte_end", LogicalType::Int64),
+    ("line_end", LogicalType::Int64),
+];
+
+const CHUNKS_COLS: &[(&str, LogicalType)] = &[
+    ("chunk_idx", LogicalType::Int64),
+    ("slug", LogicalType::Utf8),
+    ("level", LogicalType::Int32),
+    ("sub_chunk_idx", LogicalType::Int32),
+    ("sub_chunk_count", LogicalType::Int32),
+    ("doc_title", LogicalType::Utf8),
+    ("frontmatter_tags", LogicalType::Utf8),
+    ("section_heading", LogicalType::Utf8),
+    ("heading_breadcrumb", LogicalType::Utf8),
+    ("frontmatter_meta", LogicalType::Utf8),
+    ("code_identifiers", LogicalType::Utf8),
+    ("table_headers_cells", LogicalType::Utf8),
+    ("link_anchors", LogicalType::Utf8),
+    ("prose_body", LogicalType::Utf8),
+    ("content", LogicalType::Utf8),
+    ("byte_start", LogicalType::Int64),
+    ("byte_end", LogicalType::Int64),
+    ("line_start", LogicalType::Int64),
+    ("line_end", LogicalType::Int64),
 ];
 
 // ---------------------------------------------------------------------------
@@ -478,11 +551,39 @@ struct LinksPlan {
     refs: RefLinkMap,
 }
 
+struct TasksPlan {
+    has_preamble: bool,
+    heading_paths: Vec<String>,
+}
+
+struct FrontmatterRow {
+    format: &'static str,
+    title: String,
+    tags_json: String,
+    keys_json: String,
+    json: Option<String>,
+    raw: String,
+    byte_start: i64,
+    byte_end: i64,
+    line_end: i64,
+}
+
+struct FrontmatterPlan {
+    row: Option<FrontmatterRow>,
+}
+
+struct ChunksPlan {
+    chunks: Vec<MarkdownSectionChunk>,
+}
+
 enum ViewPlan {
     Sections(SectionsPlan),
     Tables(TablesPlan),
     Code(CodePlan),
     Links(LinksPlan),
+    Tasks(TasksPlan),
+    Frontmatter(FrontmatterPlan),
+    Chunks(ChunksPlan),
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +639,17 @@ enum MarkdownMorselKind {
         pending: Vec<ExtractedLink>,
         pending_pos: usize,
     },
+    Tasks {
+        cursor: usize,
+        end: usize,
+    },
+    Frontmatter {
+        emitted: bool,
+    },
+    Chunks {
+        cursor: usize,
+        end: usize,
+    },
 }
 
 struct ExtractedLink {
@@ -575,9 +687,12 @@ impl MarkdownMorselSource {
         if cancel.is_cancelled() {
             return Err(md_cancelled());
         }
-        let heading_paths = matches!(opts.view, MarkdownView::Sections | MarkdownView::Code)
-            .then(|| build_heading_paths(&index))
-            .unwrap_or_default();
+        let heading_paths = matches!(
+            opts.view,
+            MarkdownView::Sections | MarkdownView::Code | MarkdownView::Tasks
+        )
+        .then(|| build_heading_paths(&index))
+        .unwrap_or_default();
         let section_line_ends = matches!(opts.view, MarkdownView::Sections)
             .then(|| index.section_line_ends())
             .unwrap_or_default();
@@ -675,37 +790,8 @@ impl MarkdownMorselSource {
                         link_count: i32::try_from(h.link_count).unwrap_or(i32::MAX),
                     });
                 }
-                let fm_format = index.frontmatter.as_ref().map(|fm| fm.lang);
-                let has_override = opts.frontmatter_override.is_some();
-                let frontmatter = if let Some(ov) = opts.frontmatter_override {
-                    Some(ov)
-                } else if let Some(fm) = &index.frontmatter {
-                    if fm.body_end.saturating_sub(fm.body_start) <= MAX_FRONTMATTER_COL_BYTES as u64
-                    {
-                        let raw =
-                            read_markdown_slice(ra.as_ref(), fm.body_start..fm.body_end, &md_opts)
-                                .map_err(SourceError::from)?;
-                        core::str::from_utf8(&raw).ok().map(String::from)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                let first_h1 = index
-                    .headings
-                    .iter()
-                    .find(|h| h.level == 1)
-                    .map(|h| h.title.as_str());
-                let (doc_title, tags_json, fm_keys_json) = extract_doc_fm_metadata(
-                    frontmatter.as_deref(),
-                    if has_override {
-                        Some("json")
-                    } else {
-                        fm_format
-                    },
-                    first_h1,
-                );
+                let (frontmatter, doc_title, tags_json, fm_format, fm_keys_json) =
+                    load_doc_fm_fields(ra.as_ref(), &index, &md_opts, opts.frontmatter_override)?;
                 let max_section_bytes = opts.max_section_bytes.filter(|&b| b > 0);
                 (
                     names,
@@ -788,6 +874,64 @@ impl MarkdownMorselSource {
                 let refs = collect_streaming_ref_defs(ra.as_ref(), &index, &md_opts, cancel)?;
                 (names, schema, ViewPlan::Links(LinksPlan { slices, refs }))
             }
+            MarkdownView::Tasks => {
+                let (names, schema) = fixed_cols_schema(TASKS_COLS);
+                (
+                    names,
+                    schema,
+                    ViewPlan::Tasks(TasksPlan {
+                        has_preamble,
+                        heading_paths,
+                    }),
+                )
+            }
+            MarkdownView::Frontmatter => {
+                let (names, schema) = fixed_cols_schema(FRONTMATTER_COLS);
+                let row = if let Some(ref fm) = index.frontmatter {
+                    let fm_end = fm.body_end.min(
+                        fm.body_start
+                            .saturating_add(MAX_FRONTMATTER_COL_BYTES as u64),
+                    );
+                    let raw_bytes =
+                        read_markdown_slice(ra.as_ref(), fm.body_start..fm_end, &md_opts)
+                            .map_err(SourceError::from)?;
+                    let raw = String::from_utf8_lossy(&raw_bytes).into_owned();
+                    let json_ov = opts.frontmatter_override.clone();
+                    let (_, title, tags_json, _, keys_json) = load_doc_fm_fields(
+                        ra.as_ref(),
+                        &index,
+                        &md_opts,
+                        opts.frontmatter_override,
+                    )?;
+                    Some(FrontmatterRow {
+                        format: fm.lang,
+                        title,
+                        tags_json,
+                        keys_json,
+                        json: json_ov,
+                        raw,
+                        byte_start: i64::try_from(fm.byte_start).unwrap_or(i64::MAX),
+                        byte_end: i64::try_from(fm.byte_end).unwrap_or(i64::MAX),
+                        line_end: i64::from(fm.line_end),
+                    })
+                } else {
+                    None
+                };
+                (
+                    names,
+                    schema,
+                    ViewPlan::Frontmatter(FrontmatterPlan { row }),
+                )
+            }
+            MarkdownView::Chunks => {
+                let (names, schema) = fixed_cols_schema(CHUNKS_COLS);
+                let total_len = ra.len();
+                let doc_bytes = read_markdown_slice(ra.as_ref(), 0..total_len, &md_opts)
+                    .map_err(SourceError::from)?;
+                let max_bytes = opts.max_section_bytes.unwrap_or(DEFAULT_MAX_CHUNK_BYTES);
+                let chunks = chunk_markdown_with_index(&doc_bytes, &index, max_bytes);
+                (names, schema, ViewPlan::Chunks(ChunksPlan { chunks }))
+            }
         };
 
         let proj = match projection {
@@ -829,6 +973,23 @@ impl MarkdownMorselSource {
             plan,
             next_morsel: AtomicUsize::new(0),
         })
+    }
+
+    /// Returns the static `(column_names, logical_schema)` for fixed-schema views
+    /// (`Sections`, `Code`, `Links`, `Tasks`, `Frontmatter`, `Chunks`), or `None` for dynamic
+    /// [`MarkdownView::Tables`].
+    #[must_use]
+    pub fn fixed_view_schema(view: MarkdownView) -> Option<(Vec<String>, Vec<LogicalType>)> {
+        let spec = match view {
+            MarkdownView::Sections => SECTIONS_COLS,
+            MarkdownView::Code => CODE_COLS,
+            MarkdownView::Links => LINKS_COLS,
+            MarkdownView::Tasks => TASKS_COLS,
+            MarkdownView::Frontmatter => FRONTMATTER_COLS,
+            MarkdownView::Chunks => CHUNKS_COLS,
+            MarkdownView::Tables => return None,
+        };
+        Some(fixed_cols_schema(spec))
     }
 
     /// Scans `ra` with [`scan_markdown_read_at`] and opens a streaming [`MarkdownMorselSource`].
@@ -890,6 +1051,9 @@ impl MarkdownMorselSource {
                     .saturating_add(self.index.stats.images),
             )
             .ok(),
+            ViewPlan::Tasks(_) => Some(self.index.tasks.len()),
+            ViewPlan::Frontmatter(fp) => Some(usize::from(fp.row.is_some())),
+            ViewPlan::Chunks(cp) => Some(cp.chunks.len()),
         }
     }
 
@@ -899,6 +1063,9 @@ impl MarkdownMorselSource {
             ViewPlan::Tables(tp) => tp.rows.len().div_ceil(BATCH_SIZE),
             ViewPlan::Code(_) => self.index.code_blocks.len().div_ceil(BATCH_SIZE),
             ViewPlan::Links(lp) => usize::from(!lp.slices.is_empty()),
+            ViewPlan::Tasks(_) => self.index.tasks.len().div_ceil(BATCH_SIZE),
+            ViewPlan::Frontmatter(fp) => usize::from(fp.row.is_some()),
+            ViewPlan::Chunks(cp) => cp.chunks.len().div_ceil(BATCH_SIZE),
         }
     }
 }
@@ -959,6 +1126,17 @@ impl MorselSource<'static> for MarkdownMorselSource {
                     pending: Vec::new(),
                     pending_pos: 0,
                 }
+            }
+            ViewPlan::Tasks(_) => {
+                let start = idx * BATCH_SIZE;
+                let end = (start + BATCH_SIZE).min(self.index.tasks.len());
+                MarkdownMorselKind::Tasks { cursor: start, end }
+            }
+            ViewPlan::Frontmatter(_) => MarkdownMorselKind::Frontmatter { emitted: false },
+            ViewPlan::Chunks(cp) => {
+                let start = idx * BATCH_SIZE;
+                let end = (start + BATCH_SIZE).min(cp.chunks.len());
+                MarkdownMorselKind::Chunks { cursor: start, end }
             }
         };
         Some(MarkdownMorsel {
@@ -1080,6 +1258,52 @@ impl MorselSource<'static> for MarkdownMorselSource {
                 } else {
                     Ok(false)
                 }
+            }
+            (ViewPlan::Tasks(tp), MarkdownMorselKind::Tasks { cursor, end }) => {
+                if *cursor >= *end {
+                    return Ok(false);
+                }
+                let row_end = (*cursor + BATCH_SIZE).min(*end);
+                let nrows = self.fill_tasks_batch(
+                    tp,
+                    *cursor,
+                    row_end,
+                    out,
+                    morsel.batch_seq,
+                    morsel.batch_sub_seq,
+                    cancel,
+                )?;
+                *cursor = row_end;
+                morsel.batch_sub_seq = morsel.batch_sub_seq.saturating_add(1);
+                Ok(nrows > 0)
+            }
+            (ViewPlan::Frontmatter(fp), MarkdownMorselKind::Frontmatter { emitted }) => {
+                if *emitted {
+                    return Ok(false);
+                }
+                *emitted = true;
+                let Some(ref row) = fp.row else {
+                    return Ok(false);
+                };
+                self.fill_frontmatter_batch(row, out, morsel.batch_seq, morsel.batch_sub_seq)?;
+                Ok(true)
+            }
+            (ViewPlan::Chunks(cp), MarkdownMorselKind::Chunks { cursor, end }) => {
+                if *cursor >= *end {
+                    return Ok(false);
+                }
+                let row_end = (*cursor + BATCH_SIZE).min(*end);
+                let nrows = self.fill_chunks_batch(
+                    cp,
+                    *cursor,
+                    row_end,
+                    out,
+                    morsel.batch_seq,
+                    morsel.batch_sub_seq,
+                )?;
+                *cursor = row_end;
+                morsel.batch_sub_seq = morsel.batch_sub_seq.saturating_add(1);
+                Ok(nrows > 0)
             }
             _ => unreachable!(),
         }
@@ -1441,6 +1665,234 @@ impl MarkdownMorselSource {
             columns.push(cv);
         }
 
+        set_batch(out, columns, nrows, batch_seq, batch_sub_seq);
+        Ok(nrows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_tasks_batch(
+        &self,
+        tp: &TasksPlan,
+        start: usize,
+        end: usize,
+        out: &mut VectorBatch<'static>,
+        batch_seq: u64,
+        batch_sub_seq: u32,
+        cancel: &dyn CancelToken,
+    ) -> Result<usize, SourceError> {
+        let nrows = end.saturating_sub(start);
+        if nrows == 0 {
+            return Ok(0);
+        }
+        let tasks = &self.index.tasks[start..end];
+        let need_text = self.projection.contains(&2);
+        let mut texts: Vec<String> = Vec::new();
+        if need_text {
+            texts.reserve(nrows);
+            let mut scratch = InlineScratch::new();
+            for t in tasks {
+                if cancel.is_cancelled() {
+                    return Err(md_cancelled());
+                }
+                let raw =
+                    read_markdown_slice(self.ra.as_ref(), t.byte_start..t.byte_end, &self.md_opts)
+                        .map_err(SourceError::from)?;
+                let line = core::str::from_utf8(&raw).unwrap_or("");
+                let stripped = strip_task_line_prefix(line);
+                let mut plain = String::with_capacity(stripped.len());
+                extract_plain_text(&mut scratch, stripped, None, None, &mut plain);
+                texts.push(plain);
+            }
+        }
+        let mut columns = Vec::with_capacity(self.projection.len());
+        for &ci in &self.projection {
+            let cv = match ci {
+                0 => ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64((start..end).map(|i| i as i64).collect()),
+                ),
+                1 => ColumnVector::new(
+                    LogicalType::Bool,
+                    ColumnData::FlatBool(tasks.iter().map(|t| u8::from(t.checked)).collect()),
+                ),
+                2 => {
+                    let mut b = BytesColBuilder::new(nrows, PackGrowth::DEFAULT_FIXED_1M, None)
+                        .map_err(|_| md_oom())?;
+                    for s in &texts {
+                        b.push_bytes(s.as_bytes()).map_err(|_| md_oom())?;
+                    }
+                    b.finish(LogicalType::Utf8).map_err(|_| md_oom())?
+                }
+                3 => {
+                    let mut b = PrimColBuilder::<i64>::new(nrows, None).map_err(|_| md_oom())?;
+                    for t in tasks {
+                        match t.section_idx {
+                            Some(si) => b.push(si as i64 + i64::from(tp.has_preamble)),
+                            None if tp.has_preamble => b.push(0),
+                            None => b.push_null(),
+                        }
+                    }
+                    b.finish(LogicalType::Int64, ColumnData::FlatI64)
+                }
+                4 => {
+                    let mut b = BytesColBuilder::new(nrows, PackGrowth::DEFAULT_FIXED_1M, None)
+                        .map_err(|_| md_oom())?;
+                    for t in tasks {
+                        match t.section_idx.and_then(|si| self.index.headings.get(si)) {
+                            Some(h) => b.push_bytes(h.slug.as_bytes()).map_err(|_| md_oom())?,
+                            None if tp.has_preamble => b.push_bytes(b"").map_err(|_| md_oom())?,
+                            None => b.push_null(),
+                        }
+                    }
+                    b.finish(LogicalType::Utf8).map_err(|_| md_oom())?
+                }
+                5 => {
+                    let mut b = BytesColBuilder::new(nrows, PackGrowth::DEFAULT_FIXED_1M, None)
+                        .map_err(|_| md_oom())?;
+                    for t in tasks {
+                        match t.section_idx.and_then(|si| tp.heading_paths.get(si)) {
+                            Some(hp) => b.push_bytes(hp.as_bytes()).map_err(|_| md_oom())?,
+                            None if tp.has_preamble => b.push_bytes(b"").map_err(|_| md_oom())?,
+                            None => b.push_null(),
+                        }
+                    }
+                    b.finish(LogicalType::Utf8).map_err(|_| md_oom())?
+                }
+                6 => ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(tasks.iter().map(|t| i64::from(t.line)).collect()),
+                ),
+                7 => ColumnVector::new(
+                    LogicalType::Int32,
+                    ColumnData::FlatI32(tasks.iter().map(|t| i32::from(t.depth)).collect()),
+                ),
+                _ => unreachable!(),
+            };
+            columns.push(cv);
+        }
+        set_batch(out, columns, nrows, batch_seq, batch_sub_seq);
+        Ok(nrows)
+    }
+
+    fn fill_frontmatter_batch(
+        &self,
+        row: &FrontmatterRow,
+        out: &mut VectorBatch<'static>,
+        batch_seq: u64,
+        batch_sub_seq: u32,
+    ) -> Result<(), SourceError> {
+        let mut columns = Vec::with_capacity(self.projection.len());
+        let push_str = |s: Option<&str>| -> Result<ColumnVector<'static>, SourceError> {
+            let mut b = BytesColBuilder::new(1, PackGrowth::DEFAULT_FIXED_1M, None)
+                .map_err(|_| md_oom())?;
+            match s {
+                Some(v) => b.push_bytes(v.as_bytes()).map_err(|_| md_oom())?,
+                None => b.push_null(),
+            }
+            b.finish(LogicalType::Utf8).map_err(|_| md_oom())
+        };
+        for &ci in &self.projection {
+            let cv = match ci {
+                0 => push_str(Some(row.format))?,
+                1 => push_str(Some(&row.title))?,
+                2 => push_str(Some(&row.tags_json))?,
+                3 => push_str(Some(&row.keys_json))?,
+                4 => push_str(row.json.as_deref())?,
+                5 => push_str(Some(&row.raw))?,
+                6 => ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![row.byte_start]),
+                ),
+                7 => ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![row.byte_end])),
+                8 => ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![row.line_end])),
+                _ => unreachable!(),
+            };
+            columns.push(cv);
+        }
+        set_batch(out, columns, 1, batch_seq, batch_sub_seq);
+        Ok(())
+    }
+
+    fn fill_chunks_batch(
+        &self,
+        cp: &ChunksPlan,
+        start: usize,
+        end: usize,
+        out: &mut VectorBatch<'static>,
+        batch_seq: u64,
+        batch_sub_seq: u32,
+    ) -> Result<usize, SourceError> {
+        let nrows = end.saturating_sub(start);
+        if nrows == 0 {
+            return Ok(0);
+        }
+        let chunks = &cp.chunks[start..end];
+        let mut columns = Vec::with_capacity(self.projection.len());
+        let push_strs =
+            |f: fn(&MarkdownSectionChunk) -> &str| -> Result<ColumnVector<'static>, SourceError> {
+                let mut b = BytesColBuilder::new(nrows, PackGrowth::DEFAULT_FIXED_1M, None)
+                    .map_err(|_| md_oom())?;
+                for c in chunks {
+                    b.push_bytes(f(c).as_bytes()).map_err(|_| md_oom())?;
+                }
+                b.finish(LogicalType::Utf8).map_err(|_| md_oom())
+            };
+        for &ci in &self.projection {
+            let cv = match ci {
+                0 => ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64((start..end).map(|i| i as i64).collect()),
+                ),
+                1 => push_strs(|c| c.slug.as_str())?,
+                2 => ColumnVector::new(
+                    LogicalType::Int32,
+                    ColumnData::FlatI32(chunks.iter().map(|c| i32::from(c.level)).collect()),
+                ),
+                3 => ColumnVector::new(
+                    LogicalType::Int32,
+                    ColumnData::FlatI32(chunks.iter().map(|c| c.chunk_index as i32).collect()),
+                ),
+                4 => ColumnVector::new(
+                    LogicalType::Int32,
+                    ColumnData::FlatI32(chunks.iter().map(|c| c.chunk_count as i32).collect()),
+                ),
+                5 => push_strs(|c| c.fields[FIELD_DOC_TITLE].as_str())?,
+                6 => push_strs(|c| c.fields[FIELD_FRONTMATTER_TAGS].as_str())?,
+                7 => push_strs(|c| c.fields[FIELD_SECTION_HEADING].as_str())?,
+                8 => push_strs(|c| c.fields[FIELD_HEADING_BREADCRUMB].as_str())?,
+                9 => push_strs(|c| c.fields[FIELD_FRONTMATTER_META].as_str())?,
+                10 => push_strs(|c| c.fields[FIELD_CODE_IDENTIFIERS].as_str())?,
+                11 => push_strs(|c| c.fields[FIELD_TABLE_HEADERS_CELLS].as_str())?,
+                12 => push_strs(|c| c.fields[FIELD_LINK_ANCHORS].as_str())?,
+                13 => push_strs(|c| c.fields[FIELD_PROSE_BODY].as_str())?,
+                14 => push_strs(|c| c.content.as_str())?,
+                15 => ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(chunks.iter().map(|c| c.chunk_byte_start as i64).collect()),
+                ),
+                16 => ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(chunks.iter().map(|c| c.chunk_byte_end as i64).collect()),
+                ),
+                17 => ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(
+                        chunks
+                            .iter()
+                            .map(|c| i64::from(c.chunk_line_start))
+                            .collect(),
+                    ),
+                ),
+                18 => ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(
+                        chunks.iter().map(|c| i64::from(c.chunk_line_end)).collect(),
+                    ),
+                ),
+                _ => unreachable!(),
+            };
+            columns.push(cv);
+        }
         set_batch(out, columns, nrows, batch_seq, batch_sub_seq);
         Ok(nrows)
     }
@@ -2042,12 +2494,98 @@ fn is_ascii_decimal_int(b: &[u8]) -> bool {
     !digits.is_empty() && digits.iter().all(u8::is_ascii_digit)
 }
 
+type DocFmFields = (Option<String>, String, String, Option<&'static str>, String);
+
 #[inline]
+fn load_doc_fm_fields(
+    ra: &dyn ReadAt,
+    index: &MarkdownIndex,
+    md_opts: &MarkdownOptions,
+    override_json: Option<String>,
+) -> Result<DocFmFields, SourceError> {
+    let fm_format = index.frontmatter.as_ref().map(|fm| fm.lang);
+    let has_override = override_json.is_some();
+    let frontmatter = if let Some(ov) = override_json {
+        Some(ov)
+    } else if let Some(fm) = &index.frontmatter {
+        if fm.body_end.saturating_sub(fm.body_start) <= MAX_FRONTMATTER_COL_BYTES as u64 {
+            let raw = read_markdown_slice(ra, fm.body_start..fm.body_end, md_opts)
+                .map_err(SourceError::from)?;
+            core::str::from_utf8(&raw).ok().map(String::from)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let first_h1 = index
+        .headings
+        .iter()
+        .find(|h| h.level == 1)
+        .map(|h| h.title.as_str());
+    let (doc_title, tags_json, fm_keys_json) = extract_doc_fm_metadata(
+        frontmatter.as_deref(),
+        if has_override {
+            Some("json")
+        } else {
+            fm_format
+        },
+        first_h1,
+    );
+    Ok((frontmatter, doc_title, tags_json, fm_format, fm_keys_json))
+}
+
+fn strip_task_line_prefix(line: &str) -> &str {
+    let mut s = line.trim_end_matches(['\r', '\n']);
+    loop {
+        let t = s.trim_start_matches([' ', '\t']);
+        if let Some(rest) = t.strip_prefix('>') {
+            s = rest;
+            continue;
+        }
+        let b = t.as_bytes();
+        if b.len() >= 2 && matches!(b[0], b'-' | b'*' | b'+') && matches!(b[1], b' ' | b'\t') {
+            s = &t[2..];
+            continue;
+        }
+        if let Some(pos) = t.find(|c: char| !c.is_ascii_digit())
+            && pos > 0
+            && pos + 1 < b.len()
+            && matches!(b[pos], b'.' | b')')
+            && matches!(b[pos + 1], b' ' | b'\t')
+        {
+            s = &t[pos + 2..];
+            continue;
+        }
+        s = t;
+        break;
+    }
+    let b = s.as_bytes();
+    if b.len() >= 3 && b[0] == b'[' && matches!(b[1], b' ' | b'x' | b'X') && b[2] == b']' {
+        s = s[3..].trim_start_matches([' ', '\t']);
+    }
+    s
+}
+
+fn strip_nested_table_prefix(line: &str) -> &str {
+    let mut s = line;
+    loop {
+        let t = s.trim_start_matches([' ', '\t']);
+        if let Some(rest) = t.strip_prefix('>') {
+            s = rest;
+        } else {
+            return t;
+        }
+    }
+}
+
 fn parse_bool_cell(s: &str) -> Option<bool> {
-    match s {
-        "true" | "TRUE" => Some(true),
-        "false" | "FALSE" => Some(false),
-        _ => None,
+    if s.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if s.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
     }
 }
 
@@ -2203,11 +2741,22 @@ fn build_tables_plan(
             )
         })?;
         let mut lines = MdLines::new(text);
-        let Some(hdr_line) = lines.next() else {
+        let Some(raw_hdr_line) = lines.next() else {
             continue;
         };
         let _delim_line = lines.next();
-        let hdr_cells = split_table_row(hdr_line);
+        let hdr_cells: Vec<Cow<'_, str>> = if tbl.nested && !tbl.headers.is_empty() {
+            tbl.headers
+                .iter()
+                .map(|s| Cow::Borrowed(s.as_str()))
+                .collect()
+        } else {
+            split_table_row(if tbl.nested {
+                strip_nested_table_prefix(raw_hdr_line)
+            } else {
+                raw_hdr_line
+            })
+        };
         let ncols = hdr_cells.len();
         if ncols == 0 {
             continue;
@@ -2254,7 +2803,12 @@ fn build_tables_plan(
 
         let mut local_infers = vec![ColInfer::default(); ncols];
         let mut local_rows: Vec<Vec<Option<String>>> = Vec::new();
-        for body_line in lines {
+        for raw_body_line in lines {
+            let body_line = if tbl.nested {
+                strip_nested_table_prefix(raw_body_line)
+            } else {
+                raw_body_line
+            };
             if is_blank(body_line) {
                 break;
             }

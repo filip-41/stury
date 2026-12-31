@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.1 (2026-12-31)
+
+### Performance
+
+- **JSON / NDJSON & `JqVm` throughput:** Added zero-copy tape projection and fused streaming fast paths for NDJSON queries, direct `TreeTape` `keys` evaluation, a seeded open-addressed object-key index with a `BTreeMap` DoS fallback, and an iterative `VmStore::from_markup_tape` path eliminating double `TreeTape → ScalarValue → VmStore` materialization for XML and HTML.
+- **Direct zero-CST fast paths across formats:** Added direct zero-CST `TreeTape` parsers and validators for JSONC, JSON5, HCL, Lua, INI, Dotenv, Java `.properties`, and Textproto (with lossless CST fallback for exotic syntax, expansions, or fact preservation), delivering 2×–11× single-thread throughput gains.
+- **Spreadsheets, CSV/TSV, Protobuf, XML & HTML:** Accelerated XLSX and ODS validation and ODS queries via streaming batch validation, fast `<table:table>` sheet scanning, SIMD UTF-8 validation, and removing duplicate `SheetReader::open` inflation; added a 64-byte SIMD quote-free CSV/TSV validator (~8× faster); optimized schema-less Protobuf wire decoding with zero-copy `TreeTape` emission, flat index sorting, and pre-interned field keys (~4.8× faster); improved XML `TapeSink` presizing and zero-alloc leaf markup field collection; and avoided full DOM finalization during HTML5 validation.
+- **Avro, Logfmt & HTML streaming:** Added direct schema-projected Avro reading, logfmt columnar projection, and streaming HTML writing.
+
+### Markdown & Capabilities
+
+- **Expanded Markdown views & editing:** Added `tasks`, `frontmatter`, and `chunks` `--md-view` tabular projections (also supported in `stury db import`), nested GFM table indexing inside blockquotes and lists, and extended lossless Markdown CST editing and outline support.
+
 ## 0.7.0 (2026-12-29)
 
 ### Formats & Structured Markdown

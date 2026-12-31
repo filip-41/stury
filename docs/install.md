@@ -12,7 +12,7 @@ Prebuilt archives (including static Linux `musl` tarballs), Linux packages (`.de
 
 ```sh
 # Example: static Linux musl tarball
-ver=0.7.0
+ver=0.7.1
 arch=x86_64 # or aarch64
 curl -fsSLO "https://github.com/filip-41/stury/releases/download/v${ver}/stury-${ver}-linux-${arch}-musl.tar.gz"
 curl -fsSLO "https://github.com/filip-41/stury/releases/download/v${ver}/stury-${ver}-linux-${arch}-musl.tar.gz.sha256"
@@ -57,16 +57,16 @@ Download the package for your distro and architecture (`amd64`/`x86_64` or `arm6
 
 ```sh
 # Debian / Ubuntu (.deb)
-curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.7.0/stury_0.7.0_amd64.deb
-sudo apt install ./stury_0.7.0_amd64.deb
+curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.7.1/stury_0.7.1_amd64.deb
+sudo apt install ./stury_0.7.1_amd64.deb
 
 # Fedora / RHEL / openSUSE (.rpm)
-curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.7.0/stury-0.7.0-1.x86_64.rpm
-sudo dnf install ./stury-0.7.0-1.x86_64.rpm
+curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.7.1/stury-0.7.1-1.x86_64.rpm
+sudo dnf install ./stury-0.7.1-1.x86_64.rpm
 
 # Alpine Linux (.apk)
-curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.7.0/stury-0.7.0-r0.x86_64.apk
-sudo apk add --allow-untrusted ./stury-0.7.0-r0.x86_64.apk
+curl -fsSLO https://github.com/filip-41/stury/releases/download/v0.7.1/stury-0.7.1-r0.x86_64.apk
+sudo apk add --allow-untrusted ./stury-0.7.1-r0.x86_64.apk
 ```
 
 ### `mise` and `asdf`
@@ -76,7 +76,7 @@ sudo apk add --allow-untrusted ./stury-0.7.0-r0.x86_64.apk
 ```sh
 mise use -g github:filip-41/stury@latest
 # or pin a version per project:
-mise use github:filip-41/stury@0.7.0
+mise use github:filip-41/stury@0.7.1
 ```
 
 For `asdf`, `tools/packaging/asdf-mise/` contains the `bin/list-all`, `bin/download`, and `bin/install` scripts that fetch verified release tarballs (selecting static `musl` builds on Alpine and older glibc Linux systems).
@@ -193,7 +193,7 @@ Pin the action to a release tag:
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: filip-41/stury@v0.7.0
+  - uses: filip-41/stury@v0.7.1
     with:
       command: check
       args: "--schema schemas/deploy.schema.json deploy/"
@@ -204,7 +204,7 @@ Upload SARIF findings to GitHub Code Scanning:
 ```yaml
 steps:
   - uses: actions/checkout@v4
-  - uses: filip-41/stury@v0.7.0
+  - uses: filip-41/stury@v0.7.1
     id: stury
     with:
       command: check
@@ -221,7 +221,7 @@ steps:
 ```yaml
 repos:
   - repo: https://github.com/filip-41/stury
-    rev: v0.7.0
+    rev: v0.7.1
     hooks:
       - id: stury-check
       - id: stury-fmt-check

@@ -1922,13 +1922,13 @@ SELECT 1;
         ),
         (
             vec!["edit", "--md-view", "sections", ".a = 1", md_s],
-            "--md-view is only supported with query or 'fmt'",
+            "--md-view is only supported with query, 'fmt', or 'db import'",
         ),
     ] {
         cli_err_contains(&args, None, 2, &[expected_err]);
     }
 
-    // 6. Shell completions advertise `--md-view` and all 4 view values.
+    // 6. Shell completions advertise `--md-view` and all 7 view values.
     for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
         let flag_tok = if shell == "fish" {
             "-l md-view"
@@ -1938,7 +1938,16 @@ SELECT 1;
         cli_ok_contains(
             &["completions", shell],
             None,
-            &[flag_tok, "sections", "tables", "code", "links"],
+            &[
+                flag_tok,
+                "sections",
+                "tables",
+                "code",
+                "links",
+                "tasks",
+                "frontmatter",
+                "chunks",
+            ],
         );
     }
 }
@@ -2267,4 +2276,165 @@ fn markdown_cst_edge_case_regressions() {
     let mut s5 = open(&adv, FormatId::Markdown);
     let res5 = s5.commit_with(EditOptions::default());
     assert_eq!(res5.bytes, adv.as_bytes());
+}
+
+#[test]
+fn markdown_new_views_nested_tables_row_insert_and_cross_format_parity() {
+    use crate::common::cli::{cli_ok, cli_ok_contains};
+    use crate::common::cst::{SessionExt, edit_str, idx, k, vstr};
+    use stury::{Position, ValueSpec};
+
+    let tmp = TempDir::new("md-new-views-parity");
+
+    // 1. Markdown doc with JSON frontmatter, tasks (incl. nested & tab-separated),
+    //    a nested GFM table inside a blockquote, and prose for chunking/wrapping.
+    let md_doc = concat!(
+        ";;;\n",
+        "{\"title\": \"Launch Guide\", \"tags\": [\"rust\", \"docs\"]}\n",
+        ";;;\n\n",
+        "# Overview\n\n",
+        "This is a long prose paragraph that should wrap cleanly when formatted with max width enabled.\n\n",
+        "- [x] Ship parser\n",
+        "-\t[ ] Wire chunker\n",
+        "- - [x] Nested task\n\n",
+        "## Quoted Table\n\n",
+        "> | Service | Port | Enabled |\n",
+        "> | --- | --- | --- |\n",
+        "> | api | 8080 | True |\n",
+        "> | worker | 9090 | False |\n",
+    );
+    let md_path = tmp.write("guide.md", md_doc);
+    let md_s = md_path.to_str().unwrap();
+
+    // --md-view tasks (SQL + projection pushdown)
+    cli_ok_contains(
+        &[
+            "--md-view",
+            "tasks",
+            "--sql",
+            "SELECT checked, text FROM _ ORDER BY task_idx",
+            md_s,
+        ],
+        None,
+        &["Ship parser", "Wire chunker", "Nested task"],
+    );
+
+    // --md-view frontmatter (JSON frontmatter metadata parsed properly)
+    cli_ok_contains(
+        &[
+            "--md-view",
+            "frontmatter",
+            "--sql",
+            "SELECT format, title, tags FROM _",
+            md_s,
+        ],
+        None,
+        &["json", "Launch Guide", "rust"],
+    );
+
+    // --md-view chunks (9-field BM25F structural chunker wired to SQL & db import)
+    cli_ok_contains(
+        &[
+            "--md-view",
+            "chunks",
+            "--sql",
+            "SELECT slug, doc_title, section_heading FROM _",
+            md_s,
+        ],
+        None,
+        &["overview", "Launch Guide", "Quoted Table"],
+    );
+    let db_dir = tmp.path("vault.dbsty");
+    let db_s = db_dir.to_str().unwrap();
+    cli_ok_contains(&["db", "init", db_s], None, &[]);
+    cli_ok_contains(
+        &["db", "import", db_s, "chunks", "--md-view", "chunks", md_s],
+        None,
+        &[],
+    );
+
+    // Nested GFM table inside blockquote + case-insensitive True/False bool inference
+    cli_ok_contains(
+        &[
+            "--md-view",
+            "tables",
+            "--sql",
+            "SELECT Service, Port, Enabled FROM _ WHERE Enabled = true",
+            md_s,
+        ],
+        None,
+        &["api", "8080", "true"],
+    );
+
+    // fmt --to markdown --max-width wraps Markdown prose instead of rendering a sections GFM table
+    let stdout = cli_ok(
+        &["fmt", "--to", "markdown", "--max-width", "40", md_s],
+        None,
+    );
+    assert!(stdout.contains("# Overview"), "got: {stdout}");
+    assert!(
+        !stdout.contains("| section_idx |"),
+        "must not emit sections table: {stdout}"
+    );
+
+    // Lossless GFM table row insert (Last + header-only table creating SK_TABLE_BODY)
+    let tbl_md = "| Name | Score |\n| --- | --- |\n| Alice | 10 |\n";
+    let added = edit_str(tbl_md, FormatId::Markdown, |s| {
+        s.ins_i(
+            &[k("tables"), idx(0)],
+            Position::Last,
+            ValueSpec::Object(vec![
+                (String::from("Name"), vstr("Bob")),
+                (String::from("Score"), vstr("20")),
+            ]),
+        );
+    });
+    assert_eq!(
+        added,
+        "| Name | Score |\n| --- | --- |\n| Alice | 10 |\n| Bob | 20 |\n"
+    );
+
+    let hdr_only = "| Name | Score |\n| --- | --- |\n";
+    let added_hdr = edit_str(hdr_only, FormatId::Markdown, |s| {
+        s.ins_i(
+            &[k("tables"), idx(0)],
+            Position::Last,
+            ValueSpec::Array(vec![vstr("Eve"), vstr("99")]),
+        );
+    });
+    assert_eq!(added_hdr, "| Name | Score |\n| --- | --- |\n| Eve | 99 |\n");
+
+    // HtmlBatchWriter via SQL -> --to html
+    cli_ok_contains(
+        &[
+            "--md-view",
+            "tables",
+            "--sql",
+            "SELECT Service, Port FROM _ ORDER BY Port",
+            "--to",
+            "html",
+            md_s,
+        ],
+        None,
+        &[
+            "<table><thead><tr><th>Service</th><th>Port</th></tr></thead><tbody>",
+            "<tr><td>api</td><td>8080</td></tr>",
+            "</tbody></table>",
+        ],
+    );
+
+    // RFC 7464 CLI SQL reads ALL records (previously silently read only record #1)
+    let rs_path = tmp.write(
+        "events.json-seq",
+        "\x1e{\"n\":1}\n\x1e{\"n\":2}\n\x1e{\"n\":3}\n",
+    );
+    cli_ok_contains(
+        &[
+            "--sql",
+            "SELECT SUM(n) AS total FROM _",
+            rs_path.to_str().unwrap(),
+        ],
+        None,
+        &["6"],
+    );
 }

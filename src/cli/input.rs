@@ -277,28 +277,34 @@ pub(crate) enum ReadLineOutcome {
     TooLarge,
 }
 
-/// Reads one `\n`-terminated line (stripping optional trailing `\r`), enforcing `max_bytes`
-/// BEFORE buffering and returning `io::ErrorKind::Interrupted` immediately when cancelled.
-pub(crate) fn read_bounded_line<R: BufRead>(
+enum ReadLineInto {
+    Eof,
+    Line,
+    TooLarge,
+}
+
+fn read_bounded_line_into<R: BufRead>(
     r: &mut R,
+    out: &mut Vec<u8>,
     max_bytes: usize,
     drain_on_overflow: bool,
-) -> io::Result<ReadLineOutcome> {
-    let (mut out, mut too_large) = (Vec::new(), false);
-    let done = |out, tl| {
+) -> io::Result<ReadLineInto> {
+    out.clear();
+    let mut too_large = false;
+    let done = |tl| {
         if tl {
-            ReadLineOutcome::TooLarge
+            ReadLineInto::TooLarge
         } else {
-            ReadLineOutcome::Line(out)
+            ReadLineInto::Line
         }
     };
     loop {
         let avail = match r.fill_buf() {
             Ok([]) => {
                 return Ok(if out.is_empty() && !too_large {
-                    ReadLineOutcome::Eof
+                    ReadLineInto::Eof
                 } else {
-                    done(out, too_large)
+                    done(too_large)
                 });
             }
             Ok(b) => b,
@@ -310,7 +316,7 @@ pub(crate) fn read_bounded_line<R: BufRead>(
         if !too_large {
             if out.len().saturating_add(plen) > max_bytes {
                 if !drain_on_overflow {
-                    return Ok(ReadLineOutcome::TooLarge);
+                    return Ok(ReadLineInto::TooLarge);
                 }
                 too_large = true;
                 out.clear();
@@ -324,9 +330,26 @@ pub(crate) fn read_bounded_line<R: BufRead>(
             if !too_large && out.last() == Some(&b'\r') {
                 out.pop();
             }
-            return Ok(done(out, too_large));
+            return Ok(done(too_large));
         }
     }
+}
+
+/// Reads one `\n`-terminated line (stripping optional trailing `\r`), enforcing `max_bytes`
+/// BEFORE buffering and returning `io::ErrorKind::Interrupted` immediately when cancelled.
+pub(crate) fn read_bounded_line<R: BufRead>(
+    r: &mut R,
+    max_bytes: usize,
+    drain_on_overflow: bool,
+) -> io::Result<ReadLineOutcome> {
+    let mut out = Vec::new();
+    Ok(
+        match read_bounded_line_into(r, &mut out, max_bytes, drain_on_overflow)? {
+            ReadLineInto::Eof => ReadLineOutcome::Eof,
+            ReadLineInto::TooLarge => ReadLineOutcome::TooLarge,
+            ReadLineInto::Line => ReadLineOutcome::Line(out),
+        },
+    )
 }
 
 pub(crate) fn emit_scalar_report(o: &CliOptions, vals: &[ScalarValue]) -> Res {
@@ -361,6 +384,18 @@ pub(crate) fn into_br(src: InputSource) -> Box<dyn ByteRead> {
     }
 }
 
+fn normalize_line(raw: &[u8], ln: i64, blanks: bool) -> Option<&[u8]> {
+    if !blanks {
+        return Some(raw);
+    }
+    let s = if ln == 1 {
+        raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw)
+    } else {
+        raw
+    };
+    (!s.iter().all(u8::is_ascii_whitespace)).then_some(s)
+}
+
 pub(crate) fn for_each_line(
     r: &mut dyn ByteRead,
     nm: &str,
@@ -368,37 +403,54 @@ pub(crate) fn for_each_line(
     mem: Option<usize>,
     mut f: impl FnMut(i64, &[u8]) -> OptExit,
 ) -> OptExit {
-    let (cap, mut br, mut ln) = (
-        mem.unwrap_or(usize::MAX),
-        BufReader::new(ByteReadToStd(r)),
-        0i64,
-    );
+    let cap = mem.unwrap_or(usize::MAX);
+    let buf_cap = cap.saturating_add(2).clamp(1, 64 * 1024);
+    let mut br = BufReader::with_capacity(buf_cap, ByteReadToStd(r));
+    let mut scratch = Vec::new();
+    let mut ln = 0i64;
+    let too_large = || E::rt_at(nm, format!("line exceeds --max-memory ({cap} bytes)"));
     loop {
-        let buf = match read_bounded_line(&mut br, cap, false)
+        let fast_nl = loop {
+            match br.fill_buf() {
+                Ok([]) => return Ok(None),
+                Ok(avail) => break memchr::memchr(b'\n', avail),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted && !cancel::is_cancelled() => {
+                    continue;
+                }
+                Err(e) => return Err(map_stream_err(nm, IoError::from(e))),
+            }
+        };
+        if let Some(nl) = fast_nl {
+            if nl > cap {
+                return Err(too_large());
+            }
+            ln += 1;
+            let avail = br.buffer();
+            let raw = avail[..nl].strip_suffix(b"\r").unwrap_or(&avail[..nl]);
+            let Some(b) = normalize_line(raw, ln, blanks) else {
+                br.consume(nl + 1);
+                if (ln & 1023) == 0 {
+                    cancel::check_cancelled()?;
+                }
+                continue;
+            };
+            let res = f(ln, b)?;
+            br.consume(nl + 1);
+            if let Some(ex) = res {
+                return Ok(Some(ex));
+            }
+            continue;
+        }
+        match read_bounded_line_into(&mut br, &mut scratch, cap, false)
             .map_err(|e| map_stream_err(nm, IoError::from(e)))?
         {
-            ReadLineOutcome::Eof => return Ok(None),
-            ReadLineOutcome::TooLarge => {
-                return Err(E::rt_at(
-                    nm,
-                    format!("line exceeds --max-memory ({cap} bytes)"),
-                ));
-            }
-            ReadLineOutcome::Line(b) => b,
-        };
+            ReadLineInto::Eof => return Ok(None),
+            ReadLineInto::TooLarge => return Err(too_large()),
+            ReadLineInto::Line => {}
+        }
         ln += 1;
-        let b = if blanks {
-            let s = if ln == 1 {
-                buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf)
-            } else {
-                &buf
-            };
-            if s.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            s
-        } else {
-            &buf
+        let Some(b) = normalize_line(&scratch, ln, blanks) else {
+            continue;
         };
         if let Some(ex) = f(ln, b)? {
             return Ok(Some(ex));
@@ -1586,25 +1638,17 @@ pub(crate) fn table_source_from_input_ex(
         }
         F::Markdown => {
             let ro = read_opts_from_cli(o)?;
-            let res = stury::formats::dispatch::read_markdown_table_read_at(
-                ra(src)?,
-                &ro,
-                o.all_sheets,
-                &stury::host::InlineExecutor,
-                cancel::token(),
-            )
-            .map_err(|e| map_source_err(&nm, e))?;
-            let schema =
-                stury::lang::sql::TableSchema::from_pairs(res.names.into_iter().zip(res.schema));
-            Ok(Arc::new(BatchTableSource::new(schema, res.batches)))
+            Ok(Arc::new(
+                stury::ops::query::MarkdownTableSource::from_read_at(ra(src)?, &ro, o.all_sheets)
+                    .map_err(rt)?,
+            ))
         }
         F::Xlsx | F::Ods => {
             let bytes = src.read_all_bounded(o.max_memory)?;
-            let r = SheetReader::open(&bytes).ok();
-            let sopts = sheet_read_opts(o, r.as_ref());
+            let r = SheetReader::open(&bytes).map_err(|e| E::rt_at(&nm, e))?;
+            let sopts = sheet_read_opts(o, Some(&r));
             Ok(Arc::new(
-                stury::ops::query::SheetTableSource::from_bytes_with_options(&bytes, sopts)
-                    .map_err(rt)?,
+                stury::ops::query::SheetTableSource::from_reader(&r, &sopts).map_err(rt)?,
             ))
         }
         F::Csv | F::Tsv => {
@@ -1639,13 +1683,17 @@ pub(crate) fn table_source_from_input_ex(
                 CsvTableSource::from_read_at_with_options(reader, co).map_err(rt)?,
             ))
         }
-        F::Ndjson => {
-            let reader = match with_qg_or_local(o, qg, src, |s, guard| {
-                let raw = s.read_all_bounded(o.max_memory)?;
-                screen_ndjson_bytes(&raw, &nm, jopts(o.max_depth, false), o.max_nodes, guard)
-            })? {
-                Ok(clean) => owned_ra(clean),
-                Err(src) => ra(src)?,
+        F::Ndjson | F::Rfc7464 => {
+            let reader = if fmt == F::Ndjson {
+                match with_qg_or_local(o, qg, src, |s, guard| {
+                    let raw = s.read_all_bounded(o.max_memory)?;
+                    screen_ndjson_bytes(&raw, &nm, jopts(o.max_depth, false), o.max_nodes, guard)
+                })? {
+                    Ok(clean) => owned_ra(clean),
+                    Err(src) => ra(src)?,
+                }
+            } else {
+                ra(src)?
             };
             let ro = read_opts_from_cli(o)?;
             table_source_from_read_at(reader, fmt, &ro).map_err(rt)
@@ -1947,6 +1995,78 @@ pub(crate) fn validate_one_file(
                 .map_err(|e| map_engine_err(&nm, e))?;
             return Ok(());
         }
+    }
+    if o.max_nodes.is_none()
+        && o.max_memory.is_none()
+        && o.dups == CliDupsPolicy::Default
+        && qg.is_none()
+        && !o.canonical_jcs
+        && matches!(fmt, F::Ndjson | F::Rfc7464)
+        && let InputSource::Random { ref reader, .. } = src
+    {
+        let po = fjson::ParseOptions {
+            max_depth: o.max_depth.unwrap_or(10_000),
+            ..Default::default()
+        };
+        let fr = if fmt == F::Ndjson {
+            fjson::Framing::Ndjson
+        } else {
+            fjson::Framing::Rfc7464
+        };
+        match fjson::validate_stream_read_at(
+            reader.as_ref(),
+            fr,
+            fjson::StreamOptions {
+                parse: po,
+                ..Default::default()
+            },
+            ex,
+            cancel::token(),
+        ) {
+            Ok(_) => return Ok(()),
+            Err(e) if cancel::is_source_cancelled(&e) => return Err(cancel::cancelled_error()),
+            Err(e) if matches!(e.kind, stury::model::SourceErrorKind::Io(_)) => {
+                return Err(map_source_err(&nm, e));
+            }
+            Err(e) => {
+                if let Some(off) = e.offset
+                    && let Ok(raw) = src.read_all_bounded(Some(64 * 1024 * 1024))
+                {
+                    let hint = auto_detect_hint(sniff.as_ref(), o.from, &raw, fmt);
+                    let err = jerr(&nm, &raw, off as usize, &e.message, false);
+                    return Err(match hint {
+                        Some(h) => err.with_hint(h),
+                        None => err,
+                    });
+                }
+                return Err(map_source_err(&nm, e));
+            }
+        }
+    }
+    if o.max_nodes.is_none()
+        && o.max_memory.is_none()
+        && o.dups == CliDupsPolicy::Default
+        && qg.is_none()
+        && fmt == F::Markdown
+        && let InputSource::Random { ref reader, .. } = src
+    {
+        let mut mo = stury::formats::markdown::MarkdownOptions::default();
+        if let Some(d) = o.max_depth {
+            mo.max_depth = d;
+        }
+        return stury::formats::markdown::validate_markdown_read_at(
+            reader.as_ref(),
+            &mo,
+            cancel::token(),
+        )
+        .map_err(|e| {
+            let se = stury::model::SourceError::from(e);
+            if cancel::is_source_cancelled(&se) {
+                cancel::cancelled_error()
+            } else {
+                map_source_err(&nm, se)
+            }
+        });
     }
     let raw = maybe_expand_xinclude(src.read_all_bounded(o.max_memory)?, fp, fmt, o)?;
     let hint = auto_detect_hint(sniff.as_ref(), o.from, &raw, fmt);

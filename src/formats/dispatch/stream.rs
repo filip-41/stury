@@ -521,7 +521,12 @@ fn shift_conv(err: StreamConvertError, base: u64) -> StreamConvertError {
 
 #[cfg(all(
     feature = "__columnar",
-    any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
+    any(
+        feature = "fmt-csv",
+        feature = "fmt-arrow",
+        feature = "fmt-avro",
+        feature = "fmt-logfmt"
+    )
 ))]
 enum TableStreamSink {
     Batch(Box<dyn FormatBatchWriter>),
@@ -530,7 +535,12 @@ enum TableStreamSink {
 
 #[cfg(all(
     feature = "__columnar",
-    any(feature = "fmt-csv", feature = "fmt-arrow", feature = "fmt-avro")
+    any(
+        feature = "fmt-csv",
+        feature = "fmt-arrow",
+        feature = "fmt-avro",
+        feature = "fmt-logfmt"
+    )
 ))]
 impl TableStreamSink {
     fn open(to: F, opts: &WriteOptions) -> Result<Option<Self>, StreamConvertError> {
@@ -758,6 +768,70 @@ pub(crate) fn try_convert_stream(
             )?;
             w.finish(writer).map_err(werr)?;
             writer.flush()?;
+            return Ok(StreamConvertOutcome::Done);
+        }
+        #[cfg(all(feature = "fmt-logfmt", feature = "__columnar"))]
+        if from == F::Logfmt
+            && let Some(mut sink) = TableStreamSink::open(to, opts)?
+        {
+            let lo = logfmt_options(ro);
+            let mut schema: Option<(Vec<String>, Vec<LogicalType>)> = None;
+            let mut began = false;
+            for_each_framed_chunk(
+                r,
+                from,
+                max_bytes,
+                false,
+                cancel,
+                StreamConvertError::Source,
+                |_, _, _| Ok(true),
+                |buf| memchr::memrchr(b'\n', buf).map(|i| i + 1),
+                |chunk, base| {
+                    if chunk.is_empty() {
+                        return Ok(());
+                    }
+                    let (names, ltypes) = match schema.as_ref() {
+                        Some(s) => s,
+                        None => {
+                            let (ns, ts) =
+                                crate::formats::logfmt::sniff_logfmt_schema(chunk, lo)
+                                    .map_err(|e| StreamConvertError::Source(shift_off(e, base)))?;
+                            if ns.is_empty() {
+                                return Ok(());
+                            }
+                            schema.insert((ns, ts))
+                        }
+                    };
+                    let ra: alloc::sync::Arc<dyn crate::host::ReadAt> =
+                        alloc::sync::Arc::new(crate::host::OwnedReadAt::from_vec(chunk.to_vec()));
+                    let pr = crate::formats::logfmt::LogfmtProjectedReader::new(
+                        ra,
+                        lo,
+                        names.clone(),
+                        ltypes.clone(),
+                        Vec::new(),
+                        None,
+                    );
+                    let mut cur = pr.new_cursor();
+                    let mut batch = VectorBatch::dense(Vec::new(), 0, 0);
+                    while cur
+                        .next_batch(&mut batch, cancel)
+                        .map_err(|e| StreamConvertError::Source(shift_off(e, base)))?
+                    {
+                        sink.push(
+                            to,
+                            names,
+                            ltypes,
+                            core::slice::from_ref(&batch),
+                            !began,
+                            writer,
+                        )?;
+                        began = true;
+                    }
+                    Ok(())
+                },
+            )?;
+            sink.finish(to, writer)?;
             return Ok(StreamConvertOutcome::Done);
         }
         #[cfg(feature = "fmt-csv")]

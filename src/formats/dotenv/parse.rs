@@ -7,9 +7,10 @@ use alloc::{borrow::Cow, collections::BTreeMap, string::String, vec::Vec};
 use super::{DotenvOptions, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::{
-    AdaptiveNameIndex, CstTapeProjector, check_node_limit, decode_common_esc, decode_quoted_value,
-    finish_root_object_cst, is_hws, next_utf8_char, push_eol_trivia, push_hws_trivia,
-    push_line_comment_trivia, push_src_leaf, push_src_tok, quoted_fact_style, scan_quoted_kv_val,
+    AdaptiveNameIndex, CstTapeProjector, check_direct_utf8, check_node_limit, decode_common_esc,
+    decode_quoted_value, dedup_entries_by_key, emit_kv_tape, eol_len, finish_root_object_cst,
+    is_hws, next_utf8_char, push_eol_trivia, push_hws_trivia, push_line_comment_trivia,
+    push_src_leaf, push_src_tok, quoted_fact_style, scan_quoted_kv_val, scan_quoted_token,
     skip_blank_and_comment_lines, start_root_object_cst, trim_hws_end,
 };
 use crate::model::cst::layout::EditError as EE;
@@ -312,6 +313,156 @@ fn parse_dotenv_cst_inner(
     };
     finish_root_object_cst(&mut builder, n, l0, l1)?;
     Ok(builder.finish()?)
+}
+
+/// Fast zero-CST validator for Dotenv bytes (supports all options).
+pub(crate) fn validate_dotenv_with_options_offset(
+    src: &[u8],
+    opts: DotenvOptions,
+) -> Result<(), (EE, usize)> {
+    parse_dotenv_direct::<true>(src, opts).map(|_| ())
+}
+
+/// Direct zero-CST [`TreeTape`] parser for Dotenv bytes when `opts.expand` is `false`.
+pub(crate) fn parse_dotenv_tape_fast_offset<'a>(
+    src: &'a [u8],
+    opts: DotenvOptions,
+) -> Option<Result<TreeTape<'a>, (EE, usize)>> {
+    if opts.expand {
+        return None;
+    }
+    Some(parse_dotenv_direct::<false>(src, opts).map(|t| t.unwrap()))
+}
+
+fn parse_dotenv_direct<'a, const VALIDATE_ONLY: bool>(
+    src: &'a [u8],
+    opts: DotenvOptions,
+) -> Result<Option<TreeTape<'a>>, (EE, usize)> {
+    check_direct_utf8(src)?;
+    let (n, mut pos, mut count) = (
+        src.len(),
+        usize::from(src.starts_with(&[0xEF, 0xBB, 0xBF])) * 3,
+        0usize,
+    );
+    type DotenvSpanEntry<'b> = (&'b [u8], usize, (usize, usize), u8);
+    let mut entries: Vec<DotenvSpanEntry<'a>> = Vec::new();
+    let skip_tail = |mut i: usize| -> Result<usize, EE> {
+        while i < n && is_hws(src[i]) {
+            i += 1;
+        }
+        if i < n && src[i] == b'#' {
+            i = memchr::memchr2(b'\n', b'\r', &src[i..]).map_or(n, |r| i + r);
+        } else if i < n && !matches!(src[i], b'\n' | b'\r') {
+            return Err(EE::SyntaxError);
+        }
+        if i < n && matches!(src[i], b'\n' | b'\r') {
+            i += eol_len(src, i);
+        }
+        Ok(i)
+    };
+    while pos < n {
+        loop {
+            while pos < n && is_hws(src[pos]) {
+                pos += 1;
+            }
+            if pos < n && (matches!(src[pos], b'\n' | b'\r') || src[pos] == b'#') {
+                pos = skip_tail(pos).map_err(|e| (e, pos))?;
+            } else {
+                break;
+            }
+        }
+        if pos >= n {
+            break;
+        }
+        check_node_limit(&mut count, opts.max_nodes).map_err(|e| (e, pos))?;
+        if src[pos..].starts_with(b"export") && src.get(pos + 6).is_some_and(|&c| is_hws(c)) {
+            let mut next = pos + 6;
+            while next < n && is_hws(src[next]) {
+                next += 1;
+            }
+            if next < n && src[next] != b'=' {
+                pos = next;
+            }
+        }
+        if pos >= n || !is_key_start(src[pos]) {
+            return Err((EE::SyntaxError, pos));
+        }
+        let key_lo = pos;
+        pos += 1;
+        while pos < n && is_key_cont(src[pos]) {
+            pos += 1;
+        }
+        let key_hi = pos;
+        while pos < n && is_hws(src[pos]) {
+            pos += 1;
+        }
+        if pos >= n || src[pos] != b'=' {
+            return Err((EE::SyntaxError, pos));
+        }
+        let eq_pos = pos;
+        pos += 1;
+        while pos < n && is_hws(src[pos]) {
+            pos += 1;
+        }
+        let val_lo = pos;
+        let (fl, val_hi) = if val_lo >= n || matches!(src[val_lo], b'\n' | b'\r') {
+            if val_lo < n {
+                pos = val_lo + eol_len(src, val_lo);
+            }
+            (0u8, val_lo)
+        } else if matches!(src[val_lo], b'"' | b'\'' | b'`') {
+            let q = src[val_lo];
+            let vp = scan_quoted_token(src, val_lo, false, decode_esc).map_err(|e| (e, val_lo))?;
+            pos = skip_tail(vp + 1).map_err(|e| (e, vp + 1))?;
+            (
+                match q {
+                    b'"' => TF::DOUBLE_QUOTED,
+                    b'\'' => TF::SINGLE_QUOTED,
+                    _ => FLAG_BACKTICK,
+                },
+                vp + 1,
+            )
+        } else if src[val_lo] == b'#' && val_lo > eq_pos + 1 {
+            pos = skip_tail(val_lo).map_err(|e| (e, val_lo))?;
+            (0u8, val_lo)
+        } else {
+            let eol = memchr::memchr2(b'\n', b'\r', &src[val_lo..]).map_or(n, |r| val_lo + r);
+            let (mut c_at, mut s) = (None, val_lo);
+            while let Some(rel) = memchr::memchr(b'#', &src[s..eol]) {
+                let p = s + rel;
+                if p > val_lo && is_hws(src[p - 1]) {
+                    c_at = Some(p);
+                    break;
+                }
+                s = p + 1;
+            }
+            let hi = trim_hws_end(src, val_lo, c_at.unwrap_or(eol));
+            pos = if eol < n { eol + eol_len(src, eol) } else { n };
+            (0u8, hi)
+        };
+        if !VALIDATE_ONLY || opts.duplicates == Duplicates::Refuse {
+            entries.push((&src[key_lo..key_hi], key_lo, (val_lo, val_hi), fl));
+        }
+    }
+    if VALIDATE_ONLY {
+        if opts.duplicates == Duplicates::Refuse {
+            dedup_entries_by_key(entries, opts.duplicates, |e| e.0).map_err(|e| (e, n))?;
+        }
+        return Ok(None);
+    }
+    let kept = dedup_entries_by_key(entries, opts.duplicates, |e| e.0).map_err(|e| (e, n))?;
+    emit_kv_tape(src, kept.len().saturating_mul(2).saturating_add(2), |w| {
+        w.open_obj(0)?;
+        for (kb, kl, (vl, vh), fl) in kept {
+            w.str_cow(kl, &Cow::Borrowed(kb), NR::Key)?;
+            let dec = decode_dotenv_value(&src[vl..vh], fl)?;
+            let off = vl
+                + usize::from((fl & (TF::SINGLE_QUOTED | TF::DOUBLE_QUOTED | FLAG_BACKTICK)) != 0);
+            w.str_cow(off, &dec, NR::Value)?;
+        }
+        w.close_obj(n)
+    })
+    .map(Some)
 }
 
 /// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from a Dotenv [`CstTree`].

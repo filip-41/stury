@@ -168,7 +168,7 @@ pub(crate) fn parse_xml_to_tape_with_limits_offset(
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>), (EE, usize)> {
     let mut sink = match max_nodes {
         Some(limit) => TapeSink::with_max_nodes(src, limit),
-        None => TapeSink::with_capacity(src, (src.len() >> 4).min(32_768)),
+        None => TapeSink::with_capacity(src, (src.len() >> 4).clamp(16, 1 << 22)),
     };
     let regs = sink.init_regs();
     let st = TapeState {

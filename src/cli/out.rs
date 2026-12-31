@@ -147,6 +147,7 @@ impl Write for LazyFile {
 enum OutSink {
     Stdout(BufWriter<Stdout>),
     File(LazyFile),
+    Vec(Vec<u8>),
     #[cfg(test)]
     Sink(io::Sink),
 }
@@ -157,6 +158,7 @@ impl Write for OutSink {
         match self {
             Self::Stdout(w) => w.write(buf),
             Self::File(w) => w.write(buf),
+            Self::Vec(v) => Write::write(v, buf),
             #[cfg(test)]
             Self::Sink(w) => w.write(buf),
         }
@@ -166,6 +168,7 @@ impl Write for OutSink {
         match self {
             Self::Stdout(w) => w.flush(),
             Self::File(w) => w.flush(),
+            Self::Vec(_) => Ok(()),
             #[cfg(test)]
             Self::Sink(w) => w.flush(),
         }
@@ -177,6 +180,7 @@ impl OutSink {
         match self {
             Self::Stdout(mut w) => w.flush(),
             Self::File(mut lf) => lf.commit(),
+            Self::Vec(_) => Ok(()),
             #[cfg(test)]
             Self::Sink(_) => Ok(()),
         }
@@ -213,6 +217,23 @@ pub(crate) struct OutWriter {
 }
 
 impl OutWriter {
+    pub(crate) fn to_vec(cap: usize) -> Self {
+        Self {
+            inner: Some(StdWrite::new(OutDest::Plain(OutSink::Vec(
+                Vec::with_capacity(cap),
+            )))),
+            flush_each: false,
+            line_prefix: None,
+            at_line_start: true,
+        }
+    }
+    pub(crate) fn swap_vec(&mut self, dst: &mut Vec<u8>) {
+        if let Some(OutDest::Plain(OutSink::Vec(v))) = self.inner.as_mut().map(StdWrite::get_mut) {
+            std::mem::swap(v, dst);
+        } else {
+            dst.clear();
+        }
+    }
     #[cfg(test)]
     pub(crate) fn sink() -> Self {
         Self {
@@ -482,6 +503,18 @@ fn make_cli_tree_writer_with_ro_inner(
             ..Default::default()
         };
         return YamlWriter::with_options(yopts)
+            .map(|w| Box::new(w) as Box<dyn FormatWriter>)
+            .map_err(|err| E::usage(format!("stury: {err}")));
+    }
+    if fmt == FormatId::Markdown
+        && let Some(max_width) = o.max_width
+    {
+        let mopts = stury::formats::markdown::MarkdownWriteOptions {
+            base: wo,
+            preserve_styles: true,
+            max_width: Some(max_width),
+        };
+        return stury::formats::markdown::MarkdownWriter::with_options(mopts)
             .map(|w| Box::new(w) as Box<dyn FormatWriter>)
             .map_err(|err| E::usage(format!("stury: {err}")));
     }
