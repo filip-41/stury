@@ -138,7 +138,7 @@ pub fn validity_from_bools(valid: &[bool]) -> ValidityBitmap {
     bm
 }
 
-pub fn col_i32_opt(vals: &[Option<i32>]) -> ColumnVector<'static> {
+fn collect_opt<T: Copy + Default>(vals: &[Option<T>]) -> (Vec<T>, Option<ValidityBitmap>) {
     let mut out = Vec::with_capacity(vals.len());
     let mut bm = ValidityBitmap::all_valid(vals.len());
     let mut any_null = false;
@@ -146,38 +146,23 @@ pub fn col_i32_opt(vals: &[Option<i32>]) -> ColumnVector<'static> {
         match *v {
             Some(x) => out.push(x),
             None => {
-                out.push(0);
+                out.push(T::default());
                 bm.set_null(i);
                 any_null = true;
             }
         }
     }
-    ColumnVector::with_validity(
-        LogicalType::Int32,
-        ColumnData::FlatI32(out),
-        any_null.then_some(bm),
-    )
+    (out, any_null.then_some(bm))
+}
+
+pub fn col_i32_opt(vals: &[Option<i32>]) -> ColumnVector<'static> {
+    let (out, validity) = collect_opt(vals);
+    ColumnVector::with_validity(LogicalType::Int32, ColumnData::FlatI32(out), validity)
 }
 
 pub fn col_i64_opt(vals: &[Option<i64>]) -> ColumnVector<'static> {
-    let mut out = Vec::with_capacity(vals.len());
-    let mut bm = ValidityBitmap::all_valid(vals.len());
-    let mut any_null = false;
-    for (i, v) in vals.iter().enumerate() {
-        match *v {
-            Some(x) => out.push(x),
-            None => {
-                out.push(0);
-                bm.set_null(i);
-                any_null = true;
-            }
-        }
-    }
-    ColumnVector::with_validity(
-        LogicalType::Int64,
-        ColumnData::FlatI64(out),
-        any_null.then_some(bm),
-    )
+    let (out, validity) = collect_opt(vals);
+    ColumnVector::with_validity(LogicalType::Int64, ColumnData::FlatI64(out), validity)
 }
 
 pub fn col_bytes_view(lt: LogicalType, items: &[Option<&[u8]>]) -> ColumnVector<'static> {

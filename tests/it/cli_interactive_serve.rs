@@ -7,18 +7,51 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
 
 use crate::common::cli::{
-    LspClient, cli_err_code, cli_expect, cli_expect_raw, cli_ok, cli_ok_raw, code_of,
-    json_field as field, json_path, parse_json_scalar as parse_json, run_cli, stderr_str,
-    stdout_str, stury_bin as bin,
+    LspClient, cli_err, cli_err_code, cli_expect, cli_expect_raw, cli_ok, cli_ok_contains,
+    cli_ok_raw, code_of, json_field as field, json_path, parse_json_scalar as parse_json,
+    stderr_str, stdout_str, stury_bin as bin,
 };
 use crate::common::mocks::TempDir;
 use stury::model::columnar::ScalarValue;
+
+fn spawn_follow(args: &[&str]) -> Child {
+    Command::new(bin())
+        .args(args)
+        .env_remove("STURY_CONFIG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn stury {args:?}: {e}"))
+}
+
+fn mcp_tool_text(resp: &ScalarValue) -> String {
+    let ScalarValue::List(c) = field(field(resp, "result"), "content") else {
+        panic!("expected content array in {resp:?}");
+    };
+    match field(&c[0], "text") {
+        ScalarValue::Utf8(s) => s.clone(),
+        other => panic!("expected text string, got {other:?}"),
+    }
+}
+
+fn lsp_open_diags(lsp: &mut LspClient, uri: &str, text: &str) -> Vec<ScalarValue> {
+    let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+    lsp.send(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","languageId":"json","version":1,"text":"{escaped}"}}}}}}"#
+    ));
+    let diag = lsp.recv();
+    let ScalarValue::List(diags) = json_path(&diag, &["params", "diagnostics"]) else {
+        panic!("expected diagnostics list");
+    };
+    diags.clone()
+}
 
 // ============================================================================
 // 1. Shell Completions & Tiered --help
@@ -64,7 +97,7 @@ fn completions_all_shells_and_errors() {
     #[cfg(unix)]
     {
         for (shell, cmd, flag) in [("bash", "bash", "-n"), ("zsh", "zsh", "-n")] {
-            let script = stdout_str(&run_cli(&["completions", shell], None));
+            let script = cli_ok(&["completions", shell], None);
             if let Ok(mut child) = Command::new(cmd)
                 .arg(flag)
                 .stdin(Stdio::piped())
@@ -85,33 +118,35 @@ fn completions_all_shells_and_errors() {
 
     // Verify Elvish uses UTF-8-safe `str:has-prefix` (never byte-indexing `$cur[0]`) and
     // both PowerShell & Elvish include sub-verbs, short flags, and value completions.
-    let elv = stdout_str(&run_cli(&["completions", "elvish"], None));
-    assert!(elv.contains("str:has-prefix $cur '-'"), "{elv}");
+    let elv = cli_ok_contains(
+        &["completions", "elvish"],
+        None,
+        &[
+            "str:has-prefix $cur '-'",
+            "&'schema'=",
+            "&'db'=",
+            "&'config'=",
+            "&'--color'=",
+            "&'--facts-policy'=",
+            "-F",
+        ],
+    );
     assert!(
         !elv.contains("$cur[0]"),
         "unsafe UTF-8 byte index in elvish:\n{elv}"
     );
-    for needle in [
-        "&'schema'=",
-        "&'db'=",
-        "&'config'=",
-        "&'--color'=",
-        "&'--facts-policy'=",
-        "-F",
-    ] {
-        assert!(elv.contains(needle), "elvish missing '{needle}'");
-    }
-    let pwsh = stdout_str(&run_cli(&["completions", "powershell"], None));
-    for needle in [
-        "'schema' =",
-        "'db' =",
-        "'config' =",
-        "'--color' =",
-        "'--strategy' =",
-        "'-F'",
-    ] {
-        assert!(pwsh.contains(needle), "pwsh missing '{needle}'");
-    }
+    cli_ok_contains(
+        &["completions", "powershell"],
+        None,
+        &[
+            "'schema' =",
+            "'db' =",
+            "'config' =",
+            "'--color' =",
+            "'--strategy' =",
+            "'-F'",
+        ],
+    );
 
     // Missing or unknown shell returns usage error (exit 2) with did-you-mean.
     cli_expect_raw(&["completions"], None, 2);
@@ -170,12 +205,7 @@ fn tiered_help_concise_and_topics() {
         (&["completions", "--help"][..], "elvish"),
         (&["--follow", "--help"][..], "--from-start"),
     ] {
-        let out = cli_ok(args, None);
-        assert!(
-            out.as_str().contains(needle),
-            "args={args:?} missing '{needle}' in:\n{}",
-            out.as_str()
-        );
+        cli_ok_contains(args, None, &[needle]);
     }
 }
 
@@ -265,24 +295,17 @@ fn follow_ndjson_partial_line_reassembly_and_max_events() {
     let tmp = TempDir::new("follow-partial");
     let log = tmp.write("events.ndjson", "");
 
-    let child = Command::new(bin())
-        .args([
-            "--follow",
-            "--from-start",
-            "--follow-poll-ms",
-            "10",
-            "--follow-max-events",
-            "3",
-            "--jq",
-            ".n",
-            log.to_str().unwrap(),
-        ])
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn follow");
+    let child = spawn_follow(&[
+        "--follow",
+        "--from-start",
+        "--follow-poll-ms",
+        "10",
+        "--follow-max-events",
+        "3",
+        "--jq",
+        ".n",
+        log.to_str().unwrap(),
+    ]);
 
     let mut f = OpenOptions::new().append(true).open(&log).unwrap();
     writeln!(f, r#"{{"n":1}}"#).unwrap();
@@ -307,24 +330,17 @@ fn follow_truncation_detection_and_multi_file() {
     let tmp = TempDir::new("follow-trunc");
     let log = tmp.write("trunc.ndjson", "{\"v\":\"before\"}\n");
 
-    let mut child = Command::new(bin())
-        .args([
-            "-F",
-            "--from-start",
-            "--follow-poll-ms",
-            "10",
-            "--follow-max-events",
-            "2",
-            "--sq",
-            "input.v",
-            log.to_str().unwrap(),
-        ])
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn follow trunc");
+    let mut child = spawn_follow(&[
+        "-F",
+        "--from-start",
+        "--follow-poll-ms",
+        "10",
+        "--follow-max-events",
+        "2",
+        "--sq",
+        "input.v",
+        log.to_str().unwrap(),
+    ]);
 
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut first = String::new();
@@ -350,26 +366,19 @@ fn follow_truncation_detection_and_multi_file() {
     // Multi-file follow across two files.
     let a = tmp.write("a.ndjson", "{\"src\":\"a\"}\n");
     let b = tmp.write("b.ndjson", "");
-    let child2 = Command::new(bin())
-        .args([
-            "--follow",
-            "--from-start",
-            "--follow-poll-ms",
-            "10",
-            "--follow-max-events",
-            "2",
-            "--sq",
-            "-r",
-            "input.src",
-            a.to_str().unwrap(),
-            b.to_str().unwrap(),
-        ])
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn multi follow");
+    let child2 = spawn_follow(&[
+        "--follow",
+        "--from-start",
+        "--follow-poll-ms",
+        "10",
+        "--follow-max-events",
+        "2",
+        "--sq",
+        "-r",
+        "input.src",
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+    ]);
 
     std::thread::sleep(Duration::from_millis(30));
     let mut fb = OpenOptions::new().append(true).open(&b).unwrap();
@@ -539,14 +548,7 @@ fn serve_unix_socket_permissions_rpc_and_cleanup() {
     let tmp = TempDir::new("serve-sock");
     let sock = tmp.path("stury.sock");
 
-    let mut child = Command::new(bin())
-        .args(["serve", "--socket", sock.to_str().unwrap()])
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn serve --socket");
+    let mut child = spawn_follow(&["serve", "--socket", sock.to_str().unwrap()]);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while !sock.exists() {
@@ -672,12 +674,7 @@ fn mcp_handshake_tools_and_jsonrpc_error_codes() {
             idx + 3
         );
     }
-    let ScalarValue::List(q_content) = field(field(&resps[3], "result"), "content") else {
-        panic!("expected content array");
-    };
-    let ScalarValue::Utf8(q_text) = field(&q_content[0], "text") else {
-        panic!("expected text content");
-    };
+    let q_text = mcp_tool_text(&resps[3]);
     assert!(q_text.contains("42"), "stury_query result={q_text}");
 
     // Error codes: -32601 (method not found), -32602 (unknown tool), -32700 (parse error)
@@ -819,14 +816,7 @@ fn serve_unix_socket_refuses_live_hijack_and_long_path() {
     let tmp = TempDir::new("serve-hijack");
     let sock = tmp.path("live.sock");
 
-    let mut first = Command::new(bin())
-        .args(["serve", "--socket", sock.to_str().unwrap()])
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn first serve");
+    let mut first = spawn_follow(&["serve", "--socket", sock.to_str().unwrap()]);
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while !sock.exists() {
@@ -876,23 +866,16 @@ fn follow_from_start_eof_default_max_events_filter_large_chunk_and_args() {
 
     // 1. Default (without --from-start) skips pre-existing lines and tails only newly appended ones.
     let eof_log = tmp.write("eof.ndjson", "{\"n\":1}\n{\"n\":2}\n");
-    let child = Command::new(bin())
-        .args([
-            "--follow",
-            "--follow-poll-ms",
-            "10",
-            "--follow-max-events",
-            "1",
-            "--jq",
-            ".n",
-            eof_log.to_str().unwrap(),
-        ])
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn follow eof");
+    let child = spawn_follow(&[
+        "--follow",
+        "--follow-poll-ms",
+        "10",
+        "--follow-max-events",
+        "1",
+        "--jq",
+        ".n",
+        eof_log.to_str().unwrap(),
+    ]);
     std::thread::sleep(Duration::from_millis(60));
     let mut f = OpenOptions::new().append(true).open(&eof_log).unwrap();
     writeln!(f, r#"{{"n":3}}"#).unwrap();
@@ -985,20 +968,13 @@ fn follow_sigint_exits_130() {
     let tmp = TempDir::new("follow-sigint");
     let log = tmp.write("idle.ndjson", "");
 
-    let mut child = Command::new(bin())
-        .args([
-            "--follow",
-            "--follow-poll-ms",
-            "10",
-            "input",
-            log.to_str().unwrap(),
-        ])
-        .env_remove("STURY_CONFIG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn follow sigint");
+    let mut child = spawn_follow(&[
+        "--follow",
+        "--follow-poll-ms",
+        "10",
+        "input",
+        log.to_str().unwrap(),
+    ]);
 
     std::thread::sleep(Duration::from_millis(60));
     let pid = child.id().to_string();
@@ -1095,26 +1071,16 @@ fn mcp_edit_patch_merge_impact_and_jailed_file_paths() {
         assert!(names.contains(&expected), "missing MCP tool {expected}");
     }
 
-    let tool_text = |resp: &ScalarValue| -> String {
-        let ScalarValue::List(c) = field(field(resp, "result"), "content") else {
-            panic!("expected content array in {resp:?}");
-        };
-        match field(&c[0], "text") {
-            ScalarValue::Utf8(s) => s.clone(),
-            other => panic!("expected text string, got {other:?}"),
-        }
-    };
-
     // dry_run returned unified diff & written=false.
-    let dry_txt = tool_text(&resps[1]);
+    let dry_txt = mcp_tool_text(&resps[1]);
     assert!(
         dry_txt.contains("\"written\":false") && dry_txt.contains("+  image: api:v2 # bump me"),
         "dry_run={dry_txt}"
     );
     // in_place edit & merge_patch updated deploy.yaml losslessly on disk.
-    let ip_txt = tool_text(&resps[2]);
+    let ip_txt = mcp_tool_text(&resps[2]);
     assert!(ip_txt.contains("\"written\":true"), "in_place={ip_txt}");
-    let patch_txt = tool_text(&resps[3]);
+    let patch_txt = mcp_tool_text(&resps[3]);
     assert!(patch_txt.contains("\"written\":true"), "patch={patch_txt}");
     let disk = std::fs::read_to_string(&yaml_p).unwrap();
     assert_eq!(
@@ -1123,14 +1089,14 @@ fn mcp_edit_patch_merge_impact_and_jailed_file_paths() {
     );
 
     // stury_merge succeeded cleanly.
-    let m_txt = tool_text(&resps[4]);
+    let m_txt = mcp_tool_text(&resps[4]);
     assert!(
         m_txt.contains("\"clean\":true") && m_txt.contains("a: 10") && m_txt.contains("b: 20"),
         "merge={m_txt}"
     );
 
     // stury_schema_impact returned breaking verdict, witness "0", and rule "minimum".
-    let imp_txt = tool_text(&resps[5]);
+    let imp_txt = mcp_tool_text(&resps[5]);
     assert!(
         imp_txt.contains("\"verdict\":\"breaking\"")
             && imp_txt.contains("\"witness\":\"0\"")
@@ -1164,17 +1130,16 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
         ("peg", "--peg"),
         ("edit", "SQ UPDATE SYNTAX"),
     ] {
-        let s = cli_ok(&["help", topic], None);
-        assert!(s.contains(needle), "help {topic} missing {needle:?}:\n{s}");
+        cli_ok_contains(&["help", topic], None, &[needle]);
     }
 
     let tmp = TempDir::new("agent-ergonomics");
-    let toml_p = tmp.write("rt.toml", "[server]\nport = 8080\n");
-    let yaml_p = tmp.write(
+    let toml_s = tmp.write_s("rt.toml", "[server]\nport = 8080\n");
+    let yaml_s = tmp.write_s(
         "svc.yaml",
         "defaults: &def\n  timeout_s: 30 # shared\nservices:\n  worker: *def\n  billing: *def\n",
     );
-    let csv_p = tmp.write(
+    let csv_s = tmp.write_s(
         "cities.csv",
         "city,country,pop\nOslo,NO,709000\nBergen,NO,286000\n",
     );
@@ -1185,78 +1150,47 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
     let nd_out = tmp.path("agg.ndjson");
 
     // 2. Self-correcting edit & SQL diagnostics.
-    let mix_err = run_cli(
-        &[
-            "edit",
-            ".server.port = 9090 | insert tls = true after .server.port",
-            toml_p.to_str().unwrap(),
-        ],
-        None,
-    );
-    assert_ne!(code_of(&mix_err), 0);
-    assert!(
-        stderr_str(&mix_err).contains("sq update syntax"),
-        "stderr={}",
-        stderr_str(&mix_err)
-    );
-
-    let add3_err = run_cli(
-        &[
-            "edit",
-            "add(.server.tls; true; \"after\")",
-            toml_p.to_str().unwrap(),
-        ],
-        None,
-    );
-    assert_ne!(code_of(&add3_err), 0);
-    assert!(
-        stderr_str(&add3_err).contains("insert key = value before|after"),
-        "stderr={}",
-        stderr_str(&add3_err)
-    );
-
-    let ren_err = run_cli(
-        &[
-            "edit",
-            "rename(.server.port; .server.listen)",
-            toml_p.to_str().unwrap(),
-        ],
-        None,
-    );
-    assert_ne!(code_of(&ren_err), 0);
-    assert!(
-        stderr_str(&ren_err).contains("quoted string"),
-        "stderr={}",
-        stderr_str(&ren_err)
-    );
-
-    let sq_dot_err = run_cli(
-        &[
-            "edit",
-            "--sq",
-            "set .server.port = 9090",
-            toml_p.to_str().unwrap(),
-        ],
-        None,
-    );
-    assert_ne!(code_of(&sq_dot_err), 0);
-    assert!(
-        stderr_str(&sq_dot_err).contains("'input' before '.'"),
-        "stderr={}",
-        stderr_str(&sq_dot_err)
-    );
-
-    let unnest_err = run_cli(
-        &["--sql", "SELECT UNNEST(items) FROM _"],
-        Some(b"{\"items\":[1,2]}\n"),
-    );
-    assert_ne!(code_of(&unnest_err), 0);
-    assert!(
-        stderr_str(&unnest_err).contains("CROSS JOIN UNNEST")
-            && stderr_str(&unnest_err).contains("--sq"),
-        "stderr={}",
-        stderr_str(&unnest_err)
-    );
+    type ErrCase<'a> = (&'a [&'a str], Option<&'a [u8]>, &'a [&'a str]);
+    let err_cases: &[ErrCase<'_>] = &[
+        (
+            &[
+                "edit",
+                ".server.port = 9090 | insert tls = true after .server.port",
+                &toml_s,
+            ],
+            None,
+            &["sq update syntax"],
+        ),
+        (
+            &["edit", "add(.server.tls; true; \"after\")", &toml_s],
+            None,
+            &["insert key = value before|after"],
+        ),
+        (
+            &["edit", "rename(.server.port; .server.listen)", &toml_s],
+            None,
+            &["quoted string"],
+        ),
+        (
+            &["edit", "--sq", "set .server.port = 9090", &toml_s],
+            None,
+            &["'input' before '.'"],
+        ),
+        (
+            &["--sql", "SELECT UNNEST(items) FROM _"],
+            Some(b"{\"items\":[1,2]}\n"),
+            &["CROSS JOIN UNNEST", "--sq"],
+        ),
+    ];
+    for &(args, stdin, needles) in err_cases {
+        let (_, stderr) = cli_err(args, stdin);
+        for &needle in needles {
+            assert!(
+                stderr.contains(needle),
+                "args={args:?} missing {needle:?} in stderr:\n{stderr}"
+            );
+        }
+    }
 
     // 3. `-o *.ndjson` without `-c`/`--to` emits valid compact single-line NDJSON.
     cli_ok_raw(
@@ -1265,7 +1199,7 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
             "-o",
             nd_out.to_str().unwrap(),
             "SELECT city, pop FROM _ ORDER BY pop DESC",
-            csv_p.to_str().unwrap(),
+            &csv_s,
         ],
         None,
     );
@@ -1282,35 +1216,28 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
     assert!(nd_lines[0].contains("\"Oslo\"") && nd_lines[1].contains("\"Bergen\""));
 
     // 4. `stury patch` on YAML aliases: refuses with `--edit-anchors` hint by default, succeeds with `--edit-anchors`.
-    let patch_refuse = run_cli(
+    let (_, patch_stderr) = cli_err(
         &[
             "patch",
             r#"[{"op":"replace","path":"/services/worker/timeout_s","value":90}]"#,
-            yaml_p.to_str().unwrap(),
+            &yaml_s,
         ],
         None,
     );
-    assert_ne!(code_of(&patch_refuse), 0);
     assert!(
-        stderr_str(&patch_refuse).contains("--edit-anchors"),
-        "expected --edit-anchors hint, got: {}",
-        stderr_str(&patch_refuse)
+        patch_stderr.contains("--edit-anchors"),
+        "expected --edit-anchors hint, got: {patch_stderr}"
     );
 
-    let patched_yaml = cli_ok(
+    cli_ok_contains(
         &[
             "patch",
             "--edit-anchors",
             r#"[{"op":"replace","path":"/services/worker/timeout_s","value":90}]"#,
-            yaml_p.to_str().unwrap(),
+            &yaml_s,
         ],
         None,
-    );
-    assert!(
-        patched_yaml.contains("timeout_s: 90")
-            && patched_yaml.contains("timeout_s: 30 # shared")
-            && patched_yaml.contains("billing: *def"),
-        "patched_yaml:\n{patched_yaml}"
+        &["timeout_s: 90", "timeout_s: 30 # shared", "billing: *def"],
     );
 
     // 5. MCP: tabular CSV SQL/inspect, namespaced XPath (`xpath_ns`), YAML alias `stury_patch`,
@@ -1331,33 +1258,24 @@ fn agent_ergonomics_help_diagnostics_ndjson_yaml_patch_and_mcp() {
         .map(parse_json)
         .collect();
     assert_eq!(resps.len(), 5, "resps={resps:?}");
-    let tool_text = |resp: &ScalarValue| -> String {
-        let ScalarValue::List(c) = field(field(resp, "result"), "content") else {
-            panic!("expected content array in {resp:?}");
-        };
-        match field(&c[0], "text") {
-            ScalarValue::Utf8(s) => s.clone(),
-            other => panic!("expected text string, got {other:?}"),
-        }
-    };
-    let csv_sql = tool_text(&resps[0]);
+    let csv_sql = mcp_tool_text(&resps[0]);
     assert!(
         csv_sql.contains("995000") && csv_sql.contains("\"NO\""),
         "csv_sql={csv_sql}"
     );
-    let csv_insp = tool_text(&resps[1]);
+    let csv_insp = mcp_tool_text(&resps[1]);
     assert!(
         csv_insp.contains("\"format\":\"csv\"") && csv_insp.contains("\"len\":2"),
         "csv_insp={csv_insp}"
     );
-    let xml_xp = tool_text(&resps[2]);
+    let xml_xp = mcp_tool_text(&resps[2]);
     assert!(xml_xp.contains("\"api\""), "xml_xp={xml_xp}");
-    let yaml_mp = tool_text(&resps[3]);
+    let yaml_mp = mcp_tool_text(&resps[3]);
     assert!(
         yaml_mp.contains("timeout_s: 90") && yaml_mp.contains("\"changed\":true"),
         "yaml_mp={yaml_mp}"
     );
-    let sch_err = tool_text(&resps[4]);
+    let sch_err = mcp_tool_text(&resps[4]);
     assert!(
         sch_err.contains("schema_path"),
         "expected schema_path hint, got: {sch_err}"
@@ -1373,12 +1291,7 @@ fn mcp_jq_and_nav_and_peg_cross_language_embeds() {
     ]
     .join("\n")
         + "\n";
-    let out = cli_ok(&["mcp"], Some(body.as_bytes()));
-    assert!(out.contains("42"), "expected jq->~sq result 42 in: {out}");
-    assert!(
-        out.contains("ok"),
-        "expected jsonpath->~jq result ok in: {out}"
-    );
+    cli_ok_contains(&["mcp"], Some(body.as_bytes()), &["42", "ok"]);
 }
 
 #[test]
@@ -1517,13 +1430,11 @@ fn lsp_stdio_jails_schema_ref_to_initialize_workspace_root() {
 
     // 1. Escaping `$schema` (`../../outside.schema.json`) MUST NOT load schema diagnostics/hover!
     let esc_uri = format!("file://{}", ws.join("sub/esc.json").display());
-    lsp.send(&format!(
-        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{esc_uri}","languageId":"json","version":1,"text":"{{\"$schema\":\"../../outside.schema.json\",\"secret\":123}}"}}}}}}"#
-    ));
-    let diag_esc = lsp.recv();
-    let ScalarValue::List(esc_diags) = json_path(&diag_esc, &["params", "diagnostics"]) else {
-        panic!("expected diagnostics list");
-    };
+    let esc_diags = lsp_open_diags(
+        &mut lsp,
+        &esc_uri,
+        r#"{"$schema":"../../outside.schema.json","secret":123}"#,
+    );
     assert!(
         esc_diags.is_empty(),
         "escaping $schema must be blocked: {esc_diags:?}"
@@ -1531,14 +1442,14 @@ fn lsp_stdio_jails_schema_ref_to_initialize_workspace_root() {
 
     // 2. Absolute `$schema` pointing outside MUST NOT load!
     let abs_uri = format!("file://{}", ws.join("sub/abs.json").display());
-    lsp.send(&format!(
-        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{abs_uri}","languageId":"json","version":1,"text":"{{\"$schema\":\"{}\",\"secret\":123}}"}}}}}}"#,
-        outside_schema.display()
-    ));
-    let diag_abs = lsp.recv();
-    let ScalarValue::List(abs_diags) = json_path(&diag_abs, &["params", "diagnostics"]) else {
-        panic!("expected diagnostics list");
-    };
+    let abs_diags = lsp_open_diags(
+        &mut lsp,
+        &abs_uri,
+        &format!(
+            r#"{{"$schema":"{}","secret":123}}"#,
+            outside_schema.display()
+        ),
+    );
     assert!(
         abs_diags.is_empty(),
         "absolute $schema must be blocked: {abs_diags:?}"
@@ -1546,13 +1457,11 @@ fn lsp_stdio_jails_schema_ref_to_initialize_workspace_root() {
 
     // 3. Valid relative `$schema` inside workspace (`../schemas/app.schema.json`) DOES load!
     let ok_uri = format!("file://{}", ws.join("sub/ok.json").display());
-    lsp.send(&format!(
-        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{ok_uri}","languageId":"json","version":1,"text":"{{\"$schema\":\"../schemas/app.schema.json\",\"port\":\"bad\"}}"}}}}}}"#
-    ));
-    let diag_ok = lsp.recv();
-    let ScalarValue::List(ok_diags) = json_path(&diag_ok, &["params", "diagnostics"]) else {
-        panic!("expected diagnostics list");
-    };
+    let ok_diags = lsp_open_diags(
+        &mut lsp,
+        &ok_uri,
+        r#"{"$schema":"../schemas/app.schema.json","port":"bad"}"#,
+    );
     assert!(
         !ok_diags.is_empty(),
         "in-workspace relative $schema should validate and report type mismatch"

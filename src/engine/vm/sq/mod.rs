@@ -16,7 +16,7 @@ use crate::host::CancelToken;
 use crate::ir::WindowFrame;
 use crate::model::NodeKind as NK;
 use crate::model::columnar::{ScalarValue, TimeUnit};
-use crate::model::write::{format_date32, format_timestamp64};
+use crate::model::write::{write_date32_bytes, write_timestamp64_bytes};
 
 use super::exec::unbox_primitive;
 use super::jq::{
@@ -347,10 +347,10 @@ pub(super) fn vh_display_into_limited(
             out.push_str(s);
             return Ok(());
         }
-        VT::Date32 => format_date32(u.as_date32().unwrap_or(0), out),
+        VT::Date32 => write_date32_bytes(u.as_date32().unwrap_or(0), out),
         VT::Timestamp64 => {
             let (t, tz, unit) = u.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
-            format_timestamp64(t, unit, tz, out);
+            write_timestamp64_bytes(t, unit, tz, out);
         }
         _ => {
             let mut work = limits.work_used.map_or(0, core::cell::Cell::get);

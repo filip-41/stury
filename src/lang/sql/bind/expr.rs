@@ -902,13 +902,14 @@ mod tests {
     use super::*;
     use crate::lang::sql::{SqlCatalog, TableSchema, compile_sql};
 
+    fn ex(kind: ExprKind) -> SqlExpr {
+        SqlExpr { kind, offset: 0 }
+    }
+
     fn make_table_select(table: &str) -> Box<Stmt> {
         Box::new(Stmt::Select(Box::new(SelectStmt {
             items: vec![SelectItem::Expr(
-                SqlExpr {
-                    kind: ExprKind::Lit(ScalarValue::Int64(1)),
-                    offset: 0,
-                },
+                ex(ExprKind::Lit(ScalarValue::Int64(1))),
                 None,
             )],
             from: Some(TableRef::Factor {
@@ -925,29 +926,22 @@ mod tests {
     fn distinct_exists_and_in_subqueries_do_not_collide() {
         // Even with identical offsets (e.g. offset == 0), distinct EXISTS / IN subqueries
         // must remain unequal after canonical_expr normalization.
-        let ex1 = SqlExpr {
-            kind: ExprKind::Exists(false, make_table_select("t1")),
-            offset: 0,
-        };
-        let ex2 = SqlExpr {
-            kind: ExprKind::Exists(false, make_table_select("t2")),
-            offset: 0,
-        };
+        let ex1 = ex(ExprKind::Exists(false, make_table_select("t1")));
+        let ex2 = ex(ExprKind::Exists(false, make_table_select("t2")));
         assert_ne!(canonical_expr(&ex1), canonical_expr(&ex2));
         assert_eq!(canonical_expr(&ex1), canonical_expr(&ex1));
 
-        let x = SqlExpr {
-            kind: ExprKind::Ident(String::from("x"), false),
-            offset: 0,
-        };
-        let in1 = SqlExpr {
-            kind: ExprKind::InSubquery(Box::new(x.clone()), make_table_select("t1"), false),
-            offset: 0,
-        };
-        let in2 = SqlExpr {
-            kind: ExprKind::InSubquery(Box::new(x), make_table_select("t2"), false),
-            offset: 0,
-        };
+        let x = ex(ExprKind::Ident(String::from("x"), false));
+        let in1 = ex(ExprKind::InSubquery(
+            Box::new(x.clone()),
+            make_table_select("t1"),
+            false,
+        ));
+        let in2 = ex(ExprKind::InSubquery(
+            Box::new(x),
+            make_table_select("t2"),
+            false,
+        ));
         assert_ne!(canonical_expr(&in1), canonical_expr(&in2));
         assert_eq!(canonical_expr(&in1), canonical_expr(&in1));
 

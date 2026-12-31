@@ -40,7 +40,7 @@ use crate::host::ByteWrite;
 use crate::model::facts::{FactMask, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    FormatWriter, WriteError, WriteReport, encode_base64_std, present_facts_fast,
+    FormatWriter, WriteError, WriteReport, encode_base64_std_sink, present_facts_fast,
     write_date32_bytes, write_decimal128_bytes, write_i64_bytes, write_timestamp64_raw_bytes,
     write_u64_bytes,
 };
@@ -523,7 +523,7 @@ fn write_tape_scalar(
         Some(NodeKind::Bytes) => {
             let raw = tape.raw_bytes(node).unwrap_or(&[]);
             let mut b64 = String::new();
-            encode_base64_std(raw, &mut b64);
+            encode_base64_std_sink(raw, &mut b64);
             write_jcs_str(&b64, out);
         }
         Some(NodeKind::Text | NodeKind::Attr) => {

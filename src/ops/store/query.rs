@@ -850,15 +850,9 @@ impl DbTableSource {
         proj_cols: &[usize],
         cancel: &dyn CancelToken,
     ) -> Result<Vec<OwnedBatch>, EngineError> {
-        match idx_name {
-            None => self
-                .tx
-                .lookup_pk_batch(&self.def.name, vals, proj_cols, cancel),
-            Some(name) => self
-                .tx
-                .lookup_index_batch(&self.def.name, name, vals, proj_cols, cancel),
-        }
-        .map_err(db_err_to_engine)
+        self.tx
+            .lookup_keys_batch(&self.def.name, idx_name, vals, proj_cols, cancel)
+            .map_err(db_err_to_engine)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1462,29 +1456,9 @@ mod tests {
     use crate::host::NeverCancel;
     use crate::model::columnar::{TimeUnit, VectorBatch};
     use crate::ops::store::db::WriteTx;
-    use crate::ops::store::test_vfs::MemStoreVfs;
+    use crate::ops::store::test_vfs::{MemStoreVfs, col, open_mem_db, s_i64, s_str};
     use crate::ops::store::{ColumnSpec, DbOptions};
 
-    fn test_opts() -> DbOptions {
-        let mut o = DbOptions::read_write();
-        (o.page_size_exp, o.auto_maintenance_mult) = (12, 0);
-        o
-    }
-
-    fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
-        ColumnSpec {
-            name: String::from(name),
-            logical_type,
-            nullable,
-        }
-    }
-
-    fn s_i64(v: i64) -> ScalarValue {
-        ScalarValue::Int64(v)
-    }
-    fn s_str(v: &str) -> ScalarValue {
-        ScalarValue::Utf8(String::from(v))
-    }
     fn s_dec(value: i128, precision: u8, scale: i8) -> ScalarValue {
         ScalarValue::Decimal128 {
             value,
@@ -1498,10 +1472,6 @@ mod tests {
             tz_id: 0,
             unit,
         }
-    }
-
-    fn open_mem_db() -> Arc<DbEngine> {
-        DbEngine::open(Arc::new(MemStoreVfs::new()), test_opts()).unwrap()
     }
 
     fn seed_table(
@@ -1640,7 +1610,7 @@ mod tests {
 
     #[test]
     fn db_table_source_clean_sty_fast_path_point_lookup_and_stats() {
-        let db = open_mem_db();
+        let db = open_mem_db(None);
         let mut w = db.begin_write().unwrap();
         seed_table(
             &mut w,
@@ -1703,7 +1673,7 @@ mod tests {
 
     #[test]
     fn snapshot_pinned_before_flush_does_not_misclassify_exact_empty() {
-        let db = open_mem_db();
+        let db = open_mem_db(None);
         let mut w = db.begin_write().unwrap();
         seed_table(
             &mut w,
@@ -1729,7 +1699,7 @@ mod tests {
 
     #[test]
     fn pk_lookup_coercion_decimal_scale_timestamp_unit_and_nan() {
-        let db = open_mem_db();
+        let db = open_mem_db(None);
         let mut w = db.begin_write().unwrap();
         seed_typed_pk_tables(&mut w, "t", &[(1234, 42)], &[(5_000, 99)], &[(f64::NAN, 7)]);
         w.commit().unwrap();
@@ -1755,7 +1725,7 @@ mod tests {
 
     #[test]
     fn query_engine_sql_join_agg_and_mvcc_isolation() {
-        let db = open_mem_db();
+        let db = open_mem_db(None);
         let mut w = db.begin_write().unwrap();
         seed_table(
             &mut w,
@@ -1912,7 +1882,7 @@ mod tests {
 
     #[test]
     fn sty_with_delta_parity_stale_seq_and_search_source_score_collision() {
-        let db = open_mem_db();
+        let db = open_mem_db(None);
         let mut w = db.begin_write().unwrap();
         seed_table(
             &mut w,
@@ -2022,7 +1992,7 @@ mod tests {
 
     #[test]
     fn composite_pk_and_secondary_index_range_prefix_in_differential() {
-        let db = open_mem_db();
+        let db = open_mem_db(None);
         let mut w = db.begin_write().unwrap();
         seed_table(
             &mut w,
@@ -2133,7 +2103,7 @@ mod tests {
 
     #[test]
     fn range_boundary_null_nan_decimal_timestamp_differential() {
-        let db = open_mem_db();
+        let db = open_mem_db(None);
         let mut w = db.begin_write().unwrap();
         seed_typed_pk_tables(
             &mut w,
@@ -2184,7 +2154,7 @@ mod tests {
 
     #[test]
     fn inlj_inner_left_semi_nan_and_cross_type_differential() {
-        let db = open_mem_db();
+        let db = open_mem_db(None);
         let mut w = db.begin_write().unwrap();
         seed_table(
             &mut w,
@@ -2336,9 +2306,7 @@ mod tests {
 
     #[test]
     fn streaming_mvcc_with_vlog_and_other_table_isolation() {
-        let mut opts = test_opts();
-        opts.vlog_threshold_bytes = 64;
-        let db = DbEngine::open(Arc::new(MemStoreVfs::new()), opts).unwrap();
+        let db = open_mem_db(Some(64));
 
         let mut w = db.begin_write().unwrap();
         seed_table(
@@ -2406,7 +2374,7 @@ mod tests {
 
     #[test]
     fn sorted_prefix_advertised_and_eliminates_redundant_sort() {
-        let db = open_mem_db();
+        let db = open_mem_db(None);
         let mut w = db.begin_write().unwrap();
         seed_table(
             &mut w,
@@ -2456,7 +2424,7 @@ mod tests {
 
     #[test]
     fn mvcc_stream_limit_post_filter_and_lookup_pk_batch_dedup() {
-        let db = open_mem_db();
+        let db = open_mem_db(None);
         let mut w = db.begin_write().unwrap();
         seed_table(
             &mut w,
@@ -2504,8 +2472,9 @@ mod tests {
         );
 
         let dup_bs = rtx
-            .lookup_pk_batch(
+            .lookup_keys_batch(
                 "items",
+                None,
                 &[vec![s_i64(5)], vec![s_i64(5)], vec![s_i64(7)]],
                 &[0],
                 &NeverCancel,

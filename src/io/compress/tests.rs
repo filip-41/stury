@@ -896,13 +896,7 @@ fn write_chunked<W>(
 
 #[test]
 fn compress_block_roundtrips_all_enabled_codecs() {
-    let mut big = Vec::with_capacity(if cfg!(miri) { 2048 } else { 80 * 1024 });
-    let n_recs = if cfg!(miri) { 32u32 } else { 2048u32 };
-    for i in 0..n_recs {
-        big.extend_from_slice(b"{\"key\":\"stury-columnar-page\",\"n\":");
-        big.extend_from_slice(&i.to_le_bytes());
-        big.extend_from_slice(b",\"pad\":\"aaaaaaaaaaaaaaaa\"}\n");
-    }
+    let big = make_multiblock_payload(if cfg!(miri) { 2048 } else { 80 * 1024 });
     let samples: &[&[u8]] = &[
         b"",
         b"a",
@@ -938,13 +932,7 @@ fn compress_block_roundtrips_all_enabled_codecs() {
 
 #[test]
 fn lz4_frame_dependent_blocks_checksums_and_streaming_reader() {
-    let mut payload = Vec::new();
-    let reps = if cfg!(miri) { 16u32 } else { 4096u32 };
-    for i in 0..reps {
-        payload.extend_from_slice(b"{\"id\":");
-        payload.extend_from_slice(&i.to_le_bytes());
-        payload.extend_from_slice(b",\"msg\":\"stury-lz4-stream-test-payload\"}\n");
-    }
+    let payload = make_multiblock_payload(if cfg!(miri) { 800 } else { 200 * 1024 });
     let mut frame = Vec::new();
     compress_lz4_frame(&payload, &mut frame).unwrap();
     assert!(frame.len() < payload.len());

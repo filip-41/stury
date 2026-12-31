@@ -738,27 +738,6 @@ pub(crate) fn count_byte_run(haystack: &[u8], byte: u8) -> usize {
     i
 }
 
-/// Safe vectorized single-byte search.
-#[inline(always)]
-#[must_use]
-pub(crate) fn memchr_byte(needle: u8, haystack: &[u8]) -> Option<usize> {
-    memchr::memchr(needle, haystack)
-}
-
-/// Safe vectorized two-byte search.
-#[inline(always)]
-#[must_use]
-pub(crate) fn memchr2_byte(n1: u8, n2: u8, haystack: &[u8]) -> Option<usize> {
-    memchr::memchr2(n1, n2, haystack)
-}
-
-/// Safe vectorized three-byte search.
-#[inline(always)]
-#[must_use]
-pub(crate) fn memchr3_byte(n1: u8, n2: u8, n3: u8, haystack: &[u8]) -> Option<usize> {
-    memchr::memchr3(n1, n2, n3, haystack)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

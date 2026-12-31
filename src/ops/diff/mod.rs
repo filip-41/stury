@@ -21,7 +21,7 @@ use crate::model::columnar::hash::{
 use crate::model::cst::{driver::ValueSpec, helpers::canonical_decimal, layout::EditError};
 use crate::model::write::{
     format_decimal128, write_f64_display_bytes, write_f64_json_bytes, write_i64_bytes,
-    write_json_escaped_str_sink, write_u64_bytes,
+    write_quoted_escaped_str_sink, write_u64_bytes,
 };
 use crate::model::{DocElemRoots, Node, NodeKind, NodeRole, TreeTape};
 
@@ -666,7 +666,7 @@ fn decode_pointer(pointer: &str) -> Result<Vec<String>, PatchError> {
     })
 }
 
-pub(crate) use crate::model::cst::driver::parse_canonical_index as parse_rfc6901_index;
+pub(crate) use crate::model::pointer::parse_array_index as parse_rfc6901_index;
 
 // Canonical numeric equality, iterative semantic equality, and content hashing
 
@@ -1573,14 +1573,14 @@ fn decimal_to_diff_value(value: i128, scale: i8) -> DiffValue {
     DiffValue::Decimal(s)
 }
 
-enum TreeStep<'a, S, T, K> {
+pub(crate) enum TreeStep<'a, S, T, K> {
     Scalar(T),
     Arr(&'a [S]),
     Obj(&'a [(K, S)]),
 }
 
 #[allow(clippy::too_many_arguments)]
-fn map_tree_iter<'a, S: 'a, T, K: 'a, K2, E>(
+pub(crate) fn map_tree_iter<'a, S: 'a, T, K: 'a, K2, E>(
     root: &'a S,
     base_depth: usize,
     max_depth: Option<usize>,
@@ -1862,7 +1862,7 @@ fn to_scalar_depth(
 
 #[inline]
 pub(crate) fn write_json_str(s: &str, out: &mut Vec<u8>) {
-    write_json_escaped_str_sink(s.as_bytes(), false, out);
+    write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, out);
 }
 
 pub(crate) fn write_diff_value_fmt(

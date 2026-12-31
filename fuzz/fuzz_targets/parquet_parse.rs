@@ -8,91 +8,17 @@ use stury::host::{InlineExecutor, NeverCancel};
 use stury::model::columnar::hash::hash_scalar;
 use stury::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnPredicate, DynamicFilter, DynamicFilterConfig,
-    DynamicFilterSlot, LogicalType, PredicateOp, ScalarValue, ScanPredicate, VectorBatch,
-    apply_dynamic_filters_to_batch, eval_column_predicate,
+    DynamicFilterSlot, LogicalType, ScanPredicate, VectorBatch, apply_dynamic_filters_to_batch,
+    eval_column_predicate,
 };
 use stury_fuzz::{
-    TrackingBudget, batch_row_count, canonical_scalar_debug, cmp_op_for_byte, fuzz_read_at,
+    TrackingBudget, batch_row_count, canonical_scalar_debug, fuzz_read_at, seed_predicate,
+    typed_scalar_for,
 };
 
 const MAX_FUZZ_INPUT: usize = 65_536;
 const FUZZ_BUDGET_BYTES: usize = 256 * 1024;
 const FUZZ_MAX_PAGE_BYTES: usize = 64 * 1024;
-
-fn typed_scalar_for(raw_n: i32, mode: u8, ty: &LogicalType) -> ScalarValue {
-    match ty {
-        LogicalType::Int32 => ScalarValue::Int32(raw_n),
-        LogicalType::Date32 => ScalarValue::Date32(raw_n),
-        LogicalType::Int64 => ScalarValue::Int64(i64::from(raw_n)),
-        LogicalType::UInt64 => ScalarValue::UInt64(raw_n.unsigned_abs() as u64),
-        LogicalType::Timestamp64 { unit, tz_id } => ScalarValue::Timestamp64 {
-            ticks: i64::from(raw_n) * 1_000,
-            unit: *unit,
-            tz_id: *tz_id,
-        },
-        LogicalType::Decimal { precision, scale } => ScalarValue::Decimal128 {
-            value: i128::from(raw_n) * 25,
-            precision: *precision,
-            scale: *scale,
-        },
-        LogicalType::Float64 => ScalarValue::Float64(f64::from(raw_n) * 0.5),
-        LogicalType::Bool => ScalarValue::Bool((mode & 0x40) != 0),
-        LogicalType::Utf8 => {
-            let s = match raw_n.rem_euclid(4) {
-                0 => "a",
-                1 => "b",
-                2 => "alice",
-                _ => "z",
-            };
-            ScalarValue::Utf8(String::from(s))
-        }
-        LogicalType::Binary => ScalarValue::Binary(vec![b'a' + (raw_n.rem_euclid(4) as u8)]),
-        LogicalType::Null | LogicalType::Dict { .. } | _ => ScalarValue::Null,
-    }
-}
-
-fn make_col0_predicate(mode: u8, ty: &LogicalType) -> ScanPredicate {
-    let raw_n = i32::from((mode >> 4) as i8);
-    match (mode >> 1) & 7 {
-        0 => ScanPredicate {
-            col: 0,
-            op: PredicateOp::IsNotNull,
-        },
-        1 => ScanPredicate {
-            col: 0,
-            op: PredicateOp::IsNull,
-        },
-        2 => {
-            let v0 = typed_scalar_for(raw_n, mode, ty);
-            let v1 = typed_scalar_for(raw_n.wrapping_add(1), mode ^ 0x40, ty);
-            let v2 = typed_scalar_for(raw_n.wrapping_add(2), mode, ty);
-            ScanPredicate {
-                col: 0,
-                op: PredicateOp::InList(vec![v0, v1, v2]),
-            }
-        }
-        3 => {
-            let a = raw_n.min(raw_n.wrapping_add(3));
-            let b = raw_n.max(raw_n.wrapping_add(3));
-            ScanPredicate {
-                col: 0,
-                op: PredicateOp::Between {
-                    lo: typed_scalar_for(a, mode, ty),
-                    hi: typed_scalar_for(b, mode | 0x40, ty),
-                    lo_inclusive: (mode & 0x20) != 0,
-                    hi_inclusive: (mode & 0x40) != 0,
-                },
-            }
-        }
-        _ => ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(
-                cmp_op_for_byte(mode >> 3),
-                typed_scalar_for(raw_n, mode, ty),
-            ),
-        },
-    }
-}
 
 fn push_row(rows: &mut Vec<Vec<String>>, batch: &VectorBatch<'_>, phys: usize) {
     rows.push(
@@ -237,7 +163,7 @@ fuzz_target!(|data: &[u8]| {
 
     // 3. Exact filtered-vs-unfiltered row parity with pushed ScanPredicate on column 0.
     if !logical_schema.is_empty() {
-        let pred = make_col0_predicate(mode, &logical_schema[0]);
+        let pred = seed_predicate(mode, 0, &logical_schema[0]);
         let (_, filtered_rows) =
             scan_with_budget(&reader, vec![pred.clone()], None, "filtered ParquetSource");
 

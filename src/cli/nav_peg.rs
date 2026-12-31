@@ -444,27 +444,7 @@ pub(super) fn cli_embed_cfg(o: &CliOptions) -> stury::engine::vm::JqRunConfig {
 
 pub(crate) fn run_nav(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
     let (q, _) = resolve_filter(o)?;
-    let md = o.max_depth.unwrap_or(stury::lang::DEFAULT_MAX_QUERY_DEPTH);
-    let plan = match o.lang {
-        QueryLang::JsonPath => stury::lang::jsonpath::compile_with_depth(&q, md),
-        QueryLang::XPath => stury::lang::xpath::compile_with_options(
-            &q,
-            &stury::lang::xpath::XPathOptions {
-                namespaces: o.xpath_ns.clone(),
-                max_depth: md,
-            },
-        ),
-        QueryLang::Css => stury::lang::css::compile_with_options(
-            &q,
-            &stury::lang::css::CssOptions {
-                namespaces: o.xpath_ns.clone(),
-                max_depth: md,
-                ..Default::default()
-            },
-        ),
-        _ => unreachable!(),
-    }
-    .map_err(|e| {
+    let plan = super::eval::compile_nav_plan(o.lang, &q, o).map_err(|e| {
         let mut err = E::compile(
             format!("stury: {} error: {e}", o.lang.name()),
             Some(&q),

@@ -2267,6 +2267,22 @@ mod tests {
     use crate::formats::sheet::{SheetReadOptions, SheetReader, make_batch};
     use crate::model::columnar::{BufferBackingList, ColumnData, StringView, ValidityBitmap};
 
+    fn open_zip(bytes: &[u8]) -> ZipArchive<'_> {
+        ZipArchive::open(bytes, SheetLimits::default().zip_limits()).unwrap()
+    }
+
+    fn zip_entry_str(arc: &ZipArchive<'_>, name: &str) -> String {
+        String::from_utf8(arc.read_entry_by_name(name).unwrap().unwrap()).unwrap()
+    }
+
+    fn cell_val(wb: &WorkbookData, row: u32, col: u32) -> &CellValue {
+        &wb.sheets[0]
+            .cells
+            .get(&CellCoord::new(row, col))
+            .unwrap()
+            .value
+    }
+
     #[test]
     fn sheet_batch_writer_roundtrips_xlsx_and_ods() {
         let schema = [LogicalType::Int64, LogicalType::Utf8, LogicalType::Bool];
@@ -2359,18 +2375,12 @@ mod tests {
         let tr = SheetReader::open(&time_xlsx).unwrap();
         let parsed = tr.read_workbook(&SheetReadOptions::default()).unwrap();
         assert_eq!(
-            parsed.sheets[0]
-                .cells
-                .get(&CellCoord::new(0, 0))
-                .map(|c| &c.value),
-            Some(&CellValue::Str(String::from("12:00:00")))
+            cell_val(&parsed, 0, 0),
+            &CellValue::Str(String::from("12:00:00"))
         );
         assert_eq!(
-            parsed.sheets[0]
-                .cells
-                .get(&CellCoord::new(0, 1))
-                .map(|c| &c.value),
-            Some(&CellValue::Str(String::from("36:00:00")))
+            cell_val(&parsed, 0, 1),
+            &CellValue::Str(String::from("36:00:00"))
         );
     }
 
@@ -2409,13 +2419,8 @@ mod tests {
         let bytes_batch = write_xlsx_batches_with_options(&schema, &batches, &full_opts).unwrap();
 
         for (label, bytes) in [("workbook", &bytes_wb), ("batch", &bytes_batch)] {
-            let arc = ZipArchive::open(bytes, SheetLimits::default().zip_limits()).unwrap();
-            let ws = String::from_utf8(
-                arc.read_entry_by_name("xl/worksheets/sheet1.xml")
-                    .unwrap()
-                    .unwrap(),
-            )
-            .unwrap();
+            let arc = open_zip(bytes);
+            let ws = zip_entry_str(&arc, "xl/worksheets/sheet1.xml");
             assert!(
                 ws.contains(r#"<pane ySplit="1" topLeftCell="A2" state="frozen"/>"#),
                 "{label}: {ws}"
@@ -2439,12 +2444,7 @@ mod tests {
                     && ws.find("</sheetData>").unwrap() < ws.find("<autoFilter").unwrap(),
                 "OOXML worksheet child order invalid ({label}): {ws}"
             );
-            let sst = String::from_utf8(
-                arc.read_entry_by_name("xl/sharedStrings.xml")
-                    .unwrap()
-                    .unwrap(),
-            )
-            .unwrap();
+            let sst = zip_entry_str(&arc, "xl/sharedStrings.xml");
             assert!(
                 sst.contains(r#"count="7" uniqueCount="6""#),
                 "{label}: {sst}"
@@ -2478,14 +2478,9 @@ mod tests {
             ("inline_wb", &bytes_inline_wb),
             ("inline_batch", &bytes_inline_batch),
         ] {
-            let arc = ZipArchive::open(bytes, SheetLimits::default().zip_limits()).unwrap();
+            let arc = open_zip(bytes);
             assert!(arc.find_entry("xl/sharedStrings.xml").is_none(), "{label}");
-            let ws = String::from_utf8(
-                arc.read_entry_by_name("xl/worksheets/sheet1.xml")
-                    .unwrap()
-                    .unwrap(),
-            )
-            .unwrap();
+            let ws = zip_entry_str(&arc, "xl/worksheets/sheet1.xml");
             assert!(ws.contains(r#"t="inlineStr""#), "{label}: {ws}");
             assert!(
                 ws.contains(r#"<pane ySplit="1" topLeftCell="A2" state="frozen"/>"#),
@@ -2559,22 +2554,18 @@ mod tests {
         .unwrap();
 
         // Inject `_xmlsignatures/sig1.xml`, signature override, and `_rels/.rels` reference.
-        let base_arc = ZipArchive::open(&base_xlsx, SheetLimits::default().zip_limits()).unwrap();
+        let base_arc = open_zip(&base_xlsx);
         let mut signed_w = ZipWriter::with_capacity(base_xlsx.len() + 1024);
         for e in base_arc.entries() {
             if e.name == "[Content_Types].xml" {
-                let mut ct =
-                    String::from_utf8(base_arc.read_entry_by_name(&e.name).unwrap().unwrap())
-                        .unwrap();
+                let mut ct = zip_entry_str(&base_arc, &e.name);
                 ct = ct.replace(
                     "</Types>",
                     r#"<Override PartName="/_xmlsignatures/sig1.xml" ContentType="application/vnd.openxmlformats-package.digital-signature-xmlsignature+xml"/></Types>"#,
                 );
                 signed_w.add_deflated(&e.name, ct.as_bytes()).unwrap();
             } else if e.name == "_rels/.rels" {
-                let mut r =
-                    String::from_utf8(base_arc.read_entry_by_name(&e.name).unwrap().unwrap())
-                        .unwrap();
+                let mut r = zip_entry_str(&base_arc, &e.name);
                 r = r.replace(
                     "</Relationships>",
                     r#"<Relationship Id="rSig" Type="http://schemas.openxmlformats.org/package/2006/relationships/digital-signature/origin" Target="_xmlsignatures/origin.sigs"/></Relationships>"#,
@@ -2601,49 +2592,26 @@ mod tests {
         let stripped =
             patch_xlsx_with_strip_signatures(&signed_xlsx, &edits, &PatchOptions::default(), true)
                 .unwrap();
-        let stripped_arc =
-            ZipArchive::open(&stripped, SheetLimits::default().zip_limits()).unwrap();
+        let stripped_arc = open_zip(&stripped);
         assert!(
             stripped_arc
                 .entries()
                 .iter()
                 .all(|e| !e.name.to_ascii_lowercase().starts_with("_xmlsignatures/"))
         );
-        let ct_clean = String::from_utf8(
-            stripped_arc
-                .read_entry_by_name("[Content_Types].xml")
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(!ct_clean.contains("_xmlsignatures"));
-        let rels_clean = String::from_utf8(
-            stripped_arc
-                .read_entry_by_name("_rels/.rels")
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(!rels_clean.contains("_xmlsignatures"));
+        assert!(!zip_entry_str(&stripped_arc, "[Content_Types].xml").contains("_xmlsignatures"));
+        assert!(!zip_entry_str(&stripped_arc, "_rels/.rels").contains("_xmlsignatures"));
 
         // Verify `_x000A_` and `_x005F_x000A_` round-trip verbatim through SST + patch!
         let rd = SheetReader::open(&stripped).unwrap();
         let read_wb = rd.read_workbook(&SheetReadOptions::default()).unwrap();
         assert_eq!(
-            read_wb.sheets[0]
-                .cells
-                .get(&CellCoord::new(0, 0))
-                .unwrap()
-                .value,
-            CellValue::Str("patched_x005F_x000A_ok".into())
+            cell_val(&read_wb, 0, 0),
+            &CellValue::Str("patched_x005F_x000A_ok".into())
         );
         assert_eq!(
-            read_wb.sheets[0]
-                .cells
-                .get(&CellCoord::new(1, 0))
-                .unwrap()
-                .value,
-            CellValue::Str("keep_x000A_lit".into())
+            cell_val(&read_wb, 1, 0),
+            &CellValue::Str("keep_x000A_lit".into())
         );
 
         // 3. Shared formula follower edit materializes master + all followers.
@@ -2668,14 +2636,8 @@ mod tests {
             &PatchOptions::default(),
         )
         .unwrap();
-        let ps_arc = ZipArchive::open(&patched_sh, SheetLimits::default().zip_limits()).unwrap();
-        let ws_after = String::from_utf8(
-            ps_arc
-                .read_entry_by_name("xl/worksheets/sheet1.xml")
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
+        let ps_arc = open_zip(&patched_sh);
+        let ws_after = zip_entry_str(&ps_arc, "xl/worksheets/sheet1.xml");
         assert!(
             !ws_after.contains(r#"t="shared""#),
             "shared group must be materialized when a follower is edited: {ws_after}"
@@ -2687,29 +2649,8 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(
-            wb_after.sheets[0]
-                .cells
-                .get(&CellCoord::new(0, 1))
-                .unwrap()
-                .value,
-            CellValue::Int(20)
-        );
-        assert_eq!(
-            wb_after.sheets[0]
-                .cells
-                .get(&CellCoord::new(1, 1))
-                .unwrap()
-                .value,
-            CellValue::Int(999)
-        );
-        assert_eq!(
-            wb_after.sheets[0]
-                .cells
-                .get(&CellCoord::new(2, 1))
-                .unwrap()
-                .value,
-            CellValue::Int(60)
-        );
+        assert_eq!(cell_val(&wb_after, 0, 1), &CellValue::Int(20));
+        assert_eq!(cell_val(&wb_after, 1, 1), &CellValue::Int(999));
+        assert_eq!(cell_val(&wb_after, 2, 1), &CellValue::Int(60));
     }
 }

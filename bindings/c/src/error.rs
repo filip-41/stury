@@ -222,26 +222,31 @@ pub(crate) trait PoisonableHandle {
     }
 }
 
+#[inline]
+fn run_ffi_err_inner<F: FnOnce() -> Result<(), FfiError>>(f: F) -> (SturyErr, bool) {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(())) => {
+            clear_last_error();
+            (STURY_OK, false)
+        }
+        Ok(Err(err)) => {
+            set_last_error(&err.message);
+            (err.code, false)
+        }
+        Err(payload) => {
+            set_last_error(&panic_payload_message(payload));
+            (STURY_ERR_PANIC, true)
+        }
+    }
+}
+
 /// Runs an FFI closure returning `Result<(), FfiError>`, converting errors and panics into
 /// `stury_err_t` and recording detail in thread-local storage.
 pub(crate) fn run_ffi_err<F>(f: F) -> SturyErr
 where
     F: FnOnce() -> Result<(), FfiError>,
 {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(Ok(())) => {
-            clear_last_error();
-            STURY_OK
-        }
-        Ok(Err(err)) => {
-            set_last_error(&err.message);
-            err.code
-        }
-        Err(payload) => {
-            set_last_error(&panic_payload_message(payload));
-            STURY_ERR_PANIC
-        }
-    }
+    run_ffi_err_inner(f).0
 }
 
 /// Runs an FFI closure over a mutable poisonable handle pointer, checking NULL & poison before
@@ -265,21 +270,11 @@ where
         set_last_error("handle is poisoned after a prior panic");
         return STURY_ERR_POISONED;
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(h))) {
-        Ok(Ok(())) => {
-            clear_last_error();
-            STURY_OK
-        }
-        Ok(Err(err)) => {
-            set_last_error(&err.message);
-            err.code
-        }
-        Err(payload) => {
-            h.mark_poisoned();
-            set_last_error(&panic_payload_message(payload));
-            STURY_ERR_PANIC
-        }
+    let (code, panicked) = run_ffi_err_inner(|| f(h));
+    if panicked {
+        h.mark_poisoned();
     }
+    code
 }
 
 /// Runs an FFI closure over a shared poisonable handle pointer, checking NULL & poison before
@@ -302,21 +297,11 @@ where
         set_last_error("handle is poisoned after a prior panic");
         return STURY_ERR_POISONED;
     }
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(h))) {
-        Ok(Ok(())) => {
-            clear_last_error();
-            STURY_OK
-        }
-        Ok(Err(err)) => {
-            set_last_error(&err.message);
-            err.code
-        }
-        Err(payload) => {
-            h.mark_poisoned();
-            set_last_error(&panic_payload_message(payload));
-            STURY_ERR_PANIC
-        }
+    let (code, panicked) = run_ffi_err_inner(|| f(h));
+    if panicked {
+        h.mark_poisoned();
     }
+    code
 }
 
 /// Runs an FFI closure returning a plain value `R`, catching panics and returning `default` on

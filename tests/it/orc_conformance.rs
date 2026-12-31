@@ -9,7 +9,8 @@
 
 use std::sync::Arc;
 
-use crate::common::mocks::TrackBudget;
+use crate::common::cli::cli_ok;
+use crate::common::mocks::{TempDir, TrackBudget};
 
 use stury::formats::orc::{
     OrcBatchWriter, OrcCodec, OrcReadOptions, OrcSource, OrcWriteOptions, read_orc_batches,
@@ -557,54 +558,18 @@ fn orc_parquet_avro_roundtrip_and_cli_commands() {
         "id,name\n1,alice\n2,bob\n"
     );
 
-    let bin = env!("CARGO_BIN_EXE_stury");
-    let pid = std::process::id();
-    let p_orc = std::env::temp_dir().join(format!("stury_cli_orc_{pid}.orc"));
-    let p_pq = std::env::temp_dir().join(format!("stury_cli_orc_{pid}.parquet"));
-    std::fs::write(&p_orc, &orc).unwrap();
+    let dir = TempDir::new("cli-orc");
+    let p_orc = dir.write_s("data.orc", &orc);
+    let p_pq = dir.path_s("data.parquet");
 
-    assert!(
-        std::process::Command::new(bin)
-            .args(["validate"])
-            .arg(&p_orc)
-            .status()
-            .unwrap()
-            .success()
+    cli_ok(&["validate", &p_orc], None);
+    cli_ok(&["inspect", "--to", "json", &p_orc], None);
+    cli_ok(&["schema", "infer", &p_orc], None);
+    cli_ok(&["outline", &p_orc], None);
+    cli_ok(
+        &[
+            "fmt", "--from", "orc", "--to", "parquet", "-o", &p_pq, &p_orc,
+        ],
+        None,
     );
-    assert!(
-        std::process::Command::new(bin)
-            .args(["inspect", "--to", "json"])
-            .arg(&p_orc)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        std::process::Command::new(bin)
-            .args(["schema", "infer"])
-            .arg(&p_orc)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        std::process::Command::new(bin)
-            .args(["outline"])
-            .arg(&p_orc)
-            .status()
-            .unwrap()
-            .success()
-    );
-    assert!(
-        std::process::Command::new(bin)
-            .args(["fmt", "--from", "orc", "--to", "parquet", "-o"])
-            .arg(&p_pq)
-            .arg(&p_orc)
-            .status()
-            .unwrap()
-            .success()
-    );
-
-    let _ = std::fs::remove_file(&p_orc);
-    let _ = std::fs::remove_file(&p_pq);
 }

@@ -30,6 +30,36 @@ const MAX_FUZZ_INPUT: usize = 32_768;
 const MAX_DECODE_BYTES: usize = 128 * 1024;
 const MAX_ARROW_BUFFER_BYTES: usize = 256 * 1024;
 
+fn check_binary_parse_parity<D, E: std::fmt::Debug>(
+    name: &str,
+    val_default: Result<(), E>,
+    parsed_default: Result<D, E>,
+    val_opts: Result<(), E>,
+    parsed_opts: Result<D, E>,
+    stream_default: Result<Vec<D>, E>,
+    _stream_opts: Result<Vec<D>, E>,
+) -> Option<D> {
+    assert_eq!(
+        val_default.is_ok(),
+        parsed_default.is_ok(),
+        "{name}::validate and {name}::parse disagreed"
+    );
+    assert_eq!(
+        val_opts.is_ok(),
+        parsed_opts.is_ok(),
+        "{name}::validate_with_options and {name}::parse_with_options disagreed"
+    );
+    let doc = parsed_default.ok()?;
+    let stream_docs = stream_default
+        .unwrap_or_else(|e| panic!("{name}::parse_stream must accept valid single doc: {e:?}"));
+    assert_eq!(
+        stream_docs.len(),
+        1,
+        "single valid {name} doc must yield 1 document in parse_stream"
+    );
+    Some(doc)
+}
+
 fn encode_cbor_doc(doc: &CborDocument<'_>, opts: CborWriteOptions) -> Option<Vec<u8>> {
     write_and_finish_tree(&mut CborWriter::new(opts), &doc.tape, Some(&doc.facts))
 }
@@ -45,34 +75,15 @@ fn fuzz_cbor(payload: &[u8], flags: u8, scalar: &ScalarValue) {
         validate_tags: (flags & 2) == 0,
     };
 
-    let val_default = validate_cbor(payload);
-    let parsed_default = parse_cbor(payload);
-    assert_eq!(
-        val_default.is_ok(),
-        parsed_default.is_ok(),
-        "cbor::validate and cbor::parse disagreed"
-    );
-
-    let val_opts = cbor::validate_with_options(payload, opts);
-    let parsed_opts = cbor::parse_with_options(payload, opts);
-    assert_eq!(
-        val_opts.is_ok(),
-        parsed_opts.is_ok(),
-        "cbor::validate_with_options and cbor::parse_with_options disagreed"
-    );
-
-    let stream_default = parse_cbor_stream(payload);
-    let _ = cbor::parse_stream_with_options(payload, opts);
-
-    if let Ok(doc) = parsed_default {
-        let stream_docs =
-            stream_default.expect("cbor::parse_stream must accept valid single CBOR doc");
-        assert_eq!(
-            stream_docs.len(),
-            1,
-            "single valid CBOR doc must yield 1 document in parse_stream"
-        );
-
+    if let Some(doc) = check_binary_parse_parity(
+        "cbor",
+        validate_cbor(payload),
+        parse_cbor(payload),
+        cbor::validate_with_options(payload, opts),
+        cbor::parse_with_options(payload, opts),
+        parse_cbor_stream(payload),
+        cbor::parse_stream_with_options(payload, opts),
+    ) {
         // Non-deterministic CborWriter round-trip.
         let nd_opts = CborWriteOptions {
             deterministic: false,
@@ -140,34 +151,15 @@ fn fuzz_msgpack(payload: &[u8], flags: u8, scalar: &ScalarValue) {
         validate_timestamps: (flags & 2) == 0,
     };
 
-    let val_default = validate_msgpack(payload);
-    let parsed_default = parse_msgpack(payload);
-    assert_eq!(
-        val_default.is_ok(),
-        parsed_default.is_ok(),
-        "msgpack::validate and msgpack::parse disagreed"
-    );
-
-    let val_opts = msgpack::validate_with_options(payload, opts);
-    let parsed_opts = msgpack::parse_with_options(payload, opts);
-    assert_eq!(
-        val_opts.is_ok(),
-        parsed_opts.is_ok(),
-        "msgpack::validate_with_options and msgpack::parse_with_options disagreed"
-    );
-
-    let stream_default = parse_msgpack_stream(payload);
-    let _ = msgpack::parse_stream_with_options(payload, opts);
-
-    if let Ok(doc) = parsed_default {
-        let stream_docs =
-            stream_default.expect("msgpack::parse_stream must accept valid single MsgPack doc");
-        assert_eq!(
-            stream_docs.len(),
-            1,
-            "single valid MsgPack doc must yield 1 document in parse_stream"
-        );
-
+    if let Some(doc) = check_binary_parse_parity(
+        "msgpack",
+        validate_msgpack(payload),
+        parse_msgpack(payload),
+        msgpack::validate_with_options(payload, opts),
+        msgpack::parse_with_options(payload, opts),
+        parse_msgpack_stream(payload),
+        msgpack::parse_stream_with_options(payload, opts),
+    ) {
         let wopts = MsgPackWriteOptions {
             sort_keys: (flags & 4) != 0,
             compact_floats: (flags & 8) != 0,

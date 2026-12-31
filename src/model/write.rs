@@ -447,12 +447,6 @@ pub(crate) fn write_date32_bytes<S: AsciiSink>(days: i32, out: &mut S) {
     out.extend_ascii(sb.as_slice());
 }
 
-/// Formats a `Date32` day offset since `1970-01-01` as ISO-8601 `YYYY-MM-DD`.
-#[allow(dead_code)]
-pub(crate) fn format_date32(days: i32, out: &mut String) {
-    write_date32_bytes(days, out);
-}
-
 #[inline(never)]
 fn format_timestamp_parts(
     secs: i128,
@@ -578,13 +572,6 @@ pub(crate) fn write_timestamp64_bytes<S: AsciiSink>(
     write_timestamp64_raw_bytes(ticks, code, tz_id, out);
 }
 
-/// Formats a `Timestamp64` tick count as ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]`.
-#[cfg(feature = "__columnar")]
-#[allow(dead_code)]
-pub(crate) fn format_timestamp64(ticks: i64, unit: TimeUnit, tz_id: u16, out: &mut String) {
-    write_timestamp64_bytes(ticks, unit, tz_id, out);
-}
-
 #[inline(never)]
 fn format_decimal128_buf(value: i128, scale: i8, out: &mut StackFmtBuf<176>) {
     if value < 0 {
@@ -656,12 +643,6 @@ pub(crate) fn encode_hex_lower_sink<S: AsciiSink>(input: &[u8], out: &mut S) {
     }
 }
 
-/// Encodes `input` bytes using lowercase hexadecimal into `out`.
-#[allow(dead_code)]
-pub(crate) fn encode_hex_lower(input: &[u8], out: &mut String) {
-    encode_hex_lower_sink(input, out);
-}
-
 /// Encodes `input` bytes using standard RFC 4648 Base64 into any [`AsciiSink`].
 #[allow(dead_code)]
 pub(crate) fn encode_base64_std_sink<S: AsciiSink>(input: &[u8], out: &mut S) {
@@ -685,12 +666,6 @@ pub(crate) fn encode_base64_std_sink<S: AsciiSink>(input: &[u8], out: &mut S) {
         });
         out.push_ascii(b'=');
     }
-}
-
-/// Encodes `input` bytes using standard RFC 4648 Base64 into `out`.
-#[allow(dead_code)]
-pub(crate) fn encode_base64_std(input: &[u8], out: &mut String) {
-    encode_base64_std_sink(input, out);
 }
 
 /// Shared HTML escaper (`&`, optionally `"` / `<`/`>` and U+00A0 -> `&nbsp;`).
@@ -751,10 +726,6 @@ pub(crate) fn escape_html(
 /// escaping control characters (`< 0x20`, `0x7F`), backslashes, and optionally non-ASCII
 /// code points as `\uXXXX` / UTF-16 surrogate pairs when `ascii` is `true`.
 #[allow(dead_code)]
-pub(crate) fn write_quoted_escaped_str(s: &[u8], quote: u8, ascii: bool, out: &mut Vec<u8>) {
-    write_quoted_escaped_str_sink(s, quote, ascii, out);
-}
-
 pub(crate) fn write_quoted_escaped_str_sink<S: AsciiSink>(
     s: &[u8],
     quote: u8,
@@ -841,12 +812,6 @@ fn write_escaped_non_ascii_tail<S: AsciiSink>(tail: &[u8], quote: u8, ascii: boo
 #[doc(hidden)]
 #[inline]
 pub fn write_json_escaped_str(s: &[u8], ascii: bool, out: &mut Vec<u8>) {
-    write_quoted_escaped_str_sink(s, b'"', ascii, out);
-}
-
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn write_json_escaped_str_sink<S: AsciiSink>(s: &[u8], ascii: bool, out: &mut S) {
     write_quoted_escaped_str_sink(s, b'"', ascii, out);
 }
 
@@ -3848,7 +3813,7 @@ mod tests {
         let mut s = String::new();
         for days in [-719_528, -1, 0, 19_723, 2_932_897] {
             s.clear();
-            format_date32(days, &mut s);
+            write_date32_bytes(days, &mut s);
             let (y, m, d) = civil_from_days_i64(i64::from(days));
             let sign = if y < 0 { "-" } else { "" };
             assert_eq!(
@@ -3875,7 +3840,7 @@ mod tests {
                 ),
             ] {
                 s.clear();
-                format_timestamp64(ticks, unit, tz, &mut s);
+                write_timestamp64_bytes(ticks, unit, tz, &mut s);
                 assert_eq!(s, want);
             }
         }
@@ -3914,7 +3879,7 @@ mod tests {
             for quote in *b"\"'" {
                 for ascii in [false, true] {
                     let mut out = Vec::new();
-                    write_quoted_escaped_str(raw, quote, ascii, &mut out);
+                    write_quoted_escaped_str_sink(raw, quote, ascii, &mut out);
                     let got = core::str::from_utf8(&out).unwrap();
                     assert!(got.starts_with(quote as char) && got.ends_with(quote as char));
                     if raw == b"a\x00b\x1fc\x7fd\"e\\f'g\nh\ri\tj" && quote == b'"' {

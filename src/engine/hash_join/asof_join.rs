@@ -142,38 +142,72 @@ impl<'a> MatchChunkEmitter<'a> {
     }
 }
 
-/// Emits `(l_refs, r_refs)` into `sink` in `BATCH_SIZE` chunks directly from a `Vec` of pairs.
-#[allow(clippy::too_many_arguments)]
-fn drain_pairs_to_sink(
-    pairs: &[(PackedRowRef, PackedRowRef)],
-    l_cache: &ArenaGatherCache<'_>,
-    r_cache: &ArenaGatherCache<'_>,
-    l_schema: &[LogicalType],
-    r_schema: &[LogicalType],
-    acct: Option<&Arc<dyn BudgetAccount>>,
-    seq: &mut u64,
-    cancel: &dyn CancelToken,
-    sink: &mut dyn BatchSink,
-) -> Result<(), EngineError> {
-    let mut l_buf = Vec::with_capacity(BATCH_SIZE.min(pairs.len()));
-    let mut r_buf = Vec::with_capacity(BATCH_SIZE.min(pairs.len()));
-    for chunk in pairs.chunks(BATCH_SIZE) {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        l_buf.clear();
-        r_buf.clear();
-        for &(l, r) in chunk {
-            l_buf.push(l);
-            r_buf.push(r);
-        }
-        let batch = gather_packed_pairs(
-            l_cache, l_schema, &l_buf, r_cache, r_schema, &r_buf, *seq, acct,
-        )?;
-        *seq += 1;
-        sink.push_batch(batch)?;
+#[derive(Clone, Copy)]
+struct AsofExecCtx<'a> {
+    l_arena: &'a PinnedBatchArena<'a>,
+    r_arena: &'a PinnedBatchArena<'a>,
+    l_cache: &'a ArenaGatherCache<'a>,
+    r_cache: &'a ArenaGatherCache<'a>,
+    l_schema: &'a [LogicalType],
+    r_schema: &'a [LogicalType],
+    spec: &'a JoinSpec,
+    asof: AsofSpec,
+    domain: PhysicalKeyDomain,
+    tol: ScaledTolerance,
+    is_left: bool,
+    l_gate: Option<&'a [[u64; 32]]>,
+    seed: u64,
+    exec: &'a dyn Executor,
+    cancel: &'a dyn CancelToken,
+    acct: Option<&'a Arc<dyn BudgetAccount>>,
+}
+
+impl<'a> AsofExecCtx<'a> {
+    #[inline]
+    fn new_emitter(&self) -> MatchChunkEmitter<'a> {
+        MatchChunkEmitter::new(
+            self.l_cache,
+            self.r_cache,
+            self.l_schema,
+            self.r_schema,
+            self.acct.cloned(),
+        )
     }
-    Ok(())
+
+    /// Emits `(l_refs, r_refs)` into `sink` in `BATCH_SIZE` chunks directly from a slice of pairs.
+    fn drain_pairs(
+        &self,
+        pairs: &[(PackedRowRef, PackedRowRef)],
+        seq: &mut u64,
+        sink: &mut dyn BatchSink,
+    ) -> Result<(), EngineError> {
+        let mut l_buf = Vec::with_capacity(BATCH_SIZE.min(pairs.len()));
+        let mut r_buf = Vec::with_capacity(BATCH_SIZE.min(pairs.len()));
+        for chunk in pairs.chunks(BATCH_SIZE) {
+            if self.cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            l_buf.clear();
+            r_buf.clear();
+            for &(l, r) in chunk {
+                l_buf.push(l);
+                r_buf.push(r);
+            }
+            let batch = gather_packed_pairs(
+                self.l_cache,
+                self.l_schema,
+                &l_buf,
+                self.r_cache,
+                self.r_schema,
+                &r_buf,
+                *seq,
+                self.acct,
+            )?;
+            *seq += 1;
+            sink.push_batch(batch)?;
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -503,25 +537,29 @@ fn reset_pair_buf<T>(buf: &mut Vec<T>, is_last: bool) {
 /// tiered ASOF joins (`AsOfEntry16`/`24`/`32`).
 #[allow(clippy::too_many_arguments)]
 fn run_parallel_asof_partitions<E: Send>(
+    ctx: AsofExecCtx<'_>,
     l_parts: Vec<Vec<E>>,
     r_parts: Vec<Vec<E>>,
-    l_cache: &ArenaGatherCache<'_>,
-    r_cache: &ArenaGatherCache<'_>,
-    l_schema: &[LogicalType],
-    r_schema: &[LogicalType],
     unmatched_left: Vec<PackedRowRef>,
     unmatched_held: usize,
     scratch_reserved: usize,
-    is_left: bool,
     workers: usize,
     res: &MemoryReservation,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-    acct: Option<&Arc<dyn BudgetAccount>>,
     sink: &mut dyn BatchSink,
     row_ref: impl Fn(&E) -> PackedRowRef + Sync,
     merge_part: impl Fn(&mut [E], &mut [E], &mut Vec<E>, &mut Vec<(PackedRowRef, PackedRowRef)>) + Sync,
 ) -> Result<(), EngineError> {
+    let AsofExecCtx {
+        l_cache,
+        r_cache,
+        l_schema,
+        r_schema,
+        is_left,
+        exec,
+        cancel,
+        acct,
+        ..
+    } = ctx;
     let num_parts = l_parts.len();
     let l_parts_ref = &SyncLock::new(l_parts);
     let r_parts_ref = &SyncLock::new(r_parts);
@@ -582,9 +620,7 @@ fn run_parallel_asof_partitions<E: Send>(
 
     let mut seq = 0u64;
     for (pairs, withheld_bytes) in collected.into_inner() {
-        drain_pairs_to_sink(
-            &pairs, l_cache, r_cache, l_schema, r_schema, acct, &mut seq, cancel, sink,
-        )?;
+        ctx.drain_pairs(&pairs, &mut seq, sink)?;
         drop(pairs);
         res.release(withheld_bytes);
     }
@@ -624,25 +660,23 @@ struct TinyProbeSlot {
     l_ref: PackedRowRef,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_tiny_probe_asof(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    l_cache: &ArenaGatherCache<'_>,
-    r_cache: &ArenaGatherCache<'_>,
-    l_schema: &[LogicalType],
-    r_schema: &[LogicalType],
-    spec: &JoinSpec,
-    asof: AsofSpec,
-    domain: PhysicalKeyDomain,
-    tol: ScaledTolerance,
+    ctx: AsofExecCtx<'_>,
     eq_tier: EqKeyTier,
-    is_left: bool,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-    acct: Option<&Arc<dyn BudgetAccount>>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
+    let AsofExecCtx {
+        l_arena,
+        r_arena,
+        spec,
+        asof,
+        domain,
+        tol,
+        is_left,
+        exec,
+        cancel,
+        ..
+    } = ctx;
     let inv_dir = matches!(asof.cmp, AsofCmp::Le | AsofCmp::Lt);
     let allow_eq = matches!(asof.cmp, AsofCmp::Ge | AsofCmp::Le);
     let has_eq = eq_tier != EqKeyTier::None;
@@ -691,9 +725,7 @@ fn execute_tiny_probe_asof(
                 .map(|l| (l, PackedRowRef::UNMATCHED))
                 .collect();
             let mut seq = 0u64;
-            drain_pairs_to_sink(
-                &pairs, l_cache, r_cache, l_schema, r_schema, acct, &mut seq, cancel, sink,
-            )?;
+            ctx.drain_pairs(&pairs, &mut seq, sink)?;
         }
         return Ok(());
     }
@@ -819,38 +851,34 @@ fn execute_tiny_probe_asof(
         }
     }
     let mut seq = 0u64;
-    drain_pairs_to_sink(
-        &pairs, l_cache, r_cache, l_schema, r_schema, acct, &mut seq, cancel, sink,
-    )
+    ctx.drain_pairs(&pairs, &mut seq, sink)
 }
 
 // ---------------------------------------------------------------------------
 // Tier 1: AsOfEntry16 (K=0 or <= 32-bit exact eq key, <= 64-bit order key)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn execute_asof_tier16(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    l_cache: &ArenaGatherCache<'_>,
-    r_cache: &ArenaGatherCache<'_>,
-    l_schema: &[LogicalType],
-    r_schema: &[LogicalType],
-    spec: &JoinSpec,
-    asof: AsofSpec,
-    domain: PhysicalKeyDomain,
-    tol: ScaledTolerance,
+    ctx: AsofExecCtx<'_>,
     has_eq: bool,
-    is_left: bool,
-    l_gate: Option<&[[u64; 32]]>,
-    seed: u64,
     can_spill: bool,
     res: &MemoryReservation,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-    acct: Option<&Arc<dyn BudgetAccount>>,
     sink: &mut dyn BatchSink,
 ) -> Result<AsofTierOutcome, EngineError> {
+    let AsofExecCtx {
+        l_arena,
+        r_arena,
+        spec,
+        asof,
+        domain,
+        tol,
+        is_left,
+        l_gate,
+        seed,
+        exec,
+        cancel,
+        ..
+    } = ctx;
     let inv_dir = matches!(asof.cmp, AsofCmp::Le | AsofCmp::Lt);
     let total = l_arena.total_rows().max(r_arena.total_rows());
     let num_parts = choose_partition_count(total, has_eq);
@@ -976,7 +1004,7 @@ fn execute_asof_tier16(
         let pair_sz = core::mem::size_of::<(PackedRowRef, PackedRowRef)>();
         let mut scratch = Vec::new();
         let mut out_pairs = Vec::with_capacity(BATCH_SIZE);
-        let mut emit = MatchChunkEmitter::new(l_cache, r_cache, l_schema, r_schema, acct.cloned());
+        let mut emit = ctx.new_emitter();
         for p in 0..num_parts {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
@@ -1070,21 +1098,14 @@ fn execute_asof_tier16(
     }
 
     run_parallel_asof_partitions(
+        ctx,
         l_parts,
         r_parts,
-        l_cache,
-        r_cache,
-        l_schema,
-        r_schema,
         unmatched_left,
         unmatched_held,
         scratch_reserved,
-        is_left,
         workers,
         res,
-        exec,
-        cancel,
-        acct,
         sink,
         |e| e.row_ref,
         |lp, rp, scratch, local_pairs| {
@@ -1126,29 +1147,27 @@ fn domain_flat_i64_unscaled(domain: PhysicalKeyDomain, col_ty: &LogicalType) -> 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_asof_tier24(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    l_cache: &ArenaGatherCache<'_>,
-    r_cache: &ArenaGatherCache<'_>,
-    l_schema: &[LogicalType],
-    r_schema: &[LogicalType],
-    spec: &JoinSpec,
-    asof: AsofSpec,
-    domain: PhysicalKeyDomain,
-    tol: ScaledTolerance,
+    ctx: AsofExecCtx<'_>,
     is_hashed: bool,
-    is_left: bool,
-    l_gate: Option<&[[u64; 32]]>,
-    seed: u64,
     can_spill: bool,
     res: &MemoryReservation,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-    acct: Option<&Arc<dyn BudgetAccount>>,
     sink: &mut dyn BatchSink,
 ) -> Result<AsofTierOutcome, EngineError> {
+    let AsofExecCtx {
+        l_arena,
+        r_arena,
+        spec,
+        asof,
+        domain,
+        tol,
+        is_left,
+        l_gate,
+        seed,
+        exec,
+        cancel,
+        ..
+    } = ctx;
     let inv_dir = matches!(asof.cmp, AsofCmp::Le | AsofCmp::Lt);
     let cmp_mode = spec.dialect.cmp_mode();
     let total = l_arena.total_rows().max(r_arena.total_rows());
@@ -1356,7 +1375,7 @@ fn execute_asof_tier24(
         debug_assert!(num_parts >= 1);
         let pair_sz = core::mem::size_of::<(PackedRowRef, PackedRowRef)>();
         let mut scratch = Vec::new();
-        let mut emit = MatchChunkEmitter::new(l_cache, r_cache, l_schema, r_schema, acct.cloned());
+        let mut emit = ctx.new_emitter();
         let mut out_l = Vec::new();
         let mut out_r = Vec::new();
         let mut out_pairs = Vec::new();
@@ -1489,7 +1508,14 @@ fn execute_asof_tier24(
                     }
                     if lc.len() == BATCH_SIZE && emit.l_refs.is_empty() {
                         let batch = gather_packed_pairs(
-                            l_cache, l_schema, lc, r_cache, r_schema, rc, emit.seq, acct,
+                            ctx.l_cache,
+                            ctx.l_schema,
+                            lc,
+                            ctx.r_cache,
+                            ctx.r_schema,
+                            rc,
+                            emit.seq,
+                            ctx.acct,
                         )?;
                         emit.seq += 1;
                         sink.push_batch(batch)?;
@@ -1524,21 +1550,14 @@ fn execute_asof_tier24(
     }
 
     run_parallel_asof_partitions(
+        ctx,
         l_parts,
         r_parts,
-        l_cache,
-        r_cache,
-        l_schema,
-        r_schema,
         unmatched_left,
         unmatched_held,
         scratch_reserved,
-        is_left,
         workers,
         res,
-        exec,
-        cancel,
-        acct,
         sink,
         |e| e.row_ref,
         |lp, rp, scratch, local_pairs| {
@@ -1590,28 +1609,26 @@ fn execute_asof_tier24(
 // Tier 3: AsOfEntry32 (Wide 128-bit order keys: Decimal128, mixed Int/Float, non-ns TS)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn execute_asof_tier32(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    l_cache: &ArenaGatherCache<'_>,
-    r_cache: &ArenaGatherCache<'_>,
-    l_schema: &[LogicalType],
-    r_schema: &[LogicalType],
-    spec: &JoinSpec,
-    asof: AsofSpec,
-    domain: PhysicalKeyDomain,
-    tol: ScaledTolerance,
+    ctx: AsofExecCtx<'_>,
     eq_tier: EqKeyTier,
-    is_left: bool,
-    l_gate: Option<&[[u64; 32]]>,
-    seed: u64,
     res: &MemoryReservation,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-    acct: Option<&Arc<dyn BudgetAccount>>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
+    let AsofExecCtx {
+        l_arena,
+        r_arena,
+        spec,
+        asof,
+        domain,
+        tol,
+        is_left,
+        l_gate,
+        seed,
+        exec,
+        cancel,
+        ..
+    } = ctx;
     let inv_dir = matches!(asof.cmp, AsofCmp::Le | AsofCmp::Lt);
     let cmp_mode = spec.dialect.cmp_mode();
     let has_eq = eq_tier != EqKeyTier::None;
@@ -1764,7 +1781,7 @@ fn execute_asof_tier32(
         let pair_sz = core::mem::size_of::<(PackedRowRef, PackedRowRef)>();
         let mut scratch = Vec::new();
         let mut out_pairs = Vec::with_capacity(BATCH_SIZE);
-        let mut emit = MatchChunkEmitter::new(l_cache, r_cache, l_schema, r_schema, acct.cloned());
+        let mut emit = ctx.new_emitter();
         for p in 0..num_parts {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
@@ -1884,21 +1901,14 @@ fn execute_asof_tier32(
     }
 
     run_parallel_asof_partitions(
+        ctx,
         l_parts,
         r_parts,
-        l_cache,
-        r_cache,
-        l_schema,
-        r_schema,
         unmatched_left,
         unmatched_held,
         scratch_reserved,
-        is_left,
         workers,
         res,
-        exec,
-        cancel,
-        acct,
         sink,
         |e| e.row_ref,
         |lp, rp, scratch, local_pairs| {
@@ -1985,26 +1995,26 @@ fn order_prefix_for_col(col: &ColumnVector<'_>, phys: usize) -> u64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_asof_generic(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    l_cache: &ArenaGatherCache<'_>,
-    r_cache: &ArenaGatherCache<'_>,
-    l_schema: &[LogicalType],
-    r_schema: &[LogicalType],
-    spec: &JoinSpec,
-    asof: AsofSpec,
+    ctx: AsofExecCtx<'_>,
     mut runtime_cat: Option<OrderKeyCategory>,
     mut runtime_tz: Option<u16>,
-    is_left: bool,
-    l_gate: Option<&[[u64; 32]]>,
-    seed: u64,
     res: &MemoryReservation,
-    cancel: &dyn CancelToken,
-    acct: Option<&Arc<dyn BudgetAccount>>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
+    let AsofExecCtx {
+        l_arena,
+        r_arena,
+        l_schema,
+        r_schema,
+        spec,
+        asof,
+        is_left,
+        l_gate,
+        seed,
+        cancel,
+        ..
+    } = ctx;
     let cmp_mode = spec.dialect.cmp_mode();
     let has_eq = !spec.left_keys.is_empty();
     let mut saw_timestamp = matches!(l_schema[asof.left_col], LogicalType::Timestamp64 { .. })
@@ -2151,7 +2161,7 @@ fn execute_asof_generic(
         }
     };
 
-    let mut emit = MatchChunkEmitter::new(l_cache, r_cache, l_schema, r_schema, acct.cloned());
+    let mut emit = ctx.new_emitter();
     let allow_eq = matches!(asof.cmp, AsofCmp::Ge | AsofCmp::Le);
     let inv_dir = matches!(asof.cmp, AsofCmp::Le | AsofCmp::Lt);
     for_each_matched_hash_group(
@@ -2498,33 +2508,35 @@ impl<'a> SpillRowAssembler<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_asof_spilled(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    l_cache: &ArenaGatherCache<'_>,
-    r_cache: &ArenaGatherCache<'_>,
-    l_schema: &[LogicalType],
-    r_schema: &[LogicalType],
-    spec: &JoinSpec,
-    asof: AsofSpec,
-    domain: PhysicalKeyDomain,
-    tol: ScaledTolerance,
+    ctx: AsofExecCtx<'_>,
     eq_tier: EqKeyTier,
-    is_left: bool,
-    l_gate: Option<&[[u64; 32]]>,
     budget: &BudgetPool,
-    cancel: &dyn CancelToken,
-    acct: Option<&Arc<dyn BudgetAccount>>,
     sink: &mut dyn BatchSink,
 ) -> Result<u64, EngineError> {
+    let AsofExecCtx {
+        l_arena,
+        r_arena,
+        l_cache,
+        r_cache,
+        l_schema,
+        r_schema,
+        spec,
+        asof,
+        domain,
+        tol,
+        is_left,
+        l_gate,
+        cancel,
+        acct,
+        ..
+    } = ctx;
     let inv_dir = matches!(asof.cmp, AsofCmp::Le | AsofCmp::Lt);
     let allow_eq = matches!(asof.cmp, AsofCmp::Ge | AsofCmp::Le);
     let spilled = AtomicU64::new(0);
     let mut seq = 0u64;
     let l_segs = {
-        let mut unmatched_emit = is_left
-            .then(|| MatchChunkEmitter::new(l_cache, r_cache, l_schema, r_schema, acct.cloned()));
+        let mut unmatched_emit = is_left.then(|| ctx.new_emitter());
         let segs = spill_sorted_side(
             l_arena,
             l_cache,
@@ -2846,6 +2858,24 @@ pub(crate) fn execute_asof_merge_join(
     }
     let l_cache = ArenaGatherCache::new(&l_arena, &flat_left);
     let r_cache = ArenaGatherCache::new(&r_arena, &flat_right);
+    let ctx = AsofExecCtx {
+        l_arena: &l_arena,
+        r_arena: &r_arena,
+        l_cache: &l_cache,
+        r_cache: &r_cache,
+        l_schema: &flat_left,
+        r_schema: &flat_right,
+        spec,
+        asof,
+        domain,
+        tol,
+        is_left,
+        l_gate: l_gate.as_deref(),
+        seed: hash_seed,
+        exec,
+        cancel,
+        acct: acct.as_ref(),
+    };
     let eq_tier = classify_eq_key_tier(
         &flat_left,
         &flat_right,
@@ -2931,49 +2961,14 @@ pub(crate) fn execute_asof_merge_join(
         drop(work_res);
         drop(base_res);
         if can_spill {
-            return execute_asof_spilled(
-                &l_arena,
-                &r_arena,
-                &l_cache,
-                &r_cache,
-                &flat_left,
-                &flat_right,
-                spec,
-                asof,
-                domain,
-                tol,
-                eq_tier,
-                is_left,
-                l_gate.as_deref(),
-                budget,
-                cancel,
-                acct.as_ref(),
-                sink,
-            );
+            return execute_asof_spilled(ctx, eq_tier, budget, sink);
         }
         return Err(err);
     }
 
     // Tier 0: Tiny-probe streaming arg_max (|L| <= 128, |R| >= 64 * |L|).
     if is_tiny_probe {
-        execute_tiny_probe_asof(
-            &l_arena,
-            &r_arena,
-            &l_cache,
-            &r_cache,
-            &flat_left,
-            &flat_right,
-            spec,
-            asof,
-            domain,
-            tol,
-            eq_tier,
-            is_left,
-            exec,
-            cancel,
-            acct.as_ref(),
-            sink,
-        )?;
+        execute_tiny_probe_asof(ctx, eq_tier, sink)?;
         drop(work_res);
         drop(base_res);
         return Ok(0);
@@ -2981,91 +2976,26 @@ pub(crate) fn execute_asof_merge_join(
 
     // Tier 1-4 dispatch.
     let outcome = match domain {
-        PhysicalKeyDomain::WideI128 { .. } => execute_asof_tier32(
-            &l_arena,
-            &r_arena,
-            &l_cache,
-            &r_cache,
-            &flat_left,
-            &flat_right,
-            spec,
-            asof,
-            domain,
-            tol,
-            eq_tier,
-            is_left,
-            l_gate.as_deref(),
-            hash_seed,
-            &work_res,
-            exec,
-            cancel,
-            acct.as_ref(),
-            sink,
-        )
-        .map(|()| AsofTierOutcome::Done),
-        PhysicalKeyDomain::Generic => execute_asof_generic(
-            &l_arena,
-            &r_arena,
-            &l_cache,
-            &r_cache,
-            &flat_left,
-            &flat_right,
-            spec,
-            asof,
-            runtime_cat,
-            runtime_tz,
-            is_left,
-            l_gate.as_deref(),
-            hash_seed,
-            &work_res,
-            cancel,
-            acct.as_ref(),
-            sink,
-        )
-        .map(|()| AsofTierOutcome::Done),
+        PhysicalKeyDomain::WideI128 { .. } => {
+            execute_asof_tier32(ctx, eq_tier, &work_res, sink).map(|()| AsofTierOutcome::Done)
+        }
+        PhysicalKeyDomain::Generic => {
+            execute_asof_generic(ctx, runtime_cat, runtime_tz, &work_res, sink)
+                .map(|()| AsofTierOutcome::Done)
+        }
         _ => match eq_tier {
             EqKeyTier::None | EqKeyTier::Exact32 => execute_asof_tier16(
-                &l_arena,
-                &r_arena,
-                &l_cache,
-                &r_cache,
-                &flat_left,
-                &flat_right,
-                spec,
-                asof,
-                domain,
-                tol,
+                ctx,
                 eq_tier == EqKeyTier::Exact32,
-                is_left,
-                l_gate.as_deref(),
-                hash_seed,
                 can_spill,
                 &work_res,
-                exec,
-                cancel,
-                acct.as_ref(),
                 sink,
             ),
             EqKeyTier::Exact64 | EqKeyTier::Hashed => execute_asof_tier24(
-                &l_arena,
-                &r_arena,
-                &l_cache,
-                &r_cache,
-                &flat_left,
-                &flat_right,
-                spec,
-                asof,
-                domain,
-                tol,
+                ctx,
                 eq_tier == EqKeyTier::Hashed,
-                is_left,
-                l_gate.as_deref(),
-                hash_seed,
                 can_spill && eq_tier != EqKeyTier::Hashed,
                 &work_res,
-                exec,
-                cancel,
-                acct.as_ref(),
                 sink,
             ),
         },
@@ -3073,25 +3003,7 @@ pub(crate) fn execute_asof_merge_join(
     if matches!(outcome, AsofTierOutcome::NeedSpill) {
         drop(work_res);
         drop(base_res);
-        return execute_asof_spilled(
-            &l_arena,
-            &r_arena,
-            &l_cache,
-            &r_cache,
-            &flat_left,
-            &flat_right,
-            spec,
-            asof,
-            domain,
-            tol,
-            eq_tier,
-            is_left,
-            l_gate.as_deref(),
-            budget,
-            cancel,
-            acct.as_ref(),
-            sink,
-        );
+        return execute_asof_spilled(ctx, eq_tier, budget, sink);
     }
     debug_assert_eq!(work_res.used(), 0);
     drop(work_res);
@@ -3134,21 +3046,46 @@ mod tests {
     use super::*;
     use crate::engine::pipeline::CollectBatchSink;
     use crate::engine::test_util::{
-        batch_of, make_outline_utf8_col, make_outline_utf8_col_val, variant_col_from_scalars,
+        batch_of, bm_with_nulls, make_outline_utf8_col, make_outline_utf8_col_val,
+        variant_col_from_scalars,
     };
     use crate::host::{InlineExecutor, NeverCancel};
-    use crate::model::columnar::ValidityBitmap;
+
+    fn chunked_pair(
+        n: usize,
+        mut mk: impl FnMut(usize, usize) -> (OwnedBatch, OwnedBatch),
+    ) -> (Vec<OwnedBatch>, Vec<OwnedBatch>) {
+        let (mut lb, mut rb) = (Vec::new(), Vec::new());
+        for start in (0..n).step_by(BATCH_SIZE) {
+            let (l, r) = mk(start, (start + BATCH_SIZE).min(n));
+            lb.push(l);
+            rb.push(r);
+        }
+        (lb, rb)
+    }
 
     #[test]
     fn asof_generic_tier4_releases_disqualified_entries_and_unmatched_before_string_emission() {
-        let run_tight = |lb: &[OwnedBatch],
-                         l_schema: &[LogicalType],
-                         rb: &[OwnedBatch],
-                         r_schema: &[LogicalType],
-                         spec: &JoinSpec,
-                         limit: usize,
-                         seed: u64|
-         -> (Vec<OwnedBatch>, BudgetPool) {
+        let arena_est = |lb: &[OwnedBatch], rb: &[OwnedBatch], n: usize| {
+            let base = PinnedBatchArena::from_batches(lb)
+                .unwrap()
+                .estimated_bytes()
+                + PinnedBatchArena::from_batches(rb)
+                    .unwrap()
+                    .estimated_bytes();
+            let est = base + 2 * n * core::mem::size_of::<AsOfGenericEntry24>();
+            (base, est, est + 1_024)
+        };
+        let verify_tight = |lb: &[OwnedBatch],
+                            l_schema: &[LogicalType],
+                            rb: &[OwnedBatch],
+                            r_schema: &[LogicalType],
+                            spec: &JoinSpec,
+                            limit: usize,
+                            seed: u64,
+                            expected_total: usize,
+                            expected_matched: usize,
+                            check_row: fn(&OwnedBatch, usize) -> bool| {
             let pool = BudgetPool::new(limit, None);
             let mut sink = CollectBatchSink::new();
             let spilled = execute_asof_merge_join(
@@ -3165,22 +3102,29 @@ mod tests {
             )
             .unwrap();
             assert_eq!(spilled, 0);
-            (sink.into_batches(), pool)
-        };
-        let arena_est = |lb: &[OwnedBatch], rb: &[OwnedBatch], n: usize| {
-            let base = PinnedBatchArena::from_batches(lb)
-                .unwrap()
-                .estimated_bytes()
-                + PinnedBatchArena::from_batches(rb)
-                    .unwrap()
-                    .estimated_bytes();
-            let est = base + 2 * n * core::mem::size_of::<AsOfGenericEntry24>();
-            (base, est, est + 1_024)
+            let out = sink.into_batches();
+            let (mut total, mut matched) = (0usize, 0usize);
+            for b in &out {
+                for r in 0..b.len() {
+                    matched += usize::from(check_row(b, r));
+                    total += 1;
+                }
+            }
+            assert_eq!(
+                (total, matched, total - matched),
+                (
+                    expected_total,
+                    expected_matched,
+                    expected_total - expected_matched
+                )
+            );
+            drop(out);
+            assert_eq!(pool.used(), 0);
         };
 
         // 1. `Utf8` order keys with `AsofLeft`: 1,200 qualified + 1,200 disqualified NULL rows.
         {
-            let n = 2_400usize;
+            let (n, expected_matched) = (2_400usize, 1_200usize);
             let keys: Vec<alloc::string::String> =
                 (0..n).map(|i| alloc::format!("k{i:06}")).collect();
             let payloads: Vec<alloc::string::String> = (0..n)
@@ -3188,30 +3132,23 @@ mod tests {
                 .collect();
             assert_eq!(payloads[0].len(), 47);
 
-            let (mut lb, mut rb, mut expected_matched) = (Vec::new(), Vec::new(), 0usize);
-            for start in (0..n).step_by(BATCH_SIZE) {
-                let end = (start + BATCH_SIZE).min(n);
+            let (lb, rb) = chunked_pair(n, |start, end| {
                 let len = end - start;
-                let mut val = ValidityBitmap::all_valid(len);
-                for local in 0..len {
-                    if (start + local) % 2 == 1 {
-                        val.set_null(local);
-                    } else {
-                        expected_matched += 1;
-                    }
-                }
-                lb.push(batch_of(
-                    vec![
-                        make_outline_utf8_col_val(&keys[start..end], Some(val.clone())),
-                        make_outline_utf8_col(&payloads[start..end]),
-                    ],
-                    len,
-                ));
-                rb.push(batch_of(
-                    vec![make_outline_utf8_col_val(&keys[start..end], Some(val))],
-                    len,
-                ));
-            }
+                let val = bm_with_nulls(len, (0..len).filter(|local| (start + local) % 2 == 1));
+                (
+                    batch_of(
+                        vec![
+                            make_outline_utf8_col_val(&keys[start..end], Some(val.clone())),
+                            make_outline_utf8_col(&payloads[start..end]),
+                        ],
+                        len,
+                    ),
+                    batch_of(
+                        vec![make_outline_utf8_col_val(&keys[start..end], Some(val))],
+                        len,
+                    ),
+                )
+            });
             let mut spec = JoinSpec::new(JoinKind::AsofLeft, vec![], vec![]);
             spec.asof = Some(AsofSpec {
                 left_col: 0,
@@ -3219,11 +3156,10 @@ mod tests {
                 cmp: AsofCmp::Ge,
                 tolerance: None,
             });
-
             let (base, _, limit) = arena_est(&lb, &rb, n);
             let unmatched_held = (n - expected_matched) * core::mem::size_of::<PackedRowRef>();
             assert!(base + n * 47 + unmatched_held > limit);
-            let (out, pool) = run_tight(
+            verify_tight(
                 &lb,
                 &[LogicalType::Utf8, LogicalType::Utf8],
                 &rb,
@@ -3231,30 +3167,22 @@ mod tests {
                 &spec,
                 limit,
                 1,
-            );
-            let (mut total, mut matched, mut unmatched) = (0usize, 0usize, 0usize);
-            for b in &out {
-                for r in 0..b.len() {
+                n,
+                expected_matched,
+                |b, r| {
                     let (lk, rk) = (
                         b.columns[0].slice_row_typed_scalar(r),
                         b.columns[2].slice_row_typed_scalar(r),
                     );
                     if lk == ScalarValue::Null {
                         assert_eq!(rk, ScalarValue::Null);
-                        unmatched += 1;
+                        false
                     } else {
                         assert_eq!(rk, lk);
-                        matched += 1;
+                        true
                     }
-                    total += 1;
-                }
-            }
-            assert_eq!(
-                (total, matched, unmatched),
-                (n, expected_matched, n - expected_matched)
+                },
             );
-            drop(out);
-            assert_eq!(pool.used(), 0);
         }
 
         // 2. `Variant` order keys with `Utf8` equality key and `AsofLeft`.
@@ -3267,9 +3195,7 @@ mod tests {
                 .collect();
             assert_eq!(payloads[0].len(), 28);
 
-            let (mut lb, mut rb) = (Vec::new(), Vec::new());
-            for start in (0..n).step_by(BATCH_SIZE) {
-                let end = (start + BATCH_SIZE).min(n);
+            let (lb, rb) = chunked_pair(n, |start, end| {
                 let len = end - start;
                 let l_ord: Vec<ScalarValue> = (start..end)
                     .map(|i| {
@@ -3291,22 +3217,24 @@ mod tests {
                         }
                     })
                     .collect();
-                lb.push(batch_of(
-                    vec![
-                        make_outline_utf8_col(&eq_keys[start..end]),
-                        variant_col_from_scalars(&l_ord),
-                        make_outline_utf8_col(&payloads[start..end]),
-                    ],
-                    len,
-                ));
-                rb.push(batch_of(
-                    vec![
-                        make_outline_utf8_col(&eq_keys[start..end]),
-                        variant_col_from_scalars(&r_ord),
-                    ],
-                    len,
-                ));
-            }
+                (
+                    batch_of(
+                        vec![
+                            make_outline_utf8_col(&eq_keys[start..end]),
+                            variant_col_from_scalars(&l_ord),
+                            make_outline_utf8_col(&payloads[start..end]),
+                        ],
+                        len,
+                    ),
+                    batch_of(
+                        vec![
+                            make_outline_utf8_col(&eq_keys[start..end]),
+                            variant_col_from_scalars(&r_ord),
+                        ],
+                        len,
+                    ),
+                )
+            });
             let mut spec = JoinSpec::new(JoinKind::AsofLeft, vec![0], vec![0]);
             spec.asof = Some(AsofSpec {
                 left_col: 1,
@@ -3314,10 +3242,9 @@ mod tests {
                 cmp: AsofCmp::Ge,
                 tolerance: None,
             });
-
             let (_, est, limit) = arena_est(&lb, &rb, n);
             assert!(est + BATCH_SIZE * 28 > limit);
-            let (out, pool) = run_tight(
+            verify_tight(
                 &lb,
                 &[LogicalType::Utf8, LogicalType::Variant, LogicalType::Utf8],
                 &rb,
@@ -3325,10 +3252,9 @@ mod tests {
                 &spec,
                 limit,
                 3,
-            );
-            let (mut total, mut matched, mut unmatched) = (0usize, 0usize, 0usize);
-            for b in &out {
-                for r in 0..b.len() {
+                n,
+                qual_count,
+                |b, r| {
                     let (leq, lord, req, rord) = (
                         b.columns[0].slice_row_typed_scalar(r),
                         b.columns[1].slice_row_typed_scalar(r),
@@ -3337,17 +3263,13 @@ mod tests {
                     );
                     if let ScalarValue::Int64(v) = lord {
                         assert_eq!((req, rord), (leq, ScalarValue::Int64(v)));
-                        matched += 1;
+                        true
                     } else {
                         assert_eq!((req, rord), (ScalarValue::Null, ScalarValue::Null));
-                        unmatched += 1;
+                        false
                     }
-                    total += 1;
-                }
-            }
-            assert_eq!((total, matched, unmatched), (n, qual_count, n - qual_count));
-            drop(out);
-            assert_eq!(pool.used(), 0);
+                },
+            );
         }
     }
 }

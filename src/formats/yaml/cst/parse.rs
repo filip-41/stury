@@ -632,6 +632,27 @@ impl CstPolicy {
         }
         Ok(())
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_leaf_node(
+        s: &mut CstBuilder,
+        sk: SK,
+        nf: u16,
+        tk: TK,
+        tf: u8,
+        start: usize,
+        len: usize,
+        props: Vec<PendingProp>,
+        pending: &mut Vec<TriviaPiece>,
+        trail: &[TriviaPiece],
+    ) -> Result<(), EE> {
+        s.start_node(sk, nf, 0)?;
+        Self::emit_props(s, props)?;
+        s.push_token(tk, tf, SpanRef::source(start, len)?, pending, trail)?;
+        pending.clear();
+        s.finish_node()?;
+        Ok(())
+    }
 }
 
 #[cfg(feature = "cst")]
@@ -704,17 +725,18 @@ impl YamlModePolicy for CstPolicy {
         pending: &mut Vec<TriviaPiece>,
         trail: &[TriviaPiece],
     ) -> Result<(), EE> {
-        s.start_node(SK::YAML_DIRECTIVE, 0, 0)?;
-        s.push_token(
+        Self::emit_leaf_node(
+            s,
+            SK::YAML_DIRECTIVE,
+            0,
             TK::DIRECTIVE,
             0,
-            SpanRef::source(start, end - start)?,
+            start,
+            end - start,
+            Vec::new(),
             pending,
             trail,
-        )?;
-        pending.clear();
-        s.finish_node()?;
-        Ok(())
+        )
     }
     fn start_container(
         s: &mut Self::Sink,
@@ -775,12 +797,7 @@ impl YamlModePolicy for CstPolicy {
         pending: &mut Vec<TriviaPiece>,
         trail: &[TriviaPiece],
     ) -> Result<(), EE> {
-        s.start_node(SK::SCALAR, 0, 0)?;
-        Self::emit_props(s, props)?;
-        s.push_token(TK::NULL, 0, SpanRef::source(pos, 0)?, pending, trail)?;
-        pending.clear();
-        s.finish_node()?;
-        Ok(())
+        Self::emit_leaf_node(s, SK::SCALAR, 0, TK::NULL, 0, pos, 0, props, pending, trail)
     }
     fn on_alias(
         s: &mut Self::Sink,
@@ -790,17 +807,19 @@ impl YamlModePolicy for CstPolicy {
         pending: &mut Vec<TriviaPiece>,
         trail: &[TriviaPiece],
     ) -> Result<(), EE> {
-        s.start_node(SK::YAML_ALIAS, if flow { NF::FLOW } else { 0 }, 0)?;
-        s.push_token(
+        let nf = if flow { NF::FLOW } else { 0 };
+        Self::emit_leaf_node(
+            s,
+            SK::YAML_ALIAS,
+            nf,
             TK::ALIAS,
             0,
-            SpanRef::source(start, end - start)?,
+            start,
+            end - start,
+            Vec::new(),
             pending,
             trail,
-        )?;
-        pending.clear();
-        s.finish_node()?;
-        Ok(())
+        )
     }
     fn on_scalar(
         s: &mut Self::Sink,
@@ -814,18 +833,19 @@ impl YamlModePolicy for CstPolicy {
         pending: &mut Vec<TriviaPiece>,
         trail: &[TriviaPiece],
     ) -> Result<(), EE> {
-        s.start_node(SK::SCALAR, if flow { NF::FLOW } else { 0 }, 0)?;
-        Self::emit_props(s, props)?;
-        s.push_token(
+        let nf = if flow { NF::FLOW } else { 0 };
+        Self::emit_leaf_node(
+            s,
+            SK::SCALAR,
+            nf,
             kind,
             flags,
-            SpanRef::source(start, end - start)?,
+            start,
+            end - start,
+            props,
             pending,
             trail,
-        )?;
-        pending.clear();
-        s.finish_node()?;
-        Ok(())
+        )
     }
 }
 

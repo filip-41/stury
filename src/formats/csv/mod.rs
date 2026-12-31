@@ -381,6 +381,58 @@ mod tests {
         read_csv_batches(src, opts, None, Vec::new(), &InlineExecutor, &NeverCancel)
     }
 
+    fn simple_schema(cols: impl IntoIterator<Item = (String, LogicalType)>) -> CsvSchema {
+        CsvSchema {
+            columns: cols
+                .into_iter()
+                .map(|(name, logical_type)| CsvColumn { name, logical_type })
+                .collect(),
+            delimiter: b',',
+            quote: b'"',
+            has_header: false,
+            data_start: 0,
+        }
+    }
+
+    fn read_with_schema<'a>(
+        src: &'a [u8],
+        schema: CsvSchema,
+        reject_errors: bool,
+    ) -> Result<Vec<VectorBatch<'a>>, CsvError> {
+        read_csv_batches_with_schema(
+            src,
+            schema,
+            CsvOptions {
+                reject_errors,
+                ..CsvOptions::default()
+            },
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+    }
+
+    fn open_ra_src(
+        reader: Arc<dyn ReadAt>,
+        schema: CsvSchema,
+        opts: CsvOptions,
+        proj: Option<&[usize]>,
+        budget: &Arc<TestBudget>,
+    ) -> CsvReadAtSource {
+        CsvReadAtSource::new(
+            reader,
+            schema,
+            opts,
+            proj,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap()
+        .with_budget(budget.as_account())
+    }
+
     fn collect_rows(batches: &[VectorBatch<'_>]) -> Vec<Vec<ScalarValue>> {
         batches
             .iter()
@@ -572,51 +624,17 @@ mod tests {
 
     #[test]
     fn reject_errors_strict_vs_lenient_and_cancel() {
-        let schema = CsvSchema {
-            columns: vec![
-                CsvColumn {
-                    name: String::from("a"),
-                    logical_type: LogicalType::Int64,
-                },
-                CsvColumn {
-                    name: String::from("b"),
-                    logical_type: LogicalType::Utf8,
-                },
-            ],
-            delimiter: b',',
-            quote: b'"',
-            has_header: false,
-            data_start: 0,
-        };
-        let strict = CsvOptions {
-            reject_errors: true,
-            ..CsvOptions::default()
-        };
-        let type_err = read_csv_batches_with_schema(
-            b"1,ok\nbad,row2\n",
-            schema.clone(),
-            strict.clone(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap_err();
+        let schema = simple_schema([
+            (String::from("a"), LogicalType::Int64),
+            (String::from("b"), LogicalType::Utf8),
+        ]);
+        let type_err = read_with_schema(b"1,ok\nbad,row2\n", schema.clone(), true).unwrap_err();
         assert!(matches!(
             type_err,
             CsvError::TypeParseError { column: 0, .. }
         ));
 
-        let col_err = read_csv_batches_with_schema(
-            b"1,ok\n3\n",
-            schema.clone(),
-            strict,
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap_err();
+        let col_err = read_with_schema(b"1,ok\n3\n", schema.clone(), true).unwrap_err();
         assert!(matches!(
             col_err,
             CsvError::ColumnCountMismatch {
@@ -626,19 +644,7 @@ mod tests {
             }
         ));
 
-        let lenient = read_csv_batches_with_schema(
-            b"1,ok\nbad,row2\n3\n",
-            schema,
-            CsvOptions {
-                reject_errors: false,
-                ..CsvOptions::default()
-            },
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        let lenient = read_with_schema(b"1,ok\nbad,row2\n3\n", schema, false).unwrap();
         assert_eq!(
             collect_rows(&lenient),
             vec![
@@ -733,19 +739,6 @@ mod tests {
             assert!(reader_raw.max_read.load(Ordering::Relaxed) <= bytes.len().min(32 * 1024 + 3));
         }
 
-        let open_src = |proj: Option<&[usize]>, opts: CsvOptions, budget: &Arc<TestBudget>| {
-            CsvReadAtSource::new(
-                Arc::clone(&reader),
-                sniffed.clone(),
-                opts,
-                proj,
-                Vec::new(),
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap()
-            .with_budget(budget.as_account())
-        };
         let opts_128 = CsvOptions {
             chunk_size: 128,
             ..CsvOptions::default()
@@ -753,7 +746,13 @@ mod tests {
 
         // Full projection reserves budget for >12B strings and releases exact bytes on drop.
         let budget = TestBudget::with_limit(64 * 1024);
-        let src = open_src(None, opts_128.clone(), &budget);
+        let src = open_ra_src(
+            Arc::clone(&reader),
+            sniffed.clone(),
+            opts_128.clone(),
+            None,
+            &budget,
+        );
         let (mut st, mut batch) = (src.new_worker_state(), src.new_batch());
         while let Some(mut m) = src.claim_morsel() {
             while src
@@ -770,7 +769,13 @@ mod tests {
 
         // Inline-only projection (`[0, 1]`) allocates zero StringView buffers; slab pool uses 128B.
         let slab_budget = TestBudget::with_limit(128);
-        let src_in = open_src(Some(&[0, 1]), opts_128.clone(), &slab_budget);
+        let src_in = open_ra_src(
+            Arc::clone(&reader),
+            sniffed.clone(),
+            opts_128.clone(),
+            Some(&[0, 1]),
+            &slab_budget,
+        );
         let (mut st_in, mut b_in) = (src_in.new_worker_state(), src_in.new_batch());
         while let Some(mut m) = src_in.claim_morsel() {
             while src_in
@@ -792,7 +797,7 @@ mod tests {
         // Zero-byte budget rejects both slab acquisition and out-of-line >12B strings with OOM.
         let zero = TestBudget::with_limit(0);
         for (proj, opts) in [(Some(&[0, 1][..]), opts_128), (None, CsvOptions::default())] {
-            let src_oom = open_src(proj, opts, &zero);
+            let src_oom = open_ra_src(Arc::clone(&reader), sniffed.clone(), opts, proj, &zero);
             let (mut s, mut b, mut m) = (
                 src_oom.new_worker_state(),
                 src_oom.new_batch(),
@@ -944,17 +949,7 @@ mod tests {
         let reader: Arc<dyn ReadAt> = Arc::new(TestReadAt::new(raw));
         let budget = TestBudget::with_limit(256 * 1024 + 8 * 1024);
         let schema = sniff_csv_read_at(reader.as_ref(), &opts).unwrap();
-        let src = CsvReadAtSource::new(
-            reader,
-            schema,
-            opts.clone(),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap()
-        .with_budget(budget.as_account());
+        let src = open_ra_src(reader, schema, opts.clone(), None, &budget);
         let (mut st, mut batch, mut m) = (
             src.new_worker_state(),
             src.new_batch(),
@@ -974,17 +969,7 @@ mod tests {
         let ext_reader: Arc<dyn ReadAt> = Arc::new(TestReadAt::new(big_row));
         let ext_budget = TestBudget::with_limit(256 * 1024 + 64 * 1024);
         let ext_schema = sniff_csv_read_at(ext_reader.as_ref(), &opts).unwrap();
-        let ext_src = CsvReadAtSource::new(
-            ext_reader,
-            ext_schema,
-            opts,
-            Some(&[0]),
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap()
-        .with_budget(ext_budget.as_account());
+        let ext_src = open_ra_src(ext_reader, ext_schema, opts, Some(&[0]), &ext_budget);
         let (mut ext_st, mut ext_batch, mut ext_m) = (
             ext_src.new_worker_state(),
             ext_src.new_batch(),
@@ -1038,18 +1023,8 @@ mod tests {
 
     #[test]
     fn wide_schema_scales_batch_rows_and_caps_worker_spans() {
-        let mk_schema = |ncols: usize| CsvSchema {
-            columns: (0..ncols)
-                .map(|i| CsvColumn {
-                    name: format!("c{i}"),
-                    logical_type: LogicalType::Int64,
-                })
-                .collect(),
-            delimiter: b',',
-            quote: b'"',
-            has_header: false,
-            data_start: 0,
-        };
+        let mk_schema =
+            |ncols: usize| simple_schema((0..ncols).map(|i| (format!("c{i}"), LogicalType::Int64)));
         let normal_plan =
             decode::CsvScanPlan::new(mk_schema(32), CsvOptions::default(), None, Vec::new())
                 .unwrap();

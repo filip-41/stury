@@ -1886,8 +1886,8 @@ mod tests {
     use super::super::merge::{sort_batches, sort_batches_with_budget};
     use super::*;
     use crate::engine::test_util::{
-        col_f64, col_i64, col_u64, i64_batch, i64_batch_seq, make_outline_utf8_col,
-        make_outline_utf8_col_val, total_rows, xorshift64,
+        bm_with_nulls, col_f64, col_i64, col_u64, i64_batch, i64_batch_seq, make_outline_utf8_col,
+        make_outline_utf8_col_val, mk_dict_col, total_rows, xorshift64,
     };
     use crate::host::{MemSpillIo, NeverCancel};
     use crate::model::columnar::{
@@ -2080,20 +2080,12 @@ mod tests {
             ));
 
             let n = 192usize;
-            let mut bm = ValidityBitmap::all_valid(n);
-            let (mut i64s, mut u64s, mut i128s) = (
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-                Vec::with_capacity(n),
-            );
-            for i in 0..n {
-                if i.is_multiple_of(19) {
-                    bm.set_null(i);
-                }
-                i64s.push(((n - i) * 7 % 41) as i64);
-                u64s.push((((n - i) as u64) << 40) | (i as u64));
-                i128s.push(((n - i) as i128) * 1000 - 50_000);
-            }
+            let bm = bm_with_nulls(n, (0..n).filter(|i| i.is_multiple_of(19)));
+            let i64s: Vec<i64> = (0..n).map(|i| ((n - i) * 7 % 41) as i64).collect();
+            let u64s: Vec<u64> = (0..n)
+                .map(|i| (((n - i) as u64) << 40) | (i as u64))
+                .collect();
+            let i128s: Vec<i128> = (0..n).map(|i| ((n - i) as i128) * 1000 - 50_000).collect();
             let batch = VectorBatch::dense(
                 vec![
                     ColumnVector::with_validity(
@@ -2285,13 +2277,7 @@ mod tests {
             mk_dict_vals(|i| alloc::format!("ol_long_outline_string_{i:02}")),
         );
         let mk_dc = |ks: Vec<u16>, values: Arc<ColumnVector<'static>>| {
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(ks),
-                    values,
-                },
-            )
+            mk_dict_col(LogicalType::Utf8, DictKeys::U16(ks), values, None)
         };
         let batches: Vec<OwnedBatch> = (0..20u64)
             .map(|bi| {
@@ -2400,11 +2386,10 @@ mod tests {
         let i128s: Vec<i128> = (0..n)
             .map(|_| (xorshift64(&mut seed) as i64) as i128)
             .collect();
-        let mut bm = ValidityBitmap::all_valid(n);
+        let bm = bm_with_nulls(n, (0..n).filter(|i| i.is_multiple_of(17)));
         let strs: Vec<String> = (0..n)
             .map(|i| {
                 if i.is_multiple_of(17) {
-                    bm.set_null(i);
                     String::new()
                 } else {
                     alloc::format!(

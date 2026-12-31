@@ -28,10 +28,7 @@ use stury::ops::inspect::{
     InspectError, InspectOptions, InspectScalarStyle, format_has_detail, inspect_bytes,
     inspect_read_at, inspect_scalar_shape,
 };
-use stury::ops::outline::{
-    BYTES_PER_TOKEN, DEFAULT_BUDGET_BYTES, DEFAULT_MAX_SAMPLE_ROWS, OutlineOptions, PathStyle,
-    outline_bytes, outline_table_source,
-};
+use stury::ops::outline::{PathStyle, outline_bytes, outline_table_source};
 use stury::ops::query::{QueryEngine, SqRunOptions};
 use stury::ops::schema::codegen::CodegenTarget;
 use stury::ops::schema::{
@@ -1412,19 +1409,16 @@ impl ServerState {
 
     fn op_outline(&self, p: &SV) -> Result<SV, OpError> {
         let budget_tokens = opt_pos_usize(p, "budget_tokens")?;
-        let budget_bytes = match (opt_pos_usize(p, "budget_bytes")?, budget_tokens) {
-            (Some(b), _) => b,
-            (None, Some(t)) => t.saturating_mul(BYTES_PER_TOKEN),
-            (None, None) => DEFAULT_BUDGET_BYTES,
-        };
-        let path_style = match opt_str(p, "path_style")? {
-            Some(ps) => PathStyle::from_name(ps).ok_or_else(|| {
-                OpError::invalid(format!(
-                    "unknown path_style '{ps}' (expected jq, sq, or json-pointer)"
-                ))
-            })?,
-            None => PathStyle::Jq,
-        };
+        let budget_bytes = opt_pos_usize(p, "budget_bytes")?;
+        let path_style = opt_str(p, "path_style")?
+            .map(|ps| {
+                PathStyle::from_name(ps).ok_or_else(|| {
+                    OpError::invalid(format!(
+                        "unknown path_style '{ps}' (expected jq, sq, or json-pointer)"
+                    ))
+                })
+            })
+            .transpose()?;
         let want_json = match opt_str(p, "output")? {
             Some("json") => true,
             Some("text") | None => false,
@@ -1434,16 +1428,14 @@ impl ServerState {
                 )));
             }
         };
-        let opts = OutlineOptions {
+        let opts = super::outline::build_outline_options(
             budget_bytes,
             budget_tokens,
-            max_depth: opt_pos_usize(p, "max_depth")?.or(self.opts.max_depth),
-            sample_values: opt_pos_usize(p, "sample_values")?.unwrap_or(3),
-            max_sample_rows: DEFAULT_MAX_SAMPLE_ROWS,
-            max_preview_bytes: 48,
+            opt_pos_usize(p, "max_depth")?.or(self.opts.max_depth),
+            opt_pos_usize(p, "sample_values")?,
             path_style,
-            json: want_json,
-        };
+            want_json,
+        );
 
         let table_opt = opt_str(p, "table")?;
         let path_opt = opt_str(p, "path")?;
@@ -3267,51 +3259,67 @@ mod tests {
         }
     }
 
+    fn col(
+        name: &str,
+        logical_type: stury::model::columnar::LogicalType,
+        nullable: bool,
+    ) -> stury::ops::store::ColumnSpec {
+        stury::ops::store::ColumnSpec {
+            name: name.into(),
+            logical_type,
+            nullable,
+        }
+    }
+
+    fn make_test_db_server(
+        tag: &str,
+        table: &str,
+        cols: Vec<stury::ops::store::ColumnSpec>,
+        pk: Vec<usize>,
+        search_index: Option<(&str, Vec<usize>)>,
+        opts: CliOptions,
+    ) -> (TempDir, Mutex<ServerState>) {
+        use stury::host::OsStoreVfs;
+        use stury::ops::store::{DbOptions, IndexKind};
+
+        let base = TempDir::new(tag);
+        let db = DbEngine::open(
+            Arc::new(OsStoreVfs::new(base.0.clone())),
+            DbOptions::read_write(),
+        )
+        .unwrap();
+        let mut w = db.begin_write().unwrap();
+        w.create_table(table, cols, pk).unwrap();
+        if let Some((idx_name, idx_cols)) = search_index {
+            w.create_index(table, idx_name, idx_cols, IndexKind::Search)
+                .unwrap();
+        }
+        w.commit().unwrap();
+        db.close().unwrap();
+
+        let mut state = ServerState::new(&opts);
+        state.open_warm_db(&base.0.to_string_lossy()).unwrap();
+        (base, Mutex::new(state))
+    }
+
     #[test]
     fn serve_db_stdio_roundtrip() {
         use stury::host::OsStoreVfs;
         use stury::model::columnar::LogicalType;
-        use stury::ops::store::{ColumnSpec, DbOptions, IndexKind};
+        use stury::ops::store::DbOptions;
 
-        let base = TempDir::new("serve-db");
-        {
-            let db = DbEngine::open(
-                Arc::new(OsStoreVfs::new(base.0.clone())),
-                DbOptions::read_write(),
-            )
-            .unwrap();
-            let mut w = db.begin_write().unwrap();
-            w.create_table(
-                "docs",
-                vec![
-                    ColumnSpec {
-                        name: "id".into(),
-                        logical_type: LogicalType::Int64,
-                        nullable: false,
-                    },
-                    ColumnSpec {
-                        name: "title".into(),
-                        logical_type: LogicalType::Utf8,
-                        nullable: false,
-                    },
-                    ColumnSpec {
-                        name: "body".into(),
-                        logical_type: LogicalType::Utf8,
-                        nullable: true,
-                    },
-                ],
-                vec![0],
-            )
-            .unwrap();
-            w.create_index("docs", "idx_docs_text", vec![1, 2], IndexKind::Search)
-                .unwrap();
-            w.commit().unwrap();
-            db.close().unwrap();
-        }
-
-        let mut state = ServerState::new(&CliOptions::default());
-        state.open_warm_db(&base.0.to_string_lossy()).unwrap();
-        let srv = Mutex::new(state);
+        let (base, srv) = make_test_db_server(
+            "serve-db",
+            "docs",
+            vec![
+                col("id", LogicalType::Int64, false),
+                col("title", LogicalType::Utf8, false),
+                col("body", LogicalType::Utf8, true),
+            ],
+            vec![0],
+            Some(("idx_docs_text", vec![1, 2])),
+            CliOptions::default(),
+        );
         let requests = concat!(
             r#"{"id":1,"op":"db_put","table":"docs","row":{"id":1,"title":"Rust guide","body":"zero unsafe storage engine"}}"#,
             "\n",
@@ -3383,9 +3391,7 @@ mod tests {
 
     #[test]
     fn serve_db_error_paths() {
-        use stury::host::OsStoreVfs;
         use stury::model::columnar::LogicalType;
-        use stury::ops::store::{ColumnSpec, DbOptions};
 
         let no_db = Mutex::new(ServerState::new(&CliOptions::default()));
         let s0 = run_stream(
@@ -3398,45 +3404,21 @@ mod tests {
             "{s0}"
         );
 
-        let base = TempDir::new("serve-db-err");
-        {
-            let db = DbEngine::open(
-                Arc::new(OsStoreVfs::new(base.0.clone())),
-                DbOptions::read_write(),
-            )
-            .unwrap();
-            let mut w = db.begin_write().unwrap();
-            w.create_table(
-                "pair",
-                vec![
-                    ColumnSpec {
-                        name: "k1".into(),
-                        logical_type: LogicalType::Int64,
-                        nullable: false,
-                    },
-                    ColumnSpec {
-                        name: "k2".into(),
-                        logical_type: LogicalType::Int64,
-                        nullable: false,
-                    },
-                    ColumnSpec {
-                        name: "val".into(),
-                        logical_type: LogicalType::Utf8,
-                        nullable: false,
-                    },
-                ],
-                vec![0, 1],
-            )
-            .unwrap();
-            w.commit().unwrap();
-            db.close().unwrap();
-        }
-        let mut state = ServerState::new(&CliOptions {
-            max_memory: Some(1024),
-            ..Default::default()
-        });
-        state.open_warm_db(&base.0.to_string_lossy()).unwrap();
-        let srv = Mutex::new(state);
+        let (_base, srv) = make_test_db_server(
+            "serve-db-err",
+            "pair",
+            vec![
+                col("k1", LogicalType::Int64, false),
+                col("k2", LogicalType::Int64, false),
+                col("val", LogicalType::Utf8, false),
+            ],
+            vec![0, 1],
+            None,
+            CliOptions {
+                max_memory: Some(1024),
+                ..Default::default()
+            },
+        );
         let big = "a".repeat(700);
         let reqs = format!(
             concat!(

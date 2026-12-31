@@ -8,9 +8,9 @@ use stury::model::columnar::ScalarValue;
 use stury::ops::schema::{
     CodegenOptions, CodegenTarget, CompatMode, EmptyResolver, InferOptions, SchemaDialect,
     SchemaDoc, SchemaLoadOptions, SubsumptionOptions, ValidateOptions, ValidateScratch,
-    analyze_impact, codegen_emit, infer_batches, infer_json, infer_ndjson_two_pass, infer_tape,
-    is_subschema, load_schema, validate_batch_named, validate_json_bytes, validate_tape,
-    validate_xml_bytes,
+    ValidationReport, analyze_impact, codegen_emit, infer_batches, infer_json,
+    infer_ndjson_two_pass, infer_tape, is_subschema, load_schema, validate_batch_named,
+    validate_json_bytes, validate_tape, validate_xml_bytes,
 };
 
 use crate::bytes::{SturyBytes, check_out_ptr, req_bytes, write_out};
@@ -111,9 +111,14 @@ pub fn check_schema_doc(
     fail_fast: bool,
     cancel: &dyn CancelToken,
 ) -> Result<(bool, Vec<SchemaFinding>), FfiError> {
-    if cancel.is_cancelled() {
-        return Err(FfiError::new(STURY_ERR_CANCELLED, "operation cancelled"));
-    }
+    let check_cancel = || {
+        if cancel.is_cancelled() {
+            Err(FfiError::new(STURY_ERR_CANCELLED, "operation cancelled"))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancel()?;
     let opts = if fail_fast {
         ValidateOptions::fail_fast()
     } else {
@@ -121,7 +126,16 @@ pub fn check_schema_doc(
     };
     let mut scratch = ValidateScratch::default();
     let mut valid = true;
-    let mut findings: Vec<(String, String, String)> = Vec::new();
+    let mut findings: Vec<SchemaFinding> = Vec::new();
+    let mut record_report = |rep: ValidationReport| -> bool {
+        if !rep.valid {
+            valid = false;
+        }
+        for (f, d) in rep.result.findings.into_iter().zip(rep.details) {
+            findings.push((d.instance_path, d.schema_path, f.message));
+        }
+        !rep.valid && fail_fast
+    };
 
     match format {
         FormatId::Ndjson | FormatId::Rfc7464 => {
@@ -140,21 +154,9 @@ pub fn check_schema_doc(
                 format,
                 &ro,
                 |tape, _| {
-                    if cancel.is_cancelled() {
-                        return Err(CheckErr::Ffi(FfiError::new(
-                            STURY_ERR_CANCELLED,
-                            "operation cancelled",
-                        )));
-                    }
-                    let rep = validate_tape(doc, tape, &opts, &mut scratch);
-                    if !rep.valid {
-                        valid = false;
-                        for (f, d) in rep.result.findings.into_iter().zip(rep.details) {
-                            findings.push((d.instance_path, d.schema_path, f.message));
-                        }
-                        if opts.fail_fast {
-                            return Err(CheckErr::EarlyStop);
-                        }
+                    check_cancel().map_err(CheckErr::Ffi)?;
+                    if record_report(validate_tape(doc, tape, &opts, &mut scratch)) {
+                        return Err(CheckErr::EarlyStop);
                     }
                     Ok(())
                 },
@@ -168,18 +170,15 @@ pub fn check_schema_doc(
             let (col_names, batches) = scan_tabular(bytes, format, cancel)?;
             let name_refs: Vec<&str> = col_names.iter().map(String::as_str).collect();
             for b in &batches {
-                if cancel.is_cancelled() {
-                    return Err(FfiError::new(STURY_ERR_CANCELLED, "operation cancelled"));
-                }
-                let rep = validate_batch_named(doc, b, &name_refs, &opts, &mut scratch);
-                if !rep.valid {
-                    valid = false;
-                    for (f, d) in rep.result.findings.into_iter().zip(rep.details) {
-                        findings.push((d.instance_path, d.schema_path, f.message));
-                    }
-                    if opts.fail_fast {
-                        break;
-                    }
+                check_cancel()?;
+                if record_report(validate_batch_named(
+                    doc,
+                    b,
+                    &name_refs,
+                    &opts,
+                    &mut scratch,
+                )) {
+                    break;
                 }
             }
         }
@@ -191,10 +190,7 @@ pub fn check_schema_doc(
                     validate_tape(doc, tape, &opts, &mut scratch)
                 })?,
             };
-            valid = rep.valid;
-            for (f, d) in rep.result.findings.into_iter().zip(rep.details) {
-                findings.push((d.instance_path, d.schema_path, f.message));
-            }
+            let _ = record_report(rep);
         }
     }
     Ok((valid, findings))

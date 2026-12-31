@@ -3312,73 +3312,11 @@ mod tests {
     use super::*;
     use crate::engine::BudgetPool;
     use crate::engine::test_util::{
-        batch_of, col_f64, col_i32, col_i64, make_outline_utf8_col, total_rows,
+        batch_of, bm_with_nulls, col_f64, col_i32, col_i64, col_i64s, col_scalars,
+        make_opt_bytes_col, make_outline_utf8_col, mk_dict_col, total_rows,
     };
     use crate::host::{InlineExecutor, NeverCancel};
-    use crate::model::columnar::{
-        BufferBacking, BufferBackingList, MorselSource, ScalarValue, StringView,
-    };
-
-    fn make_str_col(ty: LogicalType, vals: &[Option<&[u8]>]) -> ColumnVector<'static> {
-        let mut arena = Vec::new();
-        let mut views = Vec::with_capacity(vals.len());
-        let mut bm = ValidityBitmap::all_valid(vals.len());
-        let mut any_null = false;
-        for (i, opt) in vals.iter().enumerate() {
-            match opt {
-                Some(b) => {
-                    if let Some(sv) = StringView::try_new_inline(b) {
-                        views.push(sv);
-                    } else {
-                        let off = arena.len() as u32;
-                        arena.extend_from_slice(b);
-                        views.push(StringView::new_outline(b, 0, off));
-                    }
-                }
-                None => {
-                    views.push(StringView::EMPTY);
-                    bm.set_null(i);
-                    any_null = true;
-                }
-            }
-        }
-        let buffers = if arena.is_empty() {
-            BufferBackingList::Empty
-        } else {
-            BufferBackingList::One(BufferBacking::from_vec(arena))
-        };
-        ColumnVector::with_validity(
-            ty,
-            ColumnData::StringView { views, buffers },
-            any_null.then_some(bm),
-        )
-    }
-
-    fn mk_dict_col(
-        ty: LogicalType,
-        keys: DictKeys,
-        values: Arc<ColumnVector<'static>>,
-        val: Option<ValidityBitmap>,
-    ) -> ColumnVector<'static> {
-        ColumnVector::with_validity(ty, ColumnData::Dictionary { keys, values }, val)
-    }
-
-    fn col_scalars(batches: &[OwnedBatch], col: usize) -> Vec<ScalarValue> {
-        batches
-            .iter()
-            .flat_map(|b| (0..b.len()).map(move |r| b.columns[col].slice_row_scalar(r)))
-            .collect()
-    }
-
-    fn col_i64s(batches: &[OwnedBatch], col: usize) -> Vec<i64> {
-        col_scalars(batches, col)
-            .into_iter()
-            .map(|s| match s {
-                ScalarValue::Int64(v) => v,
-                other => panic!("expected i64, got {other:?}"),
-            })
-            .collect()
-    }
+    use crate::model::columnar::{BufferBackingList, MorselSource, ScalarValue, StringView};
 
     fn run_join(
         probe: &[OwnedBatch],
@@ -3451,7 +3389,7 @@ mod tests {
         let schema = [LogicalType::Utf8, LogicalType::Int64];
         let build_batch = batch_of(
             vec![
-                make_str_col(
+                make_opt_bytes_col(
                     LogicalType::Utf8,
                     &[Some(b"k1"), Some(long_a), Some(long_a), None, Some(long_b)],
                 ),
@@ -3461,7 +3399,7 @@ mod tests {
         );
         let probe_batch = batch_of(
             vec![
-                make_str_col(
+                make_opt_bytes_col(
                     LogicalType::Utf8,
                     &[Some(b"k1"), Some(long_a), Some(long_miss), None],
                 ),
@@ -3491,7 +3429,7 @@ mod tests {
 
         // Binary probe vs Utf8 build must NOT match.
         let bin_probe = batch_of(
-            vec![make_str_col(
+            vec![make_opt_bytes_col(
                 LogicalType::Binary,
                 &[Some(b"k1"), Some(long_a)],
             )],
@@ -3512,13 +3450,12 @@ mod tests {
     fn multikey_mlp_probe_and_null_eq_semantics() {
         let schema = [LogicalType::Utf8, LogicalType::Int64, LogicalType::Int64];
         let mk_null_i64 = |vals: Vec<i64>, null_at: usize| {
-            let mut bm = ValidityBitmap::all_valid(vals.len());
-            bm.set_null(null_at);
+            let bm = bm_with_nulls(vals.len(), [null_at]);
             ColumnVector::with_validity(LogicalType::Int64, ColumnData::FlatI64(vals), Some(bm))
         };
         let build = batch_of(
             vec![
-                make_str_col(
+                make_opt_bytes_col(
                     LogicalType::Utf8,
                     &[Some(b"a"), Some(b"a"), Some(b"b"), None],
                 ),
@@ -3529,7 +3466,7 @@ mod tests {
         );
         let probe = batch_of(
             vec![
-                make_str_col(
+                make_opt_bytes_col(
                     LogicalType::Utf8,
                     &[Some(b"a"), Some(b"b"), None, Some(b"z")],
                 ),
@@ -3631,13 +3568,7 @@ mod tests {
     #[test]
     fn multikey_is_not_distinct_from_matches_null_keys() {
         let schema = [LogicalType::Int64, LogicalType::Int64];
-        let mk_bm = |nulls: &[usize]| {
-            let mut bm = ValidityBitmap::all_valid(4);
-            for &i in nulls {
-                bm.set_null(i);
-            }
-            bm
-        };
+        let mk_bm = |nulls: &[usize]| bm_with_nulls(4, nulls.iter().copied());
         let left = batch_of(
             vec![
                 ColumnVector::with_validity(
@@ -3694,11 +3625,11 @@ mod tests {
         let build_schema = [LogicalType::Utf8, LogicalType::Utf8, LogicalType::Int64];
         let build_batch = batch_of(
             vec![
-                make_str_col(
+                make_opt_bytes_col(
                     LogicalType::Utf8,
                     &[Some(b"k1"), Some(long_a), Some(long_a), Some(long_b)],
                 ),
-                make_str_col(
+                make_opt_bytes_col(
                     LogicalType::Utf8,
                     &[Some(b"r1"), Some(b"r2a"), Some(b"r2b"), Some(b"r3")],
                 ),
@@ -3707,17 +3638,20 @@ mod tests {
             4,
         );
 
-        let dict1_vals = ColumnVector::seal_dict_arc(make_str_col(
+        let dict1_vals = ColumnVector::seal_dict_arc(make_opt_bytes_col(
             LogicalType::Utf8,
             &[Some(b"k1"), Some(long_a), Some(long_miss), Some(long_b)],
         ));
         assert!(dict1_vals.dict_identity().is_some());
         assert!((*dict1_vals).clone().dict_identity().is_none());
-        let dict2_vals = ColumnVector::seal_dict_arc(make_str_col(
+        let dict2_vals = ColumnVector::seal_dict_arc(make_opt_bytes_col(
             LogicalType::Utf8,
             &[Some(long_miss), Some(b"k1")],
         ));
-        let dict3_vals = Arc::new(make_str_col(LogicalType::Utf8, &[Some(long_a), Some(b"z")]));
+        let dict3_vals = Arc::new(make_opt_bytes_col(
+            LogicalType::Utf8,
+            &[Some(long_a), Some(b"z")],
+        ));
 
         let probe_schema = [LogicalType::Utf8, LogicalType::Int64];
         let p1 = VectorBatch::dense(
@@ -3733,8 +3667,7 @@ mod tests {
             3,
             0,
         );
-        let mut p2_bm = ValidityBitmap::all_valid(3);
-        p2_bm.set_null(1);
+        let p2_bm = bm_with_nulls(3, [1]);
         let mut p2 = VectorBatch::dense(
             vec![
                 mk_dict_col(
@@ -3848,7 +3781,7 @@ mod tests {
         }
 
         // Binary dictionary probing a Utf8 build table must NOT match.
-        let bin_dict = ColumnVector::seal_dict_arc(make_str_col(
+        let bin_dict = ColumnVector::seal_dict_arc(make_opt_bytes_col(
             LogicalType::Binary,
             &[Some(b"k1"), Some(long_a)],
         ));

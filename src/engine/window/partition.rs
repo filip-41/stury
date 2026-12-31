@@ -899,7 +899,7 @@ mod tests {
     use super::super::spill::{mk_sctx, rn_spec};
     use super::*;
     use crate::engine::test_util::{
-        SeqSink, batch_of, col_i64, i64_pair_batch, make_outline_utf8_col, total_rows,
+        SeqSink, batch_of, col_i64, col_i64s, i64_pair_batch, make_outline_utf8_col, total_rows,
     };
     use crate::host::{InlineExecutor, MemSpillIo, NeverCancel, SpillIo};
     use crate::ir::{FrameBound, FrameKind, SortKey, WindowFrame, WindowOp};
@@ -959,22 +959,11 @@ mod tests {
     }
 
     fn extract_k_o_rn(batches: &[OwnedBatch]) -> Vec<(i64, i64, i64)> {
-        let mut out: Vec<_> = batches
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| {
-                    match (
-                        b.columns[0].slice_row_scalar(r),
-                        b.columns[1].slice_row_scalar(r),
-                        b.columns[3].slice_row_scalar(r),
-                    ) {
-                        (ScalarValue::Int64(k), ScalarValue::Int64(o), ScalarValue::Int64(rn)) => {
-                            (k, o, rn)
-                        }
-                        other => panic!("expected (i64, i64, i64), got {other:?}"),
-                    }
-                })
-            })
+        let mut out: Vec<_> = col_i64s(batches, 0)
+            .into_iter()
+            .zip(col_i64s(batches, 1))
+            .zip(col_i64s(batches, 3))
+            .map(|((k, o), rn)| (k, o, rn))
             .collect();
         out.sort_unstable();
         out

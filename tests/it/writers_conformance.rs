@@ -7,6 +7,7 @@ use crate::common::columnar::{
     col_bytes_view, col_const, col_dict_u16, col_f64, col_i32, col_i64, col_u64, col_utf8,
     collect_rows_typed as collect_rows,
 };
+use crate::common::cst::make_xml_doctype_tree;
 use crate::common::mocks::{TempFileGuard, duckdb_bin, run_duckdb};
 use crate::common::{
     ascii_write_opts, compact_write_opts, encode_utf16, encode_utf32, sorted_compact_write_opts,
@@ -35,9 +36,7 @@ use stury::model::columnar::{
     ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap, VariantColumn,
     VariantSubtreeEncoder, VectorBatch,
 };
-use stury::model::cst::source::{SourceBuf, SpanRef};
-use stury::model::cst::tree::{CstBuilder, CstTree};
-use stury::model::cst::{SyntaxKind, TokenKind};
+use stury::model::cst::source::SourceBuf;
 use stury::model::facts::{FactMask, TreeFacts};
 use stury::model::format::FormatId;
 use stury::model::write::{FormatBatchWriter, FormatWriter, WriteError, WriteOptions, WriteReport};
@@ -139,56 +138,6 @@ fn read_pq_rows(bytes: Vec<u8>) -> Vec<Vec<ScalarValue>> {
     let batches =
         read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
     collect_rows(&batches)
-}
-
-fn make_doctype_tree(dt: &[u8], root_tag: &[u8]) -> CstTree {
-    let mut raw = dt.to_vec();
-    let dt_len = raw.len();
-    raw.push(b'<');
-    raw.extend_from_slice(root_tag);
-    raw.extend_from_slice(b"/>");
-    let mut b = CstBuilder::new(FormatId::Xml, SourceBuf::from_utf8(raw).unwrap());
-    b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
-    b.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
-    b.push_token(
-        TokenKind::DIRECTIVE,
-        0,
-        SpanRef::source(0, dt_len).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.finish_node().unwrap();
-    b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-    b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-    b.push_token(
-        TokenKind::PUNCT,
-        0,
-        SpanRef::source(dt_len, 1).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.push_token(
-        TokenKind::IDENT,
-        0,
-        SpanRef::source(dt_len + 1, root_tag.len()).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.push_token(
-        TokenKind::PUNCT,
-        0,
-        SpanRef::source(dt_len + 1 + root_tag.len(), 2).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.finish_node().unwrap();
-    b.finish_node().unwrap();
-    b.finish_node().unwrap();
-    b.finish().unwrap()
 }
 
 // ============================================================================
@@ -406,7 +355,7 @@ fn xml_roundtrip_attrs_namespaces_cdata_pis_doctype_and_comments() {
     assert_eq!(j1, j2);
 
     // Verify DOCTYPE node emission from a TreeTape carrying `NodeKind::Doctype`.
-    let dt_tree = make_doctype_tree(b"<!DOCTYPE html>", b"html");
+    let dt_tree = make_xml_doctype_tree(b"<!DOCTYPE html>", b"html", false);
     let (dt_tape, dt_facts, _) = project_xml_tape(&dt_tree).unwrap();
     assert_eq!(
         render_tree(
@@ -1703,7 +1652,7 @@ fn xml_ncname_validation_root_cardinality_attrs_cdata_space_and_nested_lists() {
     }
 
     // Invalid DOCTYPE injection must be refused.
-    let dtree = make_doctype_tree(b"<!DOCTYPE root><injected/>", b"root");
+    let dtree = make_xml_doctype_tree(b"<!DOCTYPE root><injected/>", b"root", false);
     let (dtape, dfacts, _) = project_xml_tape(&dtree).unwrap();
     assert!(render_xml_with(XmlWriteOptions::default(), &dtape, dfacts.as_ref()).is_err());
 
@@ -2031,7 +1980,7 @@ fn xml_unbound_namespace_prefix_and_doctype_internal_subset_comments() {
         b"<!DOCTYPE root [ <!-- ] --> ]>",
         b"<!DOCTYPE root [ <?pi don't ] \"break\"?> ]>",
     ] {
-        let tree = make_doctype_tree(ok_dt, b"root");
+        let tree = make_xml_doctype_tree(ok_dt, b"root", false);
         let (tape, facts, _) = project_xml_tape(&tree).unwrap();
         let rendered = render_tree(FormatId::Xml, compact_write_opts(), &tape, facts.as_ref());
         assert_eq!(
@@ -2045,7 +1994,7 @@ fn xml_unbound_namespace_prefix_and_doctype_internal_subset_comments() {
         b"<!DOCTYPE root [ <!-- unclosed ]>".as_slice(),
         b"<!DOCTYPE root [ <!-- bad -- comment --> ]>",
     ] {
-        let tree = make_doctype_tree(bad_dt, b"root");
+        let tree = make_xml_doctype_tree(bad_dt, b"root", false);
         let (tape, facts, _) = project_xml_tape(&tree).unwrap();
         assert!(render_xml_with(XmlWriteOptions::default(), &tape, facts.as_ref()).is_err());
     }

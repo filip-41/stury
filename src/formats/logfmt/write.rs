@@ -27,7 +27,8 @@ use crate::model::write::{
 use crate::model::write::{
     BinaryFormat, FormatWriter, WriteError, WriteOptions, WriteReport, decode_tape_str_bytes,
     encode_base64_std_sink, encode_hex_lower_sink, finish_report, present_facts_fast,
-    write_f64_display_bytes, write_quoted_escaped_str, write_tape_num_bool, write_tape_temporal,
+    write_f64_display_bytes, write_quoted_escaped_str_sink, write_tape_num_bool,
+    write_tape_temporal,
 };
 use crate::model::{DEFAULT_MAX_DEPTH, NodeKind, TreeTape};
 
@@ -83,7 +84,7 @@ pub fn needs_quoting(raw: &[u8], ascii: bool) -> bool {
 /// Writes `raw` as either a bare `logfmt` value or a strictly escaped double-quoted value.
 pub fn write_logfmt_quoted(raw: &[u8], ascii: bool, out: &mut Vec<u8>) {
     if needs_quoting(raw, ascii) {
-        write_quoted_escaped_str(raw, b'"', ascii, out);
+        write_quoted_escaped_str_sink(raw, b'"', ascii, out);
     } else {
         out.extend_from_slice(raw);
     }

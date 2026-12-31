@@ -2407,16 +2407,7 @@ impl<'a: 'f, 'f> YamlModePolicy for TapePolicy<'a, 'f> {
         _: &[TriviaPiece],
     ) -> Result<(), EE> {
         let prop_idx = s.doc.push_props(props)?;
-        let _ = s.doc.push_node(FastNode {
-            kind: FastKind::EmptyNull,
-            aux: 0,
-            start: pos as u32,
-            end: pos as u32,
-            child_start: u32::MAX,
-            child_len: 0,
-            prop_idx,
-        })?;
-        Ok(())
+        Self::push_leaf(s, FastKind::EmptyNull, 0, pos, pos, prop_idx)
     }
     fn on_alias(
         s: &mut Self::Sink,
@@ -2429,16 +2420,7 @@ impl<'a: 'f, 'f> YamlModePolicy for TapePolicy<'a, 'f> {
         if !s.allow_aliases {
             return Err(EE::SyntaxError);
         }
-        let _ = s.doc.push_node(FastNode {
-            kind: FastKind::Alias,
-            aux: 0,
-            start: start as u32,
-            end: end as u32,
-            child_start: u32::MAX,
-            child_len: 0,
-            prop_idx: u32::MAX,
-        })?;
-        Ok(())
+        Self::push_leaf(s, FastKind::Alias, 0, start, end, u32::MAX)
     }
     fn on_scalar(
         s: &mut Self::Sink,
@@ -2466,9 +2448,30 @@ impl<'a: 'f, 'f> YamlModePolicy for TapePolicy<'a, 'f> {
         } else {
             FastKind::Plain
         };
+        Self::push_leaf(
+            s,
+            fkind,
+            parent_indent.min(u16::MAX as usize) as u16,
+            start,
+            end,
+            prop_idx,
+        )
+    }
+}
+
+impl<'a, 'f> TapePolicy<'a, 'f> {
+    #[inline(always)]
+    fn push_leaf(
+        s: &mut FastDocSink<'a, 'f>,
+        kind: FastKind,
+        aux: u16,
+        start: usize,
+        end: usize,
+        prop_idx: u32,
+    ) -> Result<(), EE> {
         let _ = s.doc.push_node(FastNode {
-            kind: fkind,
-            aux: parent_indent.min(u16::MAX as usize) as u16,
+            kind,
+            aux,
             start: start as u32,
             end: end as u32,
             child_start: u32::MAX,
@@ -2910,15 +2913,40 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn bail_fallback(&mut self) -> Result<(), EE> {
+    #[inline(always)]
+    fn finish_regs_if_active(&mut self) {
         if self.regs_active
             && let Some(ts) = self.tape.as_mut()
         {
             ts.finish_regs(self.regs);
             self.regs_active = false;
         }
+    }
+
+    #[inline(always)]
+    fn begin_leaf_role(&mut self, has_tag: bool, end: usize) -> Result<NR, EE> {
+        if self.fallback || has_tag {
+            self.bail_fallback()?;
+        }
+        if self.frames.is_empty() {
+            self.root_end = end as u64;
+        }
+        Ok(
+            if let Some(top) = self.frames.last_mut()
+                && top.expect_key
+            {
+                top.expect_key = false;
+                NR::Key
+            } else {
+                NR::Value
+            },
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn bail_fallback(&mut self) -> Result<(), EE> {
+        self.finish_regs_if_active();
         self.fallback = true;
         Err(EE::InvalidTarget)
     }
@@ -2929,10 +2957,7 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
         if act == SinkAction::Continue {
             return Ok(());
         }
-        if let Some(ts) = self.tape.as_mut() {
-            ts.finish_regs(regs);
-            self.regs_active = false;
-        }
+        self.finish_regs_if_active();
         Err(EE::Limit(CstLimitError::NodeLimitExceeded))
     }
 
@@ -3478,20 +3503,7 @@ impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
         _: &mut Vec<TriviaPiece>,
         _: &[TriviaPiece],
     ) -> Result<(), EE> {
-        if s.fallback || props.tag.is_some() {
-            return s.bail_fallback();
-        }
-        if s.frames.is_empty() {
-            s.root_end = pos as u64;
-        }
-        let role = if let Some(top) = s.frames.last_mut()
-            && top.expect_key
-        {
-            top.expect_key = false;
-            NR::Key
-        } else {
-            NR::Value
-        };
+        let role = s.begin_leaf_role(props.tag.is_some(), pos)?;
         if matches!(s.schema, YamlSchema::Json | YamlSchema::Failsafe) {
             s.emit_plain_leaf(
                 pos,
@@ -3521,12 +3533,7 @@ impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
         _: &[TriviaPiece],
     ) -> Result<(), EE> {
         if !s.allow_aliases {
-            if s.regs_active
-                && let Some(ts) = s.tape.as_mut()
-            {
-                ts.finish_regs(s.regs);
-                s.regs_active = false;
-            }
+            s.finish_regs_if_active();
             return Err(EE::SyntaxError);
         }
         s.bail_fallback()
@@ -3543,20 +3550,7 @@ impl<'a: 'f, 'f> YamlModePolicy for DirectTapePolicy<'a, 'f> {
         _: &mut Vec<TriviaPiece>,
         _: &[TriviaPiece],
     ) -> Result<(), EE> {
-        if s.fallback || props.tag.is_some() {
-            return s.bail_fallback();
-        }
-        if s.frames.is_empty() {
-            s.root_end = end as u64;
-        }
-        let role = if let Some(top) = s.frames.last_mut()
-            && top.expect_key
-        {
-            top.expect_key = false;
-            NR::Key
-        } else {
-            NR::Value
-        };
+        let role = s.begin_leaf_role(props.tag.is_some(), end)?;
         let raw = &s.src[start..end];
         if (flags & (TF::SINGLE_QUOTED | TF::DOUBLE_QUOTED | TF::BLOCK_SCALAR)) == 0 {
             return if !super::has_nl_byte(raw) {

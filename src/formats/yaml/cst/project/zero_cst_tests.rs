@@ -165,6 +165,12 @@ fn assert_all_paths_err(
     let _ = include_cst;
 }
 
+fn lim_for(src: &[u8], f: impl FnOnce(&mut YamlProjectionLimits)) -> YamlProjectionLimits {
+    let mut lim = YamlProjectionLimits::for_source_len(src.len());
+    f(&mut lim);
+    lim
+}
+
 fn assert_limit_boundary(
     src: &[u8],
     exact: YamlProjectionLimits,
@@ -182,12 +188,58 @@ fn assert_limit_boundary(
     }
 }
 
+fn assert_node_byte_boundary(src: &[u8], exact_nodes: usize, extra_bytes: usize) {
+    let exact_bytes = exact_nodes * NODE_COST_BYTES + extra_bytes;
+    let exact = lim_for(src, |l| {
+        l.max_alias_nodes = exact_nodes;
+        l.max_alias_bytes = exact_bytes;
+    });
+    assert_limit_boundary(
+        src,
+        exact,
+        &[
+            YamlProjectionLimits {
+                max_alias_nodes: exact_nodes - 1,
+                ..exact
+            },
+            YamlProjectionLimits {
+                max_alias_bytes: exact_bytes - 1,
+                ..exact
+            },
+        ],
+    );
+}
+
 #[cfg(feature = "cst")]
 fn find_cst_node(tree: &CstTree, mut pred: impl FnMut(NodeId) -> bool) -> NodeId {
     (0..tree.nodes().len() as u32)
         .map(NodeId)
         .find(|&n| pred(n))
         .expect("expected CST node present")
+}
+
+#[cfg(feature = "cst")]
+fn find_merged_first_entry(tree: &CstTree) -> ChildId {
+    let map = find_cst_node(tree, |n| {
+        tree.is_kind(n, SK::MAPPING) && tree.node_has_flag(n, NF::MERGED_MAP)
+    });
+    let entry = tree
+        .children_of(map)
+        .iter()
+        .filter_map(|c| c.as_node())
+        .find(|&n| tree.is_kind(n, SK::ENTRY))
+        .expect("direct entry in merged map");
+    ChildId::node(entry).unwrap()
+}
+
+#[cfg(feature = "cst")]
+fn assert_cst_err_no_unshare<T, U>(expected: EE, f: impl FnOnce(&mut Vec<U>) -> Result<T, EE>) {
+    let mut unshared = Vec::new();
+    match f(&mut unshared) {
+        Err(e) => assert_eq!(e, expected),
+        Ok(_) => panic!("expected Err({expected:?}), got Ok"),
+    }
+    assert!(unshared.is_empty());
 }
 
 fn assert_syntax_err_all(src: &[u8]) {
@@ -452,10 +504,7 @@ fn zero_cst_yaml_matches_cst_across_yaml12_corpus() {
 fn yaml_security_scoping_and_complex_key_regressions() {
     // 1. Pre-charge scalar cap before decode on alias expansion.
     let big = format!("a: &s \"{}\"\nb: *s\n", "x".repeat(2048));
-    let tight_bytes = YamlProjectionLimits {
-        max_alias_bytes: 512,
-        ..YamlProjectionLimits::for_source_len(big.len())
-    };
+    let tight_bytes = lim_for(big.as_bytes(), |l| l.max_alias_bytes = 512);
     assert!(parse_lim(big.as_bytes(), DuplicateKeyPolicy::Last, tight_bytes).is_err());
 
     // 2. Multi-doc stream shares StreamBudget across all `---` documents.
@@ -463,10 +512,7 @@ fn yaml_security_scoping_and_complex_key_regressions() {
     for _ in 0..40 {
         multi.extend_from_slice(b"---\na: &x [1, 2, 3, 4]\nb: *x\n");
     }
-    let tight_nodes = YamlProjectionLimits {
-        max_alias_nodes: 50,
-        ..YamlProjectionLimits::for_source_len(multi.len())
-    };
+    let tight_nodes = lim_for(&multi, |l| l.max_alias_nodes = 50);
     assert!(parse_lim(&multi, DuplicateKeyPolicy::Last, tight_nodes).is_err());
 
     // 3 & 9. allow_aliases: false rejects direct, key, merge, dropped-dup, complex-key, and shadowed-merge aliases.
@@ -565,23 +611,14 @@ fn yaml_security_scoping_and_complex_key_regressions() {
     for _ in 0..8 {
         tag_stream.extend_from_slice(b"%TAG !e! tag:example.com,2000:app/\n---\n!e!foo bar\n...\n");
     }
-    let tight_tags = YamlProjectionLimits {
-        max_expanded_tag_bytes: 64,
-        ..YamlProjectionLimits::for_source_len(tag_stream.len())
-    };
+    let tight_tags = lim_for(&tag_stream, |l| l.max_expanded_tag_bytes = 64);
     assert_all_paths_err(&tag_stream, tight_tags, None, false, false);
 
     // 11. Custom max_tag_handles and max_tag_prefix_bytes enforced across all entry points.
     let tag_dir_src = b"%TAG !e! tag:example.com,2000:app/\n---\nfoo: bar\n";
     for lim in [
-        YamlProjectionLimits {
-            max_tag_handles: 0,
-            ..YamlProjectionLimits::for_source_len(tag_dir_src.len())
-        },
-        YamlProjectionLimits {
-            max_tag_prefix_bytes: 8,
-            ..YamlProjectionLimits::for_source_len(tag_dir_src.len())
-        },
+        lim_for(tag_dir_src, |l| l.max_tag_handles = 0),
+        lim_for(tag_dir_src, |l| l.max_tag_prefix_bytes = 8),
     ] {
         assert_all_paths_err(tag_dir_src, lim, None, true, true);
     }
@@ -915,191 +952,123 @@ fn yaml_merge_duplicate_key_policies_preserve_intra_anchor_dups_under_all() {
         }
     }
 
-    type PolicyRow<'a> = (
-        &'a [u8],
-        Option<&'a [u8]>,
-        &'a [(DuplicateKeyPolicy, Option<&'a [(&'a str, &'a str)]>)],
-    );
-    let table: &[PolicyRow<'_>] = &[
+    type KV<'a> = &'a [(&'a str, &'a str)];
+    const POLICIES: [DuplicateKeyPolicy; 4] = [
+        DuplicateKeyPolicy::All,
+        DuplicateKeyPolicy::Last,
+        DuplicateKeyPolicy::First,
+        DuplicateKeyPolicy::Refuse,
+    ];
+    fn same3<'a>(v: KV<'a>) -> [Option<KV<'a>>; 4] {
+        [Some(v), Some(v), Some(v), None]
+    }
+    fn same4<'a>(v: KV<'a>) -> [Option<KV<'a>>; 4] {
+        [Some(v), Some(v), Some(v), Some(v)]
+    }
+
+    type Row<'a> = (&'a [u8], Option<&'a [u8]>, [Option<KV<'a>>; 4]);
+    let table: &[Row<'_>] = &[
         (
             b"base: &b\n  x: 1\n  x: 2\n<<: *b\n",
             None,
-            &[
-                (
-                    DuplicateKeyPolicy::All,
-                    Some(&[("base", "<container>"), ("x", "1"), ("x", "2")]),
-                ),
-                (
-                    DuplicateKeyPolicy::Last,
-                    Some(&[("base", "<container>"), ("x", "2")]),
-                ),
-                (
-                    DuplicateKeyPolicy::First,
-                    Some(&[("base", "<container>"), ("x", "1")]),
-                ),
-                (DuplicateKeyPolicy::Refuse, None),
+            [
+                Some(&[("base", "<container>"), ("x", "1"), ("x", "2")]),
+                Some(&[("base", "<container>"), ("x", "2")]),
+                Some(&[("base", "<container>"), ("x", "1")]),
+                None,
             ],
         ),
         (
             b"a: &a\n  x: 1\n  x: 2\nb: &b\n  x: 3\n  y: 4\n<<: [*a, *b]\n",
             None,
-            &[
-                (
-                    DuplicateKeyPolicy::All,
-                    Some(&[
-                        ("a", "<container>"),
-                        ("b", "<container>"),
-                        ("x", "1"),
-                        ("x", "2"),
-                        ("y", "4"),
-                    ]),
-                ),
-                (
-                    DuplicateKeyPolicy::Last,
-                    Some(&[
-                        ("a", "<container>"),
-                        ("b", "<container>"),
-                        ("x", "2"),
-                        ("y", "4"),
-                    ]),
-                ),
-                (
-                    DuplicateKeyPolicy::First,
-                    Some(&[
-                        ("a", "<container>"),
-                        ("b", "<container>"),
-                        ("x", "1"),
-                        ("y", "4"),
-                    ]),
-                ),
-                (DuplicateKeyPolicy::Refuse, None),
+            [
+                Some(&[("a", "<container>"), ("b", "<container>"), ("x", "1"), ("x", "2"), ("y", "4")]),
+                Some(&[("a", "<container>"), ("b", "<container>"), ("x", "2"), ("y", "4")]),
+                Some(&[("a", "<container>"), ("b", "<container>"), ("x", "1"), ("y", "4")]),
+                None,
             ],
-        ),
-        (
-            b"a: &a\n  x: 1\n  x: 2\nc:\n  <<: [*a, *a]\n",
-            Some(b"c"),
-            &[(DuplicateKeyPolicy::All, Some(&[("x", "1"), ("x", "2")]))],
         ),
         (
             b"a: &a\n  x: 1\n  x: 2\n  y: 3\nc:\n  x: 0\n  <<: *a\n",
             Some(b"c"),
-            &[
-                (DuplicateKeyPolicy::All, Some(&[("x", "0"), ("y", "3")])),
-                (DuplicateKeyPolicy::Last, Some(&[("x", "0"), ("y", "3")])),
-                (DuplicateKeyPolicy::First, Some(&[("x", "0"), ("y", "3")])),
-                (DuplicateKeyPolicy::Refuse, None),
-            ],
+            same3(&[("x", "0"), ("y", "3")]),
         ),
         (
             b"a: &a\n  x: 1\n  x: 2\n  y: 3\nc:\n  <<: *a\n  x: 0\n",
             Some(b"c"),
-            &[
-                (DuplicateKeyPolicy::All, Some(&[("y", "3"), ("x", "0")])),
-                (DuplicateKeyPolicy::Last, Some(&[("y", "3"), ("x", "0")])),
-                (DuplicateKeyPolicy::First, Some(&[("y", "3"), ("x", "0")])),
-                (DuplicateKeyPolicy::Refuse, None),
-            ],
+            same3(&[("y", "3"), ("x", "0")]),
         ),
         (
             b"c: &c\n  x: 1\n  x: 2\nb: &b\n  <<: *c\n  y: 3\nd:\n  <<: *b\n",
             Some(b"d"),
-            &[
-                (
-                    DuplicateKeyPolicy::All,
-                    Some(&[("y", "3"), ("x", "1"), ("x", "2")]),
-                ),
-                (DuplicateKeyPolicy::Last, Some(&[("y", "3"), ("x", "2")])),
-                (DuplicateKeyPolicy::First, Some(&[("y", "3"), ("x", "1")])),
-                (DuplicateKeyPolicy::Refuse, None),
+            [
+                Some(&[("y", "3"), ("x", "1"), ("x", "2")]),
+                Some(&[("y", "3"), ("x", "2")]),
+                Some(&[("y", "3"), ("x", "1")]),
+                None,
             ],
         ),
         (
             b"c: &c\n  x: 1\n  x: 2\n  y: 99\nb: &b\n  <<: *c\n  y: 3\ne: &e\n  x: 88\n  z: 4\nd:\n  <<: [*b, *e]\n",
             Some(b"d"),
-            &[
-                (
-                    DuplicateKeyPolicy::All,
-                    Some(&[("y", "3"), ("x", "1"), ("x", "2"), ("z", "4")]),
-                ),
-                (
-                    DuplicateKeyPolicy::Last,
-                    Some(&[("y", "3"), ("x", "2"), ("z", "4")]),
-                ),
-                (
-                    DuplicateKeyPolicy::First,
-                    Some(&[("y", "3"), ("x", "1"), ("z", "4")]),
-                ),
-                (DuplicateKeyPolicy::Refuse, None),
+            [
+                Some(&[("y", "3"), ("x", "1"), ("x", "2"), ("z", "4")]),
+                Some(&[("y", "3"), ("x", "2"), ("z", "4")]),
+                Some(&[("y", "3"), ("x", "1"), ("z", "4")]),
+                None,
             ],
         ),
         (
             b"a: &a\n  x: 1\nb: &b\n  x: 3\n  y: 4\nc:\n  <<: [*a, *b]\n",
             Some(b"c"),
-            &[
-                (DuplicateKeyPolicy::All, Some(&[("x", "1"), ("y", "4")])),
-                (DuplicateKeyPolicy::Last, Some(&[("x", "1"), ("y", "4")])),
-                (DuplicateKeyPolicy::First, Some(&[("x", "1"), ("y", "4")])),
-                (DuplicateKeyPolicy::Refuse, Some(&[("x", "1"), ("y", "4")])),
-            ],
+            same4(&[("x", "1"), ("y", "4")]),
         ),
         (
             b"<<: [{x: 1, x: 2}, {x: 3, y: 4}]\n",
             None,
-            &[
-                (
-                    DuplicateKeyPolicy::All,
-                    Some(&[("x", "1"), ("x", "2"), ("y", "4")]),
-                ),
-                (DuplicateKeyPolicy::Last, Some(&[("x", "2"), ("y", "4")])),
-                (DuplicateKeyPolicy::First, Some(&[("x", "1"), ("y", "4")])),
-                (DuplicateKeyPolicy::Refuse, None),
+            [
+                Some(&[("x", "1"), ("x", "2"), ("y", "4")]),
+                Some(&[("x", "2"), ("y", "4")]),
+                Some(&[("x", "1"), ("y", "4")]),
+                None,
             ],
         ),
         (
             b"a: &a\n  ? [1, 2]\n  : 1\n  ? [1, 2]\n  : 2\nb: &b\n  ? [1, 2]\n  : 3\n  y: 4\nc:\n  <<: [*a, *b]\n",
             Some(b"c"),
-            &[
-                (
-                    DuplicateKeyPolicy::All,
-                    Some(&[("[1, 2]", "1"), ("[1, 2]", "2"), ("y", "4")]),
-                ),
-                (
-                    DuplicateKeyPolicy::Last,
-                    Some(&[("[1, 2]", "2"), ("y", "4")]),
-                ),
-                (
-                    DuplicateKeyPolicy::First,
-                    Some(&[("[1, 2]", "1"), ("y", "4")]),
-                ),
-                (DuplicateKeyPolicy::Refuse, None),
+            [
+                Some(&[("[1, 2]", "1"), ("[1, 2]", "2"), ("y", "4")]),
+                Some(&[("[1, 2]", "2"), ("y", "4")]),
+                Some(&[("[1, 2]", "1"), ("y", "4")]),
+                None,
             ],
         ),
         (
             b"a: &a\n  x: 1\n  x: 2\nb: &b\n  x: 3\n  y: 4\nc:\n  <<: *a\n  <<: *b\n",
             Some(b"c"),
-            &[
-                (
-                    DuplicateKeyPolicy::All,
-                    Some(&[("x", "1"), ("x", "2"), ("y", "4")]),
-                ),
-                (DuplicateKeyPolicy::Last, Some(&[("x", "2"), ("y", "4")])),
-                (DuplicateKeyPolicy::First, Some(&[("x", "1"), ("y", "4")])),
-                (DuplicateKeyPolicy::Refuse, None),
+            [
+                Some(&[("x", "1"), ("x", "2"), ("y", "4")]),
+                Some(&[("x", "2"), ("y", "4")]),
+                Some(&[("x", "1"), ("y", "4")]),
+                None,
             ],
         ),
     ];
     for &(src, target_key, rows) in table {
-        for &(policy, expected) in rows {
+        for (policy, expected) in POLICIES.into_iter().zip(rows) {
             check_case(src, policy, target_key, expected);
         }
     }
+    check_case(
+        b"a: &a\n  x: 1\n  x: 2\nc:\n  <<: [*a, *a]\n",
+        DuplicateKeyPolicy::All,
+        Some(b"c"),
+        Some(&[("x", "1"), ("x", "2")]),
+    );
 
     // Inline merge without aliases works under `allow_aliases: false`.
     let inline_merge = b"<<: [{x: 1, x: 2}, {x: 3, y: 4}]\n";
-    let no_alias = YamlProjectionLimits {
-        allow_aliases: false,
-        ..YamlProjectionLimits::for_source_len(inline_merge.len())
-    };
+    let no_alias = lim_for(inline_merge, |l| l.allow_aliases = false);
     let no_alias_tape = parse_lim(inline_merge, DuplicateKeyPolicy::All, no_alias)
         .expect("inline merge without aliases must succeed under allow_aliases: false");
     assert_eq!(
@@ -1117,10 +1086,7 @@ fn yaml_merge_duplicate_key_policies_preserve_intra_anchor_dups_under_all() {
         writeln!(many_dups, "  x: {i}").unwrap();
     }
     many_dups.push_str("<<: *b\n");
-    let tight = YamlProjectionLimits {
-        max_alias_nodes: 20,
-        ..YamlProjectionLimits::for_source_len(many_dups.len())
-    };
+    let tight = lim_for(many_dups.as_bytes(), |l| l.max_alias_nodes = 20);
     assert!(parse_lim(many_dups.as_bytes(), DuplicateKeyPolicy::All, tight).is_err());
     #[cfg(feature = "cst")]
     assert!(
@@ -1213,27 +1179,7 @@ fn yaml_merge_tags_nested_seq_shadowed_complex_key_and_seq_budget() {
     big_merge_seq.push_str("]\n");
     assert_node_and_byte_limits_err(big_merge_seq.as_bytes(), 8, 8);
 
-    let boundary_seq = b"<<: [{}, {}, {}]\n";
-    let exact_nodes = YamlProjectionLimits {
-        max_alias_nodes: 4,
-        ..YamlProjectionLimits::for_source_len(boundary_seq.len())
-    };
-    let under_nodes = YamlProjectionLimits {
-        max_alias_nodes: 3,
-        ..exact_nodes
-    };
-    assert_limit_boundary(boundary_seq, exact_nodes, &[under_nodes]);
-
-    let exact_bytes = YamlProjectionLimits {
-        max_alias_nodes: 100,
-        max_alias_bytes: 4 * NODE_COST_BYTES,
-        ..YamlProjectionLimits::for_source_len(boundary_seq.len())
-    };
-    let under_bytes = YamlProjectionLimits {
-        max_alias_bytes: 4 * NODE_COST_BYTES - 1,
-        ..exact_bytes
-    };
-    assert_limit_boundary(boundary_seq, exact_bytes, &[under_bytes]);
+    assert_node_byte_boundary(b"<<: [{}, {}, {}]\n", 4, 0);
 }
 
 #[test]
@@ -1295,25 +1241,7 @@ fn yaml_alias_key_and_complex_key_single_charging() {
         b"a: &k foo\nm: &m { *k : 1 }\nb: *m\n".as_slice(),
         b"a: &v foo\nm: &m { x : *v }\nb: *m\n".as_slice(),
     ] {
-        let exact = YamlProjectionLimits {
-            max_alias_nodes: 5,
-            max_alias_bytes: 5 * NODE_COST_BYTES + 7,
-            ..YamlProjectionLimits::for_source_len(parity_src.len())
-        };
-        assert_limit_boundary(
-            parity_src,
-            exact,
-            &[
-                YamlProjectionLimits {
-                    max_alias_nodes: 4,
-                    ..exact
-                },
-                YamlProjectionLimits {
-                    max_alias_bytes: exact.max_alias_bytes - 1,
-                    ..exact
-                },
-            ],
-        );
+        assert_node_byte_boundary(parity_src, 5, 7);
     }
 
     // 2 & 3. Alias-to-complex key and merged complex key charge `repr.len()` ONCE.
@@ -1327,10 +1255,7 @@ fn yaml_alias_key_and_complex_key_single_charging() {
             9 * NODE_COST_BYTES + b"[1, 2, 3, 4]".len() + 1,
         ),
     ] {
-        let exact = YamlProjectionLimits {
-            max_alias_bytes: exact_bytes,
-            ..YamlProjectionLimits::for_source_len(src.len())
-        };
+        let exact = lim_for(src, |l| l.max_alias_bytes = exact_bytes);
         assert_limit_boundary(
             src,
             exact,
@@ -1521,10 +1446,7 @@ fn yaml_validate_subtree_depth_and_map_budget_precheck() {
         (b"? {x: {y: 1}}\n: 2\n".as_slice(), 3usize),
     ] {
         let tree = parse_cst(src);
-        let exact = YamlProjectionLimits {
-            max_depth: exact_depth,
-            ..YamlProjectionLimits::for_source_len(src.len())
-        };
+        let exact = lim_for(src, |l| l.max_depth = exact_depth);
         let under = YamlProjectionLimits {
             max_depth: exact_depth - 1,
             ..exact
@@ -1565,10 +1487,7 @@ fn yaml_validate_subtree_depth_and_map_budget_precheck() {
         ),
         (b"a: &m {<<: {}, k0: 0}\nb: { *m : 1 }\n".as_slice(), 6),
     ] {
-        let exact = YamlProjectionLimits {
-            max_alias_nodes: exact_nodes,
-            ..YamlProjectionLimits::for_source_len(src.len())
-        };
+        let exact = lim_for(src, |l| l.max_alias_nodes = exact_nodes);
         assert_limit_boundary(
             src,
             exact,
@@ -1595,19 +1514,10 @@ fn yaml_self_referential_merge_materialize_rejected() {
     assert!(tree.is_ancestor_of(source_entry, target_map));
 
     let adapter = YamlCstAdapter::default();
-    let mut unshared = Vec::new();
-    assert_eq!(
-        adapter.resolve_step_mut(
-            &mut tree,
-            target_map,
-            EditStep::Key("b"),
-            true,
-            &mut unshared
-        ),
-        Err(EE::SyntaxError)
-    );
-    assert!(unshared.is_empty());
-    assert_eq!(
+    assert_cst_err_no_unshare(EE::SyntaxError, |u| {
+        adapter.resolve_step_mut(&mut tree, target_map, EditStep::Key("b"), true, u)
+    });
+    assert_cst_err_no_unshare(EE::SyntaxError, |u| {
         adapter.resolve_provenance_mut(
             &mut tree,
             TapeProvenance::YamlInherited {
@@ -1615,11 +1525,9 @@ fn yaml_self_referential_merge_materialize_rejected() {
                 source_node: source_entry,
             },
             true,
-            &mut unshared,
-        ),
-        Err(EE::SyntaxError)
-    );
-    assert!(unshared.is_empty());
+            u,
+        )
+    });
 }
 
 #[cfg(feature = "cst")]
@@ -1632,25 +1540,20 @@ fn yaml_self_referential_alias_unshare_rejected() {
     let seq = find_cst_node(&tree, |n| tree.is_kind(n, SK::SEQUENCE));
     let alias = find_cst_node(&tree, |n| tree.is_kind(n, SK::YAML_ALIAS));
     let adapter = YamlCstAdapter::default();
-    let mut unshared = Vec::new();
 
-    assert_eq!(
+    assert_cst_err_no_unshare(EE::SyntaxError, |u| {
         super::super::anchors::prepare_mutation(
             &mut tree,
             ChildId::node(alias).unwrap(),
             MutationKind::ValueReplace,
             true,
-            &mut unshared,
-        ),
-        Err(EE::SyntaxError)
-    );
-    assert!(unshared.is_empty());
-    assert_eq!(
-        adapter.resolve_step_mut(&mut tree, alias, EditStep::Index(0), true, &mut unshared),
-        Err(EE::SyntaxError)
-    );
-    assert!(unshared.is_empty());
-    assert_eq!(
+            u,
+        )
+    });
+    assert_cst_err_no_unshare(EE::SyntaxError, |u| {
+        adapter.resolve_step_mut(&mut tree, alias, EditStep::Index(0), true, u)
+    });
+    assert_cst_err_no_unshare(EE::SyntaxError, |u| {
         adapter.resolve_provenance_mut(
             &mut tree,
             TapeProvenance::YamlAlias {
@@ -1658,11 +1561,9 @@ fn yaml_self_referential_alias_unshare_rejected() {
                 anchor_node: seq,
             },
             true,
-            &mut unshared,
-        ),
-        Err(EE::SyntaxError)
-    );
-    assert!(unshared.is_empty());
+            u,
+        )
+    });
 }
 
 #[test]
@@ -1674,25 +1575,7 @@ fn yaml_chained_merge_sequence_queued_target_budget() {
         ),
         (b"<<: [{<<: [{}, {}]}, {}]\n".as_slice(), 7usize),
     ] {
-        let exact = YamlProjectionLimits {
-            max_alias_nodes: exact_nodes,
-            max_alias_bytes: exact_nodes * NODE_COST_BYTES,
-            ..YamlProjectionLimits::for_source_len(src.len())
-        };
-        assert_limit_boundary(
-            src,
-            exact,
-            &[
-                YamlProjectionLimits {
-                    max_alias_nodes: exact_nodes - 1,
-                    ..exact
-                },
-                YamlProjectionLimits {
-                    max_alias_bytes: exact_nodes * NODE_COST_BYTES - 1,
-                    ..exact
-                },
-            ],
-        );
+        assert_node_byte_boundary(src, exact_nodes, 0);
     }
 
     let mut chained = String::from("<<: ");
@@ -1722,36 +1605,23 @@ fn yaml_self_referential_merge_delete_no_partial_mutation() {
     use crate::formats::yaml::cst::YamlCstAdapter;
     use crate::model::cst::driver::{CstEditDriver, MutationKind};
 
-    let cases: &[&[u8]] = &[
-        b"a: &a\n  y: 2\n  b:\n    x: 1\n    <<: *a\n  x: 99\n",
+    for &src in &[
+        b"a: &a\n  y: 2\n  b:\n    x: 1\n    <<: *a\n  x: 99\n".as_slice(),
         b"a: &a\n  y: 2\n  b:\n    x: 1\n    <<: *a\n  x: 99\nc: *a\n",
         b"d: &d 1\na: &a\n  y: 2\n  b:\n    x: *d\n    <<: *a\n  x: 99\nc: *a\n",
-    ];
-    for &src in cases {
+    ] {
         let mut tree = parse_cst(src);
         let (orig_bytes, orig_nodes) = (tree.render(), tree.nodes().len());
-        let b_map = find_cst_node(&tree, |n| {
-            tree.is_kind(n, SK::MAPPING) && tree.node_has_flag(n, NF::MERGED_MAP)
-        });
-        let bx_entry = tree
-            .children_of(b_map)
-            .iter()
-            .filter_map(|c| c.as_node())
-            .find(|&n| tree.is_kind(n, SK::ENTRY))
-            .expect("direct `x` entry present in `b`");
-
-        let mut unshared = Vec::new();
-        assert_eq!(
+        let bx_entry = find_merged_first_entry(&tree);
+        assert_cst_err_no_unshare(EE::SyntaxError, |u| {
             YamlCstAdapter::default().prepare_mutation(
                 &mut tree,
-                ChildId::node(bx_entry).unwrap(),
+                bx_entry,
                 MutationKind::DeleteEntry,
                 true,
-                &mut unshared,
-            ),
-            Err(EE::SyntaxError)
-        );
-        assert!(unshared.is_empty());
+                u,
+            )
+        });
         assert_eq!(tree.render(), orig_bytes);
         assert_eq!(tree.nodes().len(), orig_nodes);
     }
@@ -1765,11 +1635,10 @@ fn yaml_ancestor_cycle_precedes_alias_limits() {
         b"a: &r\n  b:\n    - <<: *r\n".as_slice(),
     ] {
         let def = YamlProjectionLimits::for_source_len(src.len());
-        let tight = YamlProjectionLimits {
-            max_alias_nodes: 3,
-            max_alias_depth: 1,
-            ..def
-        };
+        let tight = lim_for(src, |l| {
+            l.max_alias_nodes = 3;
+            l.max_alias_depth = 1;
+        });
         assert_all_paths_err(src, def, Some(EE::SyntaxError), true, false);
         assert_all_paths_err(src, tight, Some(EE::SyntaxError), true, false);
     }
@@ -1778,32 +1647,23 @@ fn yaml_ancestor_cycle_precedes_alias_limits() {
         b"a: &a {x: 1}\nb:\n  <<: *a\n".as_slice(),
         b"a: &a {x: 1}\nb:\n  <<: [*a]\n".as_slice(),
     ] {
-        let single_hop = YamlProjectionLimits {
-            max_alias_depth: 1,
-            ..YamlProjectionLimits::for_source_len(src.len())
-        };
-        assert_all_paths_ok(src, single_hop, true, false);
+        assert_all_paths_ok(src, lim_for(src, |l| l.max_alias_depth = 1), true, false);
     }
 
     let deep_inline_merge = b"<<: {<<: {<<: {x: 1}}}\n";
-    let depth_one = YamlProjectionLimits {
-        max_alias_depth: 1,
-        ..YamlProjectionLimits::for_source_len(deep_inline_merge.len())
-    };
     assert_all_paths_err(
         deep_inline_merge,
-        depth_one,
+        lim_for(deep_inline_merge, |l| l.max_alias_depth = 1),
         Some(EE::Limit(CstLimitError::NodeLimitExceeded)),
         true,
         false,
     );
 
     let value_cycle = b"a: &r\n  k1: 1\n  k2: 2\n  k3: 3\n  b: *r\n";
-    let tight = YamlProjectionLimits {
-        max_alias_nodes: 3,
-        max_alias_depth: 1,
-        ..YamlProjectionLimits::for_source_len(value_cycle.len())
-    };
+    let tight = lim_for(value_cycle, |l| {
+        l.max_alias_nodes = 3;
+        l.max_alias_depth = 1;
+    });
     assert_all_paths_err(value_cycle, tight, Some(EE::SyntaxError), true, false);
 }
 
@@ -1812,10 +1672,7 @@ fn yaml_tag_directive_whitespace_guard() {
     let reserved = b"%TAGFOO bar\n---\na: 1\n";
     let real_space = b"%TAG !e! tag:example.com,2000:\n---\na: 1\n";
     let real_tab = b"%TAG\t!e!\ttag:example.com,2000:\n---\na: 1\n";
-    let zero_tags = YamlProjectionLimits {
-        max_tag_handles: 0,
-        ..YamlProjectionLimits::for_source_len(real_space.len())
-    };
+    let zero_tags = lim_for(real_space, |l| l.max_tag_handles = 0);
 
     let tape = parse_lim(reserved, DuplicateKeyPolicy::Last, zero_tags).unwrap();
     assert_eq!(tape.container_len(0), Some(1));

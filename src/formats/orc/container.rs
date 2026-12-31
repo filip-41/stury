@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use crate::host::ReadAt;
 use crate::model::columnar::{
     CmpOp, DynamicFilter, LogicalType, PredicateOp, ScalarValue, ScanPredicate, TimeUnit,
-    TimezoneTable, eval_stats_op_may_match,
+    TimezoneTable, eval_stats_op_may_match_opt,
 };
 
 use super::OrcError;
@@ -723,7 +723,7 @@ fn col_stats_op_may_match(stats: &OrcColumnStats, col: &OrcColumnMeta, op: &Pred
             let row_count = stats
                 .number_of_values
                 .map_or(u64::MAX, |nv| nv.saturating_add(null_count));
-            eval_stats_op_may_match(op, &min_v, &max_v, null_count, row_count)
+            eval_stats_op_may_match_opt(op, &min_v, &max_v, Some(null_count), row_count)
         }
     }
 }

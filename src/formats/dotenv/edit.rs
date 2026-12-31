@@ -28,7 +28,7 @@ use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, token_flags as 
 use crate::model::cst::trivia::{CommentPolicy, CommentStyle};
 use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::TreeFacts;
-use crate::model::write::write_quoted_escaped_str;
+use crate::model::write::write_quoted_escaped_str_sink;
 
 fn member_eq_token(tree: &CstTree, m: NodeId) -> Option<TokenId> {
     tree.children_of(m)
@@ -71,7 +71,7 @@ fn format_dotenv_scalar(
         }
     }
     if (old_flags & TF::DOUBLE_QUOTED) != 0 || !is_safe_bare_value(&text, false) {
-        write_quoted_escaped_str(text.as_bytes(), b'"', false, &mut out);
+        write_quoted_escaped_str_sink(text.as_bytes(), b'"', false, &mut out);
         return Ok((TK::STRING, TF::DOUBLE_QUOTED, out));
     }
     Ok((TK::SCALAR, 0, text.into_bytes()))

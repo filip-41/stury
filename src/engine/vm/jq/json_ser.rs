@@ -9,8 +9,8 @@ use crate::host::CancelToken;
 use crate::model::columnar::{VariantRef, decode_variant_framed};
 use crate::model::value_view::ValueView;
 use crate::model::write::{
-    AsciiSink, encode_base64_std, write_date32_bytes, write_f64_json_bytes, write_i64_bytes,
-    write_json_escaped_str_sink, write_u64_bytes,
+    AsciiSink, encode_base64_std_sink, write_date32_bytes, write_f64_json_bytes, write_i64_bytes,
+    write_quoted_escaped_str_sink, write_u64_bytes,
 };
 use crate::model::{NodeKind as NK, node_flags};
 
@@ -50,7 +50,7 @@ impl JsonOut for Vec<u8> {
 
 #[inline]
 fn write_json_str_out(s: &[u8], out: &mut impl JsonOut) {
-    write_json_escaped_str_sink(s, false, out);
+    write_quoted_escaped_str_sink(s, b'"', false, out);
 }
 
 /// Converts a [`ValueHandle`] to canonical jq JSON text (iterative, stack-safe up to 10,000 depth).
@@ -133,7 +133,7 @@ pub(crate) fn format_json_short(h: VH, store: &VmStore<'_>) -> String {
 #[inline]
 fn write_b64_json_str(b: &[u8], out: &mut impl JsonOut) {
     let mut enc = String::with_capacity(b.len().div_ceil(3) * 4);
-    encode_base64_std(b, &mut enc);
+    encode_base64_std_sink(b, &mut enc);
     write_json_str_out(enc.as_bytes(), out);
 }
 

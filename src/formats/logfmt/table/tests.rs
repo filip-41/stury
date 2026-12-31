@@ -165,6 +165,12 @@ fn drain_err(r: &LogfmtProjectedReader) -> SourceError {
         }
     }
 }
+fn drain_empty(r: &LogfmtProjectedReader) {
+    let mut c = r.new_cursor();
+    let mut b = OwnedBatch::dense(Vec::new(), 0, 0);
+    assert!(!c.next_batch(&mut b, &NeverCancel).unwrap());
+    assert!(!c.next_batch(&mut b, &NeverCancel).unwrap());
+}
 fn drain_col0_i64(r: &LogfmtProjectedReader) -> Result<Vec<i64>, SourceError> {
     let mut c = r.new_cursor();
     let mut b = OwnedBatch::dense(Vec::new(), 0, 0);
@@ -572,7 +578,6 @@ fn cross_batch_i64_f64_variant_preserves_scalar_tags() {
 fn duplicates_first_validates_malformed_tail_unvisited_drift_and_quoted_tab() {
     let pred = vec![pred_ge(0, 500)];
     let first = opts_dup(Duplicates::First);
-    let mut tmp = OwnedBatch::dense(Vec::new(), 0, 0);
     for &input in &[
         b"status=200 =bad\n".as_slice(),
         b"status=200 k=\"unterm\n",
@@ -587,10 +592,7 @@ fn duplicates_first_validates_malformed_tail_unvisited_drift_and_quoted_tab() {
             &[("status", LogicalType::Int64)],
             pred.clone(),
         );
-        assert!(
-            r.new_cursor().next_batch(&mut tmp, &NeverCancel).is_err(),
-            "{input:?}"
-        );
+        let _ = drain_err(&r);
     }
 
     for (input, cols) in [
@@ -642,12 +644,7 @@ fn duplicates_first_validates_malformed_tail_unvisited_drift_and_quoted_tab() {
             pred,
         ),
     ] {
-        assert!(
-            proj_pred(input, first, cols, preds)
-                .new_cursor()
-                .next_batch(&mut tmp, &NeverCancel)
-                .is_err()
-        );
+        let _ = drain_err(&proj_pred(input, first, cols, preds));
     }
     assert!(tbl(b"k=\"a\tb\"\n").is_err());
 }
@@ -712,8 +709,7 @@ fn bare_utf8_pred_int64_drift_non_slice_clf_and_max_rows() {
         Some(2),
     );
     assert!(r_m.pushes_raw_predicates());
-    let mut bm = OwnedBatch::dense(Vec::new(), 0, 0);
-    assert!(!r_m.new_cursor().next_batch(&mut bm, &NeverCancel).unwrap());
+    drain_empty(&r_m);
 }
 
 #[test]
@@ -819,46 +815,7 @@ fn projected_reader_parses_gt_u64_max_integer_as_f64() {
 #[test]
 fn double_bom_sniff_consistent_across_slice_and_read_at() {
     use crate::formats::logfmt::parse::stream_logfmt_zero_dom_with_bom;
-    use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction};
-    struct FirstKey<'a>(&'a [u8], Option<Vec<u8>>);
-    impl DemandSink for FirstKey<'_> {
-        type Regs = ();
-        fn init_regs(&mut self) {}
-        fn finish_regs(&mut self, (): ()) {}
-        fn on_open(&mut self, (): (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_close(&mut self, (): (), _: u64, _: NodeKind) -> ((), SinkAction) {
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar(
-            &mut self,
-            (): (),
-            lo: u64,
-            len: u32,
-            _: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            if role == NodeRole::Key && self.1.is_none() {
-                self.1 = Some(self.0[lo as usize..lo as usize + len as usize].to_vec());
-            }
-            ((), SinkAction::Continue)
-        }
-        fn on_scalar_bytes(
-            &mut self,
-            (): (),
-            b: &[u8],
-            _: NodeKind,
-            role: NodeRole,
-            _: u16,
-        ) -> ((), SinkAction) {
-            if role == NodeRole::Key && self.1.is_none() {
-                self.1 = Some(b.to_vec());
-            }
-            ((), SinkAction::Continue)
-        }
-    }
+    use crate::model::TapeSink;
 
     let double_bom =
         b"\xEF\xBB\xBF\xEF\xBB\xBF#k=v\n192.168.1.5 - - [28/Dec/2026:21:18:05 +0100] \"GET / HTTP/1.1\" 200 1\n";
@@ -872,9 +829,13 @@ fn double_bom_sniff_consistent_across_slice_and_read_at() {
     let tbl = read_logfmt_table_batches_parallel(double_bom, opts, &InlineExecutor, &NeverCancel)
         .unwrap();
     assert_eq!(tbl.names[0], "\u{FEFF}#k");
-    let mut sink = FirstKey(double_bom, None);
+    let mut sink = TapeSink::new(double_bom);
     stream_logfmt_zero_dom_with_bom(double_bom, opts, true, &mut sink).unwrap();
-    assert_eq!(sink.1.as_deref(), Some(&b"\xEF\xBB\xBF#k"[..]));
+    let tape = sink.finish(double_bom.len() as u64).unwrap();
+    assert_eq!(
+        tape.raw_bytes(tape.nodes()[1]),
+        Some(&b"\xEF\xBB\xBF#k"[..])
+    );
     for (strip_bom, want) in [
         (false, DetectedLogFormat::Logfmt),
         (true, DetectedLogFormat::ApacheClf),
@@ -1420,13 +1381,7 @@ fn projected_reader_slots_long_name_and_all_refuse_predicate_bypass() {
         p500,
     );
     assert!(!r_dup.pushes_raw_predicates());
-    let mut b_ref = OwnedBatch::dense(Vec::new(), 0, 0);
-    assert!(
-        r_dup
-            .new_cursor()
-            .next_batch(&mut b_ref, &NeverCancel)
-            .is_err()
-    );
+    let _ = drain_err(&r_dup);
 }
 
 #[cfg(not(miri))]
@@ -2124,19 +2079,15 @@ fn morsel_sink_on_open_boundary_errors_and_budget() {
 #[test]
 fn projected_cursor_empty_and_bom_only_eof() {
     let cols = [("id", LogicalType::Int64), ("msg", LogicalType::Utf8)];
-    let mut batch = OwnedBatch::dense(Vec::new(), 0, 0);
     for as_slice in [true, false] {
         for input in [b"".as_slice(), b"\xEF\xBB\xBF"] {
-            let r = mk_proj(
+            drain_empty(&mk_proj(
                 vec_ra(input, as_slice),
                 LogfmtOptions::default(),
                 &cols,
                 Vec::new(),
                 None,
-            );
-            let mut cur = r.new_cursor();
-            assert!(!cur.next_batch(&mut batch, &NeverCancel).unwrap());
-            assert!(!cur.next_batch(&mut batch, &NeverCancel).unwrap());
+            ));
         }
     }
 }

@@ -239,6 +239,21 @@ impl<'a> CstSpanSink<'a> {
         self.section_stack.push(idx);
     }
 
+    fn flush_paragraph_range(&mut self, s: usize, e: usize) {
+        let parent_block = self.active_parent_block();
+        let skip_for_li = parent_block.is_some_and(|pb| {
+            matches!(self.blocks[pb].data, BlockData::ListItem { .. }) && s <= self.blocks[pb].start
+        });
+        if !skip_for_li && s < e {
+            self.blocks.push(BlockRec {
+                start: s,
+                end: e,
+                parent_block,
+                data: BlockData::Paragraph,
+            });
+        }
+    }
+
     fn finalize(&mut self, total_len: usize) {
         while let Some(top) = self.section_stack.pop() {
             self.headings[top].section_end = total_len;
@@ -484,19 +499,7 @@ impl BlockSink for CstSpanSink<'_> {
         if let (Some(&(s, _, _)), Some(&(_, e, _))) =
             (self.para_lines.first(), self.para_lines.last())
         {
-            let parent_block = self.active_parent_block();
-            let skip_for_li = parent_block.is_some_and(|pb| {
-                matches!(self.blocks[pb].data, BlockData::ListItem { .. })
-                    && s <= self.blocks[pb].start
-            });
-            if !skip_for_li && s < e {
-                self.blocks.push(BlockRec {
-                    start: s,
-                    end: e,
-                    parent_block,
-                    data: BlockData::Paragraph,
-                });
-            }
+            self.flush_paragraph_range(s, e);
         }
         self.para_lines.clear();
         Ok(())
@@ -528,19 +531,7 @@ impl BlockSink for CstSpanSink<'_> {
         if self.para_lines.len() > 1 {
             let s = self.para_lines[0].0;
             let e = self.para_lines[self.para_lines.len() - 2].1;
-            let parent_block = self.active_parent_block();
-            let skip_for_li = parent_block.is_some_and(|pb| {
-                matches!(self.blocks[pb].data, BlockData::ListItem { .. })
-                    && s <= self.blocks[pb].start
-            });
-            if !skip_for_li && s < e {
-                self.blocks.push(BlockRec {
-                    start: s,
-                    end: e,
-                    parent_block,
-                    data: BlockData::Paragraph,
-                });
-            }
+            self.flush_paragraph_range(s, e);
         }
         self.para_lines.clear();
         if parse_table_delim(delim_line).is_none() {
@@ -822,7 +813,7 @@ fn skip_code_span(bytes: &[u8], start: usize, memo: &mut LinkScanMemo) -> usize 
         return after;
     }
     let mut j = after;
-    while let Some(rel) = kern_md::memchr_byte(b'`', &bytes[j..]) {
+    while let Some(rel) = memchr::memchr(b'`', &bytes[j..]) {
         let p = j + rel;
         let k = p + kern_md::count_byte_run(&bytes[p..], b'`');
         if k - p == run {
@@ -841,7 +832,7 @@ fn skip_code_span(bytes: &[u8], start: usize, memo: &mut LinkScanMemo) -> usize 
 fn scan_inline_links(src: &[u8], lo: usize, hi: usize) -> Vec<LinkSpan> {
     let mut out = Vec::new();
     let bytes = &src[lo..hi];
-    if kern_md::memchr2_byte(b'[', b'<', bytes).is_none() {
+    if memchr::memchr2(b'[', b'<', bytes).is_none() {
         return out;
     }
     let n = bytes.len();
@@ -881,7 +872,7 @@ fn scan_inline_links(src: &[u8], lo: usize, hi: usize) -> Vec<LinkSpan> {
                         continue;
                     }
                     let rem = &bytes[i + 1..];
-                    if rem.len() <= 2050 && kern_md::memchr2_byte(b'>', b'<', rem).is_none() {
+                    if rem.len() <= 2050 && memchr::memchr2(b'>', b'<', rem).is_none() {
                         memo.no_gt_from = memo.no_gt_from.min(i);
                     }
                 }

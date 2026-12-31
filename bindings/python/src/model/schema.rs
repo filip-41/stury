@@ -283,28 +283,54 @@ impl<'a> SchemaEmitter<'a> {
         out.push_str("]}");
     }
 
+    fn emit_num(prefix: &str, c: &super::spec::NumConstraints, out: &mut String) {
+        out.push_str(prefix);
+        let mut prev = true;
+        Self::emit_num_constraints(c, out, &mut prev);
+        out.push('}');
+    }
+
+    fn emit_container(
+        &mut self,
+        prefix: &str,
+        child: PlanNodeId,
+        min_key: &str,
+        max_key: &str,
+        c: &super::spec::SeqConstraints,
+        out: &mut String,
+    ) {
+        out.push_str(prefix);
+        self.emit_node(child, out);
+        Self::emit_bounds(out, min_key, max_key, c.min_len, c.max_len);
+        out.push('}');
+    }
+
+    fn emit_node_list(&mut self, ids: impl IntoIterator<Item = PlanNodeId>, out: &mut String) {
+        for (i, id) in ids.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            self.emit_node(id, out);
+        }
+    }
+
     fn emit_node(&mut self, id: PlanNodeId, out: &mut String) {
         match self.plan.node(id) {
             PlanNode::Any => out.push_str("{}"),
             PlanNode::None => out.push_str("{\"type\":\"null\"}"),
             PlanNode::Bool { .. } => out.push_str("{\"type\":\"boolean\"}"),
             PlanNode::Int { constraints, .. } => {
-                out.push_str("{\"type\":\"integer\"");
-                let mut prev = true;
-                Self::emit_num_constraints(constraints, out, &mut prev);
-                out.push('}');
+                Self::emit_num("{\"type\":\"integer\"", constraints, out);
             }
             PlanNode::Float { constraints, .. } => {
-                out.push_str("{\"type\":\"number\"");
-                let mut prev = true;
-                Self::emit_num_constraints(constraints, out, &mut prev);
-                out.push('}');
+                Self::emit_num("{\"type\":\"number\"", constraints, out);
             }
             PlanNode::Decimal { constraints, .. } => {
-                out.push_str("{\"anyOf\":[{\"type\":\"number\"},{\"type\":\"string\"}]");
-                let mut prev = true;
-                Self::emit_num_constraints(constraints, out, &mut prev);
-                out.push('}');
+                Self::emit_num(
+                    "{\"anyOf\":[{\"type\":\"number\"},{\"type\":\"string\"}]",
+                    constraints,
+                    out,
+                );
             }
             PlanNode::Str { constraints, .. } => {
                 out.push_str("{\"type\":\"string\"");
@@ -363,28 +389,24 @@ impl<'a> SchemaEmitter<'a> {
                 }
             }
             PlanNode::List { item, constraints } => {
-                out.push_str("{\"type\":\"array\",\"items\":");
-                self.emit_node(*item, out);
-                Self::emit_bounds(
-                    out,
+                self.emit_container(
+                    "{\"type\":\"array\",\"items\":",
+                    *item,
                     "minItems",
                     "maxItems",
-                    constraints.min_len,
-                    constraints.max_len,
+                    constraints,
+                    out,
                 );
-                out.push('}');
             }
             PlanNode::Set { item, constraints } | PlanNode::FrozenSet { item, constraints } => {
-                out.push_str("{\"type\":\"array\",\"uniqueItems\":true,\"items\":");
-                self.emit_node(*item, out);
-                Self::emit_bounds(
-                    out,
+                self.emit_container(
+                    "{\"type\":\"array\",\"uniqueItems\":true,\"items\":",
+                    *item,
                     "minItems",
                     "maxItems",
-                    constraints.min_len,
-                    constraints.max_len,
+                    constraints,
+                    out,
                 );
-                out.push('}');
             }
             PlanNode::Tuple {
                 items,
@@ -408,12 +430,7 @@ impl<'a> SchemaEmitter<'a> {
                     out.push_str(",\"minItems\":0,\"maxItems\":0");
                 } else {
                     out.push_str(",\"prefixItems\":[");
-                    for (i, &it) in items.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        self.emit_node(it, out);
-                    }
+                    self.emit_node_list(items.iter().copied(), out);
                     let n = items.len();
                     out.push_str(&format!("],\"minItems\":{n},\"maxItems\":{n}"));
                 }
@@ -422,25 +439,18 @@ impl<'a> SchemaEmitter<'a> {
             PlanNode::Dict {
                 value, constraints, ..
             } => {
-                out.push_str("{\"type\":\"object\",\"additionalProperties\":");
-                self.emit_node(*value, out);
-                Self::emit_bounds(
-                    out,
+                self.emit_container(
+                    "{\"type\":\"object\",\"additionalProperties\":",
+                    *value,
                     "minProperties",
                     "maxProperties",
-                    constraints.min_len,
-                    constraints.max_len,
+                    constraints,
+                    out,
                 );
-                out.push('}');
             }
             PlanNode::Union(arms) => {
                 out.push_str("{\"anyOf\":[");
-                for (i, &a) in arms.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    self.emit_node(a, out);
-                }
+                self.emit_node_list(arms.iter().copied(), out);
                 out.push_str("]}");
             }
             PlanNode::DiscriminatedUnion {
@@ -449,12 +459,7 @@ impl<'a> SchemaEmitter<'a> {
                 ..
             } => {
                 out.push_str("{\"oneOf\":[");
-                for (i, (_, arm)) in variants.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    self.emit_node(*arm, out);
-                }
+                self.emit_node_list(variants.iter().map(|(_, arm)| *arm), out);
                 out.push_str("],\"discriminator\":{\"propertyName\":");
                 write_json_str(discriminator, out);
                 out.push_str("}}");

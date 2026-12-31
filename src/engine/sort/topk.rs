@@ -1885,11 +1885,12 @@ mod tests {
     use super::super::super::budget::BudgetPool;
     use super::*;
     use crate::engine::test_util::{
-        col_f64, col_i64, i64_batch_seq as i64_batch, make_outline_utf8_col, wide_i64_batch,
+        bm_with_nulls, col_f64, col_i64, col_i64s, i64_batch_seq as i64_batch,
+        make_outline_utf8_col, mk_dict_col, wide_i64_batch,
     };
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, ColumnVector, DictKeys, StringView,
-        VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, variant_enc,
+        VARIANT_EMPTY_METADATA, VariantColumn, variant_enc,
     };
 
     fn null_batch(len: usize, seq: u64) -> OwnedBatch {
@@ -1931,20 +1932,9 @@ mod tests {
         ScalarValue::Utf8(alloc::string::String::from_utf8(b.to_vec()).unwrap())
     }
 
-    fn col0_i64s(out: &[OwnedBatch]) -> Vec<i64> {
-        out.iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| match b.columns[0].slice_row_typed_scalar(r) {
-                    ScalarValue::Int64(v) => v,
-                    other => panic!("unexpected {other:?}"),
-                })
-            })
-            .collect()
-    }
-
     fn assert_i64_seq(out: &[OwnedBatch], want: impl IntoIterator<Item = i64>) {
         let want: Vec<i64> = want.into_iter().collect();
-        assert_eq!(col0_i64s(out), want);
+        assert_eq!(col_i64s(out, 0), want);
     }
 
     fn assert_res_synced(c: &TopKCollector) {
@@ -2021,8 +2011,7 @@ mod tests {
             n,
             0,
         );
-        let mut bm = ValidityBitmap::all_valid(2);
-        bm.set_null(0);
+        let bm = bm_with_nulls(2, [0]);
         let nb = VectorBatch::dense(
             vec![
                 ColumnVector::with_validity(
@@ -2224,15 +2213,14 @@ mod tests {
             TopKCollector::new(vec![LogicalType::Utf8], vec![key], 4, CmpMode::Sql3vl).unwrap();
         let dict_vals = Arc::new(make_outline_utf8_col([b"beta".as_slice(), b"alpha"]));
         let dict_batch = VectorBatch::dense(
-            vec![ColumnVector::new(
+            vec![mk_dict_col(
                 LogicalType::Dict {
                     key_bits: 16,
                     value_type: alloc::boxed::Box::new(LogicalType::Utf8),
                 },
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(vec![0, 1]),
-                    values: dict_vals,
-                },
+                DictKeys::U16(vec![0, 1]),
+                dict_vals,
+                None,
             )],
             2,
             0,

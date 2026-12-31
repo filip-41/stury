@@ -1015,66 +1015,29 @@ impl SidxReader {
         }
 
         let mut final_scores: Vec<(u32, f64)> = if opts.require_all_terms {
-            match term_scores.len() {
-                1 => term_scores.pop().unwrap(),
-                2 => {
-                    let b = term_scores.pop().unwrap();
-                    let a = term_scores.pop().unwrap();
-                    let (mut acc, other) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-                    let (mut i, mut j, mut w) = (0usize, 0usize, 0usize);
-                    while i < acc.len() && j < other.len() {
-                        match acc[i].0.cmp(&other[j].0) {
-                            Ordering::Less => i += 1,
-                            Ordering::Greater => j += 1,
-                            Ordering::Equal => {
-                                acc[w] = (acc[i].0, acc[i].1 + other[j].1);
-                                (i, j, w) = (i + 1, j + 1, w + 1);
-                            }
+            if term_scores.len() > 1 {
+                term_scores.sort_unstable_by_key(Vec::len);
+            }
+            let mut it = term_scores.into_iter();
+            let mut acc = it.next().unwrap();
+            for other in it {
+                let (mut i, mut j, mut w) = (0usize, 0usize, 0usize);
+                while i < acc.len() && j < other.len() {
+                    match acc[i].0.cmp(&other[j].0) {
+                        Ordering::Less => i += 1,
+                        Ordering::Greater => j += 1,
+                        Ordering::Equal => {
+                            acc[w] = (acc[i].0, acc[i].1 + other[j].1);
+                            (i, j, w) = (i + 1, j + 1, w + 1);
                         }
                     }
-                    acc.truncate(w);
-                    acc
                 }
-                _ => {
-                    let mut order: Vec<usize> = (0..term_scores.len()).collect();
-                    crate::model::sort_by_cold(&mut order, &mut |&a, &b| {
-                        term_scores[a].len().cmp(&term_scores[b].len())
-                    });
-                    let mut surviving: Vec<u32> =
-                        term_scores[order[0]].iter().map(|&(d, _)| d).collect();
-                    for &idx in &order[1..] {
-                        let other = &term_scores[idx];
-                        let (mut i, mut j, mut w) = (0usize, 0usize, 0usize);
-                        while i < surviving.len() && j < other.len() {
-                            match surviving[i].cmp(&other[j].0) {
-                                Ordering::Less => i += 1,
-                                Ordering::Greater => j += 1,
-                                Ordering::Equal => {
-                                    surviving[w] = surviving[i];
-                                    (i, j, w) = (i + 1, j + 1, w + 1);
-                                }
-                            }
-                        }
-                        surviving.truncate(w);
-                        if surviving.is_empty() {
-                            return Ok(Vec::new());
-                        }
-                    }
-                    let mut acc: Vec<(u32, f64)> =
-                        surviving.into_iter().map(|d| (d, 0.0)).collect();
-                    for scores in &term_scores {
-                        let mut j = 0usize;
-                        for (d, s) in &mut acc {
-                            while scores[j].0 < *d {
-                                j += 1;
-                            }
-                            *s += scores[j].1;
-                            j += 1;
-                        }
-                    }
-                    acc
+                acc.truncate(w);
+                if acc.is_empty() {
+                    return Ok(Vec::new());
                 }
             }
+            acc
         } else {
             let mut it = term_scores.into_iter();
             let mut acc = it.next().unwrap();

@@ -1078,7 +1078,7 @@ fn serialize_value_view<S: serde::Serializer>(
         }
         VV::Date32(d) => ser_fmt_str(s, |b| write_date32_bytes(d, b)),
         VV::Timestamp64 { ticks, unit, tz_id } => ser_fmt_str(s, |b| {
-            crate::model::write::format_timestamp64(ticks, unit, tz_id, b)
+            crate::model::write::write_timestamp64_bytes(ticks, unit, tz_id, b)
         }),
         VV::Utf8(bytes) => match core::str::from_utf8(bytes) {
             Ok(st) => s.serialize_str(st),

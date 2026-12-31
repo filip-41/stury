@@ -8,7 +8,7 @@ use crate::formats::json::gaps::MemberGaps;
 use crate::formats::json::parser::{parse_with_gaps, parse_with_tier, validate_ndjson_chunk};
 use crate::host::{CancelToken, Executor, SyncLock};
 use crate::io::{RecordFraming, snap_chunk_end as io_snap_chunk_end};
-use crate::kern::{IsaTier, detect_tier, memchr_delim_with_tier};
+use crate::kern::{IsaTier, detect_tier};
 use crate::model::{ParseError, ParseErrorKind, ValidateSink};
 
 /// Default target chunk size (`1 MiB`) for parallel NDJSON / RFC 7464 streams.
@@ -85,18 +85,13 @@ pub(crate) fn is_all_ws(bytes: &[u8]) -> bool {
 }
 
 #[inline]
-fn next_delimited_record(
-    buf: &[u8],
-    pos: &mut usize,
-    is_rs: bool,
-    tier: IsaTier,
-) -> (usize, usize) {
+fn next_delimited_record(buf: &[u8], pos: &mut usize, is_rs: bool) -> (usize, usize) {
     let delim = if is_rs { RFC7464_RS } else { b'\n' };
     let (s, e, next) = if is_rs {
         let body = *pos + 1;
-        let end = memchr_delim_with_tier(&buf[body..], delim, tier).map_or(buf.len(), |r| body + r);
+        let end = memchr::memchr(delim, &buf[body..]).map_or(buf.len(), |r| body + r);
         (body, end, end)
-    } else if let Some(rel) = memchr_delim_with_tier(&buf[*pos..], delim, tier) {
+    } else if let Some(rel) = memchr::memchr(delim, &buf[*pos..]) {
         let nl = *pos + rel;
         (
             *pos,
@@ -184,10 +179,8 @@ fn prefilter_should_skip_with(
 }
 
 #[inline]
-fn prefilter_should_skip(rec: &[u8], prefilter: PrefilterMode<'_>, tier: IsaTier) -> bool {
-    prefilter_should_skip_with(rec, prefilter, |buf, b| {
-        memchr_delim_with_tier(buf, b, tier)
-    })
+fn prefilter_should_skip(rec: &[u8], prefilter: PrefilterMode<'_>) -> bool {
+    prefilter_should_skip_with(rec, prefilter, |buf, b| memchr::memchr(b, buf))
 }
 
 #[cfg(feature = "__columnar")]
@@ -281,12 +274,12 @@ fn validate_delimited_chunk(
             break;
         }
         iters += 1;
-        let (rel_s, rel_e) = next_delimited_record(chunk_slice, &mut pos, is_rs, tier);
+        let (rel_s, rel_e) = next_delimited_record(chunk_slice, &mut pos, is_rs);
         let rec = &chunk_slice[rel_s..rel_e];
         if is_all_ws(rec) {
             continue;
         }
-        if prefilter_should_skip(rec, prefilter, tier) {
+        if prefilter_should_skip(rec, prefilter) {
             skipped_prefilter += 1;
             continue;
         }

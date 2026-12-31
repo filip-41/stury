@@ -5,7 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::common::cli::{
-    cli_err_code, cli_exit_cases, cli_expect, cli_expect_raw, cli_ok, cli_ok_contains, cli_ok_raw,
+    cli_err, cli_err_code, cli_exit_cases, cli_expect, cli_expect_raw, cli_json, cli_json_expect,
+    cli_ok, cli_ok_contains, cli_ok_raw, json_field as jget,
 };
 use crate::common::mocks::TempDir;
 
@@ -22,27 +23,6 @@ use stury::ops::schema::{
     is_subschema, load_ddl_schema, load_json_schema, load_xsd_schema, parse_ddl_tables,
     plan_migration, validate_batch_named, validate_json_bytes, validate_tape, validate_xml_bytes,
 };
-
-fn parse_json(raw: &[u8]) -> ScalarValue {
-    let tape = json::build(raw).unwrap_or_else(|e| {
-        panic!(
-            "expected valid JSON, got parse error {e} for:\n{}",
-            String::from_utf8_lossy(raw)
-        )
-    });
-    tape.to_scalar(0)
-}
-
-fn jget<'a>(v: &'a ScalarValue, key: &str) -> &'a ScalarValue {
-    let ScalarValue::Struct(fields) = v else {
-        panic!("expected JSON object, got {v:?}");
-    };
-    fields
-        .iter()
-        .find(|(k, _)| k.as_ref() == key)
-        .map(|(_, val)| val)
-        .unwrap_or_else(|| panic!("missing JSON key '{key}' in {v:?}"))
-}
 
 fn jstr<'a>(v: &'a ScalarValue, key: &str) -> &'a str {
     let ScalarValue::Utf8(s) = jget(v, key) else {
@@ -706,7 +686,7 @@ fn codegen_all_five_targets_and_recursive_cycle_boxing() {
 #[test]
 fn cli_check_schema_and_schema_subcommands_smoke() {
     let dir = TempDir::new("cli");
-    let schema = dir.write(
+    let sp = dir.write_s(
         "user.schema.json",
         br#"{
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -719,7 +699,7 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
             "additionalProperties": false
         }"#,
     );
-    let schema_v2_ok = dir.write(
+    let schema_v2_ok = dir.write_s(
         "user_v2_ok.schema.json",
         br#"{
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -732,7 +712,7 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
             "required": ["id", "name"]
         }"#,
     );
-    let schema_v2_brk = dir.write(
+    let schema_v2_brk = dir.write_s(
         "user_v2_brk.schema.json",
         br#"{
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -745,94 +725,52 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
             "required": ["id", "name", "org_id"]
         }"#,
     );
-    let good_json = dir.write("good.json", br#"{"id":1,"name":"ada"}"#);
-    let bad_json = dir.write("bad.json", br#"{"id":0,"name":""}"#);
-    let good_ndjson = dir.write(
+    let gj = dir.write_s("good.json", br#"{"id":1,"name":"ada"}"#);
+    let bad_json = dir.write_s("bad.json", br#"{"id":0,"name":""}"#);
+    let gnd = dir.write_s(
         "good.ndjson",
         b"{\"id\":1,\"name\":\"a\"}\n{\"id\":2,\"name\":\"b\"}\n",
     );
-    let bad_ndjson = dir.write(
+    let bad_ndjson = dir.write_s(
         "bad.ndjson",
         b"{\"id\":1,\"name\":\"a\"}\n{\"id\":-5,\"name\":\"b\"}\n",
     );
-    let good_yaml = dir.write("good.yaml", b"id: 7\nname: grace\n");
-    let good_csv = dir.write("good.csv", b"id,name\n1,ada\n2,bob\n");
-    let xsd = dir.write(
+    let good_yaml = dir.write_s("good.yaml", b"id: 7\nname: grace\n");
+    let good_csv = dir.write_s("good.csv", b"id,name\n1,ada\n2,bob\n");
+    let xsd = dir.write_s(
         "note.xsd",
         br#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"><xs:element name="note" type="xs:string"/></xs:schema>"#,
     );
-    let good_xml = dir.write("note.xml", b"<note>hello</note>");
-    let ddl = dir.write(
+    let good_xml = dir.write_s("note.xml", b"<note>hello</note>");
+    let ddl = dir.write_s(
         "t.sql",
         b"CREATE TABLE t (id BIGINT NOT NULL, name TEXT NOT NULL);",
     );
-    let bad_schema = dir.write("broken.schema.json", b"{not valid json");
+    let bad_schema = dir.write_s("broken.schema.json", b"{not valid json");
 
     // help schema & help check
-    assert!(cli_ok(&["help", "schema"], None).contains("stury schema"));
-    assert!(cli_ok(&["help", "check"], None).contains("--schema"));
+    cli_ok_contains(&["help", "schema"], None, &["stury schema"]);
+    cli_ok_contains(&["help", "check"], None, &["--schema"]);
 
     // check --schema & validate --schema across JSON, NDJSON, YAML, CSV, XML, SQL DDL
-    let sp = schema.to_str().unwrap();
-    let gj = good_json.to_str().unwrap();
-    let gnd = good_ndjson.to_str().unwrap();
     cli_exit_cases(&[
-        (&["check", "--schema", sp, gj], None, 0),
-        (&["validate", "--schema", sp, gj], None, 0),
-        (&["check", "--schema", sp, gnd], None, 0),
-        (
-            &["check", "--schema", sp, good_yaml.to_str().unwrap()],
-            None,
-            0,
-        ),
-        (
-            &["check", "--schema", sp, good_csv.to_str().unwrap()],
-            None,
-            0,
-        ),
-        (
-            &[
-                "check",
-                "--schema",
-                xsd.to_str().unwrap(),
-                good_xml.to_str().unwrap(),
-            ],
-            None,
-            0,
-        ),
-        (&["check", "--schema", ddl.to_str().unwrap(), gj], None, 0),
-        // broken schema -> exit 2
-        (
-            &["check", "--schema", bad_schema.to_str().unwrap(), gj],
-            None,
-            2,
-        ),
+        (&["check", "--schema", &sp, &gj], None, 0),
+        (&["validate", "--schema", &sp, &gj], None, 0),
+        (&["check", "--schema", &sp, &gnd], None, 0),
+        (&["check", "--schema", &sp, &good_yaml], None, 0),
+        (&["check", "--schema", &sp, &good_csv], None, 0),
+        (&["check", "--schema", &xsd, &good_xml], None, 0),
+        (&["check", "--schema", &ddl, &gj], None, 0),
+        (&["check", "--schema", &bad_schema, &gj], None, 2),
     ]);
 
     // validation failures -> exit 1 (text & json)
-    assert!(
-        !cli_err_code(
-            &["check", "--schema", sp, bad_json.to_str().unwrap()],
-            None,
-            1
-        )
-        .is_empty()
-    );
+    assert!(!cli_err_code(&["check", "--schema", &sp, &bad_json], None, 1).is_empty());
 
-    let fail_val = parse_json(
-        &cli_expect_raw(
-            &[
-                "check",
-                "--schema",
-                sp,
-                "--format",
-                "json",
-                bad_ndjson.to_str().unwrap(),
-            ],
-            None,
-            1,
-        )
-        .stdout,
+    let fail_val = cli_json_expect(
+        &["check", "--schema", &sp, "--format", "json", &bad_ndjson],
+        None,
+        1,
     );
     assert!(!jbool(&fail_val, "valid"));
     assert_eq!(ju64(&fail_val, "files_checked"), 1);
@@ -842,55 +780,48 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
 
     // schema infer (--two-pass, --dialect, --out)
     let inferred_s = dir.path_s("out.schema.json");
-    cli_ok_raw(
-        &[
-            "schema",
-            "infer",
-            "--two-pass",
-            "--dialect",
-            "json-schema",
-            "--out",
-            &inferred_s,
-            gnd,
-        ],
-        None,
-    );
-    cli_ok_raw(&["check", "--schema", &inferred_s, gnd], None);
+    cli_exit_cases(&[
+        (
+            &[
+                "schema",
+                "infer",
+                "--two-pass",
+                "--dialect",
+                "json-schema",
+                "--out",
+                &inferred_s,
+                &gnd,
+            ],
+            None,
+            0,
+        ),
+        (&["check", "--schema", &inferred_s, &gnd], None, 0),
+    ]);
     cli_ok_contains(
-        &["schema", "infer", "--dialect", "sql-ddl", gnd],
+        &["schema", "infer", "--dialect", "sql-ddl", &gnd],
         None,
         &["CREATE TABLE"],
     );
 
     // schema impact (compatible -> 0, breaking -> 1, --format json)
     cli_ok_raw(
-        &[
-            "schema",
-            "impact",
-            sp,
-            schema_v2_ok.to_str().unwrap(),
-            "--mode",
-            "backward",
-        ],
+        &["schema", "impact", &sp, &schema_v2_ok, "--mode", "backward"],
         None,
     );
 
-    let imp_val = parse_json(
-        &cli_expect_raw(
-            &[
-                "schema",
-                "impact",
-                sp,
-                schema_v2_brk.to_str().unwrap(),
-                "--mode",
-                "backward",
-                "--format",
-                "json",
-            ],
-            None,
-            1,
-        )
-        .stdout,
+    let imp_val = cli_json_expect(
+        &[
+            "schema",
+            "impact",
+            &sp,
+            &schema_v2_brk,
+            "--mode",
+            "backward",
+            "--format",
+            "json",
+        ],
+        None,
+        1,
     );
     assert_eq!(jstr(&imp_val, "mode"), "backward");
     assert_eq!(jstr(&imp_val, "verdict"), "breaking");
@@ -898,33 +829,23 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
     assert!(!jlist(&imp_val, "findings").is_empty());
 
     // schema migrate (--table + --format text|json)
-    let mig = cli_ok(
+    cli_ok_contains(
+        &["schema", "migrate", &sp, &schema_v2_brk, "--table", "users"],
+        None,
+        &["users"],
+    );
+    let mig_val = cli_json(
         &[
             "schema",
             "migrate",
-            sp,
-            schema_v2_brk.to_str().unwrap(),
+            &sp,
+            &schema_v2_ok,
             "--table",
             "users",
+            "--format",
+            "json",
         ],
         None,
-    );
-    assert!(mig.contains("users"), "{}", mig.as_str());
-    let mig_val = parse_json(
-        &cli_ok_raw(
-            &[
-                "schema",
-                "migrate",
-                sp,
-                schema_v2_ok.to_str().unwrap(),
-                "--table",
-                "users",
-                "--format",
-                "json",
-            ],
-            None,
-        )
-        .stdout,
     );
     assert_eq!(jstr(&mig_val, "verdict"), "compatible");
     assert!(!jbool(&mig_val, "requires_data_scan"));
@@ -937,75 +858,57 @@ fn cli_check_schema_and_schema_subcommands_smoke() {
     );
 
     // schema codegen (all 5 targets)
-    let cg_rs = cli_ok(
+    cli_ok_contains(
         &[
-            "schema", "codegen", sp, "--target", "rust", "--name", "User", "--serde",
+            "schema", "codegen", &sp, "--target", "rust", "--name", "User", "--serde",
         ],
         None,
+        &["pub struct User", "Serialize"],
     );
-    assert!(cg_rs.contains("pub struct User"));
-    assert!(cg_rs.contains("Serialize"));
-
-    assert!(
-        cli_ok(
-            &["schema", "codegen", sp, "--target", "ts", "--name", "User"],
-            None
-        )
-        .contains("interface User")
+    cli_ok_contains(
+        &["schema", "codegen", &sp, "--target", "ts", "--name", "User"],
+        None,
+        &["interface User"],
     );
-
-    assert!(
-        cli_ok(
-            &[
-                "schema",
-                "codegen",
-                sp,
-                "--target",
-                "python",
-                "--name",
-                "User",
-                "--python-style",
-                "typeddict",
-            ],
-            None
-        )
-        .contains("TypedDict")
+    cli_ok_contains(
+        &[
+            "schema",
+            "codegen",
+            &sp,
+            "--target",
+            "python",
+            "--name",
+            "User",
+            "--python-style",
+            "typeddict",
+        ],
+        None,
+        &["TypedDict"],
     );
-
-    assert!(
-        cli_ok(
-            &["schema", "codegen", sp, "--target", "sql", "--name", "User"],
-            None
-        )
-        .contains("CREATE TABLE")
+    cli_ok_contains(
+        &[
+            "schema", "codegen", &sp, "--target", "sql", "--name", "User",
+        ],
+        None,
+        &["CREATE TABLE"],
     );
 
-    let cg_val =
-        parse_json(&cli_ok_raw(&["schema", "codegen", sp, "--target", "json-schema"], None).stdout);
+    let cg_val = cli_json(&["schema", "codegen", &sp, "--target", "json-schema"], None);
     assert!(jstr(&cg_val, "$schema").contains("json-schema.org"));
 }
 
 #[test]
 fn cli_fs_resolver_external_ref_and_security_guards() {
     let root = TempDir::new("fsres");
-    let schemas_dir = root.path("schemas");
-    let sub_dir = schemas_dir.join("sub");
-    fs::create_dir_all(&sub_dir).expect("mkdir sub");
 
     let outside = root.write("outside.json", br#"{"type":"string"}"#);
-    fs::write(
-        schemas_dir.join("common.json"),
-        br#"{"type":"integer","minimum":10}"#,
-    )
-    .unwrap();
-    fs::write(
-        sub_dir.join("leaf.json"),
+    root.write("schemas/common.json", br#"{"type":"integer","minimum":10}"#);
+    root.write(
+        "schemas/sub/leaf.json",
         br#"{"type":"string","minLength":3}"#,
-    )
-    .unwrap();
-    let valid_ref_schema = schemas_dir.join("main.schema.json");
-    fs::write(
-        &valid_ref_schema,
+    );
+    let valid_ref_s = root.write_s(
+        "schemas/main.schema.json",
         br#"{
             "type": "object",
             "properties": {
@@ -1014,21 +917,23 @@ fn cli_fs_resolver_external_ref_and_security_guards() {
             },
             "required": ["n", "s"]
         }"#,
-    )
-    .unwrap();
+    );
 
     let good_s = root.write_s("good.json", br#"{"n":15,"s":"abc"}"#);
     let bad_s = root.write_s("bad.json", br#"{"n":5,"s":"ab"}"#);
-    let valid_ref_s = valid_ref_schema.to_str().unwrap();
 
-    cli_ok_raw(&["check", "--schema", valid_ref_s, &good_s], None);
-    let bad_val = parse_json(
-        &cli_expect_raw(
-            &["check", "--schema", valid_ref_s, "--format", "json", &bad_s],
-            None,
-            1,
-        )
-        .stdout,
+    cli_ok_raw(&["check", "--schema", &valid_ref_s, &good_s], None);
+    let bad_val = cli_json_expect(
+        &[
+            "check",
+            "--schema",
+            &valid_ref_s,
+            "--format",
+            "json",
+            &bad_s,
+        ],
+        None,
+        1,
     );
     assert!(!jbool(&bad_val, "valid"));
     assert_eq!(ju64(&bad_val, "error_count"), 2);
@@ -1050,7 +955,7 @@ fn cli_fs_resolver_external_ref_and_security_guards() {
     // Reject symlink escaping schema directory
     #[cfg(unix)]
     {
-        let escape_link = schemas_dir.join("escape.json");
+        let escape_link = root.path("schemas/escape.json");
         std::os::unix::fs::symlink(&outside, &escape_link).expect("create symlink");
         let sym_s = root.write_s("schemas/sym.schema.json", br#"{"$ref":"escape.json"}"#);
         cli_expect_raw(&["check", "--schema", &sym_s, &good_s], None, 2);
@@ -1084,93 +989,56 @@ fn cli_fs_resolver_external_ref_and_security_guards() {
 #[test]
 fn cli_schema_load_bounds_and_dialect_detection() {
     let dir = TempDir::new("bounds");
-    let js = dir.write(
+    let js = dir.write_s(
         "s.schema.json",
         br#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"}},"required":["a","b"]}"#,
     );
-    let ddl = dir.write(
+    let ddl = dir.write_s(
         "t.sql",
         b"CREATE TABLE t (id BIGINT NOT NULL, name TEXT NOT NULL, score INT NOT NULL);",
     );
-    let good = dir.write(
+    let good = dir.write_s(
         "good.json",
         br#"{"a":1,"b":"ok","id":1,"name":"x","score":2}"#,
     );
-
-    // Bounded schema file read enforces --max-memory
-    cli_expect_raw(
-        &[
-            "check",
-            "--schema",
-            js.to_str().unwrap(),
-            "--max-memory",
-            "16",
-            good.to_str().unwrap(),
-        ],
-        None,
-        5,
-    );
-
-    // --max-nodes wired to both JSON Schema and SQL DDL loaders
-    cli_expect_raw(
-        &[
-            "check",
-            "--schema",
-            js.to_str().unwrap(),
-            "--max-nodes",
-            "1",
-            good.to_str().unwrap(),
-        ],
-        None,
-        2,
-    );
-    cli_expect_raw(
-        &[
-            "check",
-            "--schema",
-            ddl.to_str().unwrap(),
-            "--max-nodes",
-            "1",
-            good.to_str().unwrap(),
-        ],
-        None,
-        2,
-    );
-
     // detect_dialect: multi-byte UTF-8 straddling byte 16 + tab/newline whitespace on extensionless DDL
-    let utf8_ddl = dir.write(
+    let utf8_ddl = dir.write_s(
         "ddl_noext_comment",
         "-- hello world ééé\nCREATE\tTABLE items (id BIGINT NOT NULL);\n".as_bytes(),
     );
-    let nl_ddl = dir.write(
+    let nl_ddl = dir.write_s(
         "ddl_noext_nl",
         b"CREATE\nTABLE items (id BIGINT NOT NULL);\n",
     );
-    let item = dir.write("item.json", br#"{"id":42}"#);
-    cli_ok_raw(
-        &[
-            "check",
-            "--schema",
-            utf8_ddl.to_str().unwrap(),
-            item.to_str().unwrap(),
-        ],
-        None,
-    );
-    cli_ok_raw(
-        &[
-            "check",
-            "--schema",
-            nl_ddl.to_str().unwrap(),
-            item.to_str().unwrap(),
-        ],
-        None,
-    );
+    let item = dir.write_s("item.json", br#"{"id":42}"#);
+
+    cli_exit_cases(&[
+        // Bounded schema file read enforces --max-memory
+        (
+            &["check", "--schema", &js, "--max-memory", "16", &good],
+            None,
+            5,
+        ),
+        // --max-nodes wired to both JSON Schema and SQL DDL loaders
+        (
+            &["check", "--schema", &js, "--max-nodes", "1", &good],
+            None,
+            2,
+        ),
+        (
+            &["check", "--schema", &ddl, "--max-nodes", "1", &good],
+            None,
+            2,
+        ),
+        (&["check", "--schema", &utf8_ddl, &item], None, 0),
+        (&["check", "--schema", &nl_ddl, &item], None, 0),
+    ]);
 }
 
 #[test]
 fn cli_check_schema_piped_stdin_multifile_syntax_and_precedence() {
     let dir = TempDir::new("check_ext");
-    let schema = dir.write(
+    let sp = dir.write_s(
         "s.schema.json",
         br#"{
             "type": "object",
@@ -1181,42 +1049,27 @@ fn cli_check_schema_piped_stdin_multifile_syntax_and_precedence() {
             "required": ["id", "name"]
         }"#,
     );
-    let sp = schema.to_str().unwrap();
-    let good = dir.write("good.json", br#"{"id":1,"name":"ada"}"#);
-    let bad = dir.write("bad.json", br#"{"id":0,"name":"ada"}"#);
+    let good = dir.write_s("good.json", br#"{"id":1,"name":"ada"}"#);
+    let bad = dir.write_s("bad.json", br#"{"id":0,"name":"ada"}"#);
 
     // Piped stdin: valid and invalid
     cli_ok_raw(
-        &["check", "--schema", sp],
+        &["check", "--schema", &sp],
         Some(br#"{"id":2,"name":"grace"}"#),
     );
-    let sb_val = parse_json(
-        &cli_expect_raw(
-            &["check", "--schema", sp, "--format", "json"],
-            Some(br#"{"id":-1,"name":"grace"}"#),
-            1,
-        )
-        .stdout,
+    let sb_val = cli_json_expect(
+        &["check", "--schema", &sp, "--format", "json"],
+        Some(br#"{"id":-1,"name":"grace"}"#),
+        1,
     );
     assert!(!jbool(&sb_val, "valid"));
     assert_eq!(jstr(&jlist(&sb_val, "errors")[0], "file"), "<stdin>");
 
     // Multi-file check --schema
-    let mv = parse_json(
-        &cli_expect_raw(
-            &[
-                "check",
-                "--schema",
-                sp,
-                "--format",
-                "json",
-                good.to_str().unwrap(),
-                bad.to_str().unwrap(),
-            ],
-            None,
-            1,
-        )
-        .stdout,
+    let mv = cli_json_expect(
+        &["check", "--schema", &sp, "--format", "json", &good, &bad],
+        None,
+        1,
     );
     assert!(!jbool(&mv, "valid"));
     assert_eq!(ju64(&mv, "files_checked"), 2);
@@ -1224,24 +1077,14 @@ fn cli_check_schema_piped_stdin_multifile_syntax_and_precedence() {
     assert!(jstr(&jlist(&mv, "errors")[0], "file").ends_with("bad.json"));
 
     // Corrupt YAML, TOML, and CSV normalize to exit 1 + valid JSON syntax finding
-    let bad_yaml = dir.write("bad.yaml", b"id: [unclosed\n");
-    let bad_toml = dir.write("bad.toml", b"id = [unclosed\n");
-    let bad_csv = dir.write("bad.csv", b"id,name\n\"unclosed,val\n");
+    let bad_yaml = dir.write_s("bad.yaml", b"id: [unclosed\n");
+    let bad_toml = dir.write_s("bad.toml", b"id = [unclosed\n");
+    let bad_csv = dir.write_s("bad.csv", b"id,name\n\"unclosed,val\n");
     for corrupt in [&bad_yaml, &bad_toml, &bad_csv] {
-        let v = parse_json(
-            &cli_expect_raw(
-                &[
-                    "check",
-                    "--schema",
-                    sp,
-                    "--format",
-                    "json",
-                    corrupt.to_str().unwrap(),
-                ],
-                None,
-                1,
-            )
-            .stdout,
+        let v = cli_json_expect(
+            &["check", "--schema", &sp, "--format", "json", corrupt],
+            None,
+            1,
         );
         assert!(!jbool(&v, "valid"));
         let errs = jlist(&v, "errors");
@@ -1252,14 +1095,7 @@ fn cli_check_schema_piped_stdin_multifile_syntax_and_precedence() {
     // --to json --format text respects explicit --format text
     let (prec_stdout, prec_stderr) = cli_expect(
         &[
-            "check",
-            "--schema",
-            sp,
-            "--to",
-            "json",
-            "--format",
-            "text",
-            bad.to_str().unwrap(),
+            "check", "--schema", &sp, "--to", "json", "--format", "text", &bad,
         ],
         None,
         1,
@@ -1269,8 +1105,8 @@ fn cli_check_schema_piped_stdin_multifile_syntax_and_precedence() {
 
     // -n / --null-input rejected cleanly with exit 2 (never hangs)
     cli_exit_cases(&[
-        (&["check", "--schema", sp, "-n"], None, 2),
-        (&["check", "--schema", sp, "--null-input"], None, 2),
+        (&["check", "--schema", &sp, "-n"], None, 2),
+        (&["check", "--schema", &sp, "--null-input"], None, 2),
     ]);
 }
 
@@ -1279,12 +1115,9 @@ fn cli_schema_infer_two_pass_bounds_stdin_and_formats() {
     let dir = TempDir::new("infer_ext");
 
     // Piped stdin with --two-pass
-    let stdin_schema_val = parse_json(
-        &cli_ok_raw(
-            &["schema", "infer", "--two-pass"],
-            Some(br#"{"id":1,"tag":"ok"}"#),
-        )
-        .stdout,
+    let stdin_schema_val = cli_json(
+        &["schema", "infer", "--two-pass"],
+        Some(br#"{"id":1,"tag":"ok"}"#),
     );
     assert!(jstr(&stdin_schema_val, "$schema").contains("json-schema.org"));
 
@@ -1293,177 +1126,113 @@ fn cli_schema_infer_two_pass_bounds_stdin_and_formats() {
     let csv_f = dir.write_s("data.csv", b"id,name\n1,ada\n2,bob\n");
     let yaml_schema = dir.path_s("yaml.schema.json");
     let csv_schema = dir.path_s("csv.schema.json");
-    cli_ok_raw(
-        &[
-            "schema",
-            "infer",
-            "--two-pass",
-            "--max-depth",
-            "32",
-            "--max-steps",
-            "50000",
-            "--out",
-            &yaml_schema,
-            &yaml_f,
-        ],
-        None,
-    );
-    cli_ok_raw(&["check", "--schema", &yaml_schema, &yaml_f], None);
-
-    cli_ok_raw(
-        &[
-            "schema",
-            "infer",
-            "--two-pass",
-            "--out",
-            &csv_schema,
-            &csv_f,
-        ],
-        None,
-    );
-    cli_ok_raw(&["check", "--schema", &csv_schema, &csv_f], None);
-
     // Corrupt YAML fails instead of silently swallowing errors
-    let bad_yaml = dir.write("corrupt.yaml", b"id: [unclosed\n");
-    cli_expect_raw(
-        &["schema", "infer", "--two-pass", bad_yaml.to_str().unwrap()],
-        None,
-        5,
-    );
-
+    let bad_yaml = dir.write_s("corrupt.yaml", b"id: [unclosed\n");
     // Cumulative --max-memory enforced across NDJSON lines in --two-pass mode
     let mut nd = String::new();
     for i in 0..20 {
         nd.push_str(&format!(r#"{{"id":{i},"payload":"0123456789abcdef"}}"#));
         nd.push('\n');
     }
-    let nd_f = dir.write("many.ndjson", nd.as_bytes());
+    let nd_f = dir.write_s("many.ndjson", nd.as_bytes());
     // Each line is ~40 bytes, total ~800 bytes -> cap 150 must fail cumulatively.
-    cli_expect_raw(
-        &[
-            "schema",
-            "infer",
-            "--two-pass",
-            "--max-memory",
-            "150",
-            nd_f.to_str().unwrap(),
-        ],
-        None,
-        5,
-    );
+    cli_exit_cases(&[
+        (
+            &[
+                "schema",
+                "infer",
+                "--two-pass",
+                "--max-depth",
+                "32",
+                "--max-steps",
+                "50000",
+                "--out",
+                &yaml_schema,
+                &yaml_f,
+            ],
+            None,
+            0,
+        ),
+        (&["check", "--schema", &yaml_schema, &yaml_f], None, 0),
+        (
+            &[
+                "schema",
+                "infer",
+                "--two-pass",
+                "--out",
+                &csv_schema,
+                &csv_f,
+            ],
+            None,
+            0,
+        ),
+        (&["check", "--schema", &csv_schema, &csv_f], None, 0),
+        (&["schema", "infer", "--two-pass", &bad_yaml], None, 5),
+        (
+            &[
+                "schema",
+                "infer",
+                "--two-pass",
+                "--max-memory",
+                "150",
+                &nd_f,
+            ],
+            None,
+            5,
+        ),
+    ]);
 }
 
 #[test]
 fn cli_schema_impact_cross_dir_refs_modes_and_migrate() {
     let dir = TempDir::new("impact_ext");
-    let v1 = dir.path("v1");
-    let v2_ok = dir.path("v2_ok");
-    let v2_brk = dir.path("v2_brk");
-    fs::create_dir_all(&v1).unwrap();
-    fs::create_dir_all(&v2_ok).unwrap();
-    fs::create_dir_all(&v2_brk).unwrap();
-
     let main_ref =
         br#"{"type":"object","properties":{"n":{"$ref":"common.json"}},"required":["n"]}"#;
-    fs::write(v1.join("a.json"), main_ref).unwrap();
-    fs::write(
-        v1.join("common.json"),
-        br#"{"type":"integer","minimum":10}"#,
-    )
-    .unwrap();
-
-    fs::write(v2_ok.join("a.json"), main_ref).unwrap();
-    fs::write(
-        v2_ok.join("common.json"),
-        br#"{"type":"integer","minimum":1}"#,
-    )
-    .unwrap();
-
-    fs::write(v2_brk.join("a.json"), main_ref).unwrap();
-    fs::write(
-        v2_brk.join("common.json"),
-        br#"{"type":"integer","minimum":100}"#,
-    )
-    .unwrap();
+    let v1_a = dir.write_s("v1/a.json", main_ref);
+    dir.write("v1/common.json", br#"{"type":"integer","minimum":10}"#);
+    let v2_ok_a = dir.write_s("v2_ok/a.json", main_ref);
+    dir.write("v2_ok/common.json", br#"{"type":"integer","minimum":1}"#);
+    let v2_brk_a = dir.write_s("v2_brk/a.json", main_ref);
+    dir.write("v2_brk/common.json", br#"{"type":"integer","minimum":100}"#);
 
     // Cross-directory relative $ref: v1 -> v2_ok is backward compatible
-    let ok_val = parse_json(
-        &cli_ok_raw(
-            &[
-                "schema",
-                "impact",
-                v1.join("a.json").to_str().unwrap(),
-                v2_ok.join("a.json").to_str().unwrap(),
-                "--mode",
-                "backward",
-                "--format",
-                "json",
-            ],
-            None,
-        )
-        .stdout,
+    let ok_val = cli_json(
+        &[
+            "schema", "impact", &v1_a, &v2_ok_a, "--mode", "backward", "--format", "json",
+        ],
+        None,
     );
     assert_eq!(jstr(&ok_val, "verdict"), "compatible");
 
     // Cross-directory relative $ref: v1 -> v2_brk is breaking (would wrongly pass if resolved against v1)
-    let brk_val = parse_json(
-        &cli_expect_raw(
-            &[
-                "schema",
-                "impact",
-                v1.join("a.json").to_str().unwrap(),
-                v2_brk.join("a.json").to_str().unwrap(),
-                "--mode",
-                "backward",
-                "--format",
-                "json",
-            ],
-            None,
-            1,
-        )
-        .stdout,
+    let brk_val = cli_json_expect(
+        &[
+            "schema", "impact", &v1_a, &v2_brk_a, "--mode", "backward", "--format", "json",
+        ],
+        None,
+        1,
     );
     assert_eq!(jstr(&brk_val, "verdict"), "breaking");
     assert!(!jlist(&brk_val, "findings").is_empty());
 
     // --mode forward (v1 -> v2_brk is forward-compatible because L(v2_brk) ⊆ L(v1); v1 -> v2_ok is breaking)
-    let fwd_ok_v = parse_json(
-        &cli_ok_raw(
-            &[
-                "schema",
-                "impact",
-                v1.join("a.json").to_str().unwrap(),
-                v2_brk.join("a.json").to_str().unwrap(),
-                "--mode",
-                "forward",
-                "--format",
-                "json",
-            ],
-            None,
-        )
-        .stdout,
+    let fwd_ok_v = cli_json(
+        &[
+            "schema", "impact", &v1_a, &v2_brk_a, "--mode", "forward", "--format", "json",
+        ],
+        None,
     );
     assert_eq!(jstr(&fwd_ok_v, "mode"), "forward");
     assert_eq!(jstr(&fwd_ok_v, "verdict"), "compatible");
 
     assert_eq!(
         jstr(
-            &parse_json(
-                &cli_expect_raw(
-                    &[
-                        "schema",
-                        "impact",
-                        v1.join("a.json").to_str().unwrap(),
-                        v2_ok.join("a.json").to_str().unwrap(),
-                        "--mode",
-                        "forward",
-                        "--format",
-                        "json",
-                    ],
-                    None,
-                    1
-                )
-                .stdout
+            &cli_json_expect(
+                &[
+                    "schema", "impact", &v1_a, &v2_ok_a, "--mode", "forward", "--format", "json",
+                ],
+                None,
+                1
             ),
             "verdict"
         ),
@@ -1471,22 +1240,12 @@ fn cli_schema_impact_cross_dir_refs_modes_and_migrate() {
     );
 
     // --mode full (both directions checked)
-    let full_v = parse_json(
-        &cli_expect_raw(
-            &[
-                "schema",
-                "impact",
-                v1.join("a.json").to_str().unwrap(),
-                v2_ok.join("a.json").to_str().unwrap(),
-                "--mode",
-                "full",
-                "--format",
-                "json",
-            ],
-            None,
-            1,
-        )
-        .stdout,
+    let full_v = cli_json_expect(
+        &[
+            "schema", "impact", &v1_a, &v2_ok_a, "--mode", "full", "--format", "json",
+        ],
+        None,
+        1,
     );
     assert_eq!(jstr(&full_v, "mode"), "full");
     assert_eq!(jstr(&full_v, "verdict"), "breaking");
@@ -1495,14 +1254,7 @@ fn cli_schema_impact_cross_dir_refs_modes_and_migrate() {
     assert!(
         cli_ok(
             &[
-                "schema",
-                "impact",
-                v1.join("a.json").to_str().unwrap(),
-                v2_ok.join("a.json").to_str().unwrap(),
-                "--to",
-                "json",
-                "--format",
-                "text",
+                "schema", "impact", &v1_a, &v2_ok_a, "--to", "json", "--format", "text",
             ],
             None
         )
@@ -1510,29 +1262,19 @@ fn cli_schema_impact_cross_dir_refs_modes_and_migrate() {
     );
 
     // migrate breaking JSON phases & no-op text output
-    let old_m = dir.write(
+    let old_m = dir.write_s(
         "old_m.json",
         br#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
     );
-    let new_m = dir.write(
+    let new_m = dir.write_s(
         "new_m.json",
         br#"{"type":"object","properties":{"id":{"type":"integer"},"org":{"type":"integer"}},"required":["id","org"]}"#,
     );
-    let mv = parse_json(
-        &cli_ok_raw(
-            &[
-                "schema",
-                "migrate",
-                old_m.to_str().unwrap(),
-                new_m.to_str().unwrap(),
-                "--table",
-                "items",
-                "--format",
-                "json",
-            ],
-            None,
-        )
-        .stdout,
+    let mv = cli_json(
+        &[
+            "schema", "migrate", &old_m, &new_m, "--table", "items", "--format", "json",
+        ],
+        None,
     );
     assert_eq!(jstr(&mv, "verdict"), "breaking");
     assert!(jbool(&mv, "requires_data_scan"));
@@ -1542,15 +1284,7 @@ fn cli_schema_impact_cross_dir_refs_modes_and_migrate() {
     assert!(!jlist(&phases[0], "sql").is_empty());
 
     assert_eq!(
-        cli_ok(
-            &[
-                "schema",
-                "migrate",
-                old_m.to_str().unwrap(),
-                old_m.to_str().unwrap(),
-            ],
-            None
-        ),
+        cli_ok(&["schema", "migrate", &old_m, &old_m], None),
         "-- No migration statements required.\n"
     );
 }
@@ -1558,36 +1292,57 @@ fn cli_schema_impact_cross_dir_refs_modes_and_migrate() {
 #[test]
 fn cli_schema_invalid_flags_arity_and_help() {
     let dir = TempDir::new("flags");
-    let s = dir.write("s.json", br#"{"type":"object"}"#);
-    let sp = s.to_str().unwrap();
+    let sp = dir.write_s("s.json", br#"{"type":"object"}"#);
 
     // Per-subcommand invalid flags and arity errors all exit 2
-    for args in [
-        &["schema", "migrate", sp, sp, "--mode", "forward"][..],
-        &["schema", "infer", sp, "--mode", "backward"][..],
-        &["schema", "infer", sp, "--target", "rust"][..],
-        &["schema", "infer", sp, "--serde"][..],
-        &["schema", "infer", sp, "--format", "json"][..],
-        &["schema", "impact", sp, sp, "--two-pass"][..],
-        &["schema", "impact", sp, sp, "--dialect", "sql-ddl"][..],
-        &["schema", "impact", sp, sp, "--table", "t"][..],
-        &["schema", "impact", sp, sp, "--name", "N"][..],
-        &["schema", "impact", sp, sp, "--serde"][..],
-        &[
-            "schema", "codegen", sp, "--target", "rust", "--format", "json",
-        ][..],
-        &[
-            "schema", "codegen", sp, "--target", "rust", "--mode", "backward",
-        ][..],
-        &["schema", "codegen", sp, "--target", "rust", "--two-pass"][..],
-        &["schema", "impact", sp][..],
-        &["schema", "migrate", sp][..],
-        &["schema", "codegen"][..],
-        &["schema", "codegen", sp, sp, "--target", "rust"][..],
-        &["schema", "codegen", sp][..],
-    ] {
-        cli_expect_raw(args, None, 2);
-    }
+    cli_exit_cases(&[
+        (
+            &["schema", "migrate", &sp, &sp, "--mode", "forward"],
+            None,
+            2,
+        ),
+        (&["schema", "infer", &sp, "--mode", "backward"], None, 2),
+        (&["schema", "infer", &sp, "--target", "rust"], None, 2),
+        (&["schema", "infer", &sp, "--serde"], None, 2),
+        (&["schema", "infer", &sp, "--format", "json"], None, 2),
+        (&["schema", "impact", &sp, &sp, "--two-pass"], None, 2),
+        (
+            &["schema", "impact", &sp, &sp, "--dialect", "sql-ddl"],
+            None,
+            2,
+        ),
+        (&["schema", "impact", &sp, &sp, "--table", "t"], None, 2),
+        (&["schema", "impact", &sp, &sp, "--name", "N"], None, 2),
+        (&["schema", "impact", &sp, &sp, "--serde"], None, 2),
+        (
+            &[
+                "schema", "codegen", &sp, "--target", "rust", "--format", "json",
+            ],
+            None,
+            2,
+        ),
+        (
+            &[
+                "schema", "codegen", &sp, "--target", "rust", "--mode", "backward",
+            ],
+            None,
+            2,
+        ),
+        (
+            &["schema", "codegen", &sp, "--target", "rust", "--two-pass"],
+            None,
+            2,
+        ),
+        (&["schema", "impact", &sp], None, 2),
+        (&["schema", "migrate", &sp], None, 2),
+        (&["schema", "codegen"], None, 2),
+        (
+            &["schema", "codegen", &sp, &sp, "--target", "rust"],
+            None,
+            2,
+        ),
+        (&["schema", "codegen", &sp], None, 2),
+    ]);
 
     // Help text accuracy
     cli_ok_contains(
@@ -2136,21 +1891,9 @@ fn proto_and_avro_schema_doc_impact_and_convert_roundtrips() {
 
 #[test]
 fn cli_proto_avro_check_impact_synth_and_convert() {
-    let dir = std::env::temp_dir().join(format!("stury-proto-avro-cli-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let proto_v1 = dir.join("user_v1.proto");
-    let proto_v2 = dir.join("user_v2.proto");
-    let avsc_v1 = dir.join("event_v1.avsc");
-    let avsc_v2 = dir.join("event_v2.avsc");
-    let valid_user = dir.join("user_ok.json");
-    let bad_user = dir.join("user_bad.json");
-    let valid_event = dir.join("event_ok.json");
-    let bad_event = dir.join("event_bad.json");
-
-    std::fs::write(
-        &proto_v1,
+    let dir = TempDir::new("proto-avro-cli");
+    let pv1 = dir.write_s(
+        "user_v1.proto",
         r#"
 syntax = "proto2";
 enum Role {
@@ -2164,10 +1907,9 @@ message User {
   repeated string tags = 4;
 }
 "#,
-    )
-    .unwrap();
-    std::fs::write(
-        &proto_v2,
+    );
+    let pv2 = dir.write_s(
+        "user_v2.proto",
         r#"
 syntax = "proto2";
 enum Role {
@@ -2180,10 +1922,9 @@ message User {
   repeated string tags = 4;
 }
 "#,
-    )
-    .unwrap();
-    std::fs::write(
-        &avsc_v1,
+    );
+    let av1 = dir.write_s(
+        "event_v1.avsc",
         r#"{
   "type": "record",
   "name": "Event",
@@ -2193,10 +1934,9 @@ message User {
     {"name": "note", "type": ["null", "string"], "default": null}
   ]
 }"#,
-    )
-    .unwrap();
-    std::fs::write(
-        &avsc_v2,
+    );
+    let av2 = dir.write_s(
+        "event_v2.avsc",
         r#"{
   "type": "record",
   "name": "Event",
@@ -2206,34 +1946,29 @@ message User {
     {"name": "source", "type": "string"}
   ]
 }"#,
-    )
-    .unwrap();
-    std::fs::write(
-        &valid_user,
+    );
+    let vu = dir.write_s(
+        "user_ok.json",
         r#"{"id":1,"name":"Ada","role":"ADMIN","tags":["eng"]}"#,
-    )
-    .unwrap();
-    std::fs::write(&bad_user, r#"{"id":"oops","name":"Ada","role":"BOGUS"}"#).unwrap();
-    std::fs::write(&valid_event, r#"{"id":10,"kind":"CLICK","note":null}"#).unwrap();
-    std::fs::write(&bad_event, r#"{"id":10,"kind":"NOPE"}"#).unwrap();
-
-    let p = |path: &std::path::Path| path.to_str().unwrap().to_owned();
-    let (pv1, pv2, av1, av2) = (p(&proto_v1), p(&proto_v2), p(&avsc_v1), p(&avsc_v2));
-    let (vu, bu, ve, be) = (p(&valid_user), p(&bad_user), p(&valid_event), p(&bad_event));
+    );
+    let bu = dir.write_s(
+        "user_bad.json",
+        r#"{"id":"oops","name":"Ada","role":"BOGUS"}"#,
+    );
+    let ve = dir.write_s("event_ok.json", r#"{"id":10,"kind":"CLICK","note":null}"#);
+    let be = dir.write_s("event_bad.json", r#"{"id":10,"kind":"NOPE"}"#);
 
     // 1. `stury check --schema foo.proto` and `foo.avsc`
-    for (schema, data, code) in [
-        (&pv1, &vu, 0),
-        (&pv1, &bu, 1),
-        (&av1, &ve, 0),
-        (&av1, &be, 1),
-    ] {
-        crate::common::cli::cli_expect_raw(&["check", "--schema", schema, data], None, code);
-    }
+    cli_exit_cases(&[
+        (&["check", "--schema", &pv1, &vu], None, 0),
+        (&["check", "--schema", &pv1, &bu], None, 1),
+        (&["check", "--schema", &av1, &ve], None, 0),
+        (&["check", "--schema", &av1, &be], None, 1),
+    ]);
 
     // 2. `stury schema impact` for `.proto` and `.avsc` with JSON counterexamples
     for (label, old_s, new_s) in [("proto", &pv1, &pv2), ("avro", &av1, &av2)] {
-        let (out, _) = crate::common::cli::cli_expect(
+        let (out, _) = cli_expect(
             &["schema", "impact", "--format", "json", old_s, new_s],
             None,
             1,
@@ -2249,28 +1984,25 @@ message User {
         (".proto", &pv1, "synth_users.ndjson"),
         (".avsc", &av1, "synth_events.ndjson"),
     ] {
-        let out_p = p(&dir.join(out_name));
-        crate::common::cli::cli_ok(
+        let out_p = dir.path_s(out_name);
+        cli_ok(
             &[
                 "synth", "--rows", "5", "--seed", "42", "--schema", schema, "-o", &out_p,
             ],
             None,
         );
-        let _ = crate::common::cli::cli_ok(&["check", "--schema", schema, &out_p], None);
-        assert!(
-            std::path::Path::new(&out_p).exists(),
-            "synth rows from {label}"
-        );
+        cli_ok_raw(&["check", "--schema", schema, &out_p], None);
+        assert!(dir.path(out_name).exists(), "synth rows from {label}");
     }
 
     // 4. `stury schema convert` round-trips:
     //    (a) Rich Proto (with enum + repeated) -> Avro -> JSON Schema -> Proto
     let (rich_avro, rich_json, rich_proto) = (
-        p(&dir.join("rich.avsc")),
-        p(&dir.join("rich.schema.json")),
-        p(&dir.join("rich.proto")),
+        dir.path_s("rich.avsc"),
+        dir.path_s("rich.schema.json"),
+        dir.path_s("rich.proto"),
     );
-    crate::common::cli::cli_ok(
+    cli_ok(
         &[
             "schema",
             "convert",
@@ -2285,11 +2017,11 @@ message User {
         None,
     );
     assert!(
-        std::fs::read_to_string(&rich_avro)
+        fs::read_to_string(&rich_avro)
             .unwrap()
             .contains("\"name\": \"UserAccount\"")
     );
-    crate::common::cli::cli_ok(
+    cli_ok(
         &[
             "schema",
             "convert",
@@ -2302,11 +2034,11 @@ message User {
         None,
     );
     assert!(
-        std::fs::read_to_string(&rich_json)
+        fs::read_to_string(&rich_json)
             .unwrap()
             .contains("https://json-schema.org/draft/2020-12/schema")
     );
-    crate::common::cli::cli_ok(
+    cli_ok(
         &[
             "schema",
             "convert",
@@ -2320,50 +2052,67 @@ message User {
         ],
         None,
     );
-    let final_rich_proto = std::fs::read_to_string(&rich_proto).unwrap();
+    let final_rich_proto = fs::read_to_string(&rich_proto).unwrap();
     assert!(
         final_rich_proto.contains("syntax = \"proto3\";")
             && final_rich_proto.contains("message UserAccount {")
             && final_rich_proto.contains("repeated string tags ="),
         "converted proto: {final_rich_proto}"
     );
-    crate::common::cli::cli_ok(&["check", "--schema", &rich_proto, &vu], None);
+    cli_ok_raw(&["check", "--schema", &rich_proto, &vu], None);
 
     //    (b) 4-way relational round-trip: Avro -> SQL DDL -> JSON Schema -> Proto -> Avro
     let (cvt_sql, cvt_json, cvt_proto, cvt_avro2) = (
-        p(&dir.join("cvt.sql")),
-        p(&dir.join("cvt.schema.json")),
-        p(&dir.join("cvt.proto")),
-        p(&dir.join("cvt2.avsc")),
+        dir.path_s("cvt.sql"),
+        dir.path_s("cvt.schema.json"),
+        dir.path_s("cvt.proto"),
+        dir.path_s("cvt2.avsc"),
     );
-    for args in [
-        vec![
-            "schema", "convert", &av1, "--to", "sql-ddl", "--table", "events", "--out", &cvt_sql,
-        ],
-        vec![
-            "schema",
-            "convert",
-            &cvt_sql,
-            "--to",
-            "json-schema",
-            "--out",
-            &cvt_json,
-        ],
-        vec![
-            "schema", "convert", &cvt_json, "--to", "proto", "--name", "Event", "--out", &cvt_proto,
-        ],
-        vec![
-            "schema", "convert", &cvt_proto, "--to", "avro", "--name", "Event", "--out", &cvt_avro2,
-        ],
-    ] {
-        crate::common::cli::cli_ok(&args, None);
-    }
+    cli_exit_cases(&[
+        (
+            &[
+                "schema", "convert", &av1, "--to", "sql-ddl", "--table", "events", "--out",
+                &cvt_sql,
+            ],
+            None,
+            0,
+        ),
+        (
+            &[
+                "schema",
+                "convert",
+                &cvt_sql,
+                "--to",
+                "json-schema",
+                "--out",
+                &cvt_json,
+            ],
+            None,
+            0,
+        ),
+        (
+            &[
+                "schema", "convert", &cvt_json, "--to", "proto", "--name", "Event", "--out",
+                &cvt_proto,
+            ],
+            None,
+            0,
+        ),
+        (
+            &[
+                "schema", "convert", &cvt_proto, "--to", "avro", "--name", "Event", "--out",
+                &cvt_avro2,
+            ],
+            None,
+            0,
+        ),
+    ]);
     assert!(
-        std::fs::read_to_string(&cvt_sql)
+        fs::read_to_string(&cvt_sql)
             .unwrap()
             .contains("CREATE TABLE events")
     );
-    crate::common::cli::cli_ok(&["check", "--schema", &cvt_avro2, &ve], None);
+    cli_ok_raw(&["check", "--schema", &cvt_avro2, &ve], None);
 
     //    (c) Order-independent `--to` placed before `schema convert`
     for (to, input, needle) in [
@@ -2371,14 +2120,9 @@ message User {
         ("json", &pv1, "https://json-schema.org/draft/2020-12/schema"),
         ("protobuf", &av1, "syntax = \"proto3\";"),
     ] {
-        crate::common::cli::cli_ok_contains(
-            &["--to", to, "schema", "convert", input],
-            None,
-            &[needle],
-        );
+        cli_ok_contains(&["--to", to, "schema", "convert", input], None, &[needle]);
     }
-    let (_, pre_bad_err) =
-        crate::common::cli::cli_err(&["--to", "yaml", "schema", "convert", &pv1], None);
+    let (_, pre_bad_err) = cli_err(&["--to", "yaml", "schema", "convert", &pv1], None);
     assert!(pre_bad_err.contains("unsupported schema convert target"));
 
     for (name, expected) in [
@@ -2392,6 +2136,4 @@ message User {
     ] {
         assert_eq!(SchemaDialect::from_name(name), expected);
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

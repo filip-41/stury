@@ -210,115 +210,58 @@ impl ValueSpec {
     #[must_use]
     pub fn from_scalar(v: &crate::model::columnar::ScalarValue) -> Self {
         use crate::model::columnar::ScalarValue as SV;
-        use alloc::boxed::Box;
+        use crate::ops::diff::{TreeStep, map_tree_iter};
         const MAX_DEPTH: usize = 1024;
-        enum Frame<'a> {
-            Arr(&'a [SV], Vec<ValueSpec>),
-            Obj(&'a [(Box<str>, SV)], Vec<(String, ValueSpec)>),
-        }
-        fn leaf(v: &SV) -> Option<ValueSpec> {
-            Some(match v {
-                SV::Null | SV::Absent => ValueSpec::Null,
-                SV::Bool(b) => ValueSpec::Bool(*b),
-                SV::Int32(i) => ValueSpec::Int(i64::from(*i)),
-                SV::Int64(i) => ValueSpec::Int(*i),
-                SV::UInt64(u) => i64::try_from(*u)
-                    .map(ValueSpec::Int)
-                    .unwrap_or_else(|_| ValueSpec::Raw(alloc::format!("{u}"))),
-                SV::Int128(i) => i64::try_from(*i)
-                    .map(ValueSpec::Int)
-                    .unwrap_or_else(|_| ValueSpec::Raw(alloc::format!("{i}"))),
-                SV::Decimal128 { value, scale, .. } => {
-                    let mut s = String::new();
-                    crate::model::write::format_decimal128(*value, *scale, &mut s);
-                    ValueSpec::Raw(s)
-                }
-                SV::Date32(d) => ValueSpec::Int(i64::from(*d)),
-                SV::Timestamp64 { ticks, .. } => ValueSpec::Int(*ticks),
-                SV::Float64(f) => ValueSpec::Float(*f),
-                SV::Utf8(s) => ValueSpec::String(s.clone()),
-                SV::Binary(b) | SV::Variant(b) => {
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    let mut s = String::with_capacity(2 + b.len() * 2);
-                    s.push_str("0x");
-                    for &byte in b {
-                        s.push(HEX[(byte >> 4) as usize] as char);
-                        s.push(HEX[(byte & 15) as usize] as char);
+        map_tree_iter(
+            v,
+            0,
+            Some(MAX_DEPTH),
+            || Ok::<_, core::convert::Infallible>(ValueSpec::Null),
+            |cur| {
+                Ok(match cur {
+                    SV::Null | SV::Absent => TreeStep::Scalar(ValueSpec::Null),
+                    SV::Bool(b) => TreeStep::Scalar(ValueSpec::Bool(*b)),
+                    SV::Int32(i) => TreeStep::Scalar(ValueSpec::Int(i64::from(*i))),
+                    SV::Int64(i) => TreeStep::Scalar(ValueSpec::Int(*i)),
+                    SV::UInt64(u) => TreeStep::Scalar(
+                        i64::try_from(*u)
+                            .map(ValueSpec::Int)
+                            .unwrap_or_else(|_| ValueSpec::Raw(alloc::format!("{u}"))),
+                    ),
+                    SV::Int128(i) => TreeStep::Scalar(
+                        i64::try_from(*i)
+                            .map(ValueSpec::Int)
+                            .unwrap_or_else(|_| ValueSpec::Raw(alloc::format!("{i}"))),
+                    ),
+                    SV::Decimal128 { value, scale, .. } => {
+                        let mut s = String::new();
+                        crate::model::write::format_decimal128(*value, *scale, &mut s);
+                        TreeStep::Scalar(ValueSpec::Raw(s))
                     }
-                    ValueSpec::String(s)
-                }
-                SV::List(_) | SV::Struct(_) => return None,
-            })
-        }
-        let (mut stack, mut next, mut done) = (Vec::<Frame<'_>>::new(), Some(v), None);
-        loop {
-            if let Some(cur) = next.take() {
-                if let Some(l) = leaf(cur) {
-                    done = Some(l);
-                } else {
-                    match cur {
-                        SV::List(xs) if xs.is_empty() => done = Some(ValueSpec::Array(Vec::new())),
-                        SV::List(xs) => stack.push(Frame::Arr(xs, Vec::with_capacity(xs.len()))),
-                        SV::Struct(fs) if fs.is_empty() => {
-                            done = Some(ValueSpec::Object(Vec::new()))
+                    SV::Date32(d) => TreeStep::Scalar(ValueSpec::Int(i64::from(*d))),
+                    SV::Timestamp64 { ticks, .. } => TreeStep::Scalar(ValueSpec::Int(*ticks)),
+                    SV::Float64(f) => TreeStep::Scalar(ValueSpec::Float(*f)),
+                    SV::Utf8(s) => TreeStep::Scalar(ValueSpec::String(s.clone())),
+                    SV::Binary(b) | SV::Variant(b) => {
+                        const HEX: &[u8; 16] = b"0123456789abcdef";
+                        let mut s = String::with_capacity(2 + b.len() * 2);
+                        s.push_str("0x");
+                        for &byte in b {
+                            s.push(HEX[(byte >> 4) as usize] as char);
+                            s.push(HEX[(byte & 15) as usize] as char);
                         }
-                        SV::Struct(fs) => stack.push(Frame::Obj(fs, Vec::with_capacity(fs.len()))),
-                        _ => unreachable!(),
+                        TreeStep::Scalar(ValueSpec::String(s))
                     }
-                }
-                continue;
-            }
-            let child_depth = stack.len();
-            match stack.last_mut() {
-                None => return done.unwrap_or(ValueSpec::Null),
-                Some(Frame::Arr(src, dst)) => {
-                    if let Some(val) = done.take() {
-                        dst.push(val);
-                    }
-                    while dst.len() < src.len() {
-                        if child_depth >= MAX_DEPTH {
-                            dst.push(ValueSpec::Null);
-                            continue;
-                        }
-                        let cur = &src[dst.len()];
-                        if let Some(l) = leaf(cur) {
-                            dst.push(l);
-                        } else {
-                            next = Some(cur);
-                            break;
-                        }
-                    }
-                    if next.is_none()
-                        && let Some(Frame::Arr(_, dst)) = stack.pop()
-                    {
-                        done = Some(ValueSpec::Array(dst));
-                    }
-                }
-                Some(Frame::Obj(src, dst)) => {
-                    if let Some(val) = done.take() {
-                        dst.push((String::from(src[dst.len()].0.as_ref()), val));
-                    }
-                    while dst.len() < src.len() {
-                        let (k, cur) = &src[dst.len()];
-                        if child_depth >= MAX_DEPTH {
-                            dst.push((String::from(k.as_ref()), ValueSpec::Null));
-                            continue;
-                        }
-                        if let Some(l) = leaf(cur) {
-                            dst.push((String::from(k.as_ref()), l));
-                        } else {
-                            next = Some(cur);
-                            break;
-                        }
-                    }
-                    if next.is_none()
-                        && let Some(Frame::Obj(_, dst)) = stack.pop()
-                    {
-                        done = Some(ValueSpec::Object(dst));
-                    }
-                }
-            }
-        }
+                    SV::List(xs) => TreeStep::Arr(xs),
+                    SV::Struct(fs) => TreeStep::Obj(fs),
+                })
+            },
+            |k| String::from(k.as_ref()),
+            ValueSpec::Array,
+            ValueSpec::Object,
+            || ValueSpec::Null,
+        )
+        .unwrap_or_else(|e| match e {})
     }
 }
 

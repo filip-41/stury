@@ -33,6 +33,34 @@ use stury::model::columnar::{
     ScanPredicate, TimeUnit, VectorBatch,
 };
 
+fn read_pq_reader(
+    reader: Arc<dyn ReadAt>,
+    proj: Option<&[usize]>,
+    preds: Vec<ScanPredicate>,
+) -> Vec<OwnedBatch> {
+    read_parquet_batches(reader, proj, preds, &InlineExecutor, &NeverCancel)
+        .expect("read_parquet_batches")
+}
+
+fn duckdb_parquet_reader(
+    tag: &str,
+    select_sql: &str,
+    copy_opts: &str,
+) -> (TempFileGuard, Arc<dyn ReadAt>) {
+    let tmp = TempFileGuard::parquet(tag);
+    let p = tmp.path().to_str().unwrap();
+    let opts = if copy_opts.is_empty() {
+        String::new()
+    } else {
+        format!(", {copy_opts}")
+    };
+    run_duckdb(&format!(
+        "COPY ({select_sql}) TO '{p}' (FORMAT PARQUET{opts});"
+    ));
+    let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(tmp.path()).unwrap());
+    (tmp, reader)
+}
+
 fn read_pq(bytes: Vec<u8>, preds: Vec<ScanPredicate>) -> Result<Vec<OwnedBatch>, ParquetError> {
     read_parquet_batches(
         Arc::new(OwnedReadAt::from_vec(bytes)),
@@ -72,34 +100,28 @@ fn all_codecs_and_all_types_match_duckdb() {
         // V1: all 11 types (INT32, INT64, FLOAT, DOUBLE, BOOLEAN, short/long/UTF-8 VARCHAR,
         // DATE, TIMESTAMP, DECIMAL 32/64/128) across every codec.
         {
-            let tmp = TempFileGuard::parquet(&format!("types_{codec}_V1"));
-            let p = tmp.path().to_str().unwrap();
-            let sql = format!(
-                "COPY (
-                    SELECT
-                        (i - 50)::INTEGER AS c_i32,
-                        (i * 1000000 - 50000000)::BIGINT AS c_i64,
-                        (i * 0.5)::FLOAT AS c_f32,
-                        (i * 0.125 - 10.0)::DOUBLE AS c_f64,
-                        (i % 3 = 0)::BOOLEAN AS c_bool,
-                        CASE
-                            WHEN i % 4 = 0 THEN 'hi'
-                            WHEN i % 4 = 1 THEN 'café_🚀_123'
-                            WHEN i % 4 = 2 THEN 'a_very_long_string_exceeding_12_bytes_idx_' || i::VARCHAR
-                            ELSE '日本語テスト_long_utf8_payload_' || i::VARCHAR
-                        END AS c_str,
-                        DATE '2020-01-01' + i::INTEGER AS c_date,
-                        TIMESTAMP '2020-01-01 00:00:00' + INTERVAL (i * 5) SECOND AS c_ts,
-                        ((i - 100)::DECIMAL(8, 2) / 100)::DECIMAL(8, 2) AS c_dec32,
-                        ((i * 1000 - 50000)::DECIMAL(14, 3) / 1000)::DECIMAL(14, 3) AS c_dec64,
-                        ((i * 100000 - 5000000)::DECIMAL(24, 4) / 10000)::DECIMAL(24, 4) AS c_dec128
-                    FROM range(500) t(i)
-                ) TO '{p}' (FORMAT PARQUET, COMPRESSION {codec}, PARQUET_VERSION V1);"
+            let (_tmp, file_reader) = duckdb_parquet_reader(
+                &format!("types_{codec}_V1"),
+                "SELECT
+                    (i - 50)::INTEGER AS c_i32,
+                    (i * 1000000 - 50000000)::BIGINT AS c_i64,
+                    (i * 0.5)::FLOAT AS c_f32,
+                    (i * 0.125 - 10.0)::DOUBLE AS c_f64,
+                    (i % 3 = 0)::BOOLEAN AS c_bool,
+                    CASE
+                        WHEN i % 4 = 0 THEN 'hi'
+                        WHEN i % 4 = 1 THEN 'café_🚀_123'
+                        WHEN i % 4 = 2 THEN 'a_very_long_string_exceeding_12_bytes_idx_' || i::VARCHAR
+                        ELSE '日本語テスト_long_utf8_payload_' || i::VARCHAR
+                    END AS c_str,
+                    DATE '2020-01-01' + i::INTEGER AS c_date,
+                    TIMESTAMP '2020-01-01 00:00:00' + INTERVAL (i * 5) SECOND AS c_ts,
+                    ((i - 100)::DECIMAL(8, 2) / 100)::DECIMAL(8, 2) AS c_dec32,
+                    ((i * 1000 - 50000)::DECIMAL(14, 3) / 1000)::DECIMAL(14, 3) AS c_dec64,
+                    ((i * 100000 - 5000000)::DECIMAL(24, 4) / 10000)::DECIMAL(24, 4) AS c_dec128
+                FROM range(500) t(i)",
+                &format!("COMPRESSION {codec}, PARQUET_VERSION V1"),
             );
-            run_duckdb(&sql);
-
-            // Test via FileReadAt (exercises coalesced ReadAt + single 64 KiB tail footer read).
-            let file_reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(tmp.path()).unwrap());
             let source =
                 ParquetSource::new(Arc::clone(&file_reader), None, Vec::new(), None).unwrap();
             assert_eq!(source.num_rows(), 500);
@@ -140,9 +162,7 @@ fn all_codecs_and_all_types_match_duckdb() {
                 }
             );
 
-            let batches =
-                read_parquet_batches(file_reader, None, Vec::new(), &InlineExecutor, &NeverCancel)
-                    .unwrap();
+            let batches = read_pq_reader(file_reader, None, Vec::new());
             assert_eq!(total_rows(&batches), 500, "codec={codec} V1");
 
             let rows = collect_rows(&batches);
@@ -179,36 +199,28 @@ fn all_codecs_and_all_types_match_duckdb() {
         // V2: exercises DATA_PAGE_V2 + DELTA_BINARY_PACKED + DELTA_LENGTH_BYTE_ARRAY across all 5
         // codecs, and verifies BYTE_STREAM_SPLIT cleanly returns ParquetError::Unsupported.
         {
-            let tmp = TempFileGuard::parquet(&format!("types_{codec}_V2"));
-            let p = tmp.path().to_str().unwrap();
-            let sql = format!(
-                "COPY (
-                    SELECT
-                        (i - 50)::INTEGER AS c_i32,
-                        (i * 1000000 - 50000000)::BIGINT AS c_i64,
-                        (i % 3 = 0)::BOOLEAN AS c_bool,
-                        CASE
-                            WHEN i % 2 = 0 THEN 'short'
-                            ELSE 'long_v2_delta_string_payload_' || i::VARCHAR
-                        END AS c_str,
-                        DATE '2020-01-01' + i::INTEGER AS c_date,
-                        TIMESTAMP '2020-01-01 00:00:00' + INTERVAL (i * 5) SECOND AS c_ts,
-                        (i * 0.5)::DOUBLE AS c_bss_f64
-                    FROM range(500) t(i)
-                ) TO '{p}' (FORMAT PARQUET, COMPRESSION {codec}, PARQUET_VERSION V2);"
+            let (_tmp, file_reader) = duckdb_parquet_reader(
+                &format!("types_{codec}_V2"),
+                "SELECT
+                    (i - 50)::INTEGER AS c_i32,
+                    (i * 1000000 - 50000000)::BIGINT AS c_i64,
+                    (i % 3 = 0)::BOOLEAN AS c_bool,
+                    CASE
+                        WHEN i % 2 = 0 THEN 'short'
+                        ELSE 'long_v2_delta_string_payload_' || i::VARCHAR
+                    END AS c_str,
+                    DATE '2020-01-01' + i::INTEGER AS c_date,
+                    TIMESTAMP '2020-01-01 00:00:00' + INTERVAL (i * 5) SECOND AS c_ts,
+                    (i * 0.5)::DOUBLE AS c_bss_f64
+                FROM range(500) t(i)",
+                &format!("COMPRESSION {codec}, PARQUET_VERSION V2"),
             );
-            run_duckdb(&sql);
-
-            let file_reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(tmp.path()).unwrap());
             // Projecting columns 0..=5 decodes V2 DELTA_BINARY_PACKED / DELTA_LENGTH_BYTE_ARRAY.
-            let batches = read_parquet_batches(
+            let batches = read_pq_reader(
                 Arc::clone(&file_reader),
                 Some(&[0, 1, 2, 3, 4, 5]),
                 Vec::new(),
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .unwrap();
+            );
             assert_eq!(total_rows(&batches), 500, "codec={codec} V2");
             let rows = collect_rows(&batches);
             for (i, row) in rows.iter().enumerate() {
@@ -230,14 +242,7 @@ fn all_codecs_and_all_types_match_duckdb() {
             }
 
             // Reading the BYTE_STREAM_SPLIT column now succeeds with exact values.
-            let bss_batches = read_parquet_batches(
-                file_reader,
-                Some(&[6]),
-                Vec::new(),
-                &InlineExecutor,
-                &NeverCancel,
-            )
-            .expect("BYTE_STREAM_SPLIT column should decode cleanly");
+            let bss_batches = read_pq_reader(file_reader, Some(&[6]), Vec::new());
             let bss_rows = collect_rows(&bss_batches);
             assert_eq!(bss_rows.len(), 500, "codec={codec} V2 BYTE_STREAM_SPLIT");
             for (i, row) in bss_rows.iter().enumerate() {
@@ -253,30 +258,18 @@ fn null_densities_zero_fifty_and_hundred_percent() {
         return;
     }
     for version in ["V1", "V2"] {
-        let tmp = TempFileGuard::parquet(&format!("nulls_{version}"));
-        let p = tmp.path().to_str().unwrap();
-        let sql = format!(
-            "COPY (
-                SELECT
-                    i::INTEGER AS no_nulls,
-                    CASE WHEN i % 2 = 0 THEN i::BIGINT ELSE NULL END AS half_null_i64,
-                    CASE WHEN i % 2 = 0 THEN 'long_string_payload_' || i::VARCHAR ELSE NULL END AS half_null_str,
-                    CAST(NULL AS INTEGER) AS all_null_i32,
-                    CAST(NULL AS VARCHAR) AS all_null_str
-                FROM range(5000) t(i)
-            ) TO '{p}' (FORMAT PARQUET, COMPRESSION ZSTD, PARQUET_VERSION {version});"
+        let (_tmp, reader) = duckdb_parquet_reader(
+            &format!("nulls_{version}"),
+            "SELECT
+                i::INTEGER AS no_nulls,
+                CASE WHEN i % 2 = 0 THEN i::BIGINT ELSE NULL END AS half_null_i64,
+                CASE WHEN i % 2 = 0 THEN 'long_string_payload_' || i::VARCHAR ELSE NULL END AS half_null_str,
+                CAST(NULL AS INTEGER) AS all_null_i32,
+                CAST(NULL AS VARCHAR) AS all_null_str
+            FROM range(5000) t(i)",
+            &format!("COMPRESSION ZSTD, PARQUET_VERSION {version}"),
         );
-        run_duckdb(&sql);
-
-        let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(tmp.path()).unwrap());
-        let batches = read_parquet_batches(
-            Arc::clone(&reader),
-            None,
-            Vec::new(),
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        let batches = read_pq_reader(Arc::clone(&reader), None, Vec::new());
         assert_eq!(total_rows(&batches), 5000);
         let rows = collect_rows(&batches);
         for (i, row) in rows.iter().enumerate() {
@@ -296,30 +289,24 @@ fn null_densities_zero_fifty_and_hundred_percent() {
         }
 
         // Predicate IsNull / IsNotNull on 50% and 100% null columns.
-        let half_nulls = read_parquet_batches(
+        let half_nulls = read_pq_reader(
             Arc::clone(&reader),
             Some(&[0, 1]),
             vec![ScanPredicate {
                 col: 1,
                 op: PredicateOp::IsNull,
             }],
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        );
         assert_eq!(total_rows(&half_nulls), 2500);
 
-        let all_null_not_null = read_parquet_batches(
+        let all_null_not_null = read_pq_reader(
             Arc::clone(&reader),
             Some(&[0, 3]),
             vec![ScanPredicate {
                 col: 1,
                 op: PredicateOp::IsNotNull,
             }],
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        );
         assert_eq!(total_rows(&all_null_not_null), 0);
     }
 }
@@ -329,19 +316,17 @@ fn dictionary_pushdown_and_late_materialization_match_duckdb() {
     if duckdb_bin().is_none() {
         return;
     }
-    let tmp = TempFileGuard::parquet("dict_pushdown");
-    let p = tmp.path().to_str().unwrap();
-    let sql = format!(
-        "COPY (
-            SELECT
-                CASE WHEN i % 11 = 0 THEN NULL
-                     ELSE 'category_long_label_' || (i % 10)::VARCHAR END AS cat,
-                i::BIGINT AS id,
-                'heavy_payload_string_not_touched_when_filtered_' || i::VARCHAR AS payload
-            FROM range(50000) t(i)
-        ) TO '{p}' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 50000);"
+    let (tmp, reader) = duckdb_parquet_reader(
+        "dict_pushdown",
+        "SELECT
+            CASE WHEN i % 11 = 0 THEN NULL
+                 ELSE 'category_long_label_' || (i % 10)::VARCHAR END AS cat,
+            i::BIGINT AS id,
+            'heavy_payload_string_not_touched_when_filtered_' || i::VARCHAR AS payload
+        FROM range(50000) t(i)",
+        "COMPRESSION SNAPPY, ROW_GROUP_SIZE 50000",
     );
-    run_duckdb(&sql);
+    let p = tmp.path().to_str().unwrap();
 
     let duck_check = run_duckdb(&format!(
         "SELECT COUNT(*), SUM(id) FROM read_parquet('{p}') WHERE cat = 'category_long_label_7';"
@@ -350,22 +335,12 @@ fn dictionary_pushdown_and_late_materialization_match_duckdb() {
     let expected_cnt: usize = parts[0].parse().unwrap();
     let expected_sum: i64 = parts[1].parse().unwrap();
 
-    let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(tmp.path()).unwrap());
-    let pred = ScanPredicate {
-        col: 0,
-        op: PredicateOp::Cmp(
-            CmpOp::Eq,
-            ScalarValue::Utf8(String::from("category_long_label_7")),
-        ),
-    };
-    let batches = read_parquet_batches(
-        Arc::clone(&reader),
-        None,
-        vec![pred],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let pred = pred_cmp(
+        0,
+        CmpOp::Eq,
+        ScalarValue::Utf8(String::from("category_long_label_7")),
+    );
+    let batches = read_pq_reader(Arc::clone(&reader), None, vec![pred]);
 
     let mut cnt = 0usize;
     let mut sum = 0i64;
@@ -393,20 +368,15 @@ fn dictionary_pushdown_and_late_materialization_match_duckdb() {
     assert_eq!(sum, expected_sum);
 
     // Also test a predicate matching 0 dictionary values -> late materialization skips all payloads.
-    let zero_batches = read_parquet_batches(
+    let zero_batches = read_pq_reader(
         reader,
         None,
-        vec![ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(
-                CmpOp::Eq,
-                ScalarValue::Utf8(String::from("category_does_not_exist")),
-            ),
-        }],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+        vec![pred_cmp(
+            0,
+            CmpOp::Eq,
+            ScalarValue::Utf8(String::from("category_does_not_exist")),
+        )],
+    );
     assert_eq!(total_rows(&zero_batches), 0);
 }
 
@@ -415,21 +385,18 @@ fn delta_v2_and_parallel_threadpool_vs_inline_exact_parity() {
     if duckdb_bin().is_none() {
         return;
     }
-    let tmp = TempFileGuard::parquet("parallel_parity");
-    let p = tmp.path().to_str().unwrap();
     // Single large row group (200,000 rows) forces sub-morsel splitting across ThreadPoolExecutor(4)!
-    let sql = format!(
-        "COPY (
-            SELECT
-                (i * 17 + (i % 13))::BIGINT AS ts,
-                (i % 100)::INTEGER AS bucket,
-                'delta_str_val_' || (i % 997)::VARCHAR || '_' || i::VARCHAR AS text_col
-            FROM range(200000) t(i)
-        ) TO '{p}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 200000, PARQUET_VERSION V2);"
+    let (tmp, reader) = duckdb_parquet_reader(
+        "parallel_parity",
+        "SELECT
+            (i * 17 + (i % 13))::BIGINT AS ts,
+            (i % 100)::INTEGER AS bucket,
+            'delta_str_val_' || (i % 997)::VARCHAR || '_' || i::VARCHAR AS text_col
+        FROM range(200000) t(i)",
+        "COMPRESSION ZSTD, ROW_GROUP_SIZE 200000, PARQUET_VERSION V2",
     );
-    run_duckdb(&sql);
+    let p = tmp.path().to_str().unwrap();
 
-    let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(tmp.path()).unwrap());
     let pred = ScanPredicate {
         col: 1,
         op: PredicateOp::Between {
@@ -440,14 +407,7 @@ fn delta_v2_and_parallel_threadpool_vs_inline_exact_parity() {
         },
     };
 
-    let inline_batches = read_parquet_batches(
-        Arc::clone(&reader),
-        None,
-        vec![pred.clone()],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let inline_batches = read_pq_reader(Arc::clone(&reader), None, vec![pred.clone()]);
 
     let pool = ThreadPoolExecutor::new(4);
     let par_batches =
@@ -554,8 +514,7 @@ fn page_index_between_prunes_over_90_percent_and_matches_duckdb() {
         "expected 97% page pruning, got {stats:?}"
     );
 
-    let batches =
-        read_parquet_batches(reader, None, vec![pred], &InlineExecutor, &NeverCancel).unwrap();
+    let batches = read_pq_reader(reader, None, vec![pred]);
     assert_eq!(total_rows(&batches), expected_rows);
 
     let mut got_ts = 0i64;
@@ -616,14 +575,12 @@ fn cancellation_and_budget_account_release() {
 
     // BudgetAccount reserves and releases exact bytes when string batches from DuckDB drop.
     if duckdb_bin().is_some() {
-        let tmp = TempFileGuard::parquet("budget_acct");
-        let p = tmp.path().to_str().unwrap();
-        run_duckdb(&format!(
-            "COPY (SELECT 'budget_long_string_payload_' || i::VARCHAR AS s FROM range(500) t(i))
-             TO '{p}' (FORMAT PARQUET, COMPRESSION UNCOMPRESSED);"
-        ));
+        let (_tmp, freader) = duckdb_parquet_reader(
+            "budget_acct",
+            "SELECT 'budget_long_string_payload_' || i::VARCHAR AS s FROM range(500) t(i)",
+            "COMPRESSION UNCOMPRESSED",
+        );
         let acct = Arc::new(TrackBudget::unlimited());
-        let freader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(tmp.path()).unwrap());
         let src = ParquetSource::new(
             freader,
             None,
@@ -656,14 +613,13 @@ fn multi_row_group_pruning_and_nested_column_rejection() {
     // 1. Multi-row-group sorted table: verify RowGroup stats prune >80% of row groups and exact
     //    parity with DuckDB.
     {
-        let tmp = TempFileGuard::parquet("multi_rg_prune");
+        let (tmp, reader) = duckdb_parquet_reader(
+            "multi_rg_prune",
+            "SELECT i::BIGINT AS ts, (i % 7)::INTEGER AS tag, 'row_' || i::VARCHAR AS label
+             FROM range(50000) t(i)",
+            "COMPRESSION SNAPPY, ROW_GROUP_SIZE 2500",
+        );
         let p = tmp.path().to_str().unwrap();
-        run_duckdb(&format!(
-            "COPY (
-                SELECT i::BIGINT AS ts, (i % 7)::INTEGER AS tag, 'row_' || i::VARCHAR AS label
-                FROM range(50000) t(i)
-            ) TO '{p}' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 2500);"
-        ));
 
         let duck = run_duckdb(&format!(
             "SELECT COUNT(*), SUM(ts) FROM read_parquet('{p}') WHERE ts BETWEEN 31000 AND 33999;"
@@ -672,7 +628,6 @@ fn multi_row_group_pruning_and_nested_column_rejection() {
         let expected_cnt: usize = parts[0].parse().unwrap();
         let expected_sum: i64 = parts[1].parse().unwrap();
 
-        let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(tmp.path()).unwrap());
         let pred = ScanPredicate {
             col: 0,
             op: PredicateOp::Between {
@@ -705,15 +660,12 @@ fn multi_row_group_pruning_and_nested_column_rejection() {
 
     // 2. Nested LIST / STRUCT columns decode cleanly via Dremel assembly.
     {
-        let tmp = TempFileGuard::parquet("nested_supported");
-        let p = tmp.path().to_str().unwrap();
-        run_duckdb(&format!(
-            "COPY (SELECT [1, 2, 3] AS arr, {{'a': 1, 'b': 'x'}} AS st FROM range(10))
-             TO '{p}' (FORMAT PARQUET);"
-        ));
-        let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(tmp.path()).unwrap());
-        let batches = read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel)
-            .expect("nested LIST/STRUCT columns should decode cleanly");
+        let (_tmp, reader) = duckdb_parquet_reader(
+            "nested_supported",
+            "SELECT [1, 2, 3] AS arr, {'a': 1, 'b': 'x'} AS st FROM range(10)",
+            "",
+        );
+        let batches = read_pq_reader(reader, None, Vec::new());
         let rows = collect_rows(&batches);
         assert_eq!(rows.len(), 10);
     }
@@ -1323,15 +1275,8 @@ fn decimal_stats_preserve_scale_for_pruning_and_between_tautology() {
         }];
         let src_eq = ParquetSource::new(Arc::clone(&reader), None, eq_dec.clone(), None).unwrap();
         assert_eq!(src_eq.stats().row_groups_pruned, 0);
-        let batches = read_parquet_batches(
-            Arc::clone(&reader),
-            None,
-            eq_dec,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert_eq!(batches.iter().map(VectorBatch::len).sum::<usize>(), 1);
+        let batches = read_pq_reader(Arc::clone(&reader), None, eq_dec);
+        assert_eq!(total_rows(&batches), 1);
         assert_eq!(
             batches[0].columns[0].slice_row_typed_scalar(0),
             ScalarValue::Decimal128 {
@@ -1342,25 +1287,12 @@ fn decimal_stats_preserve_scale_for_pruning_and_between_tautology() {
         );
 
         // 2. `WHERE price = 15` (integer scalar) also matches 15.00 and must not be pruned.
-        let eq_int = vec![ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(15)),
-        }];
-        let batches_int = read_parquet_batches(
-            Arc::clone(&reader),
-            None,
-            eq_int,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert_eq!(batches_int.iter().map(VectorBatch::len).sum::<usize>(), 1);
+        let eq_int = vec![pred_cmp(0, CmpOp::Eq, ScalarValue::Int64(15))];
+        let batches_int = read_pq_reader(Arc::clone(&reader), None, eq_int);
+        assert_eq!(total_rows(&batches_int), 1);
 
         // 3. `WHERE price = 1500` MUST prune the row group ([10.00, 20.00] excludes 1500).
-        let eq_unscaled = vec![ScanPredicate {
-            col: 0,
-            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(1500)),
-        }];
+        let eq_unscaled = vec![pred_cmp(0, CmpOp::Eq, ScalarValue::Int64(1500))];
         let src_pruned = ParquetSource::new(Arc::clone(&reader), None, eq_unscaled, None).unwrap();
         assert_eq!(src_pruned.stats().row_groups_pruned, 1);
 
@@ -1375,15 +1307,8 @@ fn decimal_stats_preserve_scale_for_pruning_and_between_tautology() {
                 hi_inclusive: true,
             },
         }];
-        let batches_btw = read_parquet_batches(
-            Arc::clone(&reader),
-            None,
-            between_bad,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        assert_eq!(batches_btw.iter().map(VectorBatch::len).sum::<usize>(), 0);
+        let batches_btw = read_pq_reader(Arc::clone(&reader), None, between_bad);
+        assert_eq!(total_rows(&batches_btw), 0);
     }
 }
 
@@ -1565,14 +1490,7 @@ fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
         Some((&[0x03u8, 0xE8], &[0x07u8, 0xD0])),
     );
     let ba_reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(f_ba_dec));
-    let ba_batches = read_parquet_batches(
-        Arc::clone(&ba_reader),
-        None,
-        vec![],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let ba_batches = read_pq_reader(Arc::clone(&ba_reader), None, vec![]);
     assert_eq!(
         ba_batches[0].columns[0].logical_type,
         LogicalType::Decimal {
@@ -1681,14 +1599,11 @@ fn float_double_nan_zone_map_never_falsely_prunes_row_group() {
         );
     }
 
-    let ne_batches = read_parquet_batches(
+    let ne_batches = read_pq_reader(
         Arc::clone(&reader),
         None,
         vec![pred_cmp(0, CmpOp::Ne, ScalarValue::Float64(1.0))],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     let ne_rows = collect_rows(&ne_batches);
     assert_eq!(ne_rows.len(), 2);
     assert!(matches!(ne_rows[0][0], ScalarValue::Float64(v) if v.is_nan()));
@@ -1814,17 +1729,14 @@ fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pa
         [1, 1, 1],
         true,
     )));
-    let miss_eq = read_parquet_batches(
+    let miss_eq = read_pq_reader(
         Arc::clone(&proof_reader),
         None,
         vec![pred_cmp(0, CmpOp::Eq, ScalarValue::Int64(500_000))],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     assert!(collect_rows(&miss_eq).is_empty());
 
-    let miss_in = read_parquet_batches(
+    let miss_in = read_pq_reader(
         Arc::clone(&proof_reader),
         None,
         vec![ScanPredicate {
@@ -1834,10 +1746,7 @@ fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pa
                 ScalarValue::Int64(654_321),
             ]),
         }],
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     assert!(collect_rows(&miss_in).is_empty());
 
     let slot = Arc::new(DynamicFilterSlot::new());
@@ -1880,8 +1789,7 @@ fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pa
             "slice reader must not prune on unknown bloom union field {idx}"
         );
         let ra_reader: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(raw));
-        let got_ra =
-            read_parquet_batches(ra_reader, None, pred, &InlineExecutor, &NeverCancel).unwrap();
+        let got_ra = read_pq_reader(ra_reader, None, pred);
         assert_eq!(
             collect_rows(&got_ra),
             vec![vec![ScalarValue::Int64(42)]],

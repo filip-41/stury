@@ -267,11 +267,15 @@ pub(crate) use query_api::{MAX_SQL_STMT_DEPTH, is_primary_placeholder};
 #[cfg(all(test, feature = "query-core"))]
 mod tests {
     use super::*;
-    use crate::ir::PlanOp;
+    use crate::ir::{ExprNode, PlanArena, PlanOp};
     use crate::model::columnar::LogicalType;
     use alloc::format;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    fn has_op(plan: &PlanArena, pred: impl Fn(&PlanOp) -> bool) -> bool {
+        plan.nodes().iter().any(|n| pred(&n.op))
+    }
 
     #[test]
     fn sql_error_display_uses_lowercase_kind() {
@@ -304,43 +308,24 @@ mod tests {
                 TableSchema::from_pairs([("id", LogicalType::Int64)]),
             );
 
-        let col_err = compile_sql("SELECT usre_id FROM _", &cat).unwrap_err();
-        assert!(
-            col_err.message.contains("did you mean 'user_id'?"),
-            "got: {}",
-            col_err.message
-        );
-        assert!(
-            col_err.message.contains("(+4 more)"),
-            "expected truncation, got: {}",
-            col_err.message
-        );
-        assert!(
-            col_err.message.contains("--null-missing-columns"),
-            "expected CLI flag spelling, got: {}",
-            col_err.message
-        );
-
-        let fn_err = compile_sql("SELECT lowre(user_id) FROM _", &cat).unwrap_err();
-        assert!(
-            fn_err.message.contains("did you mean 'lower'?"),
-            "got: {}",
-            fn_err.message
-        );
-
-        let tbl_err = compile_sql("SELECT id FROM usrs", &cat).unwrap_err();
-        assert!(
-            tbl_err.message.contains("did you mean 'users'?"),
-            "got: {}",
-            tbl_err.message
-        );
-
-        let prim_err = compile_sql("SELECT id FROM zzzzz", &cat).unwrap_err();
-        assert!(
-            prim_err.message.contains("'_' or 'input'"),
-            "got: {}",
-            prim_err.message
-        );
+        for (q, wants) in [
+            (
+                "SELECT usre_id FROM _",
+                &[
+                    "did you mean 'user_id'?",
+                    "(+4 more)",
+                    "--null-missing-columns",
+                ][..],
+            ),
+            ("SELECT lowre(user_id) FROM _", &["did you mean 'lower'?"]),
+            ("SELECT id FROM usrs", &["did you mean 'users'?"]),
+            ("SELECT id FROM zzzzz", &["'_' or 'input'"]),
+        ] {
+            let msg = compile_sql(q, &cat).unwrap_err().message;
+            for w in wants {
+                assert!(msg.contains(w), "{q}: expected {w:?}, got: {msg}");
+            }
+        }
     }
 
     #[test]
@@ -351,15 +336,12 @@ mod tests {
         ]));
         let c = compile_sql("SELECT id FROM _ ORDER BY v DESC LIMIT 5 OFFSET 10", &cat).unwrap();
         assert!(
-            c.plan
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, PlanOp::TopK { limit: 15, .. })),
+            has_op(&c.plan, |op| matches!(op, PlanOp::TopK { limit: 15, .. })),
             "expected TopK(15)"
         );
         assert!(
-            c.plan.nodes().iter().any(|n| matches!(
-                n.op,
+            has_op(&c.plan, |op| matches!(
+                op,
                 PlanOp::Limit {
                     limit: Some(5),
                     offset: 10,
@@ -369,10 +351,7 @@ mod tests {
             "expected Limit(5, offset 10)"
         );
         assert!(
-            !c.plan
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, PlanOp::Sort { .. })),
+            !has_op(&c.plan, |op| matches!(op, PlanOp::Sort { .. })),
             "should not emit full Sort"
         );
     }
@@ -408,27 +387,26 @@ mod tests {
         assert_eq!(shared_scans, vec![with_ctes[0], with_ctes[0]]);
 
         let single = compile_sql("WITH c AS (SELECT id FROM _) SELECT id FROM c", &cat).unwrap();
-        assert!(
-            !single
-                .plan
-                .nodes()
-                .iter()
-                .any(|n| matches!(n.op, PlanOp::WithCte { .. } | PlanOp::SharedCteScan { .. }))
-        );
+        assert!(!has_op(&single.plan, |op| matches!(
+            op,
+            PlanOp::WithCte { .. } | PlanOp::SharedCteScan { .. }
+        )));
 
         let emb_ok = compile_sql("SELECT ~jq(id){.} FROM _", &cat);
         assert!(
             emb_ok.is_ok(),
             "expected per-row SQL embed target to compile: {emb_ok:?}"
         );
-        let empty_emb = compile_sql("SELECT ~jq(){.} FROM _", &cat).unwrap_err();
-        assert_eq!(empty_emb.kind, CompileErrorKind::Syntax);
+        assert_eq!(
+            compile_sql("SELECT ~jq(){.} FROM _", &cat)
+                .unwrap_err()
+                .kind,
+            CompileErrorKind::Syntax
+        );
     }
 
     #[test]
     fn sql_audit_regressions_null_missing_paths_depth_pivot_window_types_and_validators() {
-        use crate::ir::ExprNode;
-
         // 1. `--null-missing-columns` preserves 2-part `doc.field` and 3-part `t.doc.field` PathGet.
         let cat = SqlCatalog::new().with_primary(TableSchema::from_pairs([
             ("doc", LogicalType::Variant),
@@ -459,39 +437,27 @@ mod tests {
             "SELECT ~jq(SELECT ~jq(SELECT ~jq(SELECT ~jq(SELECT 1){.}){.}){.}){.} FROM _";
         assert!(compile_sql_with_options(nested_emb, &cat, &dopts).is_err());
 
-        // 3. `PIVOT ... GROUP BY` rejects non-column expressions.
-        assert!(
-            compile_sql("PIVOT _ ON doc USING count(x) GROUP BY x + 1", &cat).is_err(),
-            "non-column PIVOT GROUP BY must fail"
-        );
-
-        // 4. Transitive `WINDOW` inheritance works and cyclic `WINDOW` errors cleanly.
-        assert!(
-            compile_sql(
+        // 3–7. PIVOT GROUP BY, transitive/cyclic WINDOW, CAST types, approx_quantile,
+        //      generate_series, and ORDER BY semantic error propagation.
+        for (q, want_ok) in [
+            ("PIVOT _ ON doc USING count(x) GROUP BY x + 1", false),
+            (
                 "SELECT sum(x) OVER w2 FROM _ WINDOW w1 AS (PARTITION BY doc), w2 AS (w1 ORDER BY x)",
-                &cat
-            )
-            .is_ok()
-        );
-        assert!(
-            compile_sql(
+                true,
+            ),
+            (
                 "SELECT sum(x) OVER w1 FROM _ WINDOW w1 AS (w2), w2 AS (w1)",
-                &cat
-            )
-            .is_err()
-        );
-
-        // 5. `VARCHAR(10` missing `)` fails; `DECIMAL(10, -2)` succeeds; `DECIMAL(5, 6)` fails.
-        assert!(compile_sql("SELECT CAST(x AS VARCHAR(10) FROM _", &cat).is_err());
-        assert!(compile_sql("SELECT CAST(x AS DECIMAL(10, -2)) FROM _", &cat).is_ok());
-        assert!(compile_sql("SELECT CAST(x AS DECIMAL(5, 6)) FROM _", &cat).is_err());
-
-        // 6. `approx_quantile` validates q in [0,1] and alpha > 0; numeric `generate_series` rejects strings.
-        assert!(compile_sql("SELECT approx_quantile(x, 1.5) FROM _", &cat).is_err());
-        assert!(compile_sql("SELECT approx_quantile_rel(x, 0.5, 0) FROM _", &cat).is_err());
-        assert!(compile_sql("SELECT * FROM generate_series('a', 'b')", &cat).is_err());
-
-        // 7. `ORDER BY` does not swallow non-missing-column semantic errors.
-        assert!(compile_sql("SELECT x FROM _ ORDER BY no_such_func(x)", &cat).is_err());
+                false,
+            ),
+            ("SELECT CAST(x AS VARCHAR(10) FROM _", false),
+            ("SELECT CAST(x AS DECIMAL(10, -2)) FROM _", true),
+            ("SELECT CAST(x AS DECIMAL(5, 6)) FROM _", false),
+            ("SELECT approx_quantile(x, 1.5) FROM _", false),
+            ("SELECT approx_quantile_rel(x, 0.5, 0) FROM _", false),
+            ("SELECT * FROM generate_series('a', 'b')", false),
+            ("SELECT x FROM _ ORDER BY no_such_func(x)", false),
+        ] {
+            assert_eq!(compile_sql(q, &cat).is_ok(), want_ok, "{q}");
+        }
     }
 }

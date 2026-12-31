@@ -24,6 +24,27 @@ fn run_py_sqlite(script: &str) -> Vec<u8> {
     out.stdout
 }
 
+fn run_py_sqlite_mem(body: &str) -> Vec<u8> {
+    let script = format!(
+        "import sqlite3, sys\ncon = sqlite3.connect(\":memory:\")\n{body}\nsys.stdout.buffer.write(con.serialize())\n"
+    );
+    run_py_sqlite(&script)
+}
+
+fn scan_all_rows<R: stury::host::ReadAt>(
+    db: &SqliteReader<R>,
+    table: &str,
+) -> Vec<Vec<SqliteValue>> {
+    let tbl = db.find_table(table).unwrap();
+    let mut rows = Vec::new();
+    db.scan_table(tbl, None, None, &NeverCancel, |r| {
+        rows.push(r);
+        Ok(true)
+    })
+    .unwrap();
+    rows
+}
+
 use crate::common::columnar::{
     col_bool, col_f64, col_i32_opt, col_i64, col_u64, col_utf8, col_utf8_opt,
     variant_col_from_scalars,
@@ -32,10 +53,8 @@ use crate::common::mocks::TempDir as TempDirGuard;
 
 #[test]
 fn reads_real_sqlite_multitable_without_rowid_and_overflow() {
-    let bytes = run_py_sqlite(
+    let bytes = run_py_sqlite_mem(
         r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
 con.execute("PRAGMA page_size = 512")
 con.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score REAL, raw BLOB, flag INT, note TEXT)")
 con.execute("INSERT INTO users VALUES (10, 'alice', 9.5, X'CAFEBABE', 0, NULL)")
@@ -46,7 +65,6 @@ for i in range(40):
 con.execute("CREATE INDEX idx_users_name ON users(name)")
 con.execute("CREATE TABLE mixed (v INT)")
 con.execute("INSERT INTO mixed VALUES (42), ('text'), (3.5), (X'ABCD'), (NULL)")
-sys.stdout.buffer.write(con.serialize())
 "#,
     );
 
@@ -61,13 +79,7 @@ sys.stdout.buffer.write(con.serialize())
     );
     assert!(db.indexes().iter().any(|i| i.name == "idx_users_name"));
 
-    let users = db.find_table("users").unwrap();
-    let mut urows = Vec::new();
-    db.scan_table(users, None, None, &NeverCancel, |r| {
-        urows.push(r);
-        Ok(true)
-    })
-    .unwrap();
+    let urows = scan_all_rows(&db, "users");
     assert_eq!(urows.len(), 2);
     assert_eq!(urows[0][0], SqliteValue::Integer(10));
     assert_eq!(urows[0][1], SqliteValue::Text("alice".into()));
@@ -80,12 +92,7 @@ sys.stdout.buffer.write(con.serialize())
     assert_eq!(urows[1][5], SqliteValue::Text("x".repeat(16_000)));
 
     let kv = db.find_table("kv").unwrap();
-    let mut krows = Vec::new();
-    db.scan_table(kv, None, None, &NeverCancel, |r| {
-        krows.push(r);
-        Ok(true)
-    })
-    .unwrap();
+    let krows = scan_all_rows(&db, "kv");
     assert_eq!(krows.len(), 40);
     assert_eq!(krows[0][0], SqliteValue::Text("a00".into()));
     assert_eq!(krows[0][1], SqliteValue::Integer(0));
@@ -137,26 +144,16 @@ fn reads_utf16le_and_utf16be_databases() {
         ("UTF-16le", SqliteEncoding::Utf16Le),
         ("UTF-16be", SqliteEncoding::Utf16Be),
     ] {
-        let script = format!(
+        let bytes = run_py_sqlite_mem(&format!(
             r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
 con.execute("PRAGMA encoding = '{pragma}'")
 con.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, s TEXT)")
 con.execute("INSERT INTO t VALUES (1, 'caf\u00e9 \U0001f600 \u65e5\u672c\u8a9e')")
-sys.stdout.buffer.write(con.serialize())
 "#
-        );
-        let bytes = run_py_sqlite(&script);
+        ));
         let db = SqliteReader::open(OwnedReadAt::from_vec(bytes)).unwrap();
         assert_eq!(db.header().text_encoding, expected_enc);
-        let t = db.find_table("t").unwrap();
-        let mut rows = Vec::new();
-        db.scan_table(t, None, None, &NeverCancel, |r| {
-            rows.push(r);
-            Ok(true)
-        })
-        .unwrap();
+        let rows = scan_all_rows(&db, "t");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], SqliteValue::Integer(1));
         assert_eq!(
@@ -193,10 +190,8 @@ con.close()
 
 #[test]
 fn sqlite_sql_group_by_cross_format_join_and_cross_batch_drift() {
-    let db_bytes = run_py_sqlite(
+    let db_bytes = run_py_sqlite_mem(
         r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
 con.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, user_id INT, amount INT)")
 con.executemany("INSERT INTO orders VALUES (?, ?, ?)", [
     (1, 10, 100),
@@ -207,7 +202,6 @@ con.executemany("INSERT INTO orders VALUES (?, ?, ?)", [
 con.execute("CREATE TABLE drift (id INTEGER PRIMARY KEY, val INT)")
 for i in range(2050):
     con.execute("INSERT INTO drift VALUES (?, ?)", (i, i if i < 2049 else "late_text"))
-sys.stdout.buffer.write(con.serialize())
 "#,
     );
     let orders = Arc::new(
@@ -265,10 +259,8 @@ sys.stdout.buffer.write(con.serialize())
 
 #[test]
 fn handles_virtual_generated_columns_and_alter_table_defaults() {
-    let db_bytes = run_py_sqlite(
+    let db_bytes = run_py_sqlite_mem(
         r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
 con.execute("CREATE TABLE gen (a INT, b INT GENERATED ALWAYS AS (a * 2) VIRTUAL, c TEXT, d INT AS (a + 10) STORED)")
 con.execute("INSERT INTO gen (a, c) VALUES (7, 'hello')")
 con.execute("CREATE TABLE alt (id INTEGER PRIMARY KEY, x INT)")
@@ -276,31 +268,18 @@ con.execute("INSERT INTO alt VALUES (1, 100)")
 con.execute("ALTER TABLE alt ADD COLUMN neg INT DEFAULT (-1)")
 con.execute("ALTER TABLE alt ADD COLUMN tag TEXT DEFAULT ('ok')")
 con.execute("ALTER TABLE alt ADD COLUMN raw BLOB DEFAULT X'CAFE'")
-sys.stdout.buffer.write(con.serialize())
 "#,
     );
     let db = SqliteReader::open(OwnedReadAt::from_vec(db_bytes)).unwrap();
 
-    let gen_tbl = db.find_table("gen").unwrap();
-    let mut grows = Vec::new();
-    db.scan_table(gen_tbl, None, None, &NeverCancel, |r| {
-        grows.push(r);
-        Ok(true)
-    })
-    .unwrap();
+    let grows = scan_all_rows(&db, "gen");
     assert_eq!(grows.len(), 1);
     assert_eq!(grows[0][0], SqliteValue::Integer(7));
     assert_eq!(grows[0][1], SqliteValue::Null); // virtual generated excluded from record
     assert_eq!(grows[0][2], SqliteValue::Text("hello".into())); // NOT shifted!
     assert_eq!(grows[0][3], SqliteValue::Integer(17)); // STORED column intact!
 
-    let alt = db.find_table("alt").unwrap();
-    let mut arows = Vec::new();
-    db.scan_table(alt, None, None, &NeverCancel, |r| {
-        arows.push(r);
-        Ok(true)
-    })
-    .unwrap();
+    let arows = scan_all_rows(&db, "alt");
     assert_eq!(
         arows[0],
         vec![
@@ -315,16 +294,13 @@ sys.stdout.buffer.write(con.serialize())
 
 #[test]
 fn rejects_corrupt_rootpage_duplicate_roots_and_truncated_record_body() {
-    let db_bytes = run_py_sqlite(
+    let db_bytes = run_py_sqlite_mem(
         r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
 con.execute("PRAGMA page_size = 512")
 con.execute("CREATE TABLE t1 (a INT)")
 con.execute("CREATE TABLE t2 (b INT)")
 con.execute("INSERT INTO t1 VALUES (1)")
 con.execute("INSERT INTO t2 VALUES (2)")
-sys.stdout.buffer.write(con.serialize())
 "#,
     );
     // Corrupt t2's rootpage (integer 3) in sqlite_schema (page 1) to duplicate t1's rootpage (2).
@@ -464,16 +440,13 @@ con.close()
 
 #[test]
 fn rejects_cross_table_shared_overflow_page_in_validate() {
-    let mut db = run_py_sqlite(
+    let mut db = run_py_sqlite_mem(
         r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
 con.execute("PRAGMA page_size = 512")
 con.execute("CREATE TABLE t1 (s TEXT)")
 con.execute("CREATE TABLE t2 (s TEXT)")
 con.execute("INSERT INTO t1 VALUES (?)", ("a" * 900,))
 con.execute("INSERT INTO t2 VALUES (?)", ("b" * 900,))
-sys.stdout.buffer.write(con.serialize())
 "#,
     );
     let p2 = 512usize;
@@ -552,15 +525,12 @@ con.close()
 
 #[test]
 fn rejects_corrupt_record_serial_types_and_utf16_surrogates() {
-    let db_bytes = run_py_sqlite(
+    let db_bytes = run_py_sqlite_mem(
         r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
 con.execute("PRAGMA page_size = 512")
 con.execute("PRAGMA encoding = 'UTF-16le'")
 con.execute("CREATE TABLE t (s TEXT)")
 con.execute("INSERT INTO t VALUES ('ab')")
-sys.stdout.buffer.write(con.serialize())
 "#,
     );
     // Find 'a\0b\0' inside page 2 and corrupt first code unit into an unpaired high surrogate 0xD800.
@@ -629,14 +599,11 @@ fn rejects_overlapping_and_duplicate_cell_spans_and_trailing_overflow_ptr() {
     assert!(format!("{err2}").contains("overlapping"), "got: {err2}");
 
     // Trailing non-zero overflow next pointer rejected.
-    let mut ovf = run_py_sqlite(
+    let mut ovf = run_py_sqlite_mem(
         r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
 con.execute("PRAGMA page_size = 512")
 con.execute("CREATE TABLE t (s TEXT)")
 con.execute("INSERT INTO t VALUES (?)", ("z" * 900,))
-sys.stdout.buffer.write(con.serialize())
 "#,
     );
     let c_off = u16::from_be_bytes([ovf[512 + 8], ovf[512 + 9]]) as usize;
@@ -655,10 +622,8 @@ sys.stdout.buffer.write(con.serialize())
 
 #[test]
 fn handles_pk_desc_reserved_space_64k_pages_strict_real_fts5_and_freelist() {
-    let bytes = run_py_sqlite(
+    let bytes = run_py_sqlite_mem(
         r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
 con.execute("PRAGMA page_size = 65536")
 con.execute("CREATE TABLE t_tbl_desc (id INTEGER, v TEXT, PRIMARY KEY (id DESC))")
 con.execute("INSERT INTO t_tbl_desc VALUES (10, 'ten'), (20, 'twenty')")
@@ -668,7 +633,6 @@ con.execute("CREATE TABLE s_real (id INTEGER PRIMARY KEY, r REAL) STRICT")
 con.execute("INSERT INTO s_real VALUES (1, 1), (2, 1.0), (3, 1.5)")
 con.execute("CREATE TABLE n_real (id INTEGER PRIMARY KEY, r REAL)")
 con.execute("INSERT INTO n_real VALUES (1, 1), (2, 1.0), (3, 1.5)")
-sys.stdout.buffer.write(con.serialize())
 "#,
     );
     let db = SqliteReader::open(OwnedReadAt::from_vec(bytes.clone())).unwrap();
@@ -679,13 +643,7 @@ sys.stdout.buffer.write(con.serialize())
 
     // Non-strict REAL and STRICT REAL emit Float64 consistently across tape, cursor, and SQL.
     for tbl_name in ["s_real", "n_real"] {
-        let tbl = db.find_table(tbl_name).unwrap();
-        let mut rows = Vec::new();
-        db.scan_table(tbl, None, None, &NeverCancel, |r| {
-            rows.push(r);
-            Ok(true)
-        })
-        .unwrap();
+        let rows = scan_all_rows(&db, tbl_name);
         assert_eq!(rows[0][1], SqliteValue::Float(1.0), "{tbl_name} row 0");
         assert_eq!(rows[1][1], SqliteValue::Float(1.0), "{tbl_name} row 1");
         assert_eq!(rows[2][1], SqliteValue::Float(1.5), "{tbl_name} row 2");
@@ -715,14 +673,11 @@ sys.stdout.buffer.write(con.serialize())
     }
 
     // reserved_space = 16 with valid 512-byte database file (usable = 496; shift cells down 16 B).
-    let mut res_db = run_py_sqlite(
+    let mut res_db = run_py_sqlite_mem(
         r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
 con.execute("PRAGMA page_size = 512")
 con.execute("CREATE TABLE r (id INTEGER PRIMARY KEY, x TEXT)")
 con.execute("INSERT INTO r VALUES (1, 'ok')")
-sys.stdout.buffer.write(con.serialize())
 "#,
     );
     res_db[20] = 16; // usable = 496
@@ -757,15 +712,12 @@ sys.stdout.buffer.write(con.serialize())
     assert!(format!("{err}").contains("freelist"), "got: {err}");
 
     // Virtual table (fts5): skipped by resolve_table(None), Unsupported on explicit selection.
-    let fts = run_py_sqlite(
+    let fts = run_py_sqlite_mem(
         r#"
-import sqlite3, sys
-con = sqlite3.connect(":memory:")
 con.execute("CREATE TABLE regular (id INTEGER PRIMARY KEY, name TEXT)")
 con.execute("INSERT INTO regular VALUES (1, 'ok')")
 con.execute("CREATE VIRTUAL TABLE docs USING fts5(title, body)")
 con.execute("INSERT INTO docs VALUES ('hello', 'world')")
-sys.stdout.buffer.write(con.serialize())
 "#,
     );
     let fdb = SqliteReader::open(OwnedReadAt::from_vec(fts.clone())).unwrap();
@@ -881,9 +833,12 @@ fn ddlless_sqlite_table_source_caps_wider_later_rows() {
     );
 }
 
-fn verify_sqlite_with_python(db_path: &std::path::Path, check_script: &str) {
+fn verify_sqlite_with_python(db_path: &std::path::Path, check_body: &str) {
+    let script = format!(
+        "import sqlite3, sys\ncon = sqlite3.connect(sys.argv[1])\nic = con.execute(\"PRAGMA integrity_check\").fetchall()\nassert ic == [(\"ok\",)], f\"integrity_check failed: {{ic}}\"\n{check_body}"
+    );
     let out = Command::new("python3")
-        .args(["-c", check_script, db_path.to_str().unwrap()])
+        .args(["-c", &script, db_path.to_str().unwrap()])
         .output()
         .expect("python3 sqlite3 required");
     assert!(
@@ -913,10 +868,6 @@ fn sqlite_writer_passes_python_sqlite3_integrity_all_types_overflow_and_12k_rows
     verify_sqlite_with_python(
         &empty_path,
         r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-ic = con.execute("PRAGMA integrity_check").fetchall()
-assert ic == [("ok",)], f"empty ic={ic}"
 assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (0,)
 cols = [r[1] for r in con.execute('PRAGMA table_info("data")').fetchall()]
 assert cols == ["id", "label"], cols
@@ -989,10 +940,6 @@ assert cols == ["id", "label"], cols
     verify_sqlite_with_python(
         &typed_path,
         r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-ic = con.execute("PRAGMA integrity_check").fetchall()
-assert ic == [("ok",)], f"all_types ic={ic}"
 assert con.execute("PRAGMA user_version").fetchone() == (42,)
 rows = con.execute('SELECT * FROM "all ""types""" ORDER BY rowid').fetchall()
 assert len(rows) == 2
@@ -1051,10 +998,6 @@ assert rows[1][10] == '{"nested":true}'
         verify_sqlite_with_python(
             &p,
             r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-ic = con.execute("PRAGMA integrity_check").fetchall()
-assert ic == [("ok",)], f"all_types ic={ic}"
 assert con.execute("SELECT COUNT(*), MIN(id), MAX(id), SUM(id) FROM rows12k").fetchone() == (12000, 0, 11999, 12000 * 11999 // 2)
 assert con.execute("SELECT label FROM rows12k WHERE id = 7777").fetchone() == ("rec_007777_payload_data",)
 "#,
@@ -1088,13 +1031,7 @@ fn cli_fmt_and_sql_to_sqlite_passes_integrity_check() {
     );
     verify_sqlite_with_python(
         &out_fmt,
-        r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-ic = con.execute("PRAGMA integrity_check").fetchall()
-assert ic == [("ok",)], f"all_types ic={ic}"
-assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (3,)
-"#,
+        r#"assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (3,)"#,
     );
 
     // 2. stury --sql '...' --to sqlite --out-sheet summary
@@ -1116,10 +1053,6 @@ assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (3,)
     verify_sqlite_with_python(
         &out_sql,
         r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-ic = con.execute("PRAGMA integrity_check").fetchall()
-assert ic == [("ok",)], f"all_types ic={ic}"
 rows = con.execute("SELECT region, total FROM summary ORDER BY region").fetchall()
 assert rows == [("eu", 25.0), ("us", 25.0)], rows
 "#,
@@ -1203,10 +1136,6 @@ table = "clean_orders"
     verify_sqlite_with_python(
         &dir.join("clean_orders.sqlite"),
         r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-ic = con.execute("PRAGMA integrity_check").fetchall()
-assert ic == [("ok",)], f"all_types ic={ic}"
 rows = con.execute("SELECT id, email, amount, region_name FROM clean_orders ORDER BY id").fetchall()
 assert len(rows) == 2, rows
 assert rows[0][0] == 1 and rows[0][1].endswith(".invalid") and rows[0][2] == 120.5 and rows[0][3] == "United States"
@@ -1284,10 +1213,6 @@ sink:
     verify_sqlite_with_python(
         &dir.join("from_yaml.sqlite"),
         r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-ic = con.execute("PRAGMA integrity_check").fetchall()
-assert ic == [("ok",)], f"yaml ic={ic}"
 rows = con.execute("SELECT id, region, doubled FROM doubled_orders ORDER BY id").fetchall()
 assert rows == [(1, "us", 241.0), (3, "eu", 160.0)], rows
 "#,
@@ -1309,12 +1234,7 @@ assert rows == [(1, "us", 241.0), (3, "eu", 160.0)], rows
     );
     verify_sqlite_with_python(
         &json_sqlite,
-        r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-assert con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-assert con.execute('SELECT k, v FROM "data" ORDER BY k').fetchall() == [("a", 1), ("b", 2)]
-"#,
+        r#"assert con.execute('SELECT k, v FROM "data" ORDER BY k').fetchall() == [("a", 1), ("b", 2)]"#,
     );
 
     let xlsx_path = tmp.path_s("items.xlsx");
@@ -1336,12 +1256,7 @@ assert con.execute('SELECT k, v FROM "data" ORDER BY k').fetchall() == [("a", 1)
     );
     verify_sqlite_with_python(
         &xlsx_sqlite,
-        r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-assert con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (3,)
-"#,
+        r#"assert con.execute('SELECT COUNT(*) FROM "data"').fetchone() == (3,)"#,
     );
 }
 
@@ -1392,10 +1307,6 @@ fn sqlite_writer_wide_schema_zero_col_nonempty_and_nul_col_regression() {
     verify_sqlite_with_python(
         &p_250,
         r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-ic = con.execute("PRAGMA integrity_check").fetchall()
-assert ic == [("ok",)], f"250-col ic={ic}"
 cols = con.execute('PRAGMA table_info("data")').fetchall()
 assert len(cols) == 250, len(cols)
 rows = con.execute('SELECT col_000, col_125, col_249 FROM "data" ORDER BY rowid').fetchall()
@@ -1411,10 +1322,6 @@ assert rows == [(0, 125, 249), (1000, 1125, 1249)], rows
     verify_sqlite_with_python(
         &p_30,
         r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-ic = con.execute("PRAGMA integrity_check").fetchall()
-assert ic == [("ok",)], f"30-col 512B ic={ic}"
 cols = con.execute('PRAGMA table_info("data")').fetchall()
 assert len(cols) == 30, len(cols)
 row = con.execute('SELECT field_00, field_15, field_29 FROM "data"').fetchone()
@@ -1430,10 +1337,6 @@ assert row == (0, 15, 29), row
     verify_sqlite_with_python(
         &p_0,
         r#"
-import sqlite3, sys
-con = sqlite3.connect(sys.argv[1])
-ic = con.execute("PRAGMA integrity_check").fetchall()
-assert ic == [("ok",)], f"0-col ic={ic}"
 rows = con.execute('SELECT "_empty" FROM "data" ORDER BY rowid').fetchall()
 assert rows == [(None,)] * 7, rows
 "#,
@@ -1492,35 +1395,39 @@ fn pipeline_regressions_cwd_output_jq_variant_per_field_and_proto_avro_check() {
         "-o must NOT be resolved against spec base_dir"
     );
 
+    let run_pipeline_collect =
+        |spec_toml: &str, schema: TableSchema, batches: Vec<VectorBatch<'static>>, label: &str| {
+            let spec = parse_pipeline_spec(spec_toml.as_bytes(), Some(FormatId::Toml)).unwrap();
+            let mut sink = CollectPipelineSink::new();
+            let rep = run_pipeline(
+                &spec,
+                PipelineResources::new(Arc::new(BatchTableSource::new(schema, batches))),
+                None,
+                &InlineExecutor,
+                &NeverCancel,
+                &NoopClock,
+                &mut sink,
+            )
+            .expect(label);
+            (rep, sink.into_table())
+        };
+
     // 2. `jq` int + float widening preserves exact Variant (including > 2^53 i64!)
     let big_i64: i64 = (1i64 << 53) + 1;
-    let jq_spec = parse_pipeline_spec(
-        format!(
-            r#"
+    let jq_toml = format!(
+        r#"
 [[stages]]
 kind = "query"
 lang = "jq"
 expr = 'if .id == 1 then {{v: {big_i64}}} else {{v: 1.5}} end'
 "#
-        )
-        .as_bytes(),
-        Some(FormatId::Toml),
-    )
-    .unwrap();
-    let jq_schema = TableSchema::from_pairs([("id", LogicalType::Int64)]);
-    let jq_batch = VectorBatch::dense(vec![col_i64(vec![1, 2])], 2, 0);
-    let mut jq_sink = CollectPipelineSink::new();
-    run_pipeline(
-        &jq_spec,
-        PipelineResources::new(Arc::new(BatchTableSource::new(jq_schema, vec![jq_batch]))),
-        None,
-        &InlineExecutor,
-        &NeverCancel,
-        &NoopClock,
-        &mut jq_sink,
-    )
-    .expect("jq mixed int+float pipeline");
-    let jq_tbl = jq_sink.into_table();
+    );
+    let (_, jq_tbl) = run_pipeline_collect(
+        &jq_toml,
+        TableSchema::from_pairs([("id", LogicalType::Int64)]),
+        vec![VectorBatch::dense(vec![col_i64(vec![1, 2])], 2, 0)],
+        "jq mixed int+float pipeline",
+    );
     assert_eq!(jq_tbl.schema, vec![LogicalType::Variant]);
     assert_eq!(
         jq_tbl.batches[0].columns[0].slice_row_typed_scalar(0),
@@ -1533,8 +1440,7 @@ expr = 'if .id == 1 then {{v: {big_i64}}} else {{v: 1.5}} end'
 
     // 3. `per_field` scope parity for `NumericJitter` and `DateShift` (Date32 + Timestamp64)
     //    AND recursive Struct field matching (`user.email`) + safe Struct/List Redact.
-    let pf_spec = parse_pipeline_spec(
-        r#"
+    let pf_toml = r#"
 [[stages]]
 kind = "anonymize"
 seed = 77
@@ -1548,11 +1454,7 @@ rules = [
   { path = "user.email", class = "email" },
   { path = "meta", class = "redact" }
 ]
-"#
-        .as_bytes(),
-        Some(FormatId::Toml),
-    )
-    .unwrap();
+"#;
     let user_ty = LogicalType::Struct(
         vec![
             (Box::from("email"), LogicalType::Utf8),
@@ -1612,18 +1514,12 @@ rules = [
         1,
         0,
     );
-    let mut pf_sink = CollectPipelineSink::new();
-    run_pipeline(
-        &pf_spec,
-        PipelineResources::new(Arc::new(BatchTableSource::new(pf_schema, vec![pf_batch]))),
-        None,
-        &InlineExecutor,
-        &NeverCancel,
-        &NoopClock,
-        &mut pf_sink,
-    )
-    .expect("per_field anonymize pipeline");
-    let pf_tbl = pf_sink.into_table();
+    let (_, pf_tbl) = run_pipeline_collect(
+        pf_toml,
+        pf_schema,
+        vec![pf_batch],
+        "per_field anonymize pipeline",
+    );
     let b0 = &pf_tbl.batches[0];
     let a_num = b0.columns[0].slice_row_typed_scalar(0);
     let b_num = b0.columns[1].slice_row_typed_scalar(0);
@@ -1714,7 +1610,14 @@ rules = [
     );
 
     // 4. Proto & Avro dialects in pipeline `check` (both inline and CLI file-based!)
-    let avro_spec = parse_pipeline_spec(
+    let avro_schema =
+        TableSchema::from_pairs([("id", LogicalType::Int64), ("name", LogicalType::Utf8)]);
+    let avro_batch = VectorBatch::dense(
+        vec![col_i64(vec![1, 2]), col_utf8_opt(&[Some("ok"), None])],
+        2,
+        0,
+    );
+    let (avro_rep, _) = run_pipeline_collect(
         r#"
 [[stages]]
 kind = "check"
@@ -1730,36 +1633,16 @@ schema_inline = """
   ]
 }
 """
-"#
-        .as_bytes(),
-        Some(FormatId::Toml),
-    )
-    .unwrap();
-    let avro_schema =
-        TableSchema::from_pairs([("id", LogicalType::Int64), ("name", LogicalType::Utf8)]);
-    let avro_batch = VectorBatch::dense(
-        vec![col_i64(vec![1, 2]), col_utf8_opt(&[Some("ok"), None])],
-        2,
-        0,
+"#,
+        avro_schema.clone(),
+        vec![avro_batch],
+        "inline avro check",
     );
-    let mut avro_sink = CollectPipelineSink::new();
-    let avro_rep = run_pipeline(
-        &avro_spec,
-        PipelineResources::new(Arc::new(BatchTableSource::new(
-            avro_schema.clone(),
-            vec![avro_batch.clone()],
-        ))),
-        None,
-        &InlineExecutor,
-        &NeverCancel,
-        &NoopClock,
-        &mut avro_sink,
-    )
-    .expect("inline avro check");
     assert_eq!(avro_rep.rows_out, 1);
     assert_eq!(avro_rep.rows_quarantined, 1);
 
-    let proto_spec = parse_pipeline_spec(
+    let ok_batch = VectorBatch::dense(vec![col_i64(vec![1]), col_utf8(&["alice"])], 1, 0);
+    let (proto_rep, _) = run_pipeline_collect(
         r#"
 [[stages]]
 kind = "check"
@@ -1772,23 +1655,11 @@ message User {
   string name = 2;
 }
 """
-"#
-        .as_bytes(),
-        Some(FormatId::Toml),
-    )
-    .unwrap();
-    let ok_batch = VectorBatch::dense(vec![col_i64(vec![1]), col_utf8(&["alice"])], 1, 0);
-    let mut proto_sink = CollectPipelineSink::new();
-    let proto_rep = run_pipeline(
-        &proto_spec,
-        PipelineResources::new(Arc::new(BatchTableSource::new(avro_schema, vec![ok_batch]))),
-        None,
-        &InlineExecutor,
-        &NeverCancel,
-        &NoopClock,
-        &mut proto_sink,
-    )
-    .expect("inline proto check");
+"#,
+        avro_schema,
+        vec![ok_batch],
+        "inline proto check",
+    );
     assert_eq!(proto_rep.rows_out, 1);
 
     // CLI file-based .avsc and .proto auto-detection in `stury pipeline`

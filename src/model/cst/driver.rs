@@ -260,16 +260,6 @@ pub(crate) mod patch_caps {
     pub(crate) const MERGE_GUARDS: u8 = 1 << 2;
 }
 
-/// Parses a canonical non-negative RFC 6901 array index (`0` or `[1-9][0-9]*`).
-#[inline]
-pub(crate) fn parse_canonical_index(seg: &str) -> Option<usize> {
-    (!seg.is_empty()
-        && (seg.len() == 1 || !seg.starts_with('0'))
-        && seg.bytes().all(|b| b.is_ascii_digit()))
-    .then(|| seg.parse().ok())
-    .flatten()
-}
-
 /// Format-specific CST editing backend consumed by `ops::edit::EditSession`.
 pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
     fn parse(&self, src: SourceBuf) -> Result<CstTree, EditError>;

@@ -25,18 +25,12 @@ env:
 
 jobs:
   libfuzzer:
-    if: github.event_name != 'workflow_dispatch' || inputs.target == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        shard:
-          - json-csv-parquet
-          - query-langs
-          - cst-edit-markup
-          - binary-storage-io
-          - new-formats-and-ops
+        shard: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.target != '' && '["single"]' || '["json-csv-parquet","query-langs","cst-edit-markup","binary-storage-io","new-formats-and-ops"]') }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
@@ -47,72 +41,48 @@ jobs:
       - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
         with:
           tool: cargo-fuzz
-      - name: Run libFuzzer (${{ matrix.shard }})
+      - name: Run libFuzzer (${{ inputs.target || matrix.shard }})
         env:
           FUZZ_SECONDS: ${{ inputs.seconds_per_target || '60' }}
           SHARD: ${{ matrix.shard }}
+          FUZZ_TARGET: ${{ inputs.target || '' }}
         run: |
           set -euo pipefail
-          ran=0
-          while IFS=$'\t' read -r shard target dict maxlen _smoke_len; do
-            case "$shard" in ''|'#'*) continue ;; esac
-            [ "$shard" = "$SHARD" ] || continue
-            ran=1
-            args=(-max_total_time="$FUZZ_SECONDS" -max_len="$maxlen")
+          run_target() {
+            local target="$1" dict="$2" maxlen="$3"
+            local args=(-max_total_time="$FUZZ_SECONDS" -max_len="$maxlen")
             if [ "$dict" != "-" ] && [ -f "fuzz/dicts/${dict}.dict" ]; then
               args+=("-dict=fuzz/dicts/${dict}.dict")
             fi
             echo "=== Fuzzing ${target} (${FUZZ_SECONDS}s, max_len=${maxlen}) ==="
             cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$target" -- "${args[@]}"
-          done < tools/fuzz_targets.tsv
-          [ "$ran" -eq 1 ] || { echo "No fuzz targets found for shard ${SHARD}" >&2; exit 1; }
-      - name: Upload crash artifacts on failure
-        if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: fuzz-crashes-${{ matrix.shard }}
-          if-no-files-found: ignore
-          path: fuzz/artifacts/
-
-  libfuzzer-single:
-    if: github.event_name == 'workflow_dispatch' && inputs.target != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: "fuzz -> fuzz/target"
-          key: fuzz-single
-      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2
-        with:
-          tool: cargo-fuzz
-      - name: Run libFuzzer (${{ inputs.target }})
-        env:
-          FUZZ_TARGET: ${{ inputs.target }}
-          FUZZ_SECONDS: ${{ inputs.seconds_per_target || '60' }}
-        run: |
-          set -euo pipefail
-          dict="-"
-          maxlen="8192"
-          while IFS=$'\t' read -r shard target row_dict row_len _smoke_len; do
-            case "$shard" in ''|'#'*) continue ;; esac
-            if [ "$target" = "$FUZZ_TARGET" ]; then
-              dict="$row_dict"
-              maxlen="$row_len"
-              break
-            fi
-          done < tools/fuzz_targets.tsv
-          args=(-max_total_time="$FUZZ_SECONDS" -max_len="$maxlen")
-          if [ "$dict" != "-" ] && [ -f "fuzz/dicts/${dict}.dict" ]; then
-            args+=("-dict=fuzz/dicts/${dict}.dict")
+          }
+          if [ -n "$FUZZ_TARGET" ]; then
+            dict="-"
+            maxlen="8192"
+            while IFS=$'\t' read -r _shard target row_dict row_len _smoke_len; do
+              case "$_shard" in ''|'#'*) continue ;; esac
+              if [ "$target" = "$FUZZ_TARGET" ]; then
+                dict="$row_dict"
+                maxlen="$row_len"
+                break
+              fi
+            done < tools/fuzz_targets.tsv
+            run_target "$FUZZ_TARGET" "$dict" "$maxlen"
+          else
+            ran=0
+            while IFS=$'\t' read -r shard target dict maxlen _smoke_len; do
+              case "$shard" in ''|'#'*) continue ;; esac
+              [ "$shard" = "$SHARD" ] || continue
+              ran=1
+              run_target "$target" "$dict" "$maxlen"
+            done < tools/fuzz_targets.tsv
+            [ "$ran" -eq 1 ] || { echo "No fuzz targets found for shard ${SHARD}" >&2; exit 1; }
           fi
-          cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$FUZZ_TARGET" -- "${args[@]}"
       - name: Upload crash artifacts on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: fuzz-crashes-${{ inputs.target }}
+          name: fuzz-crashes-${{ inputs.target || matrix.shard }}
           if-no-files-found: ignore
           path: fuzz/artifacts/

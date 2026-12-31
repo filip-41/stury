@@ -45,6 +45,34 @@ fn reserve_exact<T>(v: &mut Vec<T>, n: usize) -> Result<(), ArrowError> {
 fn to_usize(v: i64, m: &'static str) -> Result<usize, ArrowError> {
     usize::try_from(v).map_err(|_| bad(m))
 }
+#[inline]
+fn reuse_string_view_vecs(
+    reuse: Option<ColumnData<'static>>,
+) -> (Vec<StringView>, BufferBackingList<'static>) {
+    match reuse {
+        Some(ColumnData::StringView {
+            mut views,
+            mut buffers,
+        }) => {
+            views.clear();
+            buffers.clear();
+            (views, buffers)
+        }
+        _ => (Vec::new(), BufferBackingList::new()),
+    }
+}
+fn make_mat_charger(
+    mat_bytes: &mut usize,
+    max_bytes: usize,
+) -> impl FnMut(usize) -> Result<(), ArrowError> {
+    move |bytes: usize| {
+        *mat_bytes = mat_bytes
+            .checked_add(bytes)
+            .filter(|&n| n <= max_bytes)
+            .ok_or(ArrowError::OutOfMemory)?;
+        Ok(())
+    }
+}
 
 /// Options configuring Arrow IPC reading and parallel scanning.
 #[derive(Clone)]
@@ -1510,17 +1538,7 @@ impl<'a> Ctx<'a> {
         let w = usize::try_from(byte_width).map_err(|_| bad("FixedSizeBinary width"))?;
         let raw = check_fixed(bk.as_ref(), rows, w)?;
         let out_n = sel.map_or(rows, <[u32]>::len);
-        let (mut views, mut buffers) = match reuse {
-            Some(ColumnData::StringView {
-                mut views,
-                mut buffers,
-            }) => {
-                views.clear();
-                buffers.clear();
-                (views, buffers)
-            }
-            _ => (Vec::new(), BufferBackingList::new()),
-        };
+        let (mut views, mut buffers) = reuse_string_view_vecs(reuse);
         if out_n > 0 {
             self.charge(
                 out_n
@@ -1694,15 +1712,7 @@ impl<'a> Ctx<'a> {
         }
         let be = self.be;
         let budget = self.opts.budget.as_ref();
-        let max_bytes = self.opts.max_buffer_bytes;
-        let mat_bytes = &mut *self.mat_bytes;
-        let mut charge = |bytes: usize| -> Result<(), ArrowError> {
-            *mat_bytes = mat_bytes
-                .checked_add(bytes)
-                .filter(|&n| n <= max_bytes)
-                .ok_or(ArrowError::OutOfMemory)?;
-            Ok(())
-        };
+        let mut charge = make_mat_charger(self.mat_bytes, self.opts.max_buffer_bytes);
         decode_union_to_variant(
             mode,
             type_ids,
@@ -1759,15 +1769,7 @@ impl<'a> Ctx<'a> {
             usize::try_from(prev) == Ok(rows),
             "REE last run_end != row_count",
         )?;
-        let max_bytes = self.opts.max_buffer_bytes;
-        let mat_bytes = &mut *self.mat_bytes;
-        let mut charge = |bytes: usize| -> Result<(), ArrowError> {
-            *mat_bytes = mat_bytes
-                .checked_add(bytes)
-                .filter(|&n| n <= max_bytes)
-                .ok_or(ArrowError::OutOfMemory)?;
-            Ok(())
-        };
+        let mut charge = make_mat_charger(self.mat_bytes, self.opts.max_buffer_bytes);
         expand_ree_column(&val_col, &run_lens, rows, &mut charge, self.depth)
     }
 
@@ -1782,17 +1784,7 @@ impl<'a> Ctx<'a> {
     ) -> Result<ColumnVector<'static>, ArrowError> {
         let k = *self.rb.variadic_counts.get(self.vi).ok_or(bad("var"))?;
         self.vi += 1;
-        let (mut views, mut buffers) = match reuse {
-            Some(ColumnData::StringView {
-                mut views,
-                mut buffers,
-            }) => {
-                views.clear();
-                buffers.clear();
-                (views, buffers)
-            }
-            _ => (Vec::new(), BufferBackingList::new()),
-        };
+        let (mut views, mut buffers) = reuse_string_view_vecs(reuse);
         let (mut cache, mut total_var_bytes) = (BTreeMap::new(), 0usize);
         for _ in 0..k {
             let bk = self.next_variadic(&mut cache)?;
@@ -2072,17 +2064,7 @@ impl<'a> Ctx<'a> {
             LogicalType::Binary
         };
         let out_n = sel.map_or(rows, <[u32]>::len);
-        let (mut views, mut buffers) = match reuse {
-            Some(ColumnData::StringView {
-                mut views,
-                mut buffers,
-            }) => {
-                views.clear();
-                buffers.clear();
-                (views, buffers)
-            }
-            _ => (Vec::new(), BufferBackingList::new()),
-        };
+        let (mut views, mut buffers) = reuse_string_view_vecs(reuse);
         if rows > 0 && out_n > 0 {
             let rp1 = rows.checked_add(1).ok_or(ArrowError::OutOfMemory)?;
             let oraw = check_fixed(obk, rp1, if LG { 8 } else { 4 })?;

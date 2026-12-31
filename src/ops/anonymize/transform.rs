@@ -19,7 +19,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::io::checksum::{HmacSha256, hmac_sha256};
-use crate::model::write::encode_hex_lower;
+use crate::model::write::encode_hex_lower_sink;
 
 const DOMAIN: &[u8] = b"stury-anon/v1";
 const KEY_FP_DOMAIN: &[u8] = b"stury-anon-kfp/v1";
@@ -45,7 +45,7 @@ pub fn derive_tag(key: &[u8], class_tag: &str, scope: &str, canonical: &[u8]) ->
 pub fn key_fingerprint(key: &[u8]) -> String {
     let tag = hmac_sha256(key, KEY_FP_DOMAIN);
     let mut out = String::with_capacity(16);
-    encode_hex_lower(&tag[..8], &mut out);
+    encode_hex_lower_sink(&tag[..8], &mut out);
     out
 }
 
@@ -212,7 +212,7 @@ pub fn anon_uuid(key: &[u8], scope: &str, value: &str) -> String {
         if i > 0 {
             out.push('-');
         }
-        encode_hex_lower(&b[chunk], &mut out);
+        encode_hex_lower_sink(&b[chunk], &mut out);
     }
     out
 }
@@ -316,7 +316,7 @@ pub fn anon_token(key: &[u8], scope: &str, value: &str) -> String {
     let tag = derive_tag(key, "token", scope, value.as_bytes());
     let mut out = String::with_capacity(21);
     out.push_str("anon_");
-    encode_hex_lower(&tag[..8], &mut out);
+    encode_hex_lower_sink(&tag[..8], &mut out);
     out
 }
 

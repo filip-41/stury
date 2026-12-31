@@ -46,7 +46,7 @@ impl BacktickLastPos {
             self.large.clear();
         }
         let mut i = start;
-        while let Some(rel) = kern_md::memchr_byte(b'`', &bytes[i..]) {
+        while let Some(rel) = memchr::memchr(b'`', &bytes[i..]) {
             let p = i + rel;
             let run = kern_md::count_byte_run(&bytes[p..], b'`');
             let encoded = p + 1;

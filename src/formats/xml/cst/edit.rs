@@ -35,8 +35,7 @@ use super::{
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
     CstEditDriver, DeleteOutcome, EditStep, FactEdit as FE, FactSelector as FS, InsertSpec,
-    PatchPlan, PatchReq, PatchStep, Position, ValueSpec as VS, impl_driver_delegates,
-    parse_canonical_index, patch_caps,
+    PatchPlan, PatchReq, PatchStep, Position, ValueSpec as VS, impl_driver_delegates, patch_caps,
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::helpers::{
@@ -65,7 +64,7 @@ impl CstEditDriver for XmlCstAdapter {
         fn patch_caps(&self) -> u8 = patch_caps::SPECIAL_SEG | patch_caps::MULTI_STEP;
         fn is_virtual_leaf_seg(&self, seg: &str) -> bool = seg == "#text";
         fn is_mutable_map_container(&self, tree: &CstTree, nid: NodeId) -> bool = tree.is_kind(nid, SK::XML_ELEMENT);
-        fn is_array_container(&self, tree: &CstTree, nid: NodeId, _last: Option<EditStep<'_>>, add_key: Option<&str>) -> bool = tree.is_kind(nid, SK::XML_ELEMENT) && add_key.is_some_and(|k| k == "-" || parse_canonical_index(k).is_some());
+        fn is_array_container(&self, tree: &CstTree, nid: NodeId, _last: Option<EditStep<'_>>, add_key: Option<&str>) -> bool = tree.is_kind(nid, SK::XML_ELEMENT) && add_key.is_some_and(|k| k == "-" || crate::model::pointer::parse_array_index(k).is_some());
         fn patch_step_override<'s>(&self, tree: &CstTree, cur: NodeId, seg: &'s str) -> Option<PatchStep<'s>> = xml_patch_step(tree, cur, seg);
         fn plan_patch(&self, tree: &CstTree, nid: NodeId, req: PatchReq<'_>) -> Result<PatchPlan, EE> = xml_plan_patch(tree, nid, req);
         fn extract_subtree_doc(&self, tree: &CstTree, nid: NodeId, last_step: Option<EditStep<'_>>) -> Option<(Vec<u8>, bool)> = xml_extract_subtree_doc(tree, nid, last_step);
@@ -875,7 +874,7 @@ fn xml_patch_step<'s>(t: &CstTree, cur: NodeId, seg: &'s str) -> Option<PatchSte
     t.is_kind(cur, SK::XML_ELEMENT).then(|| {
         seg.strip_prefix('@')
             .map(|a| PatchStep::Exact(EditStep::Attr(a)))
-            .or_else(|| parse_canonical_index(seg).map(PatchStep::IndexOrKey))
+            .or_else(|| crate::model::pointer::parse_array_index(seg).map(PatchStep::IndexOrKey))
     })?
 }
 

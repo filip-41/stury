@@ -201,36 +201,24 @@ mod tests {
 
     #[test]
     fn jq_did_you_mean_and_embed_target_rejection() {
-        let e_arity = compile_jq("split").unwrap_err();
-        assert!(
-            e_arity
-                .message
-                .contains("split/0 is not defined (did you mean split/1 or split/2?)"),
-            "got: {}",
-            e_arity.message
-        );
-        let e_typo = compile_jq("tostirng").unwrap_err();
-        assert!(
-            e_typo.message.contains("did you mean tostring/0?"),
-            "got: {}",
-            e_typo.message
-        );
-        let e_var = compile_jq(r#""a" as $user | $usre"#).unwrap_err();
-        assert!(
-            e_var.message.contains("did you mean $user?"),
-            "got: {}",
-            e_var.message
-        );
-        let e_fmt = compile_jq("@jso").unwrap_err();
-        assert!(
-            e_fmt.message.contains("did you mean @json?"),
-            "got: {}",
-            e_fmt.message
-        );
+        for (q, want) in [
+            (
+                "split",
+                "split/0 is not defined (did you mean split/1 or split/2?)",
+            ),
+            ("tostirng", "did you mean tostring/0?"),
+            (r#""a" as $user | $usre"#, "did you mean $user?"),
+            ("@jso", "did you mean @json?"),
+        ] {
+            let e = compile_jq(q).unwrap_err();
+            assert!(e.message.contains(want), "{q}: got {}", e.message);
+        }
         let emb = compile_jq("~sq(.x){ input + 1 }");
         assert!(emb.is_ok(), "expected ~sq(.x){{...}} to compile: {emb:?}");
-        let empty_t = compile_jq("~sq(){.}").unwrap_err();
-        assert_eq!(empty_t.kind, JqErrorKind::Syntax);
+        assert_eq!(
+            compile_jq("~sq(){.}").unwrap_err().kind,
+            JqErrorKind::Syntax
+        );
     }
 
     #[test]

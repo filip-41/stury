@@ -682,7 +682,7 @@ impl<'a> Binder<'a> {
             .map(|(e, _)| e)
             .chain(&having_resolved)
             .chain(&qualify_resolved)
-            .chain(sel.order_by.iter().map(|o| &o.expr))
+            .chain(sel.order_limit.order_by.iter().map(|o| &o.expr))
         {
             collect_agg_exprs(e, &mut agg_calls);
         }
@@ -776,6 +776,7 @@ impl<'a> Binder<'a> {
             })
             .collect();
         let post_order = sel
+            .order_limit
             .order_by
             .iter()
             .map(|oi| OrderByItem {
@@ -830,7 +831,7 @@ impl<'a> Binder<'a> {
         mut scope: Scope,
         sel: &SelectStmt,
         items: &[(SqlExpr, Option<String>)],
-        order_by: &[OrderByItem],
+        order_by: Vec<OrderByItem>,
         qualify: Option<&SqlExpr>,
     ) -> Result<(PlanId, Scope), SqlError> {
         let qualify_resolved =
@@ -913,7 +914,7 @@ impl<'a> Binder<'a> {
             cols: out_cols.clone(),
         };
         let (mut hidden_order_cols, mut has_hidden) = (Vec::with_capacity(order_by.len()), false);
-        for oi in order_by {
+        for oi in &order_by {
             if matches!(oi.expr.kind, ExprKind::Lit(ScalarValue::Int64(_)))
                 || self.bind_expr_probe(&oi.expr, &visible_scope).is_ok()
             {
@@ -979,8 +980,13 @@ impl<'a> Binder<'a> {
         };
         cur = self.add_project(cur, proj_exprs, &proj_scope);
 
-        let expanded_all = expand_order_by_all(sel.order_by_all, visible_count);
-        let eff_order_by = expanded_all.as_deref().unwrap_or(order_by);
+        let ol = OrderLimit {
+            order_by: expand_order_by_all(sel.order_limit.order_by_all, visible_count)
+                .unwrap_or(order_by),
+            order_by_all: None,
+            limit: sel.order_limit.limit,
+            offset: sel.order_limit.offset,
+        };
 
         match &sel.distinct {
             DistinctClause::None => {}
@@ -989,7 +995,7 @@ impl<'a> Binder<'a> {
                 let on_cols = distinct_on_cols.unwrap_or_default();
                 let (win_keys, extra_exprs, extra_cols) = self.resolve_order_keys(
                     &proj_scope,
-                    eff_order_by,
+                    &ol.order_by,
                     &hidden_order_cols,
                     visible_count,
                 )?;
@@ -1018,16 +1024,7 @@ impl<'a> Binder<'a> {
                 cur = self.add_col_project(cur, 0..proj_scope.cols.len(), &proj_scope);
             }
         }
-        cur = self.apply_order_limit(
-            cur,
-            &proj_scope,
-            eff_order_by,
-            None,
-            sel.limit,
-            sel.offset,
-            &hidden_order_cols,
-            visible_count,
-        )?;
+        cur = self.apply_order_limit(cur, &proj_scope, &ol, &hidden_order_cols, visible_count)?;
 
         if has_hidden {
             let trimmed = Scope {

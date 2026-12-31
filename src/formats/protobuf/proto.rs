@@ -1004,7 +1004,7 @@ impl SchemaBuilder<'_> {
             lex.expect_sym(b'=')?;
             let vnum = lex.expect_i32()?;
             if lex.peek()?.is_some_and(|t| t.is_sym(b'[')) {
-                skip_bracket_block(lex, 0)?;
+                skip_delim_block(lex, b'[', b']', 0)?;
             }
             lex.expect_sym(b';')?;
             values.push((vname, vnum));
@@ -1378,7 +1378,7 @@ fn skip_option_value(lex: &mut Lexer<'_>) -> Result<(), ProtobufError> {
         return Ok(());
     }
     if tok.is_sym(b'[') {
-        skip_bracket_block(lex, 0)?;
+        skip_delim_block(lex, b'[', b']', 0)?;
         return Ok(());
     }
     if matches!(tok, Tok::Str(_)) {
@@ -1429,23 +1429,6 @@ fn skip_delim_block(
                 return Err(ProtobufError::DepthExceeded(lex.pos as u64));
             }
         } else if tok.is_sym(close) {
-            depth -= 1;
-        }
-    }
-    Ok(())
-}
-
-fn skip_bracket_block(lex: &mut Lexer<'_>, base_depth: usize) -> Result<(), ProtobufError> {
-    lex.expect_sym(b'[')?;
-    let mut depth = 1usize;
-    while depth > 0 {
-        let tok = lex.next()?.ok_or_else(|| lex.err("unclosed '['"))?;
-        if tok.is_sym(b'[') {
-            depth += 1;
-            if base_depth + depth > MAX_PROTO_DEPTH {
-                return Err(ProtobufError::DepthExceeded(lex.pos as u64));
-            }
-        } else if tok.is_sym(b']') {
             depth -= 1;
         }
     }

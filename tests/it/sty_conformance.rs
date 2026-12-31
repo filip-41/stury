@@ -23,7 +23,7 @@ use crate::common::columnar::{
     col_bool, col_bytes_view as make_string_col, col_const, col_dict_u16, col_dict_u32, col_f64,
     col_i64, col_u64, col_utf8,
 };
-use crate::common::mocks::{CountingReadAt, FlagCancel};
+use crate::common::mocks::{CountingReadAt, FlagCancel, TempDir};
 
 use stury::formats::sty::{
     StyError, StyFileSource, StyReadOptions, StyReader, StyWriteOptions, StyWriter,
@@ -45,6 +45,22 @@ use stury::model::write::FormatBatchWriter;
 
 fn dense_batch(cols: Vec<ColumnVector<'static>>, raw_len: usize, seq: u64) -> VectorBatch<'static> {
     VectorBatch::dense(cols, raw_len, seq)
+}
+
+fn write_sty_inline(
+    names: &[&str],
+    schema: &[LogicalType],
+    batches: &[OwnedBatch],
+    opts: StyWriteOptions,
+) -> Vec<u8> {
+    write_sty_batches(names, schema, batches, opts, &InlineExecutor, &NeverCancel)
+        .expect("write_sty_batches")
+}
+
+fn read_sty_inline(ra: Arc<dyn ReadAt>, opts: StyReadOptions) -> Vec<OwnedBatch> {
+    read_sty_batches(ra, opts, &InlineExecutor, &NeverCancel)
+        .expect("read_sty_batches")
+        .1
 }
 
 fn make_shredded_variant_col(
@@ -452,15 +468,7 @@ fn roundtrip_all_column_data_variants_and_codecs() {
     configs.push(StyWriteOptions::default().with_gzip());
 
     for opts in configs {
-        let bytes = write_sty_batches(
-            &names,
-            &schema,
-            std::slice::from_ref(&batch),
-            opts,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .expect("write_sty_batches");
+        let bytes = write_sty_inline(&names, &schema, std::slice::from_ref(&batch), opts);
 
         let ra = Arc::new(OwnedReadAt::new(bytes.into()));
         validate_sty(
@@ -541,14 +549,7 @@ fn cst_slab_lossless_roundtrip_and_meta_preservation() {
         writer
             .begin(&["id"], &[LogicalType::Int64], &mut bytes)
             .expect("begin");
-        let batch = dense_batch(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![1, 2, 3]),
-            )],
-            3,
-            0,
-        );
+        let batch = dense_batch(vec![col_i64(vec![1, 2, 3])], 3, 0);
         writer.write_batch(&batch, &mut bytes).expect("write_batch");
         writer.finish(&mut bytes).expect("finish");
 
@@ -728,7 +729,7 @@ fn parallel_write_projection_pruning_late_mat_dynamic_filter_and_cancel() {
         let var_col = make_shredded_variant_col(per_stripe, s == 5, base);
         batches.push(dense_batch(
             vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
+                col_i64(ids),
                 make_string_col(LogicalType::Utf8, &tags_refs),
                 make_string_col(LogicalType::Utf8, &payload_refs),
                 var_col,
@@ -749,15 +750,7 @@ fn parallel_write_projection_pruning_late_mat_dynamic_filter_and_cancel() {
     opts.stripe_row_limit = per_stripe;
 
     // Deterministic parallel write vs serial write: MUST be byte-for-byte identical.
-    let serial_bytes = write_sty_batches(
-        &names,
-        &schema,
-        &batches,
-        opts.clone(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("serial write");
+    let serial_bytes = write_sty_inline(&names, &schema, &batches, opts.clone());
     let pool = ThreadPoolExecutor::new(4);
     let parallel_bytes =
         write_sty_batches(&names, &schema, &batches, opts.clone(), &pool, &NeverCancel)
@@ -907,15 +900,12 @@ fn parallel_write_projection_pruning_late_mat_dynamic_filter_and_cancel() {
     ];
     let mut pure_opts = StyWriteOptions::default();
     pure_opts.stripe_row_limit = 64;
-    let pure_bytes = write_sty_batches(
+    let pure_bytes = write_sty_inline(
         &["doc"],
         &[LogicalType::Variant],
         &pure_var_batches,
         pure_opts,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write pure variant");
+    );
     let pure_ra: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::new(pure_bytes.into()));
     let pure_reader = StyReader::open(Arc::clone(&pure_ra), &StyReadOptions::default())
         .expect("open pure variant");
@@ -1047,14 +1037,8 @@ fn adversarial_corruption_zero_panics() {
     let n = 64usize;
     let batch = dense_batch(
         vec![
-            ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64((0..n as i64).collect()),
-            ),
-            ColumnVector::new(
-                LogicalType::Float64,
-                ColumnData::FlatF64((0..n).map(|i| (i as f64) * 0.25 + 10.0).collect()),
-            ),
+            col_i64((0..n as i64).collect()),
+            col_f64((0..n).map(|i| (i as f64) * 0.25 + 10.0).collect()),
             make_shredded_variant_col(n, false, 100),
         ],
         n,
@@ -1230,9 +1214,9 @@ fn sql_end_to_end_zero_io_count_group_by_and_pushdown() {
     let tags_refs: Vec<Option<&[u8]>> = tags_owned.iter().map(|s| Some(s.as_bytes())).collect();
     let batch = dense_batch(
         vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(grps)),
-            ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals)),
+            col_i64(ids),
+            col_i64(grps),
+            col_f64(vals),
             make_string_col(LogicalType::Utf8, &tags_refs),
         ],
         n,
@@ -1240,7 +1224,7 @@ fn sql_end_to_end_zero_io_count_group_by_and_pushdown() {
     );
     let mut sql_opts = StyWriteOptions::default();
     sql_opts.stripe_row_limit = 100;
-    let bytes = write_sty_batches(
+    let bytes = write_sty_inline(
         &["id", "grp", "val", "tag"],
         &[
             LogicalType::Int64,
@@ -1250,10 +1234,7 @@ fn sql_end_to_end_zero_io_count_group_by_and_pushdown() {
         ],
         &[batch],
         sql_opts,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write sql fixture");
+    );
 
     let ra = Arc::new(CountingReadAt::new(bytes));
     let src =
@@ -1313,88 +1294,36 @@ fn sql_end_to_end_zero_io_count_group_by_and_pushdown() {
 #[cfg(feature = "cli")]
 #[test]
 fn cli_end_to_end_fmt_validate_and_sql() {
-    use std::fs;
-    use std::process::Command;
+    use crate::common::cli::{cli_ok, cli_ok_contains};
 
-    let dir = std::env::temp_dir().join(format!("stury-sty-cli-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("mkdir");
-    let csv_in = dir.join("input.csv");
-    let sty_out = dir.join("out.sty");
-    fs::write(
-        &csv_in,
+    let dir = TempDir::new("sty-cli");
+    let csv_in = dir.write_s(
+        "input.csv",
         "id,name,amt\n1,alice,10.5\n2,bob,20.25\n3,carol,30.75\n",
-    )
-    .unwrap();
-
-    let bin = env!("CARGO_BIN_EXE_stury");
+    );
+    let sty_out = dir.path_s("out.sty");
 
     // 1. `stury fmt --to sty input.csv -o out.sty`
-    let out = Command::new(bin)
-        .args([
-            "fmt",
-            "--to",
-            "sty",
-            csv_in.to_str().unwrap(),
-            "-o",
-            sty_out.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run fmt --to sty");
-    assert!(
-        out.status.success(),
-        "fmt --to sty failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let raw = fs::read(&sty_out).expect("read out.sty");
+    cli_ok(&["fmt", "--to", "sty", &csv_in, "-o", &sty_out], None);
+    let raw = std::fs::read(&sty_out).expect("read out.sty");
     assert_eq!(&raw[..4], b"STYF", "out.sty must start with STYF magic");
 
     // 2. `stury validate out.sty`
-    let val = Command::new(bin)
-        .args(["validate", sty_out.to_str().unwrap()])
-        .output()
-        .expect("run validate");
-    assert!(
-        val.status.success(),
-        "validate out.sty failed: {}",
-        String::from_utf8_lossy(&val.stderr)
-    );
+    cli_ok(&["validate", &sty_out], None);
 
     // 3. `stury fmt --to csv out.sty`
-    let csv_rt = Command::new(bin)
-        .args(["fmt", "--to", "csv", sty_out.to_str().unwrap()])
-        .output()
-        .expect("run fmt --to csv");
-    assert!(
-        csv_rt.status.success(),
-        "fmt --to csv failed: {}",
-        String::from_utf8_lossy(&csv_rt.stderr)
+    cli_ok_contains(
+        &["fmt", "--to", "csv", &sty_out],
+        None,
+        &["alice", "bob", "carol"],
     );
-    let csv_text = String::from_utf8(csv_rt.stdout).expect("utf8 csv");
-    assert!(csv_text.contains("alice") && csv_text.contains("bob") && csv_text.contains("carol"));
 
     // 4. `stury --sql -c "SELECT COUNT(*) AS n FROM _" out.sty`
-    let sql = Command::new(bin)
-        .args([
-            "--sql",
-            "-c",
-            "SELECT COUNT(*) AS n FROM _",
-            sty_out.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run --sql");
-    assert!(
-        sql.status.success(),
-        "--sql on out.sty failed: {}",
-        String::from_utf8_lossy(&sql.stderr)
+    cli_ok_contains(
+        &["--sql", "-c", "SELECT COUNT(*) AS n FROM _", &sty_out],
+        None,
+        &["3"],
     );
-    let sql_text = String::from_utf8(sql.stdout).expect("utf8 sql");
-    assert!(
-        sql_text.contains('3'),
-        "expected COUNT(*) = 3 in SQL output, got: {sql_text:?}"
-    );
-
-    let _ = fs::remove_dir_all(&dir);
 }
 
 // ============================================================================
@@ -1428,23 +1357,13 @@ fn trailer_footer_span(buf: &[u8]) -> (usize, usize) {
 #[test]
 fn run_end_integer_with_nulls_rejected() {
     // 64 identical i64 values -> encoder selects Stage0Codec::RunEnd (code 6).
-    let batch = dense_batch(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![42i64; 64]),
-        )],
-        64,
-        0,
-    );
-    let mut raw = write_sty_batches(
+    let batch = dense_batch(vec![col_i64(vec![42i64; 64])], 64, 0);
+    let mut raw = write_sty_inline(
         &["x"],
         &[LogicalType::Int64],
         &[batch],
         StyWriteOptions::default().with_uncompressed(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write RunEnd fixture");
+    );
     let styp = raw
         .windows(4)
         .position(|w| w == b"STYP")
@@ -1544,25 +1463,16 @@ fn oom_and_svs1_bombs_rejected_cleanly() {
 #[test]
 fn overlapping_sketch_blobs_rejected() {
     let batch = dense_batch(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64((0..64).collect())),
-            ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64((100..164).collect()),
-            ),
-        ],
+        vec![col_i64((0..64).collect()), col_i64((100..164).collect())],
         64,
         0,
     );
-    let mut raw = write_sty_batches(
+    let mut raw = write_sty_inline(
         &["a", "b"],
         &[LogicalType::Int64, LogicalType::Int64],
         &[batch],
         StyWriteOptions::default().with_uncompressed(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write 2-col sketch fixture");
+    );
 
     let (foff, flen) = trailer_footer_span(&raw);
     // Section 7 (sketches) directory entry is at footer_off + 32 + 7*16.
@@ -1650,18 +1560,8 @@ fn cst_slab_shared_trivia_and_tree_overlap_rejected() {
     w.attach_cst_tree(&tree).expect("attach cst");
     let mut out = Vec::new();
     w.begin(&["x"], &[LogicalType::Int64], &mut out).unwrap();
-    w.write_batch(
-        &dense_batch(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![1]),
-            )],
-            1,
-            0,
-        ),
-        &mut out,
-    )
-    .unwrap();
+    w.write_batch(&dense_batch(vec![col_i64(vec![1])], 1, 0), &mut out)
+        .unwrap();
     w.finish(&mut out).unwrap();
 
     let styc = out
@@ -1708,15 +1608,12 @@ fn dict_crc_and_dict_page_idx_kind_validated() {
         })
         .collect();
     let batch = dense_batch(vec![make_string_col(LogicalType::Utf8, &items)], 128, 0);
-    let valid = write_sty_batches(
+    let valid = write_sty_inline(
         &["s"],
         &[LogicalType::Utf8],
         &[batch],
         StyWriteOptions::default().with_uncompressed(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write dict fixture");
+    );
 
     // 1. Corrupt 1 byte of the uncompressed Dict page payload (first STYP frame is Dict, kind=2).
     let dict_pos = valid
@@ -1760,15 +1657,12 @@ fn dict_crc_and_dict_page_idx_kind_validated() {
 fn variant_is_null_with_outer_sql_nulls_and_dotted_key_escaping() {
     // 1. Outer SQL NULL rows + non-null objects where EVERY object has non-null `price`.
     let col = make_shredded_variant_col(64, false, 100);
-    let bytes = write_sty_batches(
+    let bytes = write_sty_inline(
         &["v"],
         &[LogicalType::Variant],
         &[dense_batch(vec![col], 64, 0)],
         StyWriteOptions::default().with_uncompressed(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write shredded variant");
+    );
     let r = StyReader::open(
         Arc::new(OwnedReadAt::new(bytes.into())),
         &StyReadOptions::default(),
@@ -1823,15 +1717,12 @@ fn variant_is_null_with_outer_sql_nulls_and_dotted_key_escaping() {
     };
     let vc = VariantColumn::from_parts(meta, views, bufs);
     let col2 = ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc)));
-    let bytes2 = write_sty_batches(
+    let bytes2 = write_sty_inline(
         &["v"],
         &[LogicalType::Variant],
         &[dense_batch(vec![col2], 32, 0)],
         StyWriteOptions::default().with_uncompressed(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write dotted key variant");
+    );
     let r2 = StyReader::open(
         Arc::new(OwnedReadAt::new(bytes2.into())),
         &StyReadOptions::default(),
@@ -1908,10 +1799,8 @@ fn parquet_sbbf_wire_spec_interop_and_storage_api_seams() {
     assert_ne!(sniff_bytes(b"STYF: true\n").format, Some(FormatId::Sty));
 
     // 2. Write via `WriteAtByteWrite` onto `OsStoreVfs` with storage flags + custom aux slab.
-    let dir = std::env::temp_dir().join(format!("stury-sty-storage-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let vfs = OsStoreVfs::new(dir.clone());
+    let dir = TempDir::new("sty-storage");
+    let vfs = OsStoreVfs::new(dir.root().to_path_buf());
     let sf = vfs.create_file("seg0.sty").unwrap();
     let mut sink = WriteAtByteWrite::new(sf);
 
@@ -1944,10 +1833,7 @@ fn parquet_sbbf_wire_spec_interop_and_storage_api_seams() {
         let len = chunk_range.len();
         let b = dense_batch(
             vec![
-                ColumnVector::new(
-                    LogicalType::Int64,
-                    ColumnData::FlatI64(keys[chunk_range.clone()].to_vec()),
-                ),
+                col_i64(keys[chunk_range.clone()].to_vec()),
                 make_string_col(LogicalType::Utf8, &vals[chunk_range]),
             ],
             len,
@@ -1960,7 +1846,7 @@ fn parquet_sbbf_wire_spec_interop_and_storage_api_seams() {
     assert_eq!(report.bytes_written, sf.len());
 
     // Open back from disk and exercise every storage API seam!
-    let raw = std::fs::read(dir.join("seg0.sty")).unwrap();
+    let raw = std::fs::read(dir.path("seg0.sty")).unwrap();
     assert_eq!(sniff_bytes(&raw).format, Some(FormatId::Sty));
     let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(raw.clone().into()));
     let reader = StyReader::open(Arc::clone(&ra), &StyReadOptions::default()).unwrap();
@@ -2054,8 +1940,6 @@ fn parquet_sbbf_wire_spec_interop_and_storage_api_seams() {
             .fetch_rows(&[120], None, &StyReadOptions::default(), &NeverCancel)
             .is_err()
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2068,23 +1952,16 @@ fn multi_col_predicate_and_page_zone_map_pruning_soundness() {
     let mut wopts = StyWriteOptions::default().with_uncompressed();
     wopts.stripe_row_limit = 4_000;
     wopts.page_target_bytes = 4_096; // ~512 i64 rows per page -> 4 pages per column in 1 stripe
-    let bytes = write_sty_batches(
+    let bytes = write_sty_inline(
         &["a", "b", "c"],
         &[LogicalType::Int64, LogicalType::Int64, LogicalType::Int64],
         &[dense_batch(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(a.clone())),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(b.clone())),
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(c.clone())),
-            ],
+            vec![col_i64(a.clone()), col_i64(b.clone()), col_i64(c.clone())],
             n,
             0,
         )],
         wopts,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write multi-page stripe");
+    );
 
     let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes.into()));
     let preds = vec![
@@ -2208,21 +2085,16 @@ fn stripe_accum_logical_type_compat_and_dict_key_widening() {
     ];
     let mut wopts = StyWriteOptions::default();
     wopts.stripe_row_limit = 64; // force both batches into one stripe
-    let bytes = write_sty_batches(
+    let bytes = write_sty_inline(
         &["dec_var", "str_bin_var", "dict_wide"],
         &schema,
         &[b0, b1],
         wopts,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write mixed-type batches");
+    );
 
     let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes.into()));
     validate_sty(Arc::clone(&ra), &InlineExecutor, &NeverCancel).expect("validate_sty");
-    let (_, decoded) =
-        read_sty_batches(ra, StyReadOptions::default(), &InlineExecutor, &NeverCancel)
-            .expect("read_sty_batches");
+    let decoded = read_sty_inline(ra, StyReadOptions::default());
 
     let dec_rows = flatten_owned_rows(&decoded, 0);
     assert_eq!(
@@ -2319,15 +2191,12 @@ fn dictionary_zonemap_nan_count_and_null_dict_slot() {
         .iter()
         .map(|c| c.logical_type.clone())
         .collect();
-    let bytes = write_sty_batches(
+    let bytes = write_sty_inline(
         &["f64_d", "small_s", "big_s"],
         &schema,
         &[batch],
         StyWriteOptions::default(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write dict stats");
+    );
 
     let reader = StyReader::open(
         Arc::new(OwnedReadAt::new(bytes.into())),
@@ -2442,15 +2311,7 @@ fn sparse_filtered_stringview_bounded_memory_and_roundtrip() {
     let mut wopts = StyWriteOptions::default();
     wopts.stripe_byte_limit = 256 * 1024; // 256 KiB cap vs 30 MiB of raw sparse backing buffers
     wopts.stripe_row_limit = 10_000;
-    let bytes = write_sty_batches(
-        &["s"],
-        &[LogicalType::Utf8],
-        &batches,
-        wopts,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write sparse filtered stringviews");
+    let bytes = write_sty_inline(&["s"], &[LogicalType::Utf8], &batches, wopts);
 
     let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes.into()));
     let meta = validate_sty(Arc::clone(&ra), &InlineExecutor, &NeverCancel).expect("validate_sty");
@@ -2459,9 +2320,7 @@ fn sparse_filtered_stringview_bounded_memory_and_roundtrip() {
         1,
         "sparse filtered StringViews must compact dead buffer bytes into str_bufs instead of pinning 30 MiB"
     );
-    let (_, decoded) =
-        read_sty_batches(ra, StyReadOptions::default(), &InlineExecutor, &NeverCancel)
-            .expect("read back");
+    let decoded = read_sty_inline(ra, StyReadOptions::default());
     let got: Vec<String> = flatten_owned_rows(&decoded, 0)
         .into_iter()
         .map(|v| match v {
@@ -2497,24 +2356,15 @@ fn sparse_filtered_stringview_bounded_memory_and_roundtrip() {
             bi as u64,
         ));
     }
-    let bytes2 = write_sty_batches(
+    let bytes2 = write_sty_inline(
         &["s"],
         &[LogicalType::Utf8],
         &many_batches,
         StyWriteOptions::default(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("write >64 distinct owned buffers");
+    );
     let ra2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes2.into()));
     validate_sty(Arc::clone(&ra2), &InlineExecutor, &NeverCancel).expect("validate_sty 2");
-    let (_, decoded2) = read_sty_batches(
-        ra2,
-        StyReadOptions::default(),
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("read back 2");
+    let decoded2 = read_sty_inline(ra2, StyReadOptions::default());
     let got2: Vec<String> = flatten_owned_rows(&decoded2, 0)
         .into_iter()
         .map(|v| match v {

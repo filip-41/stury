@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+use crate::common::assert_contains_all;
 use crate::common::cst::{idx, item, k, member, vstr};
 
 use stury::formats::dotenv::{
@@ -68,6 +69,14 @@ fn write_with<W: FormatWriter>(mut w: W, tape: &TreeTape<'_>, facts: Option<&Tre
     assert_eq!(rep.bytes_written, out.len() as u64);
     assert_eq!(fin.bytes_written, out.len() as u64);
     String::from_utf8(out).expect("utf8")
+}
+
+#[cfg(feature = "__columnar")]
+fn write_scalar_with<W: FormatWriter>(mut w: W, sv: &ScalarValue) -> String {
+    let mut buf = Vec::new();
+    w.write_scalar(sv, &mut buf).unwrap();
+    w.finish(&mut buf).unwrap();
+    String::from_utf8(buf).unwrap()
 }
 
 fn parse_kv_json<O: Copy, E: core::fmt::Debug, P>(
@@ -244,8 +253,7 @@ fn ini_writer_roundtrip_and_scalar() {
         &tape,
         facts.as_ref(),
     );
-    assert!(out.contains("a = 1\nb = \"true\"\n"));
-    assert!(out.contains("u = \"caf\\u00e9\"\n"));
+    assert_contains_all(&out, &["a = 1\nb = \"true\"\n", "u = \"caf\\u00e9\"\n"]);
     let rt_tree = parse_ini_cst(src_buf(&out)).unwrap();
     let (rt_tape, _, _) = project_ini_tape(&rt_tree).unwrap();
     assert_eq!(
@@ -262,30 +270,22 @@ fn ini_writer_roundtrip_and_scalar() {
                 ScalarValue::Struct(vec![("flag".into(), ScalarValue::Bool(true))]),
             ),
         ]);
-        let mut w = IniWriter::new(WriteOptions::default()).unwrap();
-        let mut buf = Vec::new();
-        w.write_scalar(&sv, &mut buf).unwrap();
-        w.finish(&mut buf).unwrap();
         assert_eq!(
-            String::from_utf8(buf).unwrap(),
+            write_scalar_with(IniWriter::new(WriteOptions::default()).unwrap(), &sv),
             "g = 7\n\n[sec]\n  flag = true\n"
         );
-
-        let mut wt = IniWriter::new(crate::common::tab_write_opts()).unwrap();
-        let mut tbuf = Vec::new();
-        wt.write_scalar(&sv, &mut tbuf).unwrap();
-        wt.finish(&mut tbuf).unwrap();
         assert_eq!(
-            String::from_utf8(tbuf).unwrap(),
+            write_scalar_with(
+                IniWriter::new(crate::common::tab_write_opts()).unwrap(),
+                &sv
+            ),
             "g = 7\n\n[sec]\n\tflag = true\n"
         );
-
-        let mut wc = IniWriter::new(crate::common::compact_write_opts()).unwrap();
-        let mut cbuf = Vec::new();
-        wc.write_scalar(&sv, &mut cbuf).unwrap();
-        wc.finish(&mut cbuf).unwrap();
         assert_eq!(
-            String::from_utf8(cbuf).unwrap(),
+            write_scalar_with(
+                IniWriter::new(crate::common::compact_write_opts()).unwrap(),
+                &sv
+            ),
             "g = 7\n\n[sec]\nflag = true\n"
         );
     }
@@ -537,11 +537,10 @@ fn dotenv_writer_roundtrip_and_lossless_edits() {
     #[cfg(feature = "__columnar")]
     {
         let sv = ScalarValue::Struct(vec![("K".into(), ScalarValue::Int64(42))]);
-        let mut w = DotenvWriter::new(WriteOptions::default()).unwrap();
-        let mut buf = Vec::new();
-        w.write_scalar(&sv, &mut buf).unwrap();
-        w.finish(&mut buf).unwrap();
-        assert_eq!(String::from_utf8(buf).unwrap(), "K=42\n");
+        assert_eq!(
+            write_scalar_with(DotenvWriter::new(WriteOptions::default()).unwrap(), &sv),
+            "K=42\n"
+        );
     }
 }
 
@@ -699,11 +698,13 @@ fn properties_duplicates_writer_and_lossless_edits() {
     #[cfg(feature = "__columnar")]
     {
         let sv = ScalarValue::Struct(vec![("a=b".into(), ScalarValue::Utf8(" café".into()))]);
-        let mut w = PropertiesWriter::new(crate::common::ascii_write_opts()).unwrap();
-        let mut buf = Vec::new();
-        w.write_scalar(&sv, &mut buf).unwrap();
-        w.finish(&mut buf).unwrap();
-        assert_eq!(String::from_utf8(buf).unwrap(), "a\\=b=\\ caf\\u00e9\n");
+        assert_eq!(
+            write_scalar_with(
+                PropertiesWriter::new(crate::common::ascii_write_opts()).unwrap(),
+                &sv
+            ),
+            "a\\=b=\\ caf\\u00e9\n"
+        );
     }
 }
 
@@ -904,12 +905,11 @@ fn lua_duplicates_writer_and_lossless_edits() {
             "items".into(),
             ScalarValue::List(vec![ScalarValue::Int64(1), ScalarValue::Bool(false)]),
         )]);
-        let mut w = LuaWriter::new(crate::common::compact_write_opts()).unwrap();
-        let mut buf = Vec::new();
-        w.write_scalar(&sv, &mut buf).unwrap();
-        w.finish(&mut buf).unwrap();
         assert_eq!(
-            String::from_utf8(buf).unwrap(),
+            write_scalar_with(
+                LuaWriter::new(crate::common::compact_write_opts()).unwrap(),
+                &sv
+            ),
             "return {items={1,false}}\n"
         );
     }
@@ -1585,8 +1585,7 @@ fn lua_semicolon_delimiters_move_node_preamble_comments_and_scaling() {
     assert!(!rep.dropped_facts.contains(FactMask::COMMENT));
     assert!(!rep.dropped_facts.contains(FactMask::STYLE));
     let out_s = String::from_utf8(out).unwrap();
-    assert!(out_s.contains("-- head"), "got: {out_s}");
-    assert!(out_s.contains("-- inline"), "got: {out_s}");
+    assert_contains_all(&out_s, &["-- head", "-- inline"]);
     assert!(validate_lua(out_s.as_bytes()).is_ok());
 
     // Mixed indent insert produces valid trivia & Lua.
@@ -2322,10 +2321,10 @@ fn toml_writer_quotes_foreign_plain_datetime_strings_and_emits_value_inline_comm
     let crep = write_toml(&ctape, cfacts.as_ref(), WriteOptions::default(), &mut cout).unwrap();
     assert_eq!(crep.dropped_facts, FactMask::NONE);
     let cs = String::from_utf8(cout).unwrap();
-    assert!(cs.contains("# head"), "got:\n{cs}");
-    assert!(cs.contains("a = 1 # inline note"), "got:\n{cs}");
-    assert!(cs.contains("# item note"), "got:\n{cs}");
-    assert!(cs.contains("# arr note"), "got:\n{cs}");
+    assert_contains_all(
+        &cs,
+        &["# head", "a = 1 # inline note", "# item note", "# arr note"],
+    );
     assert!(stury::formats::toml::validate(cs.as_bytes()).is_ok());
 }
 
@@ -2369,10 +2368,7 @@ fn ini_dotenv_properties_and_lua_writers_emit_tree_facts_comments() {
         .unwrap();
     assert!(!erep.dropped_facts.contains(FactMask::COMMENT));
     let es = String::from_utf8(eout).unwrap();
-    assert!(
-        es.contains("# env head") && es.contains("FOO=bar # env inline"),
-        "got:\n{es}"
-    );
+    assert_contains_all(&es, &["# env head", "FOO=bar # env inline"]);
     let ert = parse_dotenv_cst(src_buf(&es)).unwrap();
     let (ert_tape, _, _) = project_dotenv_tape(&ert).unwrap();
     assert_eq!(render_tape_json(&ert_tape), render_tape_json(&etape));
@@ -2388,10 +2384,7 @@ fn ini_dotenv_properties_and_lua_writers_emit_tree_facts_comments() {
         .unwrap();
     assert!(!prep.dropped_facts.contains(FactMask::COMMENT));
     let ps = String::from_utf8(pout).unwrap();
-    assert!(
-        ps.contains("! prop header") && ps.contains("# key comment"),
-        "got:\n{ps}"
-    );
+    assert_contains_all(&ps, &["! prop header", "# key comment"]);
     let prt = parse_properties_cst(src_buf(&ps)).unwrap();
     let (prt_tape, _, _) = project_properties_tape(&prt).unwrap();
     assert_eq!(render_tape_json(&prt_tape), render_tape_json(&ptape));
@@ -2412,10 +2405,7 @@ fn ini_dotenv_properties_and_lua_writers_emit_tree_facts_comments() {
         .unwrap();
         assert!(!lrep.dropped_facts.contains(FactMask::COMMENT));
         let ls = String::from_utf8(lout).unwrap();
-        assert!(
-            ls.contains("file lead") && ls.contains("entry note") && ls.contains("inline a"),
-            "compact={compact} got:\n{ls}"
-        );
+        assert_contains_all(&ls, &["file lead", "entry note", "inline a"]);
         assert!(
             validate_lua(ls.as_bytes()).is_ok(),
             "invalid lua compact={compact}:\n{ls}"

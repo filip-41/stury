@@ -2170,7 +2170,8 @@ impl LocalTable {
 mod tests {
     use super::*;
     use crate::engine::test_util::{
-        batch_of, col_f64, col_i32, col_i64, make_outline_utf8_col, make_outline_utf8_col_val,
+        batch_of, bm_with_nulls, col_f64, col_i32, col_i64, make_outline_utf8_col,
+        make_outline_utf8_col_val, mk_dict_col,
     };
     use crate::model::columnar::DictKeys;
     use alloc::collections::BTreeMap;
@@ -2186,11 +2187,7 @@ mod tests {
         let len = vals.len();
         VectorBatch::dense(
             vec![
-                ColumnVector::with_validity(
-                    LogicalType::Utf8,
-                    ColumnData::Dictionary { keys, values },
-                    bm,
-                ),
+                mk_dict_col(LogicalType::Utf8, keys, values, bm),
                 col_i64(vals),
             ],
             len,
@@ -2285,12 +2282,11 @@ mod tests {
                 .collect();
             let db = batch_of(
                 vec![
-                    ColumnVector::new(
+                    mk_dict_col(
                         dict_schema[0].clone(),
-                        ColumnData::Dictionary {
-                            keys: DictKeys::U16(keys),
-                            values: Arc::clone(&dict_vals),
-                        },
+                        DictKeys::U16(keys),
+                        Arc::clone(&dict_vals),
+                        None,
                     ),
                     col_i64(vec![1; chunk_rows]),
                 ],
@@ -2378,10 +2374,9 @@ mod tests {
             .unwrap();
         assert_eq!((t_plain.num_groups(), t_pre.num_groups()), (n_keys, n_keys));
 
-        let mut bm = ValidityBitmap::all_valid(views.len());
+        let bm = bm_with_nulls(views.len(), (0..views.len()).step_by(17));
         let mut null_rows = 0usize;
         for i in (0..views.len()).step_by(17) {
-            bm.set_null(i);
             hashes[i] = hash_null_key(77);
             null_rows += 1;
         }
@@ -2452,8 +2447,7 @@ mod tests {
         let ops = [AggOp::Sum(1)];
         let d1 = ColumnVector::seal_dict_arc(make_outline_utf8_col(["eng", "ops"]));
         let d2 = ColumnVector::seal_dict_arc(make_outline_utf8_col(["sales", "eng"]));
-        let mut bm = ValidityBitmap::all_valid(3);
-        bm.set_null(1);
+        let bm = bm_with_nulls(3, [1]);
         let b1 = mk_dict_batch(
             DictKeys::U16(vec![0, 1, 0]),
             Arc::clone(&d1),

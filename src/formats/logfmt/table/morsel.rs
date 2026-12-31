@@ -7,13 +7,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use super::super::clf::{
-    DetectedLogFormat, is_clf_line, parse_clf_line_into_sink, sniff_log_format,
-};
+use super::super::clf::{DetectedLogFormat, sniff_log_format};
 use super::super::parse::{
-    FunnelLexer128, LineScratch, RawValSpan, is_blank_or_comment, parse_logfmt_line_into_sink,
+    FunnelLexer128, LineScratch, RawValSpan, is_blank_or_comment, run_line_into_sink,
 };
-use super::super::{LogfmtMode, LogfmtOptions, stream_logfmt_zero_dom_with_bom};
+use super::super::{LogfmtOptions, stream_logfmt_zero_dom_with_bom};
 use super::adaptive::{AdaptiveCol, PredictedKey, new_adaptive_for_type};
 use super::{
     KEY_CACHE_SLOTS, LogfmtTableResult, MAX_MORSEL_BYTES, MIN_MORSEL_BYTES, cancelled_err, oom_err,
@@ -390,18 +388,7 @@ fn decode_fallback_line(
         cancelled: false,
         cancel: &crate::host::NeverCancel,
     };
-    #[allow(clippy::let_unit_value)]
-    let mut regs = sink.init_regs();
-    let res = match opts.mode {
-        LogfmtMode::Clf => {
-            parse_clf_line_into_sink(line, 0, opts.max_nodes, &mut sc.bytes, &mut sink, &mut regs)
-        }
-        LogfmtMode::Auto if is_clf_line(line) => {
-            parse_clf_line_into_sink(line, 0, opts.max_nodes, &mut sc.bytes, &mut sink, &mut regs)
-        }
-        _ => parse_logfmt_line_into_sink(line, 0, opts, sc, &mut sink, &mut regs),
-    };
-    sink.finish_regs(regs);
+    let res = run_line_into_sink(line, 0, opts, sc, &mut sink);
     if sink.b.oom {
         return Err(oom_err());
     }

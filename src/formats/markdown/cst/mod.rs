@@ -19,8 +19,7 @@ use crate::host::NeverCancel;
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
     CstEditDriver, DeleteOutcome, EditStep, FactEdit, FactSelector, InsertSpec, PatchPlan,
-    PatchReq, PatchStep, Position, ValueSpec, impl_driver_delegates, parse_canonical_index,
-    patch_caps,
+    PatchReq, PatchStep, Position, ValueSpec, impl_driver_delegates, patch_caps,
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::layout::EditError;
@@ -446,7 +445,7 @@ impl CstEditDriver for MarkdownCstAdapter {
         seg: &'s str,
     ) -> Option<PatchStep<'s>> {
         if is_kind(tree, cur, SK_FRONTMATTER)
-            && let Some(idx) = parse_canonical_index(seg)
+            && let Some(idx) = crate::model::pointer::parse_array_index(seg)
         {
             return Some(PatchStep::IndexOrKey(idx));
         }
@@ -524,6 +523,11 @@ mod tests {
         apply_md_set(tree, tgt, ValueSpec::String(String::from(s)))
     }
 
+    fn md_set_bool(tree: &mut CstTree, path: &str, b: bool) -> Result<(), EditError> {
+        let tgt = md_resolve(tree, path)?;
+        apply_md_set(tree, tgt, ValueSpec::Bool(b))
+    }
+
     fn rendered(tree: &CstTree) -> String {
         String::from_utf8(tree.render()).unwrap()
     }
@@ -587,10 +591,8 @@ mod tests {
             "Keep this paragraph verbatim.\n",
         );
         let mut tree = parse_tree(md);
-        let t0 = md_resolve(&tree, "tasks/0").unwrap();
-        let t1 = md_resolve(&tree, "tasks/1").unwrap();
-        apply_md_set(&mut tree, t0, ValueSpec::Bool(true)).unwrap();
-        apply_md_set(&mut tree, t1, ValueSpec::Bool(false)).unwrap();
+        md_set_bool(&mut tree, "tasks/0", true).unwrap();
+        md_set_bool(&mut tree, "tasks/1", false).unwrap();
         md_set_str(&mut tree, "tasks/2", "checked").unwrap();
         let edits = tree.render_edits();
         assert_eq!(
@@ -614,16 +616,76 @@ mod tests {
     }
 
     #[test]
-    fn surgical_link_href_text_and_title_edits() {
-        let md = "Prefix prose. Visit [Old Docs](https://old.example \"v1\") and [FAQ](https://faq.example). Suffix.\n";
-        let mut tree = parse_tree(md);
-        md_set_str(&mut tree, "links/0/href", "https://new.example/v2").unwrap();
-        md_set_str(&mut tree, "links/0/text", "New Docs").unwrap();
-        md_set_str(&mut tree, "links/0/title", "v2").unwrap();
-        assert_eq!(
-            rendered(&tree),
-            "Prefix prose. Visit [New Docs](https://new.example/v2 \"v2\") and [FAQ](https://faq.example). Suffix.\n"
-        );
+    fn surgical_str_edits_roundtrip() {
+        type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+        let cases: &[Case<'_>] = &[
+            (
+                "Prefix prose. Visit [Old Docs](https://old.example \"v1\") and [FAQ](https://faq.example). Suffix.\n",
+                &[
+                    ("links/0/href", "https://new.example/v2"),
+                    ("links/0/text", "New Docs"),
+                    ("links/0/title", "v2"),
+                ],
+                "Prefix prose. Visit [New Docs](https://new.example/v2 \"v2\") and [FAQ](https://faq.example). Suffix.\n",
+            ),
+            (
+                "# Code\n\n```js\nconst x = 1;\n```\n\nFooter.\n",
+                &[
+                    ("section/pre/lang", "ts"),
+                    ("section/pre/body", "const x: number = 2;"),
+                ],
+                "# Code\n\n```ts\nconst x: number = 2;\n```\n\nFooter.\n",
+            ),
+            (
+                "#\n\nBody.\n",
+                &[("sections/0/heading", "Hello")],
+                "# Hello\n\nBody.\n",
+            ),
+            (
+                "#\n\nBody.\n",
+                &[
+                    ("sections/0/heading", "Hello"),
+                    ("sections/0/heading", "World"),
+                ],
+                "# World\n\nBody.\n",
+            ),
+            (
+                "- [ ] Parent item\n  - Child one\n  - Child two\n- Second top\n",
+                &[("tasks/0/text", "Updated parent")],
+                "- [ ] Updated parent\n  - Child one\n  - Child two\n- Second top\n",
+            ),
+            (
+                "~~~rust\nlet x = 1;\n~~~\n",
+                &[("pre/lang", "rs`ok")],
+                "~~~rs`ok\nlet x = 1;\n~~~\n",
+            ),
+            (
+                "```rust\nlet x = 1;\n```\n",
+                &[("pre/body", "before\n```\nafter")],
+                "````rust\nbefore\n```\nafter\n````\n",
+            ),
+            (
+                "    old()\n",
+                &[("pre/body", "line1\nline2")],
+                "    line1\n    line2\n",
+            ),
+            (
+                "See [a](https://a.example) and [b](<https://b.example>) and <https://c.example>.\n",
+                &[
+                    ("links/0/href", "https://a.example/dir\\"),
+                    ("links/1/href", "https://b.example/dir\\"),
+                ],
+                "See [a](<https://a.example/dir\\\\>) and [b](<https://b.example/dir\\\\>) and <https://c.example>.\n",
+            ),
+        ];
+        for &(md, edits, expected) in cases {
+            let mut tree = parse_tree(md);
+            assert_eq!(tree.render(), md.as_bytes());
+            for &(path, val) in edits {
+                md_set_str(&mut tree, path, val).unwrap();
+            }
+            assert_eq!(rendered(&tree), expected, "md={md:?}");
+        }
     }
 
     #[test]
@@ -719,14 +781,6 @@ mod tests {
         )
         .unwrap();
         assert!(rendered(&tree).contains("[a](<https://example.com/my page>)"));
-
-        let mut ctree = parse_tree("# Code\n\n```js\nconst x = 1;\n```\n\nFooter.\n");
-        md_set_str(&mut ctree, "section/pre/lang", "ts").unwrap();
-        md_set_str(&mut ctree, "section/pre/body", "const x: number = 2;").unwrap();
-        assert_eq!(
-            rendered(&ctree),
-            "# Code\n\n```ts\nconst x: number = 2;\n```\n\nFooter.\n"
-        );
     }
 
     #[test]
@@ -762,72 +816,64 @@ mod tests {
         let md = "- - [ ] Task\n- - [x] Done\n";
         let mut tree = parse_tree(md);
         assert_eq!(tree.render(), md.as_bytes());
-        let (t0, t1) = (
-            md_resolve(&tree, "tasks/0").unwrap(),
-            md_resolve(&tree, "tasks/1").unwrap(),
-        );
-        apply_md_set(&mut tree, t0, ValueSpec::Bool(true)).unwrap();
-        apply_md_set(&mut tree, t1, ValueSpec::Bool(false)).unwrap();
+        md_set_bool(&mut tree, "tasks/0", true).unwrap();
+        md_set_bool(&mut tree, "tasks/1", false).unwrap();
         assert_eq!(rendered(&tree), "- - [x] Task\n- - [ ] Done\n");
     }
 
     #[test]
-    fn empty_atx_heading_prepends_space_on_set() {
-        let md = "#\n\nBody.\n";
-        let mut tree = parse_tree(md);
-        assert_eq!(tree.render(), md.as_bytes());
-        md_set_str(&mut tree, "sections/0/heading", "Hello").unwrap();
-        assert_eq!(rendered(&tree), "# Hello\n\nBody.\n");
-        md_set_str(&mut tree, "sections/0/heading", "World").unwrap();
-        assert_eq!(rendered(&tree), "# World\n\nBody.\n");
-    }
-
-    #[test]
-    fn link_href_validation_and_trailing_backslash_escaping() {
-        let md =
+    fn unspellable_value_and_link_text_breakout_guards() {
+        let links_md =
             "See [a](https://a.example) and [b](<https://b.example>) and <https://c.example>.\n";
-        let mut tree = parse_tree(md);
-        for (path, bad) in [
-            ("links/0/href", "https://a.example\nbad"),
-            ("links/1/href", "https://b.example\rbad"),
-            ("links/2/href", "https://c.example/has space"),
-            ("links/2/href", "https://c.example/\x01"),
-            ("links/2/href", ""),
+        for (md, path, bad) in [
+            (links_md, "links/0/href", "https://a.example\nbad"),
+            (links_md, "links/1/href", "https://b.example\rbad"),
+            (links_md, "links/2/href", "https://c.example/has space"),
+            (links_md, "links/2/href", "https://c.example/\x01"),
+            (links_md, "links/2/href", ""),
+            (
+                "---\ntitle: Hi\n---\n\n# Body\n",
+                "frontmatter/@lang",
+                "xml",
+            ),
+            ("```rust\nlet x = 1;\n```\n", "pre/lang", "rs`bad"),
+            ("[old](https://example.com)\n", "links/0/text", "a\n\nb"),
         ] {
+            let mut tree = parse_tree(md);
             assert_eq!(
                 md_set_str(&mut tree, path, bad),
-                Err(EditError::UnspellableValue)
+                Err(EditError::UnspellableValue),
+                "path={path} bad={bad:?}"
             );
         }
-        md_set_str(&mut tree, "links/0/href", "https://a.example/dir\\").unwrap();
-        md_set_str(&mut tree, "links/1/href", "https://b.example/dir\\").unwrap();
-        assert_eq!(
-            rendered(&tree),
-            "See [a](<https://a.example/dir\\\\>) and [b](<https://b.example/dir\\\\>) and <https://c.example>.\n"
-        );
-    }
 
-    #[test]
-    fn set_list_item_text_preserves_nested_sublist() {
-        let md = "- [ ] Parent item\n  - Child one\n  - Child two\n- Second top\n";
-        let mut tree = parse_tree(md);
-        md_set_str(&mut tree, "tasks/0/text", "Updated parent").unwrap();
-        assert_eq!(
-            rendered(&tree),
-            "- [ ] Updated parent\n  - Child one\n  - Child two\n- Second top\n"
-        );
-    }
+        let mut fm = parse_tree("---\ntitle: Hi\n---\n\n# Body\n");
+        md_set_str(&mut fm, "frontmatter/@lang", "toml").unwrap();
+        assert_eq!(rendered(&fm), "+++\ntitle: Hi\n+++\n\n# Body\n");
+        assert_eq!(frontmatter_info(&fm).unwrap().lang, "toml");
 
-    #[test]
-    fn frontmatter_lang_mutation_updates_delimiters_and_rejects_invalid() {
-        let mut tree = parse_tree("---\ntitle: Hi\n---\n\n# Body\n");
+        let mut lnk = parse_tree("[old](https://example.com)\n");
+        md_set_str(&mut lnk, "links/0/text", r"a[b]c\]d\").unwrap();
+        let out_lnk = rendered(&lnk);
         assert_eq!(
-            md_set_str(&mut tree, "frontmatter/@lang", "xml"),
-            Err(EditError::UnspellableValue)
+            out_lnk,
+            r"[a\[b\]c\\\]d\\](https://example.com)".to_owned() + "\n"
         );
-        md_set_str(&mut tree, "frontmatter/@lang", "toml").unwrap();
-        assert_eq!(rendered(&tree), "+++\ntitle: Hi\n+++\n\n# Body\n");
-        assert_eq!(frontmatter_info(&tree).unwrap().lang, "toml");
+        let (reparsed, _) = super::super::parse_markdown(out_lnk.as_bytes()).unwrap();
+        let saw_a = reparsed
+            .nodes()
+            .iter()
+            .enumerate()
+            .filter(|(i, n)| {
+                n.kind() == Some(crate::model::NodeKind::Element)
+                    && reparsed
+                        .nodes()
+                        .get(i + 1)
+                        .and_then(|&t| reparsed.raw_bytes(t))
+                        == Some(b"a")
+            })
+            .count();
+        assert_eq!(saw_a, 1);
     }
 
     #[test]
@@ -915,53 +961,5 @@ mod tests {
         );
         assert_eq!(links[1].0, Some(SK_LINK));
         assert!(links[1].1.contains("https://i.test"));
-    }
-
-    #[test]
-    fn code_lang_code_body_and_link_text_breakout_guards() {
-        let mut bt = parse_tree("```rust\nlet x = 1;\n```\n");
-        assert_eq!(
-            md_set_str(&mut bt, "pre/lang", "rs`bad"),
-            Err(EditError::UnspellableValue)
-        );
-        let mut tilde = parse_tree("~~~rust\nlet x = 1;\n~~~\n");
-        md_set_str(&mut tilde, "pre/lang", "rs`ok").unwrap();
-        assert!(rendered(&tilde).starts_with("~~~rs`ok\n"));
-
-        md_set_str(&mut bt, "pre/body", "before\n```\nafter").unwrap();
-        let rendered_bt = rendered(&bt);
-        assert!(rendered_bt.starts_with("````rust\n"), "{rendered_bt}");
-        assert!(rendered_bt.ends_with("\n````\n"), "{rendered_bt}");
-
-        let mut ind = parse_tree("    old()\n");
-        md_set_str(&mut ind, "pre/body", "line1\nline2").unwrap();
-        assert_eq!(rendered(&ind), "    line1\n    line2\n");
-
-        let mut lnk = parse_tree("[old](https://example.com)\n");
-        assert_eq!(
-            md_set_str(&mut lnk, "links/0/text", "a\n\nb"),
-            Err(EditError::UnspellableValue)
-        );
-        md_set_str(&mut lnk, "links/0/text", r"a[b]c\]d\").unwrap();
-        let out_lnk = rendered(&lnk);
-        assert_eq!(
-            out_lnk,
-            r"[a\[b\]c\\\]d\\](https://example.com)".to_owned() + "\n"
-        );
-        let (reparsed, _) = super::super::parse_markdown(out_lnk.as_bytes()).unwrap();
-        let saw_a = reparsed
-            .nodes()
-            .iter()
-            .enumerate()
-            .filter(|(i, n)| {
-                n.kind() == Some(crate::model::NodeKind::Element)
-                    && reparsed
-                        .nodes()
-                        .get(i + 1)
-                        .and_then(|&t| reparsed.raw_bytes(t))
-                        == Some(b"a")
-            })
-            .count();
-        assert_eq!(saw_a, 1);
     }
 }

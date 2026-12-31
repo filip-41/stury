@@ -543,18 +543,6 @@ pub(crate) fn aggregate_output_schema(
         let ty = unwrap_dict_type(&input_schema[c]);
         ty.is_numeric() || ty == LogicalType::Variant
     };
-    let sum_ty = |c: usize| match unwrap_dict_type(&input_schema[c]) {
-        LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64 => Ok(LogicalType::Decimal {
-            precision: 38,
-            scale: 0,
-        }),
-        LogicalType::Decimal { scale, .. } => Ok(LogicalType::Decimal {
-            precision: 38,
-            scale,
-        }),
-        LogicalType::Float64 | LogicalType::Variant => Ok(LogicalType::Float64),
-        _ => Err(EngineError::TypeMismatch("SUM requires a numeric column")),
-    };
     for &agg in &spec.aggs {
         let ty = match agg {
             AggOp::CountStar => LogicalType::Int64,
@@ -564,7 +552,7 @@ pub(crate) fn aggregate_output_schema(
             }
             AggOp::Sum(c) | AggOp::SumDistinct(c) => {
                 check_col(c, n)?;
-                sum_ty(c)?
+                super::window::sum_output_type(&input_schema[c])?
             }
             AggOp::Avg(c) | AggOp::AvgDistinct(c) => {
                 check_col(c, n)?;
@@ -1400,67 +1388,59 @@ pub fn aggregate_batches(
         }
         Ok(())
     }
-    if !spec.grouping_sets.is_empty() {
-        let spilled = AtomicU64::new(0);
-        let mut worker =
-            WorkerGroupingSetsState::new(spec, input_schema, hash_seed, usize::MAX, budget)?;
-        feed_batches(batches, cancel, |b| {
-            worker.consume_batch(b, hash_seed, &spilled)
-        })?;
-        let mut collect = CollectBatchSink::new();
-        merge_grouping_sets_workers_into_sink(
-            vec![worker],
-            spec,
-            input_schema,
-            &out_schema,
-            hash_seed,
-            budget,
-            &spilled,
-            exec,
-            cancel,
-            &mut collect,
-        )?;
-        return Ok((
-            collect.into_batches(),
-            spilled.load(AtomicOrdering::Relaxed),
-        ));
-    }
-    if spec.group_by.is_empty() {
+    if spec.grouping_sets.is_empty() && spec.group_by.is_empty() {
         let mut st = UngroupedState::new(&spec.aggs, input_schema, budget.register_reservation(0))?;
         feed_batches(batches, cancel, |b| st.consume_batch(b))?;
         return Ok((vec![st.finish(&out_schema)?], 0));
     }
 
     let spilled = AtomicU64::new(0);
-    let local_ht_limit = if exec.parallelism() <= 1 {
-        usize::MAX
-    } else {
-        LOCAL_HT_LIMIT
-    };
-    let mut worker = WorkerGroupedState::new(
-        spec,
-        input_schema,
-        hash_seed,
-        local_ht_limit,
-        budget.register_default_reservation(),
-    )?;
-    feed_batches(batches, cancel, |b| {
-        worker.consume_batch(b, spec, hash_seed, &spilled)
-    })?;
-
     let mut collect = CollectBatchSink::new();
-    merge_grouped_workers_into_sink(
-        vec![worker],
-        spec,
-        input_schema,
-        &out_schema,
-        hash_seed,
-        budget,
-        &spilled,
-        exec,
-        cancel,
-        &mut collect,
-    )?;
+    macro_rules! run_worker_merge {
+        ($worker:expr, |$w:ident, $b:ident| $consume:expr, $merge:ident) => {{
+            let mut $w = $worker;
+            feed_batches(batches, cancel, |$b| $consume)?;
+            $merge(
+                vec![$w],
+                spec,
+                input_schema,
+                &out_schema,
+                hash_seed,
+                budget,
+                &spilled,
+                exec,
+                cancel,
+                &mut collect,
+            )?;
+        }};
+    }
+    if !spec.grouping_sets.is_empty() {
+        let worker =
+            WorkerGroupingSetsState::new(spec, input_schema, hash_seed, usize::MAX, budget)?;
+        run_worker_merge!(
+            worker,
+            |w, b| w.consume_batch(b, hash_seed, &spilled),
+            merge_grouping_sets_workers_into_sink
+        );
+    } else {
+        let local_ht_limit = if exec.parallelism() <= 1 {
+            usize::MAX
+        } else {
+            LOCAL_HT_LIMIT
+        };
+        let worker = WorkerGroupedState::new(
+            spec,
+            input_schema,
+            hash_seed,
+            local_ht_limit,
+            budget.register_default_reservation(),
+        )?;
+        run_worker_merge!(
+            worker,
+            |w, b| w.consume_batch(b, spec, hash_seed, &spilled),
+            merge_grouped_workers_into_sink
+        );
+    }
     Ok((
         collect.into_batches(),
         spilled.load(AtomicOrdering::Relaxed),
@@ -1683,11 +1663,11 @@ fn aggregate_batches_with_distinct(
 #[cfg(test)]
 mod scaling_tests {
     use super::*;
-    use crate::engine::test_util::{batch_of, col_f64, i64_pair_batch, make_outline_utf8_col_val};
-    use crate::host::{InlineExecutor, NeverCancel};
-    use crate::model::columnar::{
-        BufferBacking, BufferBackingList, ScalarValue, StringView, ValidityBitmap,
+    use crate::engine::test_util::{
+        batch_of, bm_with_nulls, col_f64, i64_pair_batch, make_outline_utf8_col_val,
     };
+    use crate::host::{InlineExecutor, NeverCancel};
+    use crate::model::columnar::{BufferBacking, BufferBackingList, ScalarValue, StringView};
 
     const S_II: [LogicalType; 2] = [LogicalType::Int64, LogicalType::Int64];
 
@@ -1938,14 +1918,11 @@ mod scaling_tests {
         };
 
         // 1. Int64 compact raw partitions mixing i32-range, >i32::MAX, NULL keys, and NULL values.
-        let (mut kbm, mut vbm) = (
-            ValidityBitmap::all_valid(n_rows),
-            ValidityBitmap::all_valid(n_rows),
-        );
+        let kbm = bm_with_nulls(n_rows, (0..n_rows).filter(|i| i % 19 == 0));
+        let vbm = bm_with_nulls(n_rows, (0..n_rows).filter(|i| i % 13 == 0));
         let ks: Vec<i64> = (0..n_rows)
             .map(|i| {
                 if i % 19 == 0 {
-                    kbm.set_null(i);
                     0
                 } else if i % 7 == 0 {
                     i64::from(i32::MAX) + 100 + (i as i64 % 40)
@@ -1957,7 +1934,6 @@ mod scaling_tests {
         let vs: Vec<f64> = (0..n_rows)
             .map(|i| {
                 if i % 13 == 0 {
-                    vbm.set_null(i);
                     0.0
                 } else {
                     (i % 17) as f64 + 0.5
@@ -1985,14 +1961,11 @@ mod scaling_tests {
         );
 
         // 2. String compact raw partitions mixing inline, outline (>12B), long (>126B), NULL key, NULL val.
-        let (mut skbm, mut svbm) = (
-            ValidityBitmap::all_valid(n_rows),
-            ValidityBitmap::all_valid(n_rows),
-        );
+        let skbm = bm_with_nulls(n_rows, (0..n_rows).filter(|i| i % 23 == 0));
+        let svbm = bm_with_nulls(n_rows, (0..n_rows).filter(|i| i % 11 == 0));
         let svals: Vec<f64> = (0..n_rows)
             .map(|i| {
                 if i % 11 == 0 {
-                    svbm.set_null(i);
                     0.0
                 } else {
                     (i % 9) as f64 + 0.25
@@ -2002,7 +1975,6 @@ mod scaling_tests {
         let strs: Vec<alloc::string::String> = (0..n_rows)
             .map(|i| {
                 if i % 23 == 0 {
-                    skbm.set_null(i);
                     alloc::string::String::new()
                 } else {
                     match i % 4 {

@@ -9,69 +9,19 @@ use stury::formats::sty::{
 use stury::host::{InlineExecutor, NeverCancel, OwnedReadAt, ReadAt};
 use stury::model::columnar::{
     BudgetAccount, CmpOp, ColumnData, ColumnPredicate, ColumnVector, DynamicFilterSlot,
-    LogicalType, PredicateOp, ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap,
-    VectorBatch, eval_column_predicate,
+    LogicalType, PredicateOp, ScalarValue, StringView, TimeUnit, ValidityBitmap, VectorBatch,
+    eval_column_predicate,
 };
 use stury::ops::query::{StyTableSource, TableSource};
 use stury_fuzz::{
     TrackingBudget, assert_row_tables_eq, backing_from_vec, flatten_rows, push_string_view,
+    seed_predicate,
 };
 
 const MAX_FUZZ_INPUT: usize = 65_536;
 const FUZZ_BUDGET_BYTES: usize = 256 * 1024;
 const FUZZ_MAX_PAGE_BYTES: usize = 64 * 1024;
 const FUZZ_MAX_FOOTER_BYTES: usize = 128 * 1024;
-
-fn rich_predicate(seed: u8, col: usize, ty: &LogicalType) -> ScanPredicate {
-    let v = i32::from(seed as i8);
-    let mk_scalar = |delta: i32| match ty.unwrap_dict() {
-        LogicalType::Int32 => ScalarValue::Int32(v.saturating_add(delta)),
-        LogicalType::Int64 => ScalarValue::Int64(i64::from(v) + i64::from(delta)),
-        LogicalType::UInt64 => ScalarValue::UInt64(u64::from(seed.wrapping_add(delta as u8))),
-        LogicalType::Float64 => ScalarValue::Float64(f64::from(v + delta) * 0.5),
-        LogicalType::Bool => ScalarValue::Bool(((seed ^ (delta as u8)) & 1) != 0),
-        LogicalType::Date32 => ScalarValue::Date32(19_000 + v + delta),
-        LogicalType::Timestamp64 { unit, tz_id } => ScalarValue::Timestamp64 {
-            ticks: i64::from(v + delta) * 1_000,
-            tz_id: *tz_id,
-            unit: *unit,
-        },
-        LogicalType::Decimal { precision, scale } => ScalarValue::Decimal128 {
-            value: i128::from(v + delta) * 25,
-            precision: *precision,
-            scale: *scale,
-        },
-        LogicalType::Utf8 => {
-            ScalarValue::Utf8(format!("k{}", (seed.wrapping_add(delta as u8)) & 7))
-        }
-        LogicalType::Binary => {
-            ScalarValue::Binary(vec![b'a' + (seed.wrapping_add(delta as u8) & 7)])
-        }
-        _ => ScalarValue::Null,
-    };
-    let op = match (seed >> 4) & 7 {
-        0 => PredicateOp::IsNull,
-        1 => PredicateOp::IsNotNull,
-        2 => PredicateOp::Cmp(CmpOp::Eq, mk_scalar(0)),
-        3 => PredicateOp::Cmp(CmpOp::Ne, mk_scalar(0)),
-        4 => PredicateOp::Cmp(CmpOp::Lt, mk_scalar(0)),
-        5 => PredicateOp::Between {
-            lo: mk_scalar(-2),
-            hi: mk_scalar(2),
-            lo_inclusive: (seed & 1) != 0,
-            hi_inclusive: (seed & 2) != 0,
-        },
-        6 => PredicateOp::InList(vec![mk_scalar(0), mk_scalar(1), mk_scalar(3)]),
-        _ => match ty.unwrap_dict() {
-            LogicalType::Utf8 => PredicateOp::Prefix(format!("k{}", seed & 3)),
-            _ => PredicateOp::Or(vec![
-                PredicateOp::Cmp(CmpOp::Eq, mk_scalar(0)),
-                PredicateOp::Cmp(CmpOp::Ge, mk_scalar(4)),
-            ]),
-        },
-    };
-    ScanPredicate { col, op }
-}
 
 fn fuzz_container_reader(data: &[u8]) {
     let ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(data.to_vec().into()));
@@ -100,7 +50,7 @@ fn fuzz_container_reader(data: &[u8]) {
     let types = reader.meta().logical_types();
     if let Some(ty0) = types.first() {
         let seed = data.last().copied().unwrap_or(0);
-        let pred = rich_predicate(seed, 0, ty0);
+        let pred = seed_predicate(seed, 0, ty0);
         let proj_opts = StyReadOptions {
             projection: Some(vec![0]),
             predicates: vec![pred],
@@ -279,14 +229,14 @@ fn fuzz_differential_pruning(data: &[u8]) {
     // Build 1 or 2 predicates over distinct projected columns and compare pruned scan vs in-memory filter!
     let c0 = (pred_seed0 as usize) % schema.len();
     let c1 = (c0 + 1 + ((pred_seed1 as usize) % (schema.len() - 1))) % schema.len();
-    let mut preds = vec![rich_predicate(pred_seed0, c0, &schema[c0])];
+    let mut preds = vec![seed_predicate(pred_seed0, c0, &schema[c0])];
     if use_two_preds {
-        preds.push(rich_predicate(pred_seed1, c1, &schema[c1]));
+        preds.push(seed_predicate(pred_seed1, c1, &schema[c1]));
     }
 
     let dyn_slot = if use_dyn_filter {
         let slot = Arc::new(DynamicFilterSlot::new());
-        slot.publish(Arc::new(ColumnPredicate::single(rich_predicate(
+        slot.publish(Arc::new(ColumnPredicate::single(seed_predicate(
             pred_seed0.wrapping_add(7),
             0,
             &schema[0],
@@ -314,7 +264,7 @@ fn fuzz_differential_pruning(data: &[u8]) {
     let mut scratch = Vec::new();
     let dyn_pred = dyn_slot
         .as_ref()
-        .map(|_| rich_predicate(pred_seed0.wrapping_add(7), 0, &schema[0]));
+        .map(|_| seed_predicate(pred_seed0.wrapping_add(7), 0, &schema[0]));
     for b in &full {
         let mut sel: Option<Vec<u32>> = None;
         for p in preds.iter().chain(dyn_pred.iter()) {

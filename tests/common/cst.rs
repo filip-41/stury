@@ -2,7 +2,9 @@
 
 #![allow(dead_code)]
 
-use stury::model::cst::{CommentPolicy, FormatId, NodeId};
+use stury::model::cst::{
+    CommentPolicy, CstBuilder, CstTree, FormatId, NodeId, SourceBuf, SpanRef, SyntaxKind, TokenKind,
+};
 use stury::ops::edit::{
     CommitResult, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector,
     InsertSpec, Position, ValueSpec,
@@ -112,16 +114,74 @@ pub fn assert_noop_roundtrip(raw: &[u8], fmt: FormatId) {
     assert!(res.dropped.is_empty());
 }
 
-pub fn assert_contains_all(got: &str, needles: &[&str]) {
-    for &n in needles {
-        assert!(got.contains(n), "expected {n:?} in:\n{got}");
-    }
-}
+#[allow(unused_imports)]
+pub use crate::common::assert_contains_all;
 
+#[track_caller]
 pub fn assert_not_contains_any(got: &str, needles: &[&str]) {
     for &n in needles {
         assert!(!got.contains(n), "unexpected {n:?} in:\n{got}");
     }
+}
+
+pub fn make_xml_doctype_tree(dt: &[u8], root_tag: &[u8], with_eof: bool) -> CstTree {
+    let mut raw = dt.to_vec();
+    let dt_len = raw.len();
+    raw.push(b'<');
+    raw.extend_from_slice(root_tag);
+    raw.extend_from_slice(b"/>");
+    let mut b = CstBuilder::new(FormatId::Xml, SourceBuf::from_utf8(raw).expect("utf8"));
+    b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
+    b.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
+    b.push_token(
+        TokenKind::DIRECTIVE,
+        0,
+        SpanRef::source(0, dt_len).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.finish_node().unwrap();
+    b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
+    b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
+    b.push_token(
+        TokenKind::PUNCT,
+        0,
+        SpanRef::source(dt_len, 1).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.push_token(
+        TokenKind::IDENT,
+        0,
+        SpanRef::source(dt_len + 1, root_tag.len()).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.push_token(
+        TokenKind::PUNCT,
+        0,
+        SpanRef::source(dt_len + 1 + root_tag.len(), 2).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.finish_node().unwrap();
+    b.finish_node().unwrap();
+    if with_eof {
+        b.push_token(
+            TokenKind::EOF,
+            0,
+            SpanRef::source(dt_len + 3 + root_tag.len(), 0).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+    }
+    b.finish_node().unwrap();
+    b.finish().unwrap()
 }
 
 pub trait SessionExt {

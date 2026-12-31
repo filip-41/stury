@@ -22,10 +22,7 @@ fn make_set_op(kind: SetOpKind, all: bool, by_name: bool, left: Stmt, right: Stm
         by_name,
         left,
         right,
-        order_by: Vec::new(),
-        order_by_all: None,
-        limit: None,
-        offset: 0,
+        order_limit: OrderLimit::default(),
     }))
 }
 
@@ -140,32 +137,32 @@ impl<'a> Parser<'a> {
                     cur = &mut r.right;
                 }
                 if let Stmt::Select(sel) = cur {
-                    if (!sel.order_by.is_empty() || sel.order_by_all.is_some())
-                        && so.order_by.is_empty()
-                        && so.order_by_all.is_none()
+                    let (src, dst) = (&mut sel.order_limit, &mut so.order_limit);
+                    if (!src.order_by.is_empty() || src.order_by_all.is_some())
+                        && dst.order_by.is_empty()
+                        && dst.order_by_all.is_none()
                     {
-                        so.order_by = core::mem::take(&mut sel.order_by);
-                        so.order_by_all = sel.order_by_all.take();
+                        dst.order_by = core::mem::take(&mut src.order_by);
+                        dst.order_by_all = src.order_by_all.take();
                     }
-                    if sel.limit.is_some() && so.limit.is_none() {
-                        so.limit = sel.limit.take();
+                    if src.limit.is_some() && dst.limit.is_none() {
+                        dst.limit = src.limit.take();
                     }
-                    if sel.offset != 0 && so.offset == 0 {
-                        so.offset = core::mem::take(&mut sel.offset);
+                    if src.offset != 0 && dst.offset == 0 {
+                        dst.offset = core::mem::take(&mut src.offset);
                     }
                 }
             }
-            if self.is_kw("order") {
-                let (items, ord_all) = self.parse_order_by_clause()?;
-                so.order_by = items;
-                so.order_by_all = ord_all;
+            let tail = self.parse_order_limit()?;
+            if !tail.order_by.is_empty() || tail.order_by_all.is_some() {
+                so.order_limit.order_by = tail.order_by;
+                so.order_limit.order_by_all = tail.order_by_all;
             }
-            let (lim, off) = self.parse_limit_offset()?;
-            if lim.is_some() {
-                so.limit = lim;
+            if tail.limit.is_some() {
+                so.order_limit.limit = tail.limit;
             }
-            if off != 0 {
-                so.offset = off;
+            if tail.offset != 0 {
+                so.order_limit.offset = tail.offset;
             }
         }
         Ok(left)
@@ -246,12 +243,7 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let qualify = self.parse_opt_expr_kw("qualify", 0)?;
-        let (order_by, order_by_all) = if self.is_kw("order") {
-            self.parse_order_by_clause()?
-        } else {
-            (Vec::new(), None)
-        };
-        let (limit, offset) = self.parse_limit_offset()?;
+        let order_limit = self.parse_order_limit()?;
         Ok(Stmt::Select(Box::new(SelectStmt {
             distinct,
             items,
@@ -261,10 +253,7 @@ impl<'a> Parser<'a> {
             having,
             windows,
             qualify,
-            order_by,
-            order_by_all,
-            limit,
-            offset,
+            order_limit,
         })))
     }
 
@@ -420,6 +409,21 @@ impl<'a> Parser<'a> {
         } else {
             Err(self.err_here(format!("expected non-negative integer after {kw}")))
         }
+    }
+
+    fn parse_order_limit(&mut self) -> Result<OrderLimit, SqlError> {
+        let (order_by, order_by_all) = if self.is_kw("order") {
+            self.parse_order_by_clause()?
+        } else {
+            (Vec::new(), None)
+        };
+        let (limit, offset) = self.parse_limit_offset()?;
+        Ok(OrderLimit {
+            order_by,
+            order_by_all,
+            limit,
+            offset,
+        })
     }
 
     fn parse_limit_offset(&mut self) -> Result<(Option<usize>, usize), SqlError> {

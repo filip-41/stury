@@ -63,6 +63,33 @@ fn write_schema_row(db: &mut [u8], ps: usize, name: &str, root_page: u8, ddl: &s
     write_table_leaf_cell(db, ps, 1, 1, &rec);
 }
 
+fn make_two_leaf_interior_db(
+    schema: Option<(&str, &str)>,
+    left_rec: &[u8],
+    right_rec: &[u8],
+) -> Vec<u8> {
+    let ps = 512usize;
+    let mut db = vec![0u8; ps * 4];
+    db[..ps].copy_from_slice(&minimal_db(ps as u32));
+    db[28..32].copy_from_slice(&4u32.to_be_bytes());
+    if let Some((name, ddl)) = schema {
+        write_schema_row(&mut db, ps, name, 2, ddl);
+    }
+    // Page 2: interior table page with 1 cell (left_child=3, key=1) and right_child=4.
+    let p2 = ps;
+    db[p2] = btree::PAGE_INTERIOR_TABLE;
+    db[p2 + 3..p2 + 5].copy_from_slice(&1u16.to_be_bytes());
+    let c2 = ps - 5;
+    db[p2 + 5..p2 + 7].copy_from_slice(&(c2 as u16).to_be_bytes());
+    db[p2 + 8..p2 + 12].copy_from_slice(&4u32.to_be_bytes());
+    db[p2 + 12..p2 + 14].copy_from_slice(&(c2 as u16).to_be_bytes());
+    db[p2 + c2..p2 + c2 + 4].copy_from_slice(&3u32.to_be_bytes());
+    db[p2 + c2 + 4] = 1;
+    write_table_leaf_cell(&mut db, ps, 3, 1, left_rec);
+    write_table_leaf_cell(&mut db, ps, 4, 2, right_rec);
+    db
+}
+
 struct TwoWorkerExec(usize);
 
 impl crate::host::Executor for TwoWorkerExec {
@@ -498,26 +525,11 @@ fn walk_record_fields_until_stops_early_and_partition_rejects_overlap() {
 fn partition_root_subtrees_and_parallel_projected_scan() {
     // Build a 4-page DB: page 1 (sqlite_schema with table t at root_page=2),
     // page 2 (interior table root -> left leaf 3 (rowid 1), right leaf 4 (rowid 2)).
-    let ps = 512usize;
-    let mut db = vec![0u8; ps * 4];
-    db[..ps].copy_from_slice(&minimal_db(ps as u32));
-    db[28..32].copy_from_slice(&4u32.to_be_bytes());
-    // sqlite_schema row for table `t (id INT, val INT)` with rootpage = 2.
-    write_schema_row(&mut db, ps, "t", 2, "CREATE TABLE t (id INT, val INT)");
-
-    // Page 2: interior table page with 1 cell (left_child=3, key=1) and right_child=4.
-    let p2 = ps;
-    db[p2] = btree::PAGE_INTERIOR_TABLE;
-    db[p2 + 3..p2 + 5].copy_from_slice(&1u16.to_be_bytes());
-    let c2 = ps - 5;
-    db[p2 + 5..p2 + 7].copy_from_slice(&(c2 as u16).to_be_bytes());
-    db[p2 + 8..p2 + 12].copy_from_slice(&4u32.to_be_bytes()); // right_child = 4
-    db[p2 + 12..p2 + 14].copy_from_slice(&(c2 as u16).to_be_bytes());
-    db[p2 + c2..p2 + c2 + 4].copy_from_slice(&3u32.to_be_bytes()); // left_child = 3
-    db[p2 + c2 + 4] = 1; // key = 1
-
-    write_table_leaf_cell(&mut db, ps, 3, 1, &[3, 1, 1, 10, 100]);
-    write_table_leaf_cell(&mut db, ps, 4, 2, &[3, 1, 1, 20, 120]);
+    let db = make_two_leaf_interior_db(
+        Some(("t", "CREATE TABLE t (id INT, val INT)")),
+        &[3, 1, 1, 10, 100],
+        &[3, 1, 1, 20, 120],
+    );
 
     let reader = SqliteReader::open(OwnedReadAt::from_vec(db)).unwrap();
     let tbl = reader.resolve_table(Some("t")).unwrap();
@@ -848,22 +860,7 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
 
     // 1. Small DB (4 pages x 512 B = 2 KiB): slab resizes only to `avail` (2 KiB), not 128 KiB,
     //    and sequential leaf reads hit the slab without extra `read_exact_at` calls.
-    let ps = 512usize;
-    let mut db = vec![0u8; ps * 4];
-    db[..ps].copy_from_slice(&minimal_db(ps as u32));
-    db[28..32].copy_from_slice(&4u32.to_be_bytes());
-    let p2 = ps;
-    db[p2] = btree::PAGE_INTERIOR_TABLE;
-    db[p2 + 3..p2 + 5].copy_from_slice(&1u16.to_be_bytes());
-    let c2 = ps - 5;
-    db[p2 + 5..p2 + 7].copy_from_slice(&(c2 as u16).to_be_bytes());
-    db[p2 + 8..p2 + 12].copy_from_slice(&4u32.to_be_bytes());
-    db[p2 + 12..p2 + 14].copy_from_slice(&(c2 as u16).to_be_bytes());
-    db[p2 + c2..p2 + c2 + 4].copy_from_slice(&3u32.to_be_bytes());
-    db[p2 + c2 + 4] = 1;
-    // Page 3 & 4: leaves with rowids 1 and 2
-    write_table_leaf_cell(&mut db, ps, 3, 1, &[2, 9]);
-    write_table_leaf_cell(&mut db, ps, 4, 2, &[2, 9]);
+    let db = make_two_leaf_interior_db(None, &[2, 9], &[2, 9]);
 
     let hdr = SqliteHeader::parse(&db).unwrap();
     let reader = CountingReadAt::new(db.clone());
@@ -924,8 +921,8 @@ fn read_ahead_slab_non_slice_hit_miss_eof_64k_error_and_retained() {
     );
 
     // 4. EOF tail clamping with trailing partial bytes (`< ps`): slab reads up to EOF cleanly.
-    let mut db_tail = vec![0u8; ps * 4 + 256];
-    db_tail[..ps * 4].copy_from_slice(&db);
+    let mut db_tail = vec![0u8; db.len() + 256];
+    db_tail[..db.len()].copy_from_slice(&db);
     let reader_tail = CountingReadAt::new(db_tail);
     let mut cur_tail = OwnedBtreeCursor::open(&reader_tail, hdr, 4, 2, false).unwrap();
     assert_eq!(cur_tail.next_cell_ref().unwrap().unwrap().rowid, Some(1));

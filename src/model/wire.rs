@@ -454,85 +454,50 @@ impl<'a> PbWireCursor<'a> {
         ]))
     }
 
+    #[inline(always)]
+    fn skip_scalar(&mut self, wt: u8) -> Option<()> {
+        match wt {
+            0 => self.read_varint().map(|_| ()),
+            1 => self.read_fixed64().map(|_| ()),
+            2 => self.read_len_bytes().map(|_| ()),
+            5 => self.read_fixed32().map(|_| ()),
+            _ => None,
+        }
+    }
+
     /// Skips a single field payload for `wire_type` (supporting wire types `0`, `1`, `2`, `3`/`4`
     /// groups, and `5`), enforcing `max_depth` on nested groups iteratively.
     ///
     /// For wire type `3` (start group), consumes through the matching end group tag (wire type `4`
     /// with the same `field_number`). Wire type `4` at top level returns `None`.
     pub fn skip_field(&mut self, wire_type: u8, field_number: u32, max_depth: usize) -> Option<()> {
-        match wire_type {
-            0 => {
-                let _ = self.read_varint()?;
-                Some(())
-            }
-            1 => {
-                let end = self.pos.checked_add(8)?;
-                if end > self.data.len() {
-                    return None;
-                }
-                self.pos = end;
-                Some(())
-            }
-            2 => {
-                let _ = self.read_len_bytes()?;
-                Some(())
-            }
-            3 => {
-                if max_depth == 0 {
-                    return None;
-                }
-                let mut groups = Vec::new();
-                groups.push(field_number);
-                while let Some(&expected_num) = groups.last() {
-                    let (fn_i, wt_i) = self.read_tag()?;
-                    match wt_i {
-                        0 => {
-                            let _ = self.read_varint()?;
-                        }
-                        1 => {
-                            let end = self.pos.checked_add(8)?;
-                            if end > self.data.len() {
-                                return None;
-                            }
-                            self.pos = end;
-                        }
-                        2 => {
-                            let _ = self.read_len_bytes()?;
-                        }
-                        3 => {
-                            if groups.len() >= max_depth {
-                                return None;
-                            }
-                            groups.push(fn_i);
-                        }
-                        4 => {
-                            if fn_i != expected_num {
-                                return None;
-                            }
-                            groups.pop();
-                        }
-                        5 => {
-                            let end = self.pos.checked_add(4)?;
-                            if end > self.data.len() {
-                                return None;
-                            }
-                            self.pos = end;
-                        }
-                        _ => return None,
-                    }
-                }
-                Some(())
-            }
-            5 => {
-                let end = self.pos.checked_add(4)?;
-                if end > self.data.len() {
-                    return None;
-                }
-                self.pos = end;
-                Some(())
-            }
-            _ => None,
+        if wire_type != 3 {
+            return self.skip_scalar(wire_type);
         }
+        if max_depth == 0 {
+            return None;
+        }
+        let mut groups = Vec::new();
+        groups.push(field_number);
+        while let Some(&expected_num) = groups.last() {
+            let (fn_i, wt_i) = self.read_tag()?;
+            match wt_i {
+                3 => {
+                    if groups.len() >= max_depth {
+                        return None;
+                    }
+                    groups.push(fn_i);
+                }
+                4 => {
+                    if fn_i != expected_num {
+                        return None;
+                    }
+                    groups.pop();
+                }
+                _ => self.skip_scalar(wt_i)?,
+            }
+        }
+        Some(())
     }
 }
 

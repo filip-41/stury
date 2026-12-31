@@ -8,11 +8,10 @@
 
 use alloc::vec::Vec;
 
-use crate::io::compress::{Codec, compress_block, compress_lz4_raw, decompress_snappy};
-#[cfg(feature = "io-zstd")]
-use crate::io::compress::{OutputCodec, decompress_stream};
-#[cfg(feature = "io-gzip")]
-use crate::io::compress::{compress_deflate_raw, decompress_deflate_raw};
+use crate::io::compress::{
+    Codec, OutputCodec, compress_block, compress_deflate_raw, compress_lz4_raw,
+    decompress_deflate_raw, decompress_snappy, decompress_stream,
+};
 
 use super::OrcError;
 use super::proto::OrcCodec;
@@ -101,13 +100,6 @@ pub(crate) fn decompress_orc_stream_into(
         match codec {
             OrcCodec::None => unreachable!(),
             OrcCodec::Lzo => return Err(OrcError::Unsupported("ORC LZO codec is not supported")),
-            OrcCodec::Snappy => {
-                decompress_snappy(chunk, tmp, cap)?;
-                on_grow(tmp.len())?;
-                out.try_reserve(tmp.len())
-                    .map_err(|_| OrcError::OutOfMemory)?;
-                out.extend_from_slice(tmp);
-            }
             OrcCodec::Lz4 => {
                 let start = out.len();
                 let produced = crate::io::compress::decompress_lz4_block(chunk, out, start, cap)
@@ -121,42 +113,16 @@ pub(crate) fn decompress_orc_stream_into(
                     return Err(OrcError::OutOfMemory);
                 }
                 on_grow(produced)?;
+                continue;
             }
-            OrcCodec::Zlib => {
-                #[cfg(feature = "io-gzip")]
-                {
-                    decompress_deflate_raw(chunk, tmp, cap)?;
-                    on_grow(tmp.len())?;
-                    out.try_reserve(tmp.len())
-                        .map_err(|_| OrcError::OutOfMemory)?;
-                    out.extend_from_slice(tmp);
-                }
-                #[cfg(not(feature = "io-gzip"))]
-                {
-                    let _ = cap;
-                    return Err(OrcError::Unsupported(
-                        "ORC ZLIB decompression requires the `io-gzip` feature",
-                    ));
-                }
-            }
-            OrcCodec::Zstd => {
-                #[cfg(feature = "io-zstd")]
-                {
-                    decompress_stream(OutputCodec::Zstd, chunk, tmp, cap)?;
-                    on_grow(tmp.len())?;
-                    out.try_reserve(tmp.len())
-                        .map_err(|_| OrcError::OutOfMemory)?;
-                    out.extend_from_slice(tmp);
-                }
-                #[cfg(not(feature = "io-zstd"))]
-                {
-                    let _ = cap;
-                    return Err(OrcError::Unsupported(
-                        "ORC ZSTD decompression requires the `io-zstd` feature",
-                    ));
-                }
-            }
+            OrcCodec::Snappy => decompress_snappy(chunk, tmp, cap)?,
+            OrcCodec::Zlib => decompress_deflate_raw(chunk, tmp, cap)?,
+            OrcCodec::Zstd => decompress_stream(OutputCodec::Zstd, chunk, tmp, cap)?,
         }
+        on_grow(tmp.len())?;
+        out.try_reserve(tmp.len())
+            .map_err(|_| OrcError::OutOfMemory)?;
+        out.extend_from_slice(tmp);
     }
     Ok(())
 }
@@ -199,36 +165,17 @@ pub(crate) fn compress_orc_stream_with_tmp(
     // 3-byte header stores a 23-bit length (`max 0x7F_FFFF`).
     let step = block_size.min(0x7F_FFFF);
     for chunk in src.chunks(step) {
-        let ok = match codec {
+        match codec {
             OrcCodec::None => unreachable!(),
             OrcCodec::Lzo => return Err(OrcError::Unsupported("ORC LZO codec is not supported")),
-            OrcCodec::Snappy => {
-                compress_block(Codec::Snappy, chunk, tmp)?;
-                true
-            }
-            OrcCodec::Lz4 => {
-                compress_lz4_raw(chunk, tmp)?;
-                true
-            }
-            OrcCodec::Zlib => {
-                #[cfg(feature = "io-gzip")]
-                {
-                    compress_deflate_raw(chunk, 6, tmp)?;
-                    true
-                }
-                #[cfg(not(feature = "io-gzip"))]
-                {
-                    return Err(OrcError::Unsupported(
-                        "ORC ZLIB compression requires the `io-gzip` feature",
-                    ));
-                }
-            }
+            OrcCodec::Snappy => compress_block(Codec::Snappy, chunk, tmp)?,
+            OrcCodec::Lz4 => compress_lz4_raw(chunk, tmp)?,
+            OrcCodec::Zlib => compress_deflate_raw(chunk, 6, tmp)?,
             OrcCodec::Zstd => {
                 #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
                 {
                     tmp.clear();
                     crate::io::compress::append_zstd_level(chunk, 3, tmp)?;
-                    true
                 }
                 #[cfg(all(
                     feature = "io-zstd",
@@ -236,7 +183,6 @@ pub(crate) fn compress_orc_stream_with_tmp(
                 ))]
                 {
                     crate::io::compress::compress_zstd_pure_rust(chunk, tmp);
-                    true
                 }
                 #[cfg(not(feature = "io-zstd"))]
                 {
@@ -245,8 +191,8 @@ pub(crate) fn compress_orc_stream_with_tmp(
                     ));
                 }
             }
-        };
-        let (is_orig, payload): (bool, &[u8]) = if ok && tmp.len() < chunk.len() {
+        }
+        let (is_orig, payload): (bool, &[u8]) = if tmp.len() < chunk.len() {
             (false, tmp.as_slice())
         } else {
             (true, chunk)

@@ -3,33 +3,33 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
 use std::sync::Arc;
 
 use stury::formats::arrow::{ArrowBatchWriter, ArrowWriteOptions};
 use stury::formats::parquet::{ParquetBatchWriter, ParquetWriteOptions};
-use stury::model::columnar::{ColumnData, ColumnVector, LogicalType, ScalarValue, VectorBatch};
+use stury::model::columnar::{LogicalType, ScalarValue, VectorBatch};
 use stury::model::write::FormatBatchWriter;
 use stury::ops::query::{BatchTableSource, QueryEngine, TableSource, UnionTableSource};
 
-use crate::common::cli::{cli_ok, cli_ok_contains, cli_ok_in, run_cli, run_cli_in};
+use crate::common::cli::{
+    cli_err, cli_exit_cases, cli_expect_raw, cli_ok, cli_ok_contains, cli_ok_in,
+};
+use crate::common::columnar::{col_i64, col_utf8};
+use crate::common::mocks::TempDir;
 
-fn run_stury(args: &[&str]) -> Output {
-    run_cli(args, None)
-}
-
-fn mk_tmp(tag: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!(
-        "stury_hive_it_{tag}_{}_{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let _ = fs::remove_dir_all(&p);
-    fs::create_dir_all(&p).unwrap();
-    p
+fn write_batch_file(
+    path: &Path,
+    mut w: impl FormatBatchWriter,
+    names: &[&str],
+    schema: &[LogicalType],
+    batch: &VectorBatch<'static>,
+) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut buf = Vec::new();
+    w.begin(names, schema, &mut buf).unwrap();
+    w.write_batch(batch, &mut buf).unwrap();
+    w.finish(&mut buf).unwrap();
+    fs::write(path, buf).unwrap();
 }
 
 fn write_parquet(
@@ -38,172 +38,116 @@ fn write_parquet(
     schema: &[LogicalType],
     batch: &VectorBatch<'static>,
 ) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut w = ParquetBatchWriter::with_options(ParquetWriteOptions::default()).unwrap();
-    let mut buf = Vec::new();
-    w.begin(names, schema, &mut buf).unwrap();
-    w.write_batch(batch, &mut buf).unwrap();
-    w.finish(&mut buf).unwrap();
-    fs::write(path, buf).unwrap();
+    write_batch_file(
+        path,
+        ParquetBatchWriter::with_options(ParquetWriteOptions::default()).unwrap(),
+        names,
+        schema,
+        batch,
+    );
 }
 
 fn write_arrow(path: &Path, names: &[&str], schema: &[LogicalType], batch: &VectorBatch<'static>) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let mut w = ArrowBatchWriter::new(ArrowWriteOptions::default());
-    let mut buf = Vec::new();
-    w.begin(names, schema, &mut buf).unwrap();
-    w.write_batch(batch, &mut buf).unwrap();
-    w.finish(&mut buf).unwrap();
-    fs::write(path, buf).unwrap();
+    write_batch_file(
+        path,
+        ArrowBatchWriter::new(ArrowWriteOptions::default()),
+        names,
+        schema,
+        batch,
+    );
 }
 
 #[test]
 fn hive_glob_pruning_skips_corrupt_pruned_file_and_handles_null_and_empty() {
-    let root = mk_tmp("prune");
+    let root = TempDir::new("hive-prune");
 
     // year=2024: valid parquet
-    let b24 = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20])),
-        ],
-        2,
-        0,
-    );
+    let b24 = VectorBatch::dense(vec![col_i64(vec![1, 2]), col_i64(vec![10, 20])], 2, 0);
     write_parquet(
-        &root.join("year=2024/region=us%2Feast/p.parquet"),
+        &root.path("year=2024/region=us%2Feast/p.parquet"),
         &["id", "amount"],
         &[LogicalType::Int64, LogicalType::Int64],
         &b24,
     );
 
     // year=2023: CORRUPT parquet — must NEVER be opened when pruned!
-    let bad_dir = root.join("year=2023/region=eu");
-    fs::create_dir_all(&bad_dir).unwrap();
-    fs::write(bad_dir.join("bad.parquet"), b"NOT_A_VALID_PARQUET_FILE").unwrap();
+    root.write(
+        "year=2023/region=eu/bad.parquet",
+        b"NOT_A_VALID_PARQUET_FILE",
+    );
 
     // year=__HIVE_DEFAULT_PARTITION__: valid parquet (NULL year)
-    let bnull = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![3])),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![30])),
-        ],
-        1,
-        0,
-    );
+    let bnull = VectorBatch::dense(vec![col_i64(vec![3]), col_i64(vec![30])], 1, 0);
     write_parquet(
-        &root.join("year=__HIVE_DEFAULT_PARTITION__/region=a%3Db%25/p.parquet"),
+        &root.path("year=__HIVE_DEFAULT_PARTITION__/region=a%3Db%25/p.parquet"),
         &["id", "amount"],
         &[LogicalType::Int64, LogicalType::Int64],
         &bnull,
     );
 
-    let pat = format!("{}/**/*.parquet", root.display());
+    let pat = format!("{}/**/*.parquet", root.root().display());
 
     // 1. Pruned corrupt file is never opened; percent-decoded region comes through cleanly.
     let sql = format!("SELECT id, amount, year, region FROM '{pat}' WHERE year = 2024 ORDER BY id");
-    let out = run_stury(&["--sql", &sql, "--to", "json", "-c"]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let stdout = cli_ok_contains(
+        &["--sql", &sql, "--to", "json", "-c"],
+        None,
+        &["\"region\":\"us/east\"", "\"year\":2024"],
     );
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("\"region\":\"us/east\""), "got: {stdout}");
-    assert!(stdout.contains("\"year\":2024"), "got: {stdout}");
     assert_eq!(stdout.lines().count(), 2, "got: {stdout}");
 
     // 2. Partition-only OR prunes corrupt year=2023.
     let sql_or_part =
         format!("SELECT id FROM '{pat}' WHERE (year = 2024 OR year IS NULL) ORDER BY id");
-    let out = run_stury(&["--sql", &sql_or_part, "--to", "json", "-c"]);
-    assert!(
-        out.status.success(),
-        "partition-only OR should prune corrupt file; stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stdout = cli_ok(&["--sql", &sql_or_part, "--to", "json", "-c"], None);
     assert_eq!(stdout.lines().count(), 3, "got: {stdout}");
 
     // 3. IS NOT DISTINCT FROM NULL keeps __HIVE_DEFAULT_PARTITION__ and prunes corrupt 2023.
     let sql_is_null =
         format!("SELECT id, region FROM '{pat}' WHERE year IS NOT DISTINCT FROM NULL");
-    let out = run_stury(&["--sql", &sql_is_null, "--to", "json", "-c"]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    cli_ok_contains(
+        &["--sql", &sql_is_null, "--to", "json", "-c"],
+        None,
+        &["\"id\":3", "\"region\":\"a=b%\""],
     );
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("\"id\":3"), "got: {stdout}");
-    assert!(stdout.contains("\"region\":\"a=b%\""), "got: {stdout}");
 
     // 4. OR with non-partition branch MUST NOT prune year=2023 (so corrupt file IS opened).
     let sql_mixed_or = format!("SELECT id FROM '{pat}' WHERE year = 2024 OR amount > 5");
-    let out = run_stury(&["--sql", &sql_mixed_or]);
-    assert!(
-        !out.status.success(),
-        "mixed OR must not prune corrupt year=2023 file"
-    );
+    cli_err(&["--sql", &sql_mixed_or], None);
 
     // 5. Empty after pruning succeeds even when the FIRST matched file (year=2023/bad.parquet)
     // is corrupt — schema probe advances to year=2024/p.parquet — and appends `_filename` when
     // `--with-filename` is enabled.
     let sql_empty = format!("SELECT id, amount, year, region FROM '{pat}' WHERE year = 9999");
-    let out = run_stury(&["--sql", &sql_empty, "--to", "csv"]);
-    assert!(
-        out.status.success(),
-        "empty pruned glob should probe past corrupt first file and exit 0; stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stdout = cli_ok(&["--sql", &sql_empty, "--to", "csv"], None);
     assert_eq!(stdout.trim(), "id,amount,year,region", "got: {stdout}");
 
     let sql_empty_fn = format!("SELECT id, _filename, year FROM '{pat}' WHERE year = 9999");
-    let out_fn = run_stury(&["--sql", &sql_empty_fn, "--with-filename", "--to", "csv"]);
-    assert!(
-        out_fn.status.success(),
-        "empty pruned glob with --with-filename should expose _filename; stderr: {}",
-        String::from_utf8_lossy(&out_fn.stderr)
+    let stdout_fn = cli_ok(
+        &["--sql", &sql_empty_fn, "--with-filename", "--to", "csv"],
+        None,
     );
-    let stdout_fn = String::from_utf8(out_fn.stdout).unwrap();
     assert_eq!(stdout_fn.trim(), "id,_filename,year", "got: {stdout_fn}");
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn hive_precedence_and_union_table_source_constant_cols() {
-    let root = mk_tmp("prec");
+    let root = TempDir::new("hive-prec");
     // Data file has region='DATA_OLD', Hive path says region='HIVE_WINS'.
-    let b = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
-            ColumnVector::try_from_scalars(
-                LogicalType::Utf8,
-                &[ScalarValue::Utf8(String::from("DATA_OLD"))],
-            )
-            .unwrap(),
-        ],
-        1,
-        0,
-    );
+    let b = VectorBatch::dense(vec![col_i64(vec![1]), col_utf8(&["DATA_OLD"])], 1, 0);
     write_parquet(
-        &root.join("region=HIVE_WINS/part.parquet"),
+        &root.path("region=HIVE_WINS/part.parquet"),
         &["id", "region"],
         &[LogicalType::Int64, LogicalType::Utf8],
         &b,
     );
-    let pat = format!("{}/**/*.parquet", root.display());
+    let pat = format!("{}/**/*.parquet", root.root().display());
     let sql = format!("SELECT id, region FROM '{pat}'");
-    let out = run_stury(&["--sql", &sql, "--to", "json", "-c"]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let stdout = cli_ok_contains(
+        &["--sql", &sql, "--to", "json", "-c"],
+        None,
+        &["\"region\":\"HIVE_WINS\""],
     );
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("\"region\":\"HIVE_WINS\""), "got: {stdout}");
     assert!(!stdout.contains("DATA_OLD"), "got: {stdout}");
 
     // Also verify UnionTableSource::with_hive_columns directly with type override.
@@ -214,14 +158,7 @@ fn hive_precedence_and_union_table_source_constant_cols() {
     let child = Arc::new(BatchTableSource::new(
         schema,
         vec![VectorBatch::dense(
-            vec![
-                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![7])),
-                ColumnVector::try_from_scalars(
-                    LogicalType::Utf8,
-                    &[ScalarValue::Utf8(String::from("stale"))],
-                )
-                .unwrap(),
-            ],
+            vec![col_i64(vec![7]), col_utf8(&["stale"])],
             1,
             0,
         )],
@@ -246,14 +183,7 @@ fn hive_precedence_and_union_table_source_constant_cols() {
     // Hive column named `_filename` overrides synthetic `_filename` without creating duplicates.
     let child2 = Arc::new(BatchTableSource::new(
         stury::lang::sql::TableSchema::from_pairs([("id", LogicalType::Int64)]),
-        vec![VectorBatch::dense(
-            vec![ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![11]),
-            )],
-            1,
-            0,
-        )],
+        vec![VectorBatch::dense(vec![col_i64(vec![11])], 1, 0)],
     ));
     let union_fn = UnionTableSource::new(vec![(String::from("file.parquet"), child2)], true, false)
         .unwrap()
@@ -279,90 +209,86 @@ fn hive_precedence_and_union_table_source_constant_cols() {
         res_fn.rows(),
         vec![vec![ScalarValue::Int64(11), ScalarValue::Int64(99)]]
     );
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn glob_rejects_uri_and_unc_and_supports_csv_ndjson_arrow() {
-    let out = run_stury(&["--sql", "SELECT * FROM 'file:///etc/passwd'"]);
-    assert_eq!(out.status.code(), Some(2));
-    let out = run_stury(&["--sql", "SELECT * FROM 's3://bucket/data/*.parquet'"]);
-    assert_eq!(out.status.code(), Some(2));
-    let out = run_stury(&["--sql", "SELECT * FROM '\\\\server\\share\\data.csv'"]);
-    assert_eq!(out.status.code(), Some(2));
-
-    let root = mk_tmp("fmts");
-    // CSV
-    fs::create_dir_all(root.join("csv/p=1")).unwrap();
-    fs::write(root.join("csv/p=1/a.csv"), "id,v\n1,10\n").unwrap();
-    let out = run_stury(&[
-        "--sql",
-        &format!("SELECT id, v, p FROM '{}/csv/**/*.csv'", root.display()),
-        "--to",
-        "json",
-        "-c",
+    cli_exit_cases(&[
+        (&["--sql", "SELECT * FROM 'file:///etc/passwd'"], None, 2),
+        (
+            &["--sql", "SELECT * FROM 's3://bucket/data/*.parquet'"],
+            None,
+            2,
+        ),
+        (
+            &["--sql", "SELECT * FROM '\\\\server\\share\\data.csv'"],
+            None,
+            2,
+        ),
     ]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+
+    let root = TempDir::new("hive-fmts");
+    // CSV
+    root.write("csv/p=1/a.csv", "id,v\n1,10\n");
+    cli_ok_contains(
+        &[
+            "--sql",
+            &format!(
+                "SELECT id, v, p FROM '{}/csv/**/*.csv'",
+                root.root().display()
+            ),
+            "--to",
+            "json",
+            "-c",
+        ],
+        None,
+        &["\"p\":1"],
     );
-    assert!(String::from_utf8(out.stdout).unwrap().contains("\"p\":1"));
 
     // NDJSON
-    fs::create_dir_all(root.join("nd/p=2")).unwrap();
-    fs::write(root.join("nd/p=2/a.ndjson"), "{\"id\":5,\"v\":50}\n").unwrap();
-    let out = run_stury(&[
-        "--sql",
-        &format!("SELECT id, v, p FROM '{}/nd/**/*.ndjson'", root.display()),
-        "--to",
-        "json",
-        "-c",
-    ]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    root.write("nd/p=2/a.ndjson", "{\"id\":5,\"v\":50}\n");
+    cli_ok_contains(
+        &[
+            "--sql",
+            &format!(
+                "SELECT id, v, p FROM '{}/nd/**/*.ndjson'",
+                root.root().display()
+            ),
+            "--to",
+            "json",
+            "-c",
+        ],
+        None,
+        &["\"p\":2"],
     );
-    assert!(String::from_utf8(out.stdout).unwrap().contains("\"p\":2"));
 
     // Arrow IPC
-    let ba = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![9])),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![90])),
-        ],
-        1,
-        0,
-    );
+    let ba = VectorBatch::dense(vec![col_i64(vec![9]), col_i64(vec![90])], 1, 0);
     write_arrow(
-        &root.join("arr/p=3/a.arrow"),
+        &root.path("arr/p=3/a.arrow"),
         &["id", "v"],
         &[LogicalType::Int64, LogicalType::Int64],
         &ba,
     );
-    let out = run_stury(&[
-        "--sql",
-        &format!("SELECT id, v, p FROM '{}/arr/**/*.arrow'", root.display()),
-        "--to",
-        "json",
-        "-c",
-    ]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+    cli_ok_contains(
+        &[
+            "--sql",
+            &format!(
+                "SELECT id, v, p FROM '{}/arr/**/*.arrow'",
+                root.root().display()
+            ),
+            "--to",
+            "json",
+            "-c",
+        ],
+        None,
+        &["\"p\":3"],
     );
-    assert!(String::from_utf8(out.stdout).unwrap().contains("\"p\":3"));
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn partition_by_parquet_and_arrow_roundtrip_over_64_partitions_and_empty() {
-    let root = mk_tmp("part_rt");
-    let input_csv = root.join("in.csv");
+    let root = TempDir::new("hive-part-rt");
     let mut csv = String::from("part,val,tag\n");
     // First batch (>2048 rows total across batches) writes partitions 0..70 so LRU evicts part=0.
     // Second batch revisits part=0 so it MUST open a fresh file without overwriting.
@@ -380,25 +306,24 @@ fn partition_by_parquet_and_arrow_roundtrip_over_64_partitions_and_empty() {
     csv.push_str("0,9999,revisit\n");
     expected_sum += 9999;
     let expected_cnt = 2049i64;
-    fs::write(&input_csv, csv).unwrap();
+    let input_csv = root.write_s("in.csv", csv);
 
     // Parquet write
-    let pq_out = root.join("pq_out");
-    let out = run_stury(&[
-        "--sql",
-        "SELECT part, val, tag FROM _",
-        "--partition-by",
-        "part",
-        "--to",
-        "parquet",
-        "-o",
-        &pq_out.to_string_lossy(),
-        &input_csv.to_string_lossy(),
-    ]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let pq_out = root.path("pq_out");
+    let pq_out_s = root.path_s("pq_out");
+    cli_ok(
+        &[
+            "--sql",
+            "SELECT part, val, tag FROM _",
+            "--partition-by",
+            "part",
+            "--to",
+            "parquet",
+            "-o",
+            &pq_out_s,
+            &input_csv,
+        ],
+        None,
     );
 
     // Strip verification: inspect a copy outside `part=0/` so Hive discovery does not re-inject `part`.
@@ -411,15 +336,17 @@ fn partition_by_parquet_and_arrow_roundtrip_over_64_partitions_and_empty() {
         2,
         "expected 2 files in part=0: {p0_files:?}"
     );
-    let stripped_copy = root.join("check_strip.parquet");
+    let stripped_copy = root.path("check_strip.parquet");
     fs::copy(&p0_files[0], &stripped_copy).unwrap();
-    let inspect_cols = run_stury(&[
-        "--sql",
-        &format!("SELECT * FROM '{}' LIMIT 1", stripped_copy.display()),
-        "--to",
-        "csv",
-    ]);
-    let header = String::from_utf8(inspect_cols.stdout).unwrap();
+    let header = cli_ok(
+        &[
+            "--sql",
+            &format!("SELECT * FROM '{}' LIMIT 1", stripped_copy.display()),
+            "--to",
+            "csv",
+        ],
+        None,
+    );
     let first_line = header.lines().next().unwrap_or("");
     assert_eq!(
         first_line, "val,tag",
@@ -431,200 +358,190 @@ fn partition_by_parquet_and_arrow_roundtrip_over_64_partitions_and_empty() {
         "SELECT COUNT(*) AS cnt, SUM(val) AS s FROM '{}/**/*.parquet'",
         pq_out.display()
     );
-    let rt = run_stury(&["--sql", &rt_sql, "--to", "json", "-c"]);
-    assert!(
-        rt.status.success(),
-        "{}",
-        String::from_utf8_lossy(&rt.stderr)
-    );
-    let rt_s = String::from_utf8(rt.stdout).unwrap();
-    assert!(
-        rt_s.contains(&format!("\"cnt\":{expected_cnt}")),
-        "expected cnt {expected_cnt}, got: {rt_s}"
-    );
-    assert!(
-        rt_s.contains(&format!("\"s\":{expected_sum}")),
-        "expected sum {expected_sum}, got: {rt_s}"
+    cli_ok_contains(
+        &["--sql", &rt_sql, "--to", "json", "-c"],
+        None,
+        &[
+            &format!("\"cnt\":{expected_cnt}"),
+            &format!("\"s\":{expected_sum}"),
+        ],
     );
 
     // Arrow round-trip
-    let arr_out = root.join("arr_out");
-    let out = run_stury(&[
-        "--sql",
-        "SELECT part, val FROM _ WHERE part < 5 AND tag != 'pad'",
-        "--partition-by",
-        "part",
-        "--to",
-        "arrow",
-        "-o",
-        &arr_out.to_string_lossy(),
-        &input_csv.to_string_lossy(),
-    ]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let arr_out_s = root.path_s("arr_out");
+    cli_ok(
+        &[
+            "--sql",
+            "SELECT part, val FROM _ WHERE part < 5 AND tag != 'pad'",
+            "--partition-by",
+            "part",
+            "--to",
+            "arrow",
+            "-o",
+            &arr_out_s,
+            &input_csv,
+        ],
+        None,
     );
-    let arr_rt = run_stury(&[
-        "--sql",
-        &format!(
-            "SELECT COUNT(*) AS cnt FROM '{}/**/*.arrow'",
-            arr_out.display()
-        ),
-        "--to",
-        "json",
-        "-c",
-    ]);
-    assert!(
-        arr_rt.status.success(),
-        "{}",
-        String::from_utf8_lossy(&arr_rt.stderr)
-    );
-    assert!(
-        String::from_utf8(arr_rt.stdout)
-            .unwrap()
-            .contains("\"cnt\":6")
+    cli_ok_contains(
+        &[
+            "--sql",
+            &format!("SELECT COUNT(*) AS cnt FROM '{arr_out_s}/**/*.arrow'"),
+            "--to",
+            "json",
+            "-c",
+        ],
+        None,
+        &["\"cnt\":6"],
     );
 
     // Empty input creates output dir and exits 0 cleanly.
-    let empty_out = root.join("empty_out");
-    let out = run_stury(&[
-        "--sql",
-        "SELECT part, val FROM _ WHERE part = -999",
-        "--partition-by",
-        "part",
-        "--to",
-        "parquet",
-        "-o",
-        &empty_out.to_string_lossy(),
-        &input_csv.to_string_lossy(),
-    ]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let empty_out = root.path("empty_out");
+    let empty_out_s = root.path_s("empty_out");
+    cli_ok(
+        &[
+            "--sql",
+            "SELECT part, val FROM _ WHERE part = -999",
+            "--partition-by",
+            "part",
+            "--to",
+            "parquet",
+            "-o",
+            &empty_out_s,
+            &input_csv,
+        ],
+        None,
     );
     assert!(empty_out.is_dir());
 
     // CLI validation rejects incompatible formats and missing/stdout -o with exit 2.
-    let bad_fmt = run_stury(&[
-        "--sql",
-        "SELECT part, val FROM _",
-        "--partition-by",
-        "part",
-        "--to",
-        "csv",
-        "-o",
-        &root.join("bad").to_string_lossy(),
-        &input_csv.to_string_lossy(),
+    let bad_s = root.path_s("bad");
+    let bad_jq_s = root.path_s("bad_jq");
+    let bad_comp_s = root.path_s("bad_comp");
+    let e_empty_s = root.path_s("e_empty");
+    let e_nonempty_s = root.path_s("e_nonempty");
+    cli_exit_cases(&[
+        (
+            &[
+                "--sql",
+                "SELECT part, val FROM _",
+                "--partition-by",
+                "part",
+                "--to",
+                "csv",
+                "-o",
+                &bad_s,
+                &input_csv,
+            ],
+            None,
+            2,
+        ),
+        (
+            &[
+                "--sql",
+                "SELECT part, val FROM _",
+                "--partition-by",
+                "part",
+                "--to",
+                "parquet",
+                &input_csv,
+            ],
+            None,
+            2,
+        ),
+        (
+            &[
+                "--sql",
+                "SELECT part, val FROM _",
+                "--partition-by",
+                "part",
+                "--to",
+                "parquet",
+                "-o",
+                "-",
+                &input_csv,
+            ],
+            None,
+            2,
+        ),
+        (
+            &[
+                "--jq",
+                ".",
+                "--partition-by",
+                "part",
+                "--to",
+                "parquet",
+                "-o",
+                &bad_jq_s,
+                &input_csv,
+            ],
+            None,
+            2,
+        ),
+        (
+            &[
+                "--sql",
+                "SELECT part, val FROM _",
+                "--partition-by",
+                "part",
+                "--to",
+                "parquet",
+                "--compress",
+                "gzip",
+                "-o",
+                &bad_comp_s,
+                &input_csv,
+            ],
+            None,
+            2,
+        ),
+        // `-e` / `--exit-status` returns exit 4 on 0 emitted rows and exit 0 on >0 emitted rows.
+        (
+            &[
+                "-e",
+                "--sql",
+                "SELECT part, val FROM _ WHERE part = -999",
+                "--partition-by",
+                "part",
+                "--to",
+                "parquet",
+                "-o",
+                &e_empty_s,
+                &input_csv,
+            ],
+            None,
+            4,
+        ),
     ]);
-    assert_eq!(bad_fmt.status.code(), Some(2));
-    let bad_stdout = run_stury(&[
-        "--sql",
-        "SELECT part, val FROM _",
-        "--partition-by",
-        "part",
-        "--to",
-        "parquet",
-        &input_csv.to_string_lossy(),
-    ]);
-    assert_eq!(bad_stdout.status.code(), Some(2));
-    let bad_dash = run_stury(&[
-        "--sql",
-        "SELECT part, val FROM _",
-        "--partition-by",
-        "part",
-        "--to",
-        "parquet",
-        "-o",
-        "-",
-        &input_csv.to_string_lossy(),
-    ]);
-    assert_eq!(bad_dash.status.code(), Some(2));
-    let bad_jq = run_stury(&[
-        "--jq",
-        ".",
-        "--partition-by",
-        "part",
-        "--to",
-        "parquet",
-        "-o",
-        &root.join("bad_jq").to_string_lossy(),
-        &input_csv.to_string_lossy(),
-    ]);
-    assert_eq!(bad_jq.status.code(), Some(2));
-    let bad_comp = run_stury(&[
-        "--sql",
-        "SELECT part, val FROM _",
-        "--partition-by",
-        "part",
-        "--to",
-        "parquet",
-        "--compress",
-        "gzip",
-        "-o",
-        &root.join("bad_comp").to_string_lossy(),
-        &input_csv.to_string_lossy(),
-    ]);
-    assert_eq!(bad_comp.status.code(), Some(2));
-
-    // `-e` / `--exit-status` returns exit 4 on 0 emitted rows and exit 0 on >0 emitted rows.
-    let e_empty = run_stury(&[
-        "-e",
-        "--sql",
-        "SELECT part, val FROM _ WHERE part = -999",
-        "--partition-by",
-        "part",
-        "--to",
-        "parquet",
-        "-o",
-        &root.join("e_empty").to_string_lossy(),
-        &input_csv.to_string_lossy(),
-    ]);
-    assert_eq!(
-        e_empty.status.code(),
-        Some(4),
-        "expected exit 4 for -e with 0 rows; stderr: {}",
-        String::from_utf8_lossy(&e_empty.stderr)
+    cli_expect_raw(
+        &[
+            "-e",
+            "--sql",
+            "SELECT part, val FROM _ WHERE part = 0 LIMIT 1",
+            "--partition-by",
+            "part",
+            "--to",
+            "parquet",
+            "-o",
+            &e_nonempty_s,
+            &input_csv,
+        ],
+        None,
+        0,
     );
-    let e_nonempty = run_stury(&[
-        "-e",
-        "--sql",
-        "SELECT part, val FROM _ WHERE part = 0 LIMIT 1",
-        "--partition-by",
-        "part",
-        "--to",
-        "parquet",
-        "-o",
-        &root.join("e_nonempty").to_string_lossy(),
-        &input_csv.to_string_lossy(),
-    ]);
-    assert_eq!(
-        e_nonempty.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&e_nonempty.stderr)
-    );
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn serve_and_mcp_sql_globs_work_and_enforce_jail_and_sensitive_dir_blocks() {
-    let ws = mk_tmp("serve_ws");
-    let outside = mk_tmp("serve_outside");
-    fs::create_dir_all(ws.join("data/year=2024")).unwrap();
-    fs::write(ws.join("data/year=2024/a.csv"), "id,v\n1,10\n2,20\n").unwrap();
-    fs::create_dir_all(ws.join(".git")).unwrap();
-    fs::write(ws.join(".git/secret.csv"), "id,v\n9,99\n").unwrap();
-    fs::write(outside.join("escape.csv"), "id,v\n8,88\n").unwrap();
-
-    let run_in_ws = |args: &[&str], stdin_bytes: &[u8]| -> Output {
-        run_cli_in(Some(&ws), args, Some(stdin_bytes))
-    };
+    let ws = TempDir::new("hive-serve-ws");
+    let outside = TempDir::new("hive-serve-outside");
+    ws.write("data/year=2024/a.csv", "id,v\n1,10\n2,20\n");
+    ws.write(".git/secret.csv", "id,v\n9,99\n");
+    outside.write("escape.csv", "id,v\n8,88\n");
 
     // 1. `stury serve --stdio`: valid SQL glob returns rows; `.git`, `.g?t`, and `../` are rejected.
-    let outside_name = outside.file_name().unwrap().to_string_lossy();
+    let outside_name = outside.root().file_name().unwrap().to_string_lossy();
     let serve_reqs = format!(
         concat!(
             r#"{{"id":1,"op":"query","lang":"sql","filter":"SELECT SUM(v) AS total, year FROM 'data/**/*.csv' GROUP BY year"}}"#,
@@ -638,13 +555,11 @@ fn serve_and_mcp_sql_globs_work_and_enforce_jail_and_sensitive_dir_blocks() {
         ),
         out = outside_name
     );
-    let out = run_in_ws(&["serve", "--stdio"], serve_reqs.as_bytes());
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let stdout = cli_ok_in(
+        ws.root(),
+        &["serve", "--stdio"],
+        Some(serve_reqs.as_bytes()),
     );
-    let stdout = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 4, "stdout:\n{stdout}");
     assert!(lines[0].contains("\"ok\":true"), "line0: {}", lines[0]);
@@ -673,13 +588,7 @@ fn serve_and_mcp_sql_globs_work_and_enforce_jail_and_sensitive_dir_blocks() {
         ),
         out = outside_name
     );
-    let mcp_out = run_in_ws(&["mcp"], mcp_reqs.as_bytes());
-    assert!(
-        mcp_out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&mcp_out.stderr)
-    );
-    let mcp_stdout = String::from_utf8(mcp_out.stdout).unwrap();
+    let mcp_stdout = cli_ok_in(ws.root(), &["mcp"], Some(mcp_reqs.as_bytes()));
     let ml: Vec<&str> = mcp_stdout.lines().collect();
     assert_eq!(ml.len(), 3, "mcp stdout:\n{mcp_stdout}");
     assert!(ml[0].contains("\"isError\":false"), "ml0: {}", ml[0]);
@@ -696,18 +605,14 @@ fn serve_and_mcp_sql_globs_work_and_enforce_jail_and_sensitive_dir_blocks() {
         ml[2]
     );
     assert!(ml[2].contains("escapes"), "ml2: {}", ml[2]);
-
-    let _ = fs::remove_dir_all(&ws);
-    let _ = fs::remove_dir_all(&outside);
 }
 
 #[test]
 fn glob_supports_sty_format_and_literal_dash_filename() {
-    let root = mk_tmp("sty_dash");
+    let root = TempDir::new("hive-sty-dash");
     // Build a `.sty` file inside a Hive partition dir and query via glob.
-    let src_csv = root.join("src.csv");
-    fs::write(&src_csv, "id,v\n1,100\n2,200\n").unwrap();
-    let sty_path = root.join("sty/part=7/data.sty");
+    let src_csv = root.write_s("src.csv", "id,v\n1,100\n2,200\n");
+    let sty_path = root.path("sty/part=7/data.sty");
     fs::create_dir_all(sty_path.parent().unwrap()).unwrap();
     cli_ok(
         &[
@@ -716,7 +621,7 @@ fn glob_supports_sty_format_and_literal_dash_filename() {
             "sty",
             "-o",
             &sty_path.to_string_lossy(),
-            &src_csv.to_string_lossy(),
+            &src_csv,
         ],
         None,
     );
@@ -725,7 +630,7 @@ fn glob_supports_sty_format_and_literal_dash_filename() {
             "--sql",
             &format!(
                 "SELECT SUM(v) AS s, part FROM '{}/sty/**/*.sty' GROUP BY part",
-                root.display()
+                root.root().display()
             ),
             "--to",
             "json",
@@ -736,9 +641,8 @@ fn glob_supports_sty_format_and_literal_dash_filename() {
     );
 
     // Literal file named `-` must be read as `./-`, never stdin.
-    let dash_dir = root.join("dash");
-    fs::create_dir_all(&dash_dir).unwrap();
-    fs::write(dash_dir.join("-"), "id,v\n5,55\n").unwrap();
+    let dash_dir = root.mkdir("dash");
+    root.write("dash/-", "id,v\n5,55\n");
     let dash_s = cli_ok_in(
         &dash_dir,
         &[
@@ -756,8 +660,6 @@ fn glob_supports_sty_format_and_literal_dash_filename() {
         dash_s.contains("\"id\":5") && dash_s.contains("\"v\":55"),
         "got: {dash_s}"
     );
-
-    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -885,61 +787,42 @@ fn cross_feature_cte_asof_range_aggs_and_hive_partition() {
     );
 
     // 3. Offline Hive-pruned glob inside CTE + UNION BY NAME + STDDEV_SAMP/ARG_MAX -> --partition-by.
-    let root = mk_tmp("p5_xfeat");
-    fs::create_dir_all(root.join("in/yr=2024")).unwrap();
-    fs::create_dir_all(root.join("in/yr=2025")).unwrap();
-    fs::write(
-        root.join("in/yr=2024/a.csv"),
-        "id,val,tag\n1,10,old\n2,20,old2\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("in/yr=2025/b.csv"),
-        "id,val,tag\n3,10,x\n4,30,peak\n",
-    )
-    .unwrap();
-    let out_dir = root.join("out_part");
+    let root = TempDir::new("hive-p5-xfeat");
+    root.write("in/yr=2024/a.csv", "id,val,tag\n1,10,old\n2,20,old2\n");
+    root.write("in/yr=2025/b.csv", "id,val,tag\n3,10,x\n4,30,peak\n");
+    let out_dir_s = root.path_s("out_part");
     let sql = format!(
         "WITH d AS (SELECT id, val, tag, yr FROM '{}/in/**/*.csv' WHERE yr = 2025) \
          SELECT yr, CAST(STDDEV_SAMP(val) AS BIGINT) AS sd, ARG_MAX(tag, val) AS top_tag \
          FROM d GROUP BY yr \
          UNION ALL BY NAME \
          SELECT 2025 AS yr, 0 AS extra_only",
-        root.display()
+        root.root().display()
     );
-    let out = run_stury(&[
-        "--sql",
-        &sql,
-        "--partition-by",
-        "yr",
-        "--to",
-        "parquet",
-        "-o",
-        out_dir.to_str().unwrap(),
-    ]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    cli_ok(
+        &[
+            "--sql",
+            &sql,
+            "--partition-by",
+            "yr",
+            "--to",
+            "parquet",
+            "-o",
+            &out_dir_s,
+        ],
+        None,
     );
-    let verify = run_stury(&[
-        "--sql",
-        &format!(
-            "SELECT yr, sd, top_tag, extra_only FROM '{}/**/*.parquet' ORDER BY extra_only NULLS FIRST",
-            out_dir.display()
-        ),
-        "--to",
-        "json",
-        "-c",
-    ]);
-    assert!(
-        verify.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&verify.stderr)
+    cli_ok_contains(
+        &[
+            "--sql",
+            &format!(
+                "SELECT yr, sd, top_tag, extra_only FROM '{out_dir_s}/**/*.parquet' ORDER BY extra_only NULLS FIRST"
+            ),
+            "--to",
+            "json",
+            "-c",
+        ],
+        None,
+        &["\"top_tag\":\"peak\"", "\"extra_only\":0"],
     );
-    let vs = String::from_utf8(verify.stdout).unwrap();
-    assert!(vs.contains("\"top_tag\":\"peak\""), "got: {vs}");
-    assert!(vs.contains("\"extra_only\":0"), "got: {vs}");
-
-    let _ = fs::remove_dir_all(&root);
 }

@@ -14,7 +14,7 @@ use crate::formats::json::ndjson::{
 use crate::formats::json::parser::{ProjectBatchArgs, project_ndjson_batch};
 use crate::host::{CancelToken, NeverCancel, ReadAt, SyncLock};
 use crate::io::SlabPool;
-use crate::kern::{IsaTier, detect_tier, memchr_delim_with_tier};
+use crate::kern::{IsaTier, detect_tier};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, BufferBacking, ColumnarProjectState, LogicalType,
     MAX_BUFFER_CHUNK_BYTES, ProjectionPlan, TrackedBuf, VectorBatch,
@@ -534,7 +534,6 @@ impl NdjsonReadAtSource {
             },
             ..Default::default()
         };
-        let tier = self.common.tier;
         let read_base = m.raw_start.saturating_sub(skip as u64);
         let (lead, want, max_avail) = (
             (m.raw_start - read_base) as usize,
@@ -622,7 +621,7 @@ impl NdjsonReadAtSource {
         } else {
             let buf = slice_sub.unwrap_or_else(|| &guard.as_ref().unwrap().buf);
             let end = (if is_rs { lead + want } else { want }).min(buf.len());
-            let Some(p) = memchr_delim_with_tier(&buf[..end], delim, tier) else {
+            let Some(p) = memchr::memchr(delim, &buf[..end]) else {
                 return Ok(None);
             };
             p + skip
@@ -634,7 +633,7 @@ impl NdjsonReadAtSource {
         } else {
             loop {
                 let buf = slice_sub.unwrap_or_else(|| &guard.as_ref().unwrap().buf);
-                if let Some(rel) = memchr_delim_with_tier(&buf[from..], delim, tier) {
+                if let Some(rel) = memchr::memchr(delim, &buf[from..]) {
                     break from + rel + skip;
                 }
                 from = buf.len();
@@ -836,34 +835,30 @@ mod tests {
         total
     }
 
+    macro_rules! drain_source {
+        ($src:expr, $cap:expr) => {{
+            let src = $src;
+            let (mut ws, mut batch) = (
+                src.new_worker_state(),
+                VectorBatch::new_with_schema(src.projected_types(), $cap),
+            );
+            drain_morsels(
+                || src.claim_morsel(),
+                |m| {
+                    src.next_batch(m, &mut ws, &mut batch, &NeverCancel)
+                        .unwrap()
+                        .then_some(batch.raw_len)
+                },
+            )
+        }};
+    }
+
     fn drain_src(src: &NdjsonSource<'_>, cap: usize) -> usize {
-        let (mut ws, mut batch) = (
-            src.new_worker_state(),
-            VectorBatch::new_with_schema(src.projected_types(), cap),
-        );
-        drain_morsels(
-            || src.claim_morsel(),
-            |m| {
-                src.next_batch(m, &mut ws, &mut batch, &NeverCancel)
-                    .unwrap()
-                    .then_some(batch.raw_len)
-            },
-        )
+        drain_source!(src, cap)
     }
 
     fn drain_ra(ra: &NdjsonReadAtSource, cap: usize) -> usize {
-        let (mut ws, mut batch) = (
-            ra.new_worker_state(),
-            VectorBatch::new_with_schema(ra.projected_types(), cap),
-        );
-        drain_morsels(
-            || ra.claim_morsel(),
-            |m| {
-                ra.next_batch(m, &mut ws, &mut batch, &NeverCancel)
-                    .unwrap()
-                    .then_some(batch.raw_len)
-            },
-        )
+        drain_source!(ra, cap)
     }
 
     fn interleave_pair<M>(
@@ -1176,40 +1171,31 @@ mod tests {
             ..Default::default()
         };
 
-        let src = NdjsonSource::new(&combined, plan.clone(), opts).unwrap();
-        let (mut ws, mut batch) = (
-            src.new_worker_state(),
-            VectorBatch::new_with_schema(src.projected_types(), 128),
-        );
-        assert_eq!(
-            interleave_pair(
-                src.claim_morsel().expect("morsel 1"),
-                src.claim_morsel().expect("morsel 2"),
-                |m| src
-                    .next_batch(m, &mut ws, &mut batch, &NeverCancel)
-                    .unwrap()
-                    .then_some(batch.raw_len),
-            ),
-            n_rows * 2
-        );
+        macro_rules! assert_interleaved {
+            ($src:expr) => {{
+                let src = $src;
+                let (mut ws, mut batch) = (
+                    src.new_worker_state(),
+                    VectorBatch::new_with_schema(src.projected_types(), 128),
+                );
+                assert_eq!(
+                    interleave_pair(
+                        src.claim_morsel().expect("morsel 1"),
+                        src.claim_morsel().expect("morsel 2"),
+                        |m| src
+                            .next_batch(m, &mut ws, &mut batch, &NeverCancel)
+                            .unwrap()
+                            .then_some(batch.raw_len),
+                    ),
+                    n_rows * 2
+                );
+            }};
+        }
 
-        let ra =
+        assert_interleaved!(NdjsonSource::new(&combined, plan.clone(), opts).unwrap());
+        assert_interleaved!(
             NdjsonReadAtSource::new(Arc::new(OwnedReadAt::from_vec(combined)), plan, opts, None)
-                .unwrap();
-        let (mut rws, mut rbatch) = (
-            ra.new_worker_state(),
-            VectorBatch::new_with_schema(ra.projected_types(), 128),
-        );
-        assert_eq!(
-            interleave_pair(
-                ra.claim_morsel().expect("readat morsel 1"),
-                ra.claim_morsel().expect("readat morsel 2"),
-                |m| ra
-                    .next_batch(m, &mut rws, &mut rbatch, &NeverCancel)
-                    .unwrap()
-                    .then_some(rbatch.raw_len),
-            ),
-            n_rows * 2
+                .unwrap()
         );
     }
 

@@ -128,6 +128,35 @@ fn rebuild_comments(
     Ok(())
 }
 
+fn walk_formattable_elements<S: Clone>(
+    tree: &mut CstTree,
+    root: NodeId,
+    init: S,
+    mut visit: impl FnMut(&mut BatchEditor<'_>, NodeId, &S, &[(NodeId, bool)]) -> Result<S, EE>,
+) -> Result<(), EE> {
+    BatchEditor::run(tree, |ed| {
+        let mut work = vec![(root, init)];
+        while let Some((elem, state)) = work.pop() {
+            if XmlElement::has_xml_space_preserve(ed.tree(), elem)
+                || has_text_or_cdata(ed.tree(), elem)
+            {
+                continue;
+            }
+            let children = structural_children(ed.tree(), elem);
+            if children.is_empty() {
+                continue;
+            }
+            let next = visit(ed, elem, &state, &children)?;
+            for &(ch, is_elem) in &children {
+                if is_elem {
+                    work.push((ch, next.clone()));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn reflow_element_block(
     tree: &mut CstTree,
     root: NodeId,
@@ -135,18 +164,11 @@ pub(crate) fn reflow_element_block(
     step: &[u8],
     nl: &[u8],
 ) -> Result<(), EE> {
-    BatchEditor::run(tree, |ed| {
-        let mut work = vec![(root, base_indent.to_vec())];
-        while let Some((elem, ind)) = work.pop() {
-            if XmlElement::has_xml_space_preserve(ed.tree(), elem)
-                || has_text_or_cdata(ed.tree(), elem)
-            {
-                continue;
-            }
-            let children = structural_children(ed.tree(), elem);
-            if children.is_empty() {
-                continue;
-            }
+    walk_formattable_elements(
+        tree,
+        root,
+        base_indent.to_vec(),
+        |ed, elem, ind, children| {
             if let Some(open_tag) = XmlElement::tag_node(ed.tree(), elem)
                 && let Some(gt) = ed.tree().last_child_token(open_tag)
             {
@@ -154,55 +176,34 @@ pub(crate) fn reflow_element_block(
             }
             let mut child_ind = ind.clone();
             child_ind.extend_from_slice(step);
-            for &(ch, is_elem) in &children {
+            for &(ch, _) in children {
                 if let Some((fo, ft)) = ed.tree().first_token_with_owner(ch) {
                     rebuild_comments(ed, fo, ft, false, &child_ind, &child_ind, nl)?;
                 }
                 if let Some((lo, lt)) = ed.tree().last_token_with_owner(ch) {
                     rebuild_comments(ed, lo, lt, true, &[], &[], nl)?;
                 }
-                if is_elem {
-                    work.push((ch, child_ind.clone()));
-                }
             }
             if let Some(close_tag) = element_close_tag(ed.tree(), elem)
                 && let Some(clt) = ed.tree().first_token(close_tag)
             {
-                rebuild_comments(ed, close_tag, clt, false, &child_ind, &ind, nl)?;
+                rebuild_comments(ed, close_tag, clt, false, &child_ind, ind, nl)?;
             }
-        }
-        Ok(())
-    })
+            Ok(child_ind)
+        },
+    )
 }
 
 pub(crate) fn compact_element_flow(tree: &mut CstTree, root: NodeId) -> Result<(), EE> {
-    BatchEditor::run(tree, |ed| {
-        let mut work = vec![root];
-        while let Some(elem) = work.pop() {
-            if XmlElement::has_xml_space_preserve(ed.tree(), elem)
-                || has_text_or_cdata(ed.tree(), elem)
-            {
-                continue;
-            }
-            let children = structural_children(ed.tree(), elem);
-            if children.is_empty() {
-                continue;
-            }
-            let multiline = is_multiline_interior(ed.tree(), elem);
-            if multiline {
-                strip_element_interior_tag_ws(ed, elem);
-            }
-            for &(ch, is_elem) in &children {
-                if multiline {
-                    if let Some((fo, ft)) = ed.tree().first_token_with_owner(ch) {
-                        keep_comment_trivia(ed, fo, ft, false);
-                    }
-                    if let Some((lo, lt)) = ed.tree().last_token_with_owner(ch) {
-                        keep_comment_trivia(ed, lo, lt, true);
-                    }
+    walk_formattable_elements(tree, root, (), |ed, elem, (), children| {
+        if is_multiline_interior(ed.tree(), elem) {
+            strip_element_interior_tag_ws(ed, elem);
+            for &(ch, _) in children {
+                if let Some((fo, ft)) = ed.tree().first_token_with_owner(ch) {
+                    keep_comment_trivia(ed, fo, ft, false);
                 }
-                if is_elem {
-                    work.push(ch);
+                if let Some((lo, lt)) = ed.tree().last_token_with_owner(ch) {
+                    keep_comment_trivia(ed, lo, lt, true);
                 }
             }
         }

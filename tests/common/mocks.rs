@@ -202,6 +202,14 @@ pub fn run_ref_stury_json(fmt: &str, input: &str) -> Option<String> {
 // ReadAt Mocks
 // ---------------------------------------------------------------------------
 
+fn slice_read_exact_at(data: &[u8], offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+    let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+    let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+    let slice = data.get(start..end).ok_or(IoError::UnexpectedEof)?;
+    buf.copy_from_slice(slice);
+    Ok(())
+}
+
 /// Non-slice `ReadAt` wrapper (`as_slice() == None`) forcing chunked/streaming reads.
 pub struct NonSliceReadAt(pub Vec<u8>);
 
@@ -217,11 +225,7 @@ impl ReadAt for NonSliceReadAt {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-        let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-        let slice = self.0.get(start..end).ok_or(IoError::UnexpectedEof)?;
-        buf.copy_from_slice(slice);
-        Ok(())
+        slice_read_exact_at(&self.0, offset, buf)
     }
 }
 
@@ -240,11 +244,7 @@ impl ReadAt for SliceReadAt {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
-        let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
-        let slice = self.0.get(start..end).ok_or(IoError::UnexpectedEof)?;
-        buf.copy_from_slice(slice);
-        Ok(())
+        slice_read_exact_at(&self.0, offset, buf)
     }
 
     fn as_slice(&self) -> Option<&[u8]> {

@@ -643,22 +643,34 @@ fn gen_app_logfmt(lines: usize) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn gen_config_md(sections: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x8002);
-    let mut out = String::with_capacity(sections * 260);
-    out.push_str(
-        "---\ntitle: Service Handbook\nversion: 2\nowner: platform\n---\n\n# Overview\n\n",
-    );
-    for i in 0..sections {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let port = 8000 + (i % 500);
-        let _ = write!(
-            out,
-            "## {svc}-{i}\n\nRuns in `{reg}` on port **{port}**. See [metrics](https://example.com/{svc}/{i}).\n\n```yaml\nservice: {svc}\nport: {port}\n```\n\n"
-        );
+fn gen_service_entries(
+    seed: u64,
+    count: usize,
+    cap_per_row: usize,
+    header: &str,
+    footer: &str,
+    mut write_row: impl FnMut(&mut String, &mut Rng, usize, &str, &str) -> std::fmt::Result,
+) -> Vec<u8> {
+    let mut rng = Rng::new(seed);
+    let mut out = String::with_capacity(count * cap_per_row);
+    out.push_str(header);
+    for i in 0..count {
+        let (svc, reg) = (rng.pick(SERVICES), rng.pick(REGIONS));
+        let _ = write_row(&mut out, &mut rng, i, svc, reg);
     }
+    out.push_str(footer);
     out.into_bytes()
+}
+
+fn gen_config_md(sections: usize) -> Vec<u8> {
+    let hdr = "---\ntitle: Service Handbook\nversion: 2\nowner: platform\n---\n\n# Overview\n\n";
+    gen_service_entries(0x8002, sections, 260, hdr, "", |o, _, i, svc, reg| {
+        write!(
+            o,
+            "## {svc}-{i}\n\nRuns in `{reg}` on port **{port}**. See [metrics](https://example.com/{svc}/{i}).\n\n```yaml\nservice: {svc}\nport: {port}\n```\n\n",
+            port = 8000 + (i % 500)
+        )
+    })
 }
 
 fn gen_service_proto() -> Vec<u8> {
@@ -684,20 +696,15 @@ message LogBatch {
 }
 
 fn gen_config_textproto(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x8003);
-    let mut out = String::with_capacity(count * 150);
-    out.push_str("# Service fleet textproto\nversion: 1\ncluster: \"prod-main\"\n");
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let port = 8000 + (i % 500);
-        let replicas = 1 + rng.range(8);
-        let _ = write!(
-            out,
-            "# entry {i}\nservices {{\n  id: {i}\n  name: \"{svc}-{i}\"\n  region: \"{reg}\"\n  port: {port}\n  replicas: {replicas}\n  tls: true\n}}\n"
-        );
-    }
-    out.into_bytes()
+    let hdr = "# Service fleet textproto\nversion: 1\ncluster: \"prod-main\"\n";
+    gen_service_entries(0x8003, count, 150, hdr, "", |o, rng, i, svc, reg| {
+        write!(
+            o,
+            "# entry {i}\nservices {{\n  id: {i}\n  name: \"{svc}-{i}\"\n  region: \"{reg}\"\n  port: {port}\n  replicas: {replicas}\n  tls: true\n}}\n",
+            port = 8000 + (i % 500),
+            replicas = 1 + rng.range(8)
+        )
+    })
 }
 
 fn gen_logs_pb(proto_src: &[u8], count: usize) -> Result<Vec<u8>, String> {
@@ -833,36 +840,24 @@ fn gen_logs_ndjson(count: usize) -> Vec<u8> {
 }
 
 fn gen_logs_jsonc(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x1003);
-    let mut out = String::with_capacity(count * 140);
-    out.push_str("// Production service configuration (JSONC)\n{\n  /* active cluster version */\n  \"version\": 1,\n  \"services\": [\n");
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let port = 8000 + (i % 1000);
-        let _ = writeln!(
-            out,
+    let hdr = "// Production service configuration (JSONC)\n{\n  /* active cluster version */\n  \"version\": 1,\n  \"services\": [\n";
+    gen_service_entries(0x1003, count, 140, hdr, "  ],\n}\n", |o, _, i, svc, reg| {
+        writeln!(
+            o,
             "    // service entry {i}\n    {{\"id\": {i}, \"name\": \"{svc}-{i}\", \"region\": \"{reg}\", \"port\": {port}, \"enabled\": true,}},",
-        );
-    }
-    out.push_str("  ],\n}\n");
-    out.into_bytes()
+            port = 8000 + (i % 1000)
+        )
+    })
 }
 
 fn gen_logs_json5(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x1004);
-    let mut out = String::with_capacity(count * 140);
-    out.push_str("// JSON5 manifest\n{\n  version: 1,\n  flags: 0x2a,\n  services: [\n");
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let _ = writeln!(
-            out,
-            "    {{ id: {i}, name: '{svc}-{i}', region: '{reg}', weight: 1.5, active: true, }},",
-        );
-    }
-    out.push_str("  ],\n}\n");
-    out.into_bytes()
+    let hdr = "// JSON5 manifest\n{\n  version: 1,\n  flags: 0x2a,\n  services: [\n";
+    gen_service_entries(0x1004, count, 140, hdr, "  ],\n}\n", |o, _, i, svc, reg| {
+        writeln!(
+            o,
+            "    {{ id: {i}, name: '{svc}-{i}', region: '{reg}', weight: 1.5, active: true, }},"
+        )
+    })
 }
 
 fn gen_table_csv(rows: usize, delim: u8) -> Vec<u8> {
@@ -899,54 +894,37 @@ fn gen_dim_dept_csv() -> Vec<u8> {
 }
 
 fn gen_config_yaml(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x3001);
-    let mut out = String::with_capacity(count * 160);
-    out.push_str(
-        "# Deployment catalog\napiVersion: v1\ncluster: prod-main\nreplicas: 3\nservices:\n",
-    );
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let port = 8000 + (i % 500);
-        let replicas = 1 + rng.range(8);
-        let _ = write!(
-            out,
-            "  # service {i}\n  - id: {i}\n    name: {svc}-{i}\n    region: {reg}\n    port: {port}\n    replicas: {replicas}\n    tls: true\n"
-        );
-    }
-    out.into_bytes()
+    let hdr = "# Deployment catalog\napiVersion: v1\ncluster: prod-main\nreplicas: 3\nservices:\n";
+    gen_service_entries(0x3001, count, 160, hdr, "", |o, rng, i, svc, reg| {
+        write!(
+            o,
+            "  # service {i}\n  - id: {i}\n    name: {svc}-{i}\n    region: {reg}\n    port: {port}\n    replicas: {replicas}\n    tls: true\n",
+            port = 8000 + (i % 500),
+            replicas = 1 + rng.range(8)
+        )
+    })
 }
 
 fn gen_config_toml(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x3002);
-    let mut out = String::with_capacity(count * 150);
-    out.push_str("# Workspace lockfile\nversion = 4\ncluster = \"prod-main\"\n\n");
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let port = 8000 + (i % 500);
-        let _ = write!(
-            out,
-            "# package {i}\n[[package]]\nid = {i}\nname = \"{svc}-{i}\"\nregion = \"{reg}\"\nport = {port}\nenabled = true\n\n"
-        );
-    }
-    out.into_bytes()
+    let hdr = "# Workspace lockfile\nversion = 4\ncluster = \"prod-main\"\n\n";
+    gen_service_entries(0x3002, count, 150, hdr, "", |o, _, i, svc, reg| {
+        write!(
+            o,
+            "# package {i}\n[[package]]\nid = {i}\nname = \"{svc}-{i}\"\nregion = \"{reg}\"\nport = {port}\nenabled = true\n\n",
+            port = 8000 + (i % 500)
+        )
+    })
 }
 
 fn gen_infra_hcl(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x3003);
-    let mut out = String::with_capacity(count * 180);
-    out.push_str("# Infrastructure manifest\nlocals {\n  env = \"prod\"\n  tier = 1\n}\n\n");
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let replicas = 1 + rng.range(8);
-        let _ = write!(
-            out,
-            "resource \"cluster_service\" \"svc_{i}\" {{\n  name     = \"{svc}-{i}\"\n  region   = \"{reg}\"\n  replicas = {replicas}\n  enabled  = true\n}}\n\n"
-        );
-    }
-    out.into_bytes()
+    let hdr = "# Infrastructure manifest\nlocals {\n  env = \"prod\"\n  tier = 1\n}\n\n";
+    gen_service_entries(0x3003, count, 180, hdr, "", |o, rng, i, svc, reg| {
+        write!(
+            o,
+            "resource \"cluster_service\" \"svc_{i}\" {{\n  name     = \"{svc}-{i}\"\n  region   = \"{reg}\"\n  replicas = {replicas}\n  enabled  = true\n}}\n\n",
+            replicas = 1 + rng.range(8)
+        )
+    })
 }
 
 fn write_catalog_xml_records(out: &mut String, seed: u64, count: usize) {
@@ -971,80 +949,65 @@ fn gen_catalog_xml(count: usize) -> Vec<u8> {
 }
 
 fn gen_page_html(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x3005);
-    let mut out = String::with_capacity(count * 220);
-    out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Metrics</title></head><body><main id=\"feed\">\n");
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let score = 10 + rng.range(990);
-        let _ = writeln!(
-            out,
-            "<article class=\"card\" data-id=\"{i}\" data-region=\"{reg}\"><h2 class=\"title\">{svc}-{i}</h2><p class=\"meta\"><span class=\"score\">{score}</span> <a href=\"/svc/{i}\">details</a></p></article>"
-        );
-    }
-    out.push_str("</main></body></html>\n");
-    out.into_bytes()
+    let hdr = "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Metrics</title></head><body><main id=\"feed\">\n";
+    gen_service_entries(
+        0x3005,
+        count,
+        220,
+        hdr,
+        "</main></body></html>\n",
+        |o, rng, i, svc, reg| {
+            writeln!(
+                o,
+                "<article class=\"card\" data-id=\"{i}\" data-region=\"{reg}\"><h2 class=\"title\">{svc}-{i}</h2><p class=\"meta\"><span class=\"score\">{score}</span> <a href=\"/svc/{i}\">details</a></p></article>",
+                score = 10 + rng.range(990)
+            )
+        },
+    )
 }
 
 fn gen_settings_ini(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x3006);
-    let mut out = String::with_capacity(count * 120);
-    out.push_str("; Application settings\n[global]\nenv = prod\nworkers = 8\n\n");
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let port = 8000 + (i % 500);
-        let _ = write!(
-            out,
-            "[service_{i}]\nname = {svc}\nregion = {reg}\nport = {port}\nenabled = true\n\n"
-        );
-    }
-    out.into_bytes()
+    let hdr = "; Application settings\n[global]\nenv = prod\nworkers = 8\n\n";
+    gen_service_entries(0x3006, count, 120, hdr, "", |o, _, i, svc, reg| {
+        write!(
+            o,
+            "[service_{i}]\nname = {svc}\nregion = {reg}\nport = {port}\nenabled = true\n\n",
+            port = 8000 + (i % 500)
+        )
+    })
 }
 
 fn gen_app_env(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x3007);
-    let mut out = String::with_capacity(count * 64);
-    out.push_str("# Environment variables\nAPP_ENV=prod\n");
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let _ = writeln!(out, "SVC_{i}_ENDPOINT=\"https://{svc}.{reg}.internal/{i}\"");
-    }
-    out.into_bytes()
+    gen_service_entries(
+        0x3007,
+        count,
+        64,
+        "# Environment variables\nAPP_ENV=prod\n",
+        "",
+        |o, _, i, svc, reg| writeln!(o, "SVC_{i}_ENDPOINT=\"https://{svc}.{reg}.internal/{i}\""),
+    )
 }
 
 fn gen_properties(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x3008);
-    let mut out = String::with_capacity(count * 72);
-    out.push_str("# Java properties\napp.env=prod\n");
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let _ = writeln!(
-            out,
-            "service.{i}.endpoint=https\\://{svc}.{reg}.internal/{i}"
-        );
-    }
-    out.into_bytes()
+    gen_service_entries(
+        0x3008,
+        count,
+        72,
+        "# Java properties\napp.env=prod\n",
+        "",
+        |o, _, i, svc, reg| writeln!(o, "service.{i}.endpoint=https\\://{svc}.{reg}.internal/{i}"),
+    )
 }
 
 fn gen_manifest_lua(count: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x3009);
-    let mut out = String::with_capacity(count * 120);
-    out.push_str("-- Lua data table\nreturn {\n  version = 1,\n  services = {\n");
-    for i in 0..count {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let port = 8000 + (i % 500);
-        let _ = writeln!(
-            out,
-            "    {{ id = {i}, name = \"{svc}-{i}\", region = \"{reg}\", port = {port}, enabled = true }},"
-        );
-    }
-    out.push_str("  },\n}\n");
-    out.into_bytes()
+    let hdr = "-- Lua data table\nreturn {\n  version = 1,\n  services = {\n";
+    gen_service_entries(0x3009, count, 120, hdr, "  },\n}\n", |o, _, i, svc, reg| {
+        writeln!(
+            o,
+            "    {{ id = {i}, name = \"{svc}-{i}\", region = \"{reg}\", port = {port}, enabled = true }},",
+            port = 8000 + (i % 500)
+        )
+    })
 }
 
 fn gen_events_schema_tier1() -> Vec<u8> {
@@ -1189,22 +1152,20 @@ fn gen_edit_json_pair(count: usize) -> (Vec<u8>, Vec<u8>) {
 }
 
 fn gen_page_edit_html(sections: usize) -> Vec<u8> {
-    let mut rng = Rng::new(0x7101);
-    let mut out = String::with_capacity(sections * 260);
-    out.push_str("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Ops</title></head><body>\n");
-    out.push_str(
-        "<script>if (a < b && c > d) { const tag = '<div>'; console.log(tag); }</script>\n",
-    );
-    for i in 0..sections {
-        let svc = SERVICES[rng.range(SERVICES.len())];
-        let reg = REGIONS[rng.range(REGIONS.len())];
-        let _ = writeln!(
-            out,
-            "<!-- section {i} -->\n<section class=\"panel\" data-id=\"{i}\" data-region=\"{reg}\"><h2 class=\"title\">{svc}-{i}</h2><ul><li>item A-{i}<li>item B-{i}</ul></section>"
-        );
-    }
-    out.push_str("</body></html>\n");
-    out.into_bytes()
+    let hdr = "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Ops</title></head><body>\n<script>if (a < b && c > d) { const tag = '<div>'; console.log(tag); }</script>\n";
+    gen_service_entries(
+        0x7101,
+        sections,
+        260,
+        hdr,
+        "</body></html>\n",
+        |o, _, i, svc, reg| {
+            writeln!(
+                o,
+                "<!-- section {i} -->\n<section class=\"panel\" data-id=\"{i}\" data-region=\"{reg}\"><h2 class=\"title\">{svc}-{i}</h2><ul><li>item A-{i}<li>item B-{i}</ul></section>"
+            )
+        },
+    )
 }
 
 fn gen_catalog_dtd_xml(count: usize) -> Vec<u8> {

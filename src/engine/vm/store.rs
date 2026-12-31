@@ -451,6 +451,18 @@ pub struct VmConstWatermark {
     compactions_run: u64,
 }
 
+#[derive(Default)]
+struct LineTapeState<'src> {
+    src: &'src [u8],
+    nodes: Vec<Node>,
+    #[allow(dead_code)]
+    frames: Vec<u64>,
+    counts: Vec<ChildCount>,
+    root_close: u64,
+    active: bool,
+    materialized_tid: Option<u32>,
+}
+
 /// Persistent VM memory store unifying `Vec<BufferBacking<'src>>` + active scratch + [`ValueArena`].
 pub struct VmStore<'src> {
     /// Unified backing buffers shared with `VectorBatch` via O(1) [`BufIdxRemap`].
@@ -465,14 +477,7 @@ pub struct VmStore<'src> {
     pub arena: ValueArena,
     tapes: Vec<AttachedTape<'src>>,
     tape_facts: Vec<Option<&'src crate::model::facts::TreeFacts>>,
-    line_src: &'src [u8],
-    line_nodes: Vec<Node>,
-    #[allow(dead_code)]
-    line_frames: Vec<u64>,
-    line_counts: Vec<ChildCount>,
-    line_root_close: u64,
-    line_active: bool,
-    line_materialized_tid: Option<u32>,
+    line: LineTapeState<'src>,
     chunk_base_buf: u32,
     chunk_buf_count: u32,
     chunk_src: &'src [u8],
@@ -559,9 +564,13 @@ impl<'src> VmStore<'src> {
         Self::with_arena(chunk_src, ValueArena::with_seed(seed))
     }
 
-    fn with_arena(chunk_src: &'src [u8], arena: ValueArena) -> Self {
-        let mut buffers = Vec::new();
-        let (chunk_base_buf, chunk_buf_count) = Self::push_chunked_slice(&mut buffers, chunk_src);
+    fn from_bufs(
+        buffers: Vec<BufferBacking<'src>>,
+        chunk_base_buf: u32,
+        chunk_buf_count: u32,
+        chunk_src: &'src [u8],
+        arena: ValueArena,
+    ) -> Self {
         Self {
             buffers,
             active_scratch: Vec::new(),
@@ -573,13 +582,7 @@ impl<'src> VmStore<'src> {
             arena,
             tapes: Vec::new(),
             tape_facts: Vec::new(),
-            line_src: &[],
-            line_nodes: Vec::new(),
-            line_frames: Vec::new(),
-            line_counts: Vec::new(),
-            line_root_close: 0,
-            line_active: false,
-            line_materialized_tid: None,
+            line: LineTapeState::default(),
             chunk_base_buf,
             chunk_buf_count,
             chunk_src,
@@ -590,6 +593,12 @@ impl<'src> VmStore<'src> {
             row_resets: 0,
             num_mode: NumMode::JqBigInt,
         }
+    }
+
+    fn with_arena(chunk_src: &'src [u8], arena: ValueArena) -> Self {
+        let mut buffers = Vec::new();
+        let (chunk_base_buf, chunk_buf_count) = Self::push_chunked_slice(&mut buffers, chunk_src);
+        Self::from_bufs(buffers, chunk_base_buf, chunk_buf_count, chunk_src, arena)
     }
 
     /// Returns the store's active chunk source slice for zero-copy subslice checks.
@@ -646,8 +655,8 @@ impl<'src> VmStore<'src> {
     /// Rewinds per-row allocations back to `wm` in O(1); returns `false` if compaction invalidated `wm`.
     #[inline]
     pub fn reset_row_keeping_consts(&mut self, wm: VmConstWatermark) -> bool {
-        self.line_active = false;
-        self.line_materialized_tid = None;
+        self.line.active = false;
+        self.line.materialized_tid = None;
         if self.tapes.len() > wm.tapes_len {
             self.tapes.truncate(wm.tapes_len);
             self.tape_facts.truncate(wm.tapes_len);
@@ -735,32 +744,32 @@ impl<'src> VmStore<'src> {
             return Ok(None);
         };
         let rec_hi = rec_lo + bytes.len();
-        if self.line_nodes.capacity() == 0 {
-            self.line_nodes.reserve((bytes.len() >> 3).max(32));
-            self.line_frames.reserve(16);
+        if self.line.nodes.capacity() == 0 {
+            self.line.nodes.reserve((bytes.len() >> 3).max(32));
+            self.line.frames.reserve(16);
         }
         let mut sink = WarmLineSink {
-            nodes: &mut self.line_nodes,
-            frames: &mut self.line_frames,
-            counts: &mut self.line_counts,
+            nodes: &mut self.line.nodes,
+            frames: &mut self.line.frames,
+            counts: &mut self.line.counts,
         };
         match parse_fn(self.chunk_src, rec_lo, rec_hi, &mut sink) {
             Ok(root_close) => {
-                if self.line_counts.len() > 1 {
-                    crate::model::sort_by_cold(&mut self.line_counts, &mut |a, b| {
+                if self.line.counts.len() > 1 {
+                    crate::model::sort_by_cold(&mut self.line.counts, &mut |a, b| {
                         a.node.cmp(&b.node)
                     });
                 }
-                self.line_src = &self.chunk_src[rec_lo..rec_hi];
-                self.line_root_close = root_close;
-                self.line_active = true;
-                self.line_materialized_tid = None;
+                self.line.src = &self.chunk_src[rec_lo..rec_hi];
+                self.line.root_close = root_close;
+                self.line.active = true;
+                self.line.materialized_tid = None;
                 Ok(Some(VH::from_tree_node(LINE_TAPE_ID, 0)))
             }
             Err(e) => {
-                self.line_active = false;
-                self.line_materialized_tid = None;
-                self.line_nodes.clear();
+                self.line.active = false;
+                self.line.materialized_tid = None;
+                self.line.nodes.clear();
                 Err(e)
             }
         }
@@ -768,7 +777,7 @@ impl<'src> VmStore<'src> {
 
     #[inline]
     pub(crate) fn has_active_line_tape(&self) -> bool {
-        self.line_active
+        self.line.active
     }
 
     /// Returns a zero-overhead [`TapeView`] for either a persistent attached tape or the active
@@ -776,11 +785,11 @@ impl<'src> VmStore<'src> {
     #[inline]
     pub(crate) fn tape_view(&self, tape_id: u32) -> Option<TapeView<'_>> {
         if tape_id == LINE_TAPE_ID {
-            return self.line_active.then_some(TapeView {
-                nodes: &self.line_nodes,
-                src: self.line_src,
+            return self.line.active.then_some(TapeView {
+                nodes: &self.line.nodes,
+                src: self.line.src,
                 arena: &[],
-                counts: TapeCounts::Slice(&self.line_counts),
+                counts: TapeCounts::Slice(&self.line.counts),
             });
         }
         self.tapes
@@ -792,21 +801,21 @@ impl<'src> VmStore<'src> {
     /// that require `&TreeTape` (cached per line so repeated calls materialize at most once).
     #[cold]
     pub(crate) fn materialize_line_tape(&mut self) -> Option<u32> {
-        if !self.line_active {
+        if !self.line.active {
             return None;
         }
-        if let Some(tid) = self.line_materialized_tid {
+        if let Some(tid) = self.line.materialized_tid {
             return Some(tid);
         }
         let tape = TreeTape::from_parallel_parts(
-            self.line_src,
-            self.line_nodes.clone(),
+            self.line.src,
+            self.line.nodes.clone(),
             Vec::new(),
-            self.line_counts.clone(),
-            self.line_root_close,
+            self.line.counts.clone(),
+            self.line.root_close,
         );
         let tid = self.attach_inline_tape(tape);
-        self.line_materialized_tid = Some(tid);
+        self.line.materialized_tid = Some(tid);
         Some(tid)
     }
 
@@ -1883,32 +1892,19 @@ impl<'src> VmStore<'src> {
             b
         };
         VmStore {
-            buffers: next_bufs,
             active_scratch: self.active_scratch,
             active_scratch_id: self.active_scratch_id,
             next_scratch_cap: self.next_scratch_cap,
             untracked_flushed_scratch_bytes: self.untracked_flushed_scratch_bytes,
             tracked_flushed_scratch_bytes: self.tracked_flushed_scratch_bytes,
             allocs_since_check: self.allocs_since_check,
-            arena: self.arena,
-            tapes: Vec::new(),
-            tape_facts: Vec::new(),
-            line_src: &[],
-            line_nodes: Vec::new(),
-            line_frames: Vec::new(),
-            line_counts: Vec::new(),
-            line_root_close: 0,
-            line_active: false,
-            line_materialized_tid: None,
-            chunk_base_buf: new_base,
-            chunk_buf_count: new_count,
-            chunk_src: next_chunk,
             has_live_containers: self.has_live_containers,
             compaction_threshold_bytes: self.compaction_threshold_bytes,
             compactions_run: self.compactions_run,
             consts_gen: self.consts_gen,
             row_resets: self.row_resets,
             num_mode: self.num_mode,
+            ..VmStore::from_bufs(next_bufs, new_base, new_count, next_chunk, self.arena)
         }
     }
 

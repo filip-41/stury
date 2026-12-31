@@ -681,44 +681,13 @@ mod cst_impl {
     }
 
     fn build_source_buf(utf8: &[u8], enc: SourceEncoding) -> Result<SourceBuf, StyError> {
-        match enc {
-            SourceEncoding::Utf8 { has_bom: false } => {
-                let mut copy = try_vec(utf8.len())?;
-                copy.extend_from_slice(utf8);
-                SourceBuf::from_utf8(copy).map_err(map_cst_limit)
-            }
-            SourceEncoding::Utf8 { has_bom: true } => {
-                let mut out = try_vec(utf8.len().checked_add(3).ok_or(StyError::OutOfMemory)?)?;
-                out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-                out.extend_from_slice(utf8);
-                SourceBuf::from_encoded(&out, enc).map_err(map_cst_limit)
-            }
-            SourceEncoding::Utf16Le { has_bom } | SourceEncoding::Utf16Be { has_bom } => {
-                let s =
-                    core::str::from_utf8(utf8).map_err(|_| StyError::CorruptFormat("CST UTF-8"))?;
-                let cap = utf8
-                    .len()
-                    .checked_mul(2)
-                    .and_then(|n| n.checked_add(usize::from(has_bom) * 2))
-                    .ok_or(StyError::OutOfMemory)?;
-                let mut out = try_vec(cap)?;
-                let is_le = matches!(enc, SourceEncoding::Utf16Le { .. });
-                if has_bom {
-                    out.extend_from_slice(if is_le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
-                }
-                let mut buf = [0u16; 2];
-                for ch in s.chars() {
-                    for u in ch.encode_utf16(&mut buf) {
-                        out.extend_from_slice(&if is_le {
-                            u.to_le_bytes()
-                        } else {
-                            u.to_be_bytes()
-                        });
-                    }
-                }
-                SourceBuf::from_encoded(&out, enc).map_err(map_cst_limit)
-            }
+        if enc == (SourceEncoding::Utf8 { has_bom: false }) {
+            let mut copy = try_vec(utf8.len())?;
+            copy.extend_from_slice(utf8);
+            return SourceBuf::from_utf8(copy).map_err(map_cst_limit);
         }
+        let encoded = SourceBuf::encode_from_utf8(utf8, enc).map_err(map_cst_limit)?;
+        SourceBuf::from_encoded(&encoded, enc).map_err(map_cst_limit)
     }
 
     fn map_cst_limit(e: CstLimitError) -> StyError {

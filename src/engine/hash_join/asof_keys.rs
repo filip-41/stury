@@ -2330,69 +2330,36 @@ pub(crate) trait HasHashKey: Copy {
     fn cmp_tie(&self, other: &Self) -> Ordering;
 }
 
-impl HasHashKey for AsOfEntry24 {
-    #[inline(always)]
-    fn hash_key(&self) -> u64 {
-        self.eq_key_or_hash
-    }
-    #[inline(always)]
-    fn aux_tag(&self) -> u32 {
-        self.aux_tag
-    }
-    #[inline(always)]
-    fn row_ref(&self) -> PackedRowRef {
-        self.row_ref
-    }
-    #[inline(always)]
-    fn cmp_tie(&self, other: &Self) -> Ordering {
-        self.order_key
-            .cmp(&other.order_key)
-            .then_with(|| self.row_ref.0.cmp(&other.row_ref.0))
-    }
+macro_rules! impl_has_hash_key {
+    ($ty:ty, $hash:ident, $first:ident $(, $rest:ident)*) => {
+        impl $crate::engine::hash_join::asof_keys::HasHashKey for $ty {
+            #[inline(always)]
+            fn hash_key(&self) -> u64 {
+                self.$hash
+            }
+            #[inline(always)]
+            fn aux_tag(&self) -> u32 {
+                self.aux_tag
+            }
+            #[inline(always)]
+            fn row_ref(&self) -> $crate::engine::hash_join::asof_keys::PackedRowRef {
+                self.row_ref
+            }
+            #[inline(always)]
+            fn cmp_tie(&self, other: &Self) -> core::cmp::Ordering {
+                self.$first
+                    .cmp(&other.$first)
+                    $(.then_with(|| self.$rest.cmp(&other.$rest)))*
+                    .then_with(|| self.row_ref.0.cmp(&other.row_ref.0))
+            }
+        }
+    };
 }
+pub(super) use impl_has_hash_key;
 
-impl HasHashKey for AsOfEntry32 {
-    #[inline(always)]
-    fn hash_key(&self) -> u64 {
-        self.eq_u64
-    }
-    #[inline(always)]
-    fn aux_tag(&self) -> u32 {
-        self.aux_tag
-    }
-    #[inline(always)]
-    fn row_ref(&self) -> PackedRowRef {
-        self.row_ref
-    }
-    #[inline(always)]
-    fn cmp_tie(&self, other: &Self) -> Ordering {
-        self.order_hi
-            .cmp(&other.order_hi)
-            .then_with(|| self.order_lo.cmp(&other.order_lo))
-            .then_with(|| self.row_ref.0.cmp(&other.row_ref.0))
-    }
-}
-
-impl HasHashKey for AsOfGenericEntry24 {
-    #[inline(always)]
-    fn hash_key(&self) -> u64 {
-        self.eq_hash
-    }
-    #[inline(always)]
-    fn aux_tag(&self) -> u32 {
-        self.aux_tag
-    }
-    #[inline(always)]
-    fn row_ref(&self) -> PackedRowRef {
-        self.row_ref
-    }
-    #[inline(always)]
-    fn cmp_tie(&self, other: &Self) -> Ordering {
-        self.order_prefix
-            .cmp(&other.order_prefix)
-            .then_with(|| self.row_ref.0.cmp(&other.row_ref.0))
-    }
-}
+impl_has_hash_key!(AsOfEntry24, eq_key_or_hash, order_key);
+impl_has_hash_key!(AsOfEntry32, eq_u64, order_hi, order_lo);
+impl_has_hash_key!(AsOfGenericEntry24, eq_hash, order_prefix);
 
 /// Detects hash collisions in a hash-sorted slice and re-sorts only the colliding runs by exact
 /// equality key (respecting `null_eq`).

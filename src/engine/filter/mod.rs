@@ -361,33 +361,6 @@ impl<'src> EvalEnv<'_, 'src> {
         ))
     }
 
-    #[inline]
-    #[allow(clippy::type_complexity)]
-    pub(super) fn try_peel(
-        &self,
-        col: &ColumnVector<'src>,
-        err: &ErrorMask,
-        valid_ok: bool,
-        preserve_absent: bool,
-        policy: &mut ErrorPolicy<'_>,
-        eval_dict: &mut dyn FnMut(
-            &ColumnVector<'src>,
-            usize,
-            &ErrorMask,
-            &mut ErrorMask,
-        ) -> Result<ColumnVector<'src>, EngineError>,
-    ) -> Result<Option<ColumnVector<'src>>, EngineError> {
-        dict::try_peel(
-            self.len,
-            col,
-            err,
-            valid_ok,
-            preserve_absent,
-            policy,
-            eval_dict,
-        )
-    }
-
     fn eval(
         &self,
         expr: ExprId,

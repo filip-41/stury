@@ -451,6 +451,89 @@ impl IndexBlockSink {
         self.section_stack.push(idx);
     }
 
+    #[inline(always)]
+    fn record_block(&mut self, depth: usize, meta: LineMeta, count_block: bool) {
+        self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
+        self.index.stats.max_depth = self.index.stats.max_depth.max(depth);
+        if depth == 0 && count_block {
+            self.index.stats.blocks += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn reset_para(&mut self) {
+        self.para_lines.clear();
+        self.para_bytes = 0;
+        self.para_line_count = 0;
+        self.para_link_delta = 0;
+        self.para_link_sec = None;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn open_code_block(
+        &mut self,
+        depth: usize,
+        containers: &[ContainerFrame],
+        trailing_indent: usize,
+        fence_char: u8,
+        lang: String,
+        info: String,
+        indented_first_line: Option<(usize, u8)>,
+        meta: LineMeta,
+    ) -> Result<(), MarkdownError> {
+        self.record_block(depth, meta, true);
+        let section_idx = self.active_section();
+        if let Some(si) = section_idx {
+            self.index.headings[si].code_block_count += 1;
+        }
+        let (prefix_off, prefix_len) =
+            push_code_prefix_ops(&mut self.index.code_prefix_ops, containers, trailing_indent)?;
+        let (body_start, strip_cols, first_line_stripped, first_line_lead_spaces) =
+            match indented_first_line {
+                None => (
+                    meta.next_byte,
+                    if prefix_len == 0 {
+                        trailing_indent as u16
+                    } else {
+                        0
+                    },
+                    false,
+                    0,
+                ),
+                Some(_) if prefix_len == 0 => (meta.byte_start, trailing_indent as u16, false, 0),
+                Some((body_off, lead_spaces)) => (
+                    meta.byte_start.saturating_add(body_off as u64),
+                    0,
+                    true,
+                    lead_spaces,
+                ),
+            };
+        self.open_code = Some(OpenCode {
+            span: CodeBlockSpan {
+                lang,
+                info,
+                fence_char,
+                byte_start: meta.byte_start,
+                byte_end: meta.next_byte,
+                body_start,
+                body_end: meta.next_byte,
+                line_start: meta.line_num,
+                line_end: meta.line_num,
+                section_idx,
+                prefix_off,
+                prefix_len,
+                strip_cols,
+                first_line_stripped,
+                first_line_lead_spaces,
+            },
+            saw_body: false,
+            last_nonblank_end: meta.next_byte,
+            last_nonblank_line: meta.line_num,
+        });
+        Ok(())
+    }
+
     fn finalize(&mut self, total_len: u64) {
         while let Some(top_idx) = self.section_stack.pop() {
             self.index.headings[top_idx].section_end = total_len;
@@ -570,10 +653,8 @@ impl BlockSink for IndexBlockSink {
         title_off: usize,
         meta: LineMeta,
     ) -> Result<(), MarkdownError> {
-        self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
-        self.index.stats.max_depth = self.index.stats.max_depth.max(depth);
+        self.record_block(depth, meta, true);
         if depth == 0 {
-            self.index.stats.blocks += 1;
             let ts = (meta.byte_start + title_off as u64).min(meta.byte_end);
             let te = (ts + content.len() as u64).min(meta.byte_end);
             self.push_heading(
@@ -593,11 +674,7 @@ impl BlockSink for IndexBlockSink {
     }
 
     fn on_thematic_break(&mut self, depth: usize, meta: LineMeta) -> Result<(), MarkdownError> {
-        self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
-        self.index.stats.max_depth = self.index.stats.max_depth.max(depth);
-        if depth == 0 {
-            self.index.stats.blocks += 1;
-        }
+        self.record_block(depth, meta, true);
         Ok(())
     }
 
@@ -611,42 +688,10 @@ impl BlockSink for IndexBlockSink {
         info: &str,
         meta: LineMeta,
     ) -> Result<(), MarkdownError> {
-        self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
-        self.index.stats.max_depth = self.index.stats.max_depth.max(depth);
-        if depth == 0 {
-            self.index.stats.blocks += 1;
-        }
         let (lang, extra) = split_fence_info(info);
-        let section_idx = self.active_section();
-        if let Some(si) = section_idx {
-            self.index.headings[si].code_block_count += 1;
-        }
-        let (prefix_off, prefix_len) =
-            push_code_prefix_ops(&mut self.index.code_prefix_ops, containers, findent)?;
-        let strip_cols = if prefix_len == 0 { findent as u16 } else { 0 };
-        self.open_code = Some(OpenCode {
-            span: CodeBlockSpan {
-                lang,
-                info: extra,
-                fence_char,
-                byte_start: meta.byte_start,
-                byte_end: meta.next_byte,
-                body_start: meta.next_byte,
-                body_end: meta.next_byte,
-                line_start: meta.line_num,
-                line_end: meta.line_num,
-                section_idx,
-                prefix_off,
-                prefix_len,
-                strip_cols,
-                first_line_stripped: false,
-                first_line_lead_spaces: 0,
-            },
-            saw_body: false,
-            last_nonblank_end: meta.next_byte,
-            last_nonblank_line: meta.line_num,
-        });
-        Ok(())
+        self.open_code_block(
+            depth, containers, findent, fence_char, lang, extra, None, meta,
+        )
     }
 
     fn on_fence_line(&mut self, _text: &str, meta: LineMeta) -> Result<(), MarkdownError> {
@@ -681,50 +726,16 @@ impl BlockSink for IndexBlockSink {
         first_line_lead_spaces: u8,
         meta: LineMeta,
     ) -> Result<(), MarkdownError> {
-        self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
-        self.index.stats.max_depth = self.index.stats.max_depth.max(depth);
-        if depth == 0 {
-            self.index.stats.blocks += 1;
-        }
-        let section_idx = self.active_section();
-        if let Some(si) = section_idx {
-            self.index.headings[si].code_block_count += 1;
-        }
-        let (prefix_off, prefix_len) =
-            push_code_prefix_ops(&mut self.index.code_prefix_ops, containers, 4)?;
-        let (body_start, strip_cols, first_line_stripped, lead_spaces) = if prefix_len == 0 {
-            (meta.byte_start, 4u16, false, 0u8)
-        } else {
-            (
-                meta.byte_start.saturating_add(first_line_body_off as u64),
-                0u16,
-                true,
-                first_line_lead_spaces,
-            )
-        };
-        self.open_code = Some(OpenCode {
-            span: CodeBlockSpan {
-                lang: String::new(),
-                info: String::new(),
-                fence_char: b' ',
-                byte_start: meta.byte_start,
-                byte_end: meta.next_byte,
-                body_start,
-                body_end: meta.next_byte,
-                line_start: meta.line_num,
-                line_end: meta.line_num,
-                section_idx,
-                prefix_off,
-                prefix_len,
-                strip_cols,
-                first_line_stripped,
-                first_line_lead_spaces: lead_spaces,
-            },
-            saw_body: false,
-            last_nonblank_end: meta.next_byte,
-            last_nonblank_line: meta.line_num,
-        });
-        Ok(())
+        self.open_code_block(
+            depth,
+            containers,
+            4,
+            b' ',
+            String::new(),
+            String::new(),
+            Some((first_line_body_off, first_line_lead_spaces)),
+            meta,
+        )
     }
 
     fn on_indented_code_line(&mut self, text: &str, meta: LineMeta) -> Result<(), MarkdownError> {
@@ -760,11 +771,7 @@ impl BlockSink for IndexBlockSink {
         _first_line: &str,
         meta: LineMeta,
     ) -> Result<(), MarkdownError> {
-        self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
-        self.index.stats.max_depth = self.index.stats.max_depth.max(depth);
-        if depth == 0 {
-            self.index.stats.blocks += 1;
-        }
+        self.record_block(depth, meta, true);
         Ok(())
     }
 
@@ -774,12 +781,8 @@ impl BlockSink for IndexBlockSink {
         text: &str,
         meta: LineMeta,
     ) -> Result<(), MarkdownError> {
-        self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
-        self.index.stats.max_depth = self.index.stats.max_depth.max(depth);
+        self.record_block(depth, meta, self.para_line_count == 0);
         if self.para_line_count == 0 {
-            if depth == 0 {
-                self.index.stats.blocks += 1;
-            }
             self.para_link_sec = self.active_section();
             self.para_link_delta = 0;
         }
@@ -795,11 +798,7 @@ impl BlockSink for IndexBlockSink {
     }
 
     fn on_paragraph_close(&mut self, _end_byte: u64, _end_line: u32) -> Result<(), MarkdownError> {
-        self.para_lines.clear();
-        self.para_bytes = 0;
-        self.para_line_count = 0;
-        self.para_link_delta = 0;
-        self.para_link_sec = None;
+        self.reset_para();
         Ok(())
     }
 
@@ -845,11 +844,7 @@ impl BlockSink for IndexBlockSink {
             );
             self.record_link_delta(saved_delta);
         }
-        self.para_lines.clear();
-        self.para_bytes = 0;
-        self.para_line_count = 0;
-        self.para_link_delta = 0;
-        self.para_link_sec = None;
+        self.reset_para();
         Ok(())
     }
 
@@ -859,16 +854,8 @@ impl BlockSink for IndexBlockSink {
         delim_line: &str,
         meta: LineMeta,
     ) -> Result<(), MarkdownError> {
-        self.max_lines_seen = self.max_lines_seen.max(meta.line_num);
-        self.index.stats.max_depth = self.index.stats.max_depth.max(depth);
-        if depth == 0 && self.para_line_count > 1 {
-            self.index.stats.blocks += 1;
-        }
-        self.para_lines.clear();
-        self.para_bytes = 0;
-        self.para_line_count = 0;
-        self.para_link_delta = 0;
-        self.para_link_sec = None;
+        self.record_block(depth, meta, self.para_line_count > 1);
+        self.reset_para();
         if depth != 0 {
             self.open_table = None;
             return Ok(());
@@ -930,7 +917,7 @@ impl BlockSink for IndexBlockSink {
 /// spans), keeping `scan_markdown_read_at` well above 250 MiB/s with zero heap allocations.
 fn count_line_links_images(line: &str, stats: &mut MarkdownStats) {
     let bytes = line.as_bytes();
-    if kern_md::memchr3_byte(b'[', b'<', b':', bytes).is_none() {
+    if memchr::memchr3(b'[', b'<', b':', bytes).is_none() {
         return;
     }
     let mut i = 0usize;
@@ -946,7 +933,7 @@ fn count_line_links_images(line: &str, stats: &mut MarkdownStats) {
         if *cache > 0 && *cache > from {
             return Some(*cache - 1);
         }
-        match kern_md::memchr_byte(b']', &bytes[from..]) {
+        match memchr::memchr(b']', &bytes[from..]) {
             Some(rel) => {
                 let pos = from + rel;
                 *cache = pos + 1;
@@ -971,7 +958,7 @@ fn count_line_links_images(line: &str, stats: &mut MarkdownStats) {
                 }
                 let mut j = i;
                 let mut found = None;
-                while let Some(rel) = kern_md::memchr_byte(b'`', &bytes[j..]) {
+                while let Some(rel) = memchr::memchr(b'`', &bytes[j..]) {
                     let p = j + rel;
                     let k = p + kern_md::count_byte_run(&bytes[p..], b'`');
                     if k - p == run {
@@ -994,7 +981,7 @@ fn count_line_links_images(line: &str, stats: &mut MarkdownStats) {
                 {
                     stats.images += 1;
                     if bytes[close + 1] == b'(' && !no_more_rparen {
-                        if let Some(p_end) = kern_md::memchr_byte(b')', &bytes[close + 2..]) {
+                        if let Some(p_end) = memchr::memchr(b')', &bytes[close + 2..]) {
                             i = close + 2 + p_end + 1;
                             continue;
                         }
@@ -1009,7 +996,7 @@ fn count_line_links_images(line: &str, stats: &mut MarkdownStats) {
                 {
                     stats.links += 1;
                     if !no_more_rparen {
-                        if let Some(p_end) = kern_md::memchr_byte(b')', &bytes[close + 2..]) {
+                        if let Some(p_end) = memchr::memchr(b')', &bytes[close + 2..]) {
                             i = close + 2 + p_end + 1;
                             continue;
                         }
@@ -1020,7 +1007,7 @@ fn count_line_links_images(line: &str, stats: &mut MarkdownStats) {
             }
             b'<' => {
                 if !no_more_gt {
-                    if let Some(rel) = kern_md::memchr_byte(b'>', &bytes[i + 1..]) {
+                    if let Some(rel) = memchr::memchr(b'>', &bytes[i + 1..]) {
                         let body = &bytes[i + 1..i + 1 + rel];
                         if !body.is_empty()
                             && !body.iter().any(|&c| c <= 0x20 || c == b'<')

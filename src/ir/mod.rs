@@ -83,9 +83,9 @@ pub struct EmbedSpec {
 #[cfg(feature = "query-core")]
 #[allow(unused_imports)]
 pub(crate) use bytecode::{
-    EMBED_HAS_ARG2, FACT_ATTR, HALT_WITH_VALUE, JQ_BUILTIN_NAMES, JqFuncMeta, STEP_OPT,
-    SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec, SqPrimType,
-    SqSortDir, SqSpecs, SqStructPat, SqTypeSpec, SqWindowSpec, THROW_STATIC,
+    EMBED_HAS_ARG2, FACT_ATTR, HALT_WITH_VALUE, JQ_BUILTIN_NAMES, JqCodeBuilder, JqFuncMeta,
+    STEP_OPT, SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec,
+    SqPrimType, SqSortDir, SqSpecs, SqStructPat, SqTypeSpec, SqWindowSpec, THROW_STATIC,
 };
 #[cfg(feature = "query-core")]
 pub use expr::{

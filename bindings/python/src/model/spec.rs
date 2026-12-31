@@ -224,9 +224,12 @@ impl HookTables {
     }
 }
 
-pub(super) fn opt_str(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<String>> {
+pub(super) fn opt_extract<'py, T: FromPyObjectOwned<'py>>(
+    d: &Bound<'py, PyDict>,
+    key: &str,
+) -> PyResult<Option<T>> {
     match d.get_item(key)? {
-        Some(v) if !v.is_none() => Ok(Some(v.extract::<String>()?)),
+        Some(v) if !v.is_none() => Ok(Some(v.extract::<T>().map_err(Into::into)?)),
         _ => Ok(None),
     }
 }
@@ -234,27 +237,6 @@ pub(super) fn opt_str(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<Strin
 pub(super) fn opt_bool(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<bool>> {
     match d.get_item(key)? {
         Some(v) if !v.is_none() => Ok(Some(v.cast::<PyBool>()?.is_true())),
-        _ => Ok(None),
-    }
-}
-
-fn opt_usize(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<usize>> {
-    match d.get_item(key)? {
-        Some(v) if !v.is_none() => Ok(Some(v.extract::<usize>()?)),
-        _ => Ok(None),
-    }
-}
-
-pub(super) fn opt_u32(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<u32>> {
-    match d.get_item(key)? {
-        Some(v) if !v.is_none() => Ok(Some(v.extract::<u32>()?)),
-        _ => Ok(None),
-    }
-}
-
-fn opt_f64(d: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<f64>> {
-    match d.get_item(key)? {
-        Some(v) if !v.is_none() => Ok(Some(v.extract::<f64>()?)),
         _ => Ok(None),
     }
 }
@@ -273,7 +255,7 @@ fn parse_when_used(s: Option<&str>) -> PyResult<WhenUsed> {
 
 pub(super) fn parse_config(d: &Bound<'_, PyDict>) -> PyResult<PlanConfig> {
     let mut cfg = PlanConfig::default();
-    if let Some(name) = opt_str(d, "name")? {
+    if let Some(name) = opt_extract::<String>(d, "name")? {
         cfg.name = name;
     }
     if let Some(v) = opt_bool(d, "frozen")? {
@@ -294,7 +276,7 @@ pub(super) fn parse_config(d: &Bound<'_, PyDict>) -> PyResult<PlanConfig> {
     if let Some(v) = opt_bool(d, "allow_inf_nan")? {
         cfg.allow_inf_nan = v;
     }
-    if let Some(extra) = opt_str(d, "extra")? {
+    if let Some(extra) = opt_extract::<String>(d, "extra")? {
         cfg.extra = match extra.as_str() {
             "ignore" => ExtraMode::Ignore,
             "forbid" => ExtraMode::Forbid,
@@ -306,7 +288,7 @@ pub(super) fn parse_config(d: &Bound<'_, PyDict>) -> PyResult<PlanConfig> {
             }
         };
     }
-    if let Some(dups) = opt_str(d, "duplicate_keys")? {
+    if let Some(dups) = opt_extract::<String>(d, "duplicate_keys")? {
         cfg.duplicate_keys = match dups.as_str() {
             "last" => DuplicateMode::Last,
             "first" => DuplicateMode::First,
@@ -318,35 +300,35 @@ pub(super) fn parse_config(d: &Bound<'_, PyDict>) -> PyResult<PlanConfig> {
             }
         };
     }
-    cfg.title = opt_str(d, "title")?;
-    cfg.description = opt_str(d, "description")?;
+    cfg.title = opt_extract(d, "title")?;
+    cfg.description = opt_extract(d, "description")?;
     Ok(cfg)
 }
 
 pub(super) fn parse_str_constraints(d: &Bound<'_, PyDict>) -> PyResult<StrConstraints> {
     Ok(StrConstraints {
-        min_len: opt_usize(d, "min_length")?,
-        max_len: opt_usize(d, "max_length")?,
-        pattern: opt_str(d, "pattern")?,
-        format: opt_str(d, "format")?,
+        min_len: opt_extract(d, "min_length")?,
+        max_len: opt_extract(d, "max_length")?,
+        pattern: opt_extract(d, "pattern")?,
+        format: opt_extract(d, "format")?,
         strip_whitespace: opt_bool(d, "strip_whitespace")?,
     })
 }
 
 pub(super) fn parse_num_constraints(d: &Bound<'_, PyDict>) -> PyResult<NumConstraints> {
     Ok(NumConstraints {
-        gt: opt_f64(d, "gt")?,
-        ge: opt_f64(d, "ge")?,
-        lt: opt_f64(d, "lt")?,
-        le: opt_f64(d, "le")?,
-        multiple_of: opt_f64(d, "multiple_of")?,
+        gt: opt_extract(d, "gt")?,
+        ge: opt_extract(d, "ge")?,
+        lt: opt_extract(d, "lt")?,
+        le: opt_extract(d, "le")?,
+        multiple_of: opt_extract(d, "multiple_of")?,
     })
 }
 
 pub(super) fn parse_seq_constraints(d: &Bound<'_, PyDict>) -> PyResult<SeqConstraints> {
     Ok(SeqConstraints {
-        min_len: opt_usize(d, "min_length")?,
-        max_len: opt_usize(d, "max_length")?,
+        min_len: opt_extract(d, "min_length")?,
+        max_len: opt_extract(d, "max_length")?,
     })
 }
 
@@ -421,7 +403,7 @@ fn parse_one_serializer_hook(
     hooks: &mut HookTables,
     force_takes_self: Option<bool>,
 ) -> PyResult<SerializerHook> {
-    let mode = opt_str(hd, "mode")?.unwrap_or_else(|| String::from("plain"));
+    let mode = opt_extract::<String>(hd, "mode")?.unwrap_or_else(|| String::from("plain"));
     let kind = match mode.as_str() {
         "plain" => SerializerKind::Plain,
         "wrap" => SerializerKind::Wrap,
@@ -431,7 +413,7 @@ fn parse_one_serializer_hook(
             )));
         }
     };
-    let when_used = parse_when_used(opt_str(hd, "when_used")?.as_deref())?;
+    let when_used = parse_when_used(opt_extract::<String>(hd, "when_used")?.as_deref())?;
     let takes_self = match force_takes_self {
         Some(v) => v,
         None => opt_bool(hd, "takes_self")?.unwrap_or(true),

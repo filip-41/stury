@@ -204,16 +204,6 @@ impl DbEngine {
         }
         Ok((rec, self.unlink_retired_locked(ws)?))
     }
-    pub(super) fn drain_pending_free(&self, ws: &mut WriterState) -> Result<u64, DbError> {
-        let (pub_seq, gc_h, _) = self.gc_params();
-        if ws.roots.pages[4] == 0 || pub_seq >= gc_h {
-            return Ok(0);
-        }
-        let Some(_gc_guard) = try_lock_gc_exclusive(self.vfs.as_ref())? else {
-            return Ok(0);
-        };
-        self.drain_pending_free_locked(ws)
-    }
     pub(super) fn step_maintenance_inner(
         &self,
         ws: &mut WriterState,
@@ -299,9 +289,6 @@ impl DbEngine {
                 total.unlinked_files = total.unlinked_files.saturating_add(u);
             } else {
                 prune_dropped_indexes_mvcc(ws, None, gc_h);
-                total.reclaimed_pages = total
-                    .reclaimed_pages
-                    .saturating_add(self.drain_pending_free(ws)?);
                 total.unlinked_files = total
                     .unlinked_files
                     .saturating_add(self.unlink_retired_inner(ws)?);
@@ -310,15 +297,19 @@ impl DbEngine {
         })
     }
 
-    fn write_sidx_segment<D: AsRef<[S]>, S: AsRef<str>>(
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sidx_segment<D: AsRef<[S]>, S: AsRef<str>>(
         &self,
-        ids: (SegmentId, SegmentId),
+        ws: &mut WriterState,
+        sty_id: SegmentId,
         seqs: (CommitSeq, CommitSeq),
         idx: &IndexDef,
         def: &TableDef,
         docs: &[D],
-    ) -> Result<(SidxSegmentMeta, Arc<SidxReader>), DbError> {
-        let (sidx_id, sty_id) = ids;
+        edits: &mut Vec<VersionEdit>,
+        staged_sidxs: &mut Vec<(SegmentId, Arc<SidxReader>)>,
+    ) -> Result<(), DbError> {
+        let sidx_id = ws.alloc_file_id();
         let name = SegmentKind::Search.file_name(sidx_id);
         let spec = SidxBuildSpec {
             segment_id: sidx_id,
@@ -345,35 +336,16 @@ impl DbEngine {
             min_seq: seqs.0,
             max_seq: seqs.1,
         };
-        Ok((
-            smeta,
-            open_sidx(
-                self.vfs.as_ref(),
-                sidx_id,
-                &smeta,
-                docs.len() as u64,
-                Some(idx.cols.len()),
-            )?,
-        ))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn emit_sidx_segment<D: AsRef<[S]>, S: AsRef<str>>(
-        &self,
-        ws: &mut WriterState,
-        sty_id: SegmentId,
-        seqs: (CommitSeq, CommitSeq),
-        idx: &IndexDef,
-        def: &TableDef,
-        docs: &[D],
-        edits: &mut Vec<VersionEdit>,
-        staged_sidxs: &mut Vec<(SegmentId, Arc<SidxReader>)>,
-    ) -> Result<SegmentId, DbError> {
-        let sidx_id = ws.alloc_file_id();
-        let (smeta, sr) = self.write_sidx_segment((sidx_id, sty_id), seqs, idx, def, docs)?;
+        let sr = open_sidx(
+            self.vfs.as_ref(),
+            sidx_id,
+            &smeta,
+            docs.len() as u64,
+            Some(idx.cols.len()),
+        )?;
         staged_sidxs.push((sidx_id, sr));
         edits.push(VersionEdit::AddSidx(smeta));
-        Ok(sidx_id)
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

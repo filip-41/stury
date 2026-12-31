@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 
 use super::LogfmtMode;
 use super::parse::{
-    EmitFlow, QuotedDialect, QuotedSpan, ValRef, close_obj, decode_quoted_common, emit_val_cb,
-    is_hws, validate_utf8_ascii,
+    EmitFlow, QuotedDialect, ValRef, close_obj, decode_quoted_common, emit_val_cb, is_hws,
+    validate_utf8_ascii,
 };
 use crate::kern::ClampedTier;
 use crate::kern::logfmt::{BlockCarry, classify_block_64, classify_tail_64};
@@ -446,23 +446,7 @@ fn decode_clf_quoted(
         ));
     }
     let (next, span) = decode_quoted_common(line, base_off, start, scratch, QuotedDialect::Clf)?;
-    Ok((
-        next,
-        match span {
-            QuotedSpan::Raw { lo, len, flags } => ValRef::Raw {
-                lo,
-                len,
-                kind: NodeKind::String,
-                flags,
-            },
-            QuotedSpan::Decoded { start, len, flags } => ValRef::Decoded {
-                start,
-                len,
-                kind: NodeKind::String,
-                flags,
-            },
-        },
-    ))
+    Ok((next, span.into_val_ref()))
 }
 
 #[inline]

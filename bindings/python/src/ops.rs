@@ -661,28 +661,10 @@ pub fn outline(
         ..OutlineOptions::default()
     };
     let ro = parse_read_options(options)?;
-    if data.hasattr("__arrow_c_stream__")?
-        && !data.is_instance_of::<Table>()
-        && !data.is_instance_of::<RecordBatch>()
-    {
-        let stream = extract_arrow_stream(data)?;
-        let src = ArrowStreamTableSource::from_stream(py, stream)?;
+    let mut tz = TimezoneTable::new();
+    if let Some(src) = try_arrow_table_source(py, data, &mut tz)? {
         return py.detach(move || {
-            let rep = outline_table_source("arrow", &src, &opts)
-                .map_err(|e| SturyQueryError::new_err(e.to_string()))?;
-            Ok(rep.render(&opts))
-        });
-    }
-    if let Some(parts) = try_extract_table_parts(py, data)? {
-        let cols: Vec<ColumnDef> = parts
-            .names
-            .iter()
-            .zip(parts.schema.iter())
-            .map(|(n, ty)| ColumnDef::new(n.clone(), ty.clone()))
-            .collect();
-        let src = BatchTableSource::new(TableSchema { columns: cols }, parts.batches.to_vec());
-        return py.detach(move || {
-            let rep = outline_table_source("arrow", &src, &opts)
+            let rep = outline_table_source("arrow", src.as_ref(), &opts)
                 .map_err(|e| SturyQueryError::new_err(e.to_string()))?;
             Ok(rep.render(&opts))
         });
@@ -936,13 +918,11 @@ fn batch_table_source_with_tz(
     )))
 }
 
-fn source_to_table_source(
+fn try_arrow_table_source(
     py: Python<'_>,
     source: &Bound<'_, PyAny>,
-    format: Option<&str>,
-    ro: &ReadOptions,
     dst_tz: &mut TimezoneTable,
-) -> PyResult<Arc<dyn TableSource>> {
+) -> PyResult<Option<Arc<dyn TableSource>>> {
     if let Ok(tbl) = source.extract::<PyRef<'_, Table>>() {
         return batch_table_source_with_tz(
             &tbl.names,
@@ -950,7 +930,8 @@ fn source_to_table_source(
             &tbl.batches,
             &tbl.tz_table,
             dst_tz,
-        );
+        )
+        .map(Some);
     }
     if let Ok(rb) = source.extract::<PyRef<'_, RecordBatch>>() {
         return batch_table_source_with_tz(
@@ -959,27 +940,24 @@ fn source_to_table_source(
             std::slice::from_ref(&rb.batch),
             &rb.tz_table,
             dst_tz,
-        );
+        )
+        .map(Some);
     }
-    if let Ok(rbs) = source.extract::<PyRef<'_, RecordBatchStream>>() {
-        let stream = rbs.take_stream()?;
+    let stream_opt = if let Ok(rbs) = source.extract::<PyRef<'_, RecordBatchStream>>() {
+        Some(rbs.take_stream()?)
+    } else if source.hasattr("__arrow_c_stream__")? {
+        Some(extract_arrow_stream(source)?)
+    } else {
+        None
+    };
+    if let Some(stream) = stream_opt {
         let src = Arc::new(ArrowStreamTableSource::from_stream_with_tz(
             py,
             stream,
             dst_tz.clone(),
         )?);
         *dst_tz = (*src.timezone_table()).clone();
-        return Ok(src);
-    }
-    if source.hasattr("__arrow_c_stream__")? {
-        let stream = extract_arrow_stream(source)?;
-        let src = Arc::new(ArrowStreamTableSource::from_stream_with_tz(
-            py,
-            stream,
-            dst_tz.clone(),
-        )?);
-        *dst_tz = (*src.timezone_table()).clone();
-        return Ok(src);
+        return Ok(Some(src));
     }
     if source.hasattr("__arrow_c_array__")? {
         let tbl = crate::arrow::from_arrow(py, source)?;
@@ -989,7 +967,21 @@ fn source_to_table_source(
             &tbl.batches,
             &tbl.tz_table,
             dst_tz,
-        );
+        )
+        .map(Some);
+    }
+    Ok(None)
+}
+
+fn source_to_table_source(
+    py: Python<'_>,
+    source: &Bound<'_, PyAny>,
+    format: Option<&str>,
+    ro: &ReadOptions,
+    dst_tz: &mut TimezoneTable,
+) -> PyResult<Arc<dyn TableSource>> {
+    if let Some(src) = try_arrow_table_source(py, source, dst_tz)? {
+        return Ok(src);
     }
     let bytes = extract_bytes(source)?;
     let fmt = resolve_format(&bytes, format)?;

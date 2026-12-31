@@ -1,8 +1,6 @@
 //! End-to-end conformance tests for `.proto` parsing, binary wire encoding/decoding,
 //! TextFormat (`.textproto`), lossless CST editing, and CLI `--proto` integration.
 
-use std::process::Command;
-
 use stury::formats::protobuf::{
     MapProtoResolver, ProtobufOptions, TextprotoWriter, encode_wire_schemaless, encode_wire_typed,
     encode_wire_typed_with_options, parse_proto, parse_proto_named_with_resolver, parse_textproto,
@@ -403,49 +401,42 @@ fn textproto_cst_colonless_set_repeated_fields_and_punct_comments() {
 #[cfg(feature = "cli")]
 #[test]
 fn cli_proto_roundtrip_and_zero_default_omission() {
-    let dir = std::env::temp_dir().join(format!("stury_proto_cli_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let proto_path = dir.join("msg.proto");
-    let json_path = dir.join("in.json");
-    let wire_path = dir.join("out.pb");
-    std::fs::write(
-        &proto_path,
-        "syntax = \"proto3\";\nmessage Item { int32 id = 1; bool ok = 2; string name = 3; }\n",
-    )
-    .unwrap();
-    std::fs::write(&json_path, r#"{"id":0,"ok":false,"name":"hi"}"#).unwrap();
+    use crate::common::cli::cli_ok;
+    use crate::common::mocks::TempDir;
 
-    let bin = env!("CARGO_BIN_EXE_stury");
-    let enc = Command::new(bin)
-        .args([
+    let dir = TempDir::new("proto-cli");
+    let proto_s = dir.write_s(
+        "msg.proto",
+        "syntax = \"proto3\";\nmessage Item { int32 id = 1; bool ok = 2; string name = 3; }\n",
+    );
+    let json_s = dir.write_s("in.json", r#"{"id":0,"ok":false,"name":"hi"}"#);
+    let wire_path = dir.path("out.pb");
+    let wire_s = dir.path_s("out.pb");
+
+    cli_ok(
+        &[
             ".",
             "--proto",
-            proto_path.to_str().unwrap(),
+            &proto_s,
             "--proto-message",
             "Item",
             "--to",
             "protobuf",
             "-o",
-            wire_path.to_str().unwrap(),
-            json_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        enc.status.success(),
-        "cli encode failed:\n{}",
-        String::from_utf8_lossy(&enc.stderr)
+            &wire_s,
+            &json_s,
+        ],
+        None,
     );
     let wire = std::fs::read(&wire_path).unwrap();
     // Proto3 omits id:0 and ok:false; only tag 3 len 2 "hi" remains!
     assert_eq!(wire, vec![0x1A, 0x02, b'h', b'i']);
 
-    let dec = Command::new(bin)
-        .args([
+    let dec = cli_ok(
+        &[
             ".",
             "--proto",
-            proto_path.to_str().unwrap(),
+            &proto_s,
             "--proto-message",
             "Item",
             "--from",
@@ -453,21 +444,11 @@ fn cli_proto_roundtrip_and_zero_default_omission() {
             "--to",
             "json",
             "-c",
-            wire_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        dec.status.success(),
-        "cli decode failed:\n{}",
-        String::from_utf8_lossy(&dec.stderr)
+            &wire_s,
+        ],
+        None,
     );
-    assert_eq!(
-        String::from_utf8_lossy(&dec.stdout).trim(),
-        r#"{"name":"hi"}"#
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(dec.trim(), r#"{"name":"hi"}"#);
 }
 
 #[test]

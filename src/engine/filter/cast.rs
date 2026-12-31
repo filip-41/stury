@@ -9,6 +9,7 @@ use crate::model::columnar::{
     BufferBackingList, ColumnData, ColumnVector, DecodedSlice, LogicalType, PhysData, ScalarValue,
     StringView, TimeUnit, ValidityBitmap, VariantColumn, VariantRef, promote_flat_to_variant,
 };
+use crate::model::decimal::rescale_decimal128_round_half_away;
 use crate::model::value_view::ValueView;
 use crate::model::write::{
     write_date32_bytes, write_decimal128_bytes, write_f64_display_bytes, write_i64_bytes,
@@ -33,24 +34,6 @@ fn parse_bool_bytes(b: &[u8]) -> Option<u8> {
         Some(0)
     } else {
         None
-    }
-}
-
-#[inline]
-fn decimal_scale_to_int(raw: i128, scale: i8) -> Option<i128> {
-    if scale == 0 {
-        return Some(raw);
-    }
-    if scale > 0 {
-        let Some(div) = 10u128.checked_pow(scale as u32) else {
-            return Some(0);
-        };
-        let abs = raw.unsigned_abs();
-        let rounded = abs / div + u128::from((abs % div) >= div / 2);
-        let mag = i128::try_from(rounded).ok()?;
-        Some(if raw < 0 { -mag } else { mag })
-    } else {
-        raw.checked_mul(10i128.checked_pow((-i32::from(scale)) as u32)?)
     }
 }
 
@@ -471,7 +454,9 @@ pub(super) fn eval_cast<'src>(
                     .contains(&f)
                     .then_some(f as i64)
             },
-            |x, sc| decimal_scale_to_int(x, sc).and_then(|v| i64::try_from(v).ok()),
+            |x, sc| {
+                rescale_decimal128_round_half_away(x, sc, 0).and_then(|v| i64::try_from(v).ok())
+            },
             ColumnData::FlatI64,
         ),
         LogicalType::UInt64 => ctx.cast_num(
@@ -482,7 +467,9 @@ pub(super) fn eval_cast<'src>(
                     .contains(&f)
                     .then_some(f as u64)
             },
-            |x, sc| decimal_scale_to_int(x, sc).and_then(|v| u64::try_from(v).ok()),
+            |x, sc| {
+                rescale_decimal128_round_half_away(x, sc, 0).and_then(|v| u64::try_from(v).ok())
+            },
             ColumnData::FlatU64,
         ),
         LogicalType::Int32 => ctx.cast_num(
@@ -493,7 +480,9 @@ pub(super) fn eval_cast<'src>(
                     .contains(&f)
                     .then_some(f as i32)
             },
-            |x, sc| decimal_scale_to_int(x, sc).and_then(|v| i32::try_from(v).ok()),
+            |x, sc| {
+                rescale_decimal128_round_half_away(x, sc, 0).and_then(|v| i32::try_from(v).ok())
+            },
             ColumnData::FlatI32,
         ),
         LogicalType::Float64 => ctx.cast_num(

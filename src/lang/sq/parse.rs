@@ -42,8 +42,6 @@ struct Parser<'a> {
     max_depth: usize,
 }
 
-type Clauses = (Vec<ForClause>, Vec<OrderKey>, Option<Expr>, Option<Expr>);
-
 impl<'a> Parser<'a> {
     fn init(src: &'a str, file: &'a str, depth: usize, max_depth: usize) -> Result<Self, SqError> {
         let tokens = tokenize(src, file, max_depth.saturating_sub(depth))?;
@@ -945,9 +943,15 @@ impl<'a> Parser<'a> {
         Ok(self.ex(start, ExprKind::Object(items)))
     }
 
-    fn parse_query_clauses(&mut self, allow_join: bool) -> Result<Clauses, SqError> {
-        let (mut clauses, mut order_by, mut limit, mut offset) =
-            (Vec::new(), Vec::new(), None, None);
+    fn parse_query_tail(
+        &mut self,
+        header_where: Option<Expr>,
+        allow_join: bool,
+    ) -> Result<QueryTail, SqError> {
+        let mut tail = QueryTail {
+            header_where,
+            ..QueryTail::default()
+        };
         let (mut saw_ord, mut saw_lim, mut saw_off) = (false, false, false);
         let ord_err = "clause cannot appear after order by / limit / offset";
         loop {
@@ -957,11 +961,13 @@ impl<'a> Parser<'a> {
             if self.eat_kw("let") {
                 self.fail_if(after_ord, ord_err)?;
                 let (pat, ty, value, ce) = self.let_parts()?;
-                clauses.push(mk!(ForClause::Let, pat, ty, value, span: Span::new(cs, ce)));
+                tail.clauses
+                    .push(mk!(ForClause::Let, pat, ty, value, span: Span::new(cs, ce)));
             } else if self.eat_kw("where") {
                 self.fail_if(after_ord, ord_err)?;
                 let cond = self.parse_expr()?;
-                clauses.push(mk!(ForClause::Where, span: Span::new(cs, cond.span.end), cond));
+                tail.clauses
+                    .push(mk!(ForClause::Where, span: Span::new(cs, cond.span.end), cond));
             } else if let Some(kind) = join_k {
                 self.fail_if(after_ord, ord_err)?;
                 self.advance();
@@ -970,26 +976,27 @@ impl<'a> Parser<'a> {
                 let source = self.parse_expr()?;
                 self.exp_kw("on")?;
                 let on = self.parse_expr()?;
-                clauses.push(mk!(ForClause::Join, kind, pat, source, on, span: self.sp(cs)));
+                tail.clauses
+                    .push(mk!(ForClause::Join, kind, pat, source, on, span: self.sp(cs)));
             } else if self.eat_pair("order", "by") {
                 self.fail_if(after_ord, "duplicate or out-of-order 'order by' clause")?;
                 saw_ord = true;
-                order_by = self.parse_order_keys()?;
+                tail.order_by = self.parse_order_keys()?;
             } else if self.eat_kw("limit") {
                 let m = "'limit' must precede 'offset' and appear once";
                 self.fail_if(saw_lim || saw_off, m)?;
                 saw_lim = true;
-                limit = Some(self.parse_expr()?);
+                tail.limit = Some(self.parse_expr()?);
             } else if self.eat_kw("offset") {
                 self.fail_if(saw_off, "duplicate 'offset' clause")?;
                 saw_off = true;
-                offset = Some(self.parse_expr()?);
+                tail.offset = Some(self.parse_expr()?);
             } else {
                 break;
             }
             self.stmt_sep(true)?;
         }
-        Ok((clauses, order_by, limit, offset))
+        Ok(tail)
     }
 
     fn parse_for_block(&mut self) -> Result<ForBlock, SqError> {
@@ -997,7 +1004,7 @@ impl<'a> Parser<'a> {
             let start = p.exp_kw("for")?.start;
             let (pat, source, header_where) = p.for_header()?;
             p.need(TokKind::LBrace)?;
-            let (clauses, order_by, limit, offset) = p.parse_query_clauses(true)?;
+            let tail = p.parse_query_tail(header_where, true)?;
             let terminal = if p.eat_kw("yield") {
                 ForTerminal::Yield(p.parse_expr()?)
             } else if p.at_kw("for") {
@@ -1010,7 +1017,7 @@ impl<'a> Parser<'a> {
             p.skip_semis();
             p.need(TokKind::RBrace)?;
             let span = p.sp(start);
-            Ok(mk!(ForBlock, pat; source; header_where; clauses; order_by; limit; offset; terminal; span))
+            Ok(mk!(ForBlock, pat; source; tail; terminal; span))
         })
     }
 
@@ -1067,13 +1074,13 @@ impl<'a> Parser<'a> {
             p.exp_kw("into")?;
             let (into_name, header_where) = (p.exp_ident(false)?.0, p.opt_kw_expr("where")?);
             p.need(TokKind::LBrace)?;
-            let (clauses, order_by, limit, offset) = p.parse_query_clauses(false)?;
+            let tail = p.parse_query_tail(header_where, false)?;
             p.exp_kw("yield")?;
             let yield_expr = p.parse_expr()?;
             p.skip_semis();
             p.need(TokKind::RBrace)?;
             let span = p.sp(start);
-            Ok(mk!(GroupBlock, source; nested_item; by; into_name; header_where; clauses; order_by; limit; offset; yield_expr; span))
+            Ok(mk!(GroupBlock, source; nested_item; by; into_name; tail; yield_expr; span))
         })
     }
 

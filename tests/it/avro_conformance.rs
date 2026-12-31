@@ -3,6 +3,9 @@
 
 use std::sync::Arc;
 
+use crate::common::cli::{cli_ok, cli_ok_contains};
+use crate::common::mocks::{TempDir, TempFileGuard};
+
 use stury::formats::avro::{
     AvroCodec, AvroReadOptions, AvroWriteOptions, read_avro_file, write_avro_file,
 };
@@ -43,9 +46,9 @@ fn avro_table_source_sql_group_by_order_by_and_file_read_at() {
     .unwrap();
 
     // Stream back via FileReadAt from a temp file.
-    let tmp = std::env::temp_dir().join(format!("stury_avro_test_{}.avro", std::process::id()));
-    std::fs::write(&tmp, &bytes).unwrap();
-    let fra = Arc::new(FileReadAt::open(&tmp).unwrap());
+    let tmp = TempFileGuard::new("avro-test", "avro");
+    std::fs::write(tmp.path(), &bytes).unwrap();
+    let fra = Arc::new(FileReadAt::open(tmp.path()).unwrap());
     let (meta, batches) = read_avro_file(
         Arc::clone(&fra) as _,
         AvroReadOptions::default(),
@@ -74,7 +77,6 @@ fn avro_table_source_sql_group_by_order_by_and_file_read_at() {
             ));
         }
     }
-    let _ = std::fs::remove_file(&tmp);
 
     assert_eq!(rows.len(), 4);
     for (i, (g, cnt, _sum)) in rows.iter().enumerate() {
@@ -102,59 +104,29 @@ fn avro_cross_format_roundtrip_and_cli_smoke() {
         "id,name\n1,alice\n2,bob\n"
     );
 
-    let bin = env!("CARGO_BIN_EXE_stury");
-    let pid = std::process::id();
-    let in_json = std::env::temp_dir().join(format!("stury_cli_avro_in_{pid}.ndjson"));
-    let mid_avro = std::env::temp_dir().join(format!("stury_cli_avro_{pid}.avro"));
-    let out_pq = std::env::temp_dir().join(format!("stury_cli_avro_{pid}.parquet"));
-    std::fs::write(&in_json, ndjson).unwrap();
+    let dir = TempDir::new("cli-avro");
+    let in_json = dir.write_s("in.ndjson", ndjson);
+    let mid_avro = dir.path_s("mid.avro");
+    let out_pq = dir.path_s("out.parquet");
 
-    let s1 = std::process::Command::new(bin)
-        .args(["fmt", "--from", "ndjson", "--to", "avro", "-o"])
-        .arg(&mid_avro)
-        .arg(&in_json)
-        .status()
-        .unwrap();
-    assert!(s1.success());
-
-    let s2 = std::process::Command::new(bin)
-        .args(["validate"])
-        .arg(&mid_avro)
-        .status()
-        .unwrap();
-    assert!(s2.success());
-
-    let insp = std::process::Command::new(bin)
-        .args(["inspect", "--to", "json"])
-        .arg(&mid_avro)
-        .output()
-        .unwrap();
-    assert!(insp.status.success());
-    let insp_text = String::from_utf8(insp.stdout).unwrap();
-    assert!(
-        insp_text.contains("\"avro\""),
-        "inspect output: {insp_text}"
+    cli_ok(
+        &[
+            "fmt", "--from", "ndjson", "--to", "avro", "-o", &mid_avro, &in_json,
+        ],
+        None,
     );
-    assert!(
-        insp_text.contains("\"codec\": \"null\""),
-        "inspect output: {insp_text}"
+    cli_ok(&["validate", &mid_avro], None);
+    cli_ok_contains(
+        &["inspect", "--to", "json", &mid_avro],
+        None,
+        &["\"avro\"", "\"codec\": \"null\"", "\"rows\": 2"],
     );
-    assert!(
-        insp_text.contains("\"rows\": 2"),
-        "inspect output: {insp_text}"
+    cli_ok(
+        &[
+            "fmt", "--from", "avro", "--to", "parquet", "-o", &out_pq, &mid_avro,
+        ],
+        None,
     );
-
-    let s3 = std::process::Command::new(bin)
-        .args(["fmt", "--from", "avro", "--to", "parquet", "-o"])
-        .arg(&out_pq)
-        .arg(&mid_avro)
-        .status()
-        .unwrap();
-    assert!(s3.success());
-
-    let _ = std::fs::remove_file(&in_json);
-    let _ = std::fs::remove_file(&mid_avro);
-    let _ = std::fs::remove_file(&out_pq);
 }
 
 fn write_zig_i64(v: i64, out: &mut Vec<u8>) {

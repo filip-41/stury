@@ -818,6 +818,37 @@ mod tests {
         s
     }
 
+    fn find_merged_first_entry(t: &CstTree) -> ChildId {
+        let m_map = (0..t.nodes().len() as u32)
+            .map(NodeId)
+            .find(|&n| t.is_kind(n, SK::MAPPING) && t.node_has_flag(n, NF::MERGED_MAP))
+            .expect("merged mapping present");
+        let en = t
+            .children_of(m_map)
+            .iter()
+            .filter_map(|c| c.as_node())
+            .find(|&n| t.is_kind(n, SK::ENTRY))
+            .expect("direct entry present in merged mapping");
+        ChildId::node(en).unwrap()
+    }
+
+    fn assert_outer_depth_ok(src: &[u8]) {
+        let pre = parse_yaml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap())
+            .expect("pre-mutation YAML parses");
+        let outer_node = entry_value_node(&pre, find_entry_by_key(&pre, b"outer")).unwrap();
+        let outer_alias = (0..pre.nodes().len() as u32)
+            .map(NodeId)
+            .find(|&n| {
+                pre.is_kind(n, SK::YAML_ALIAS) && alias_bytes(&pre, n) == Some(b"outer".as_slice())
+            })
+            .expect("`*outer` alias present");
+        let (alias_parent, _) = node_parent_and_slot(&pre, outer_alias).unwrap();
+        assert!(
+            check_yaml_depth_for_subtree(&pre, alias_parent, &pre, outer_node).is_ok(),
+            "pre-mutation depth must pass so failure is strictly due to cascading growth"
+        );
+    }
+
     fn assert_prepare_fails_atomically(
         src: &[u8],
         find_target: impl FnOnce(&CstTree) -> ChildId,
@@ -855,42 +886,20 @@ mod tests {
         let deep_ref = nested_flow_seq(DEFAULT_YAML_MAX_DEPTH - 2, "*outer");
         let cascading =
             alloc::format!("leaf: &leaf [1]\nouter: &outer {{ a: *leaf }}\nd: {deep_ref}\n");
-        let pre = parse_yaml_cst(SourceBuf::from_utf8(cascading.as_bytes().to_vec()).unwrap())
-            .expect("cascading YAML parses");
-        let outer_node = entry_value_node(&pre, find_entry_by_key(&pre, b"outer")).unwrap();
-        let outer_alias = (0..pre.nodes().len() as u32)
-            .map(NodeId)
-            .find(|&n| {
-                pre.is_kind(n, SK::YAML_ALIAS) && alias_bytes(&pre, n) == Some(b"outer".as_slice())
-            })
-            .expect("`*outer` alias present");
-        let (alias_parent, _) = node_parent_and_slot(&pre, outer_alias).unwrap();
-        assert!(
-            check_yaml_depth_for_subtree(&pre, alias_parent, &pre, outer_node).is_ok(),
-            "pre-mutation depth must pass so failure is strictly due to cascading growth"
-        );
-        assert_prepare_fails_atomically(
-            cascading.as_bytes(),
-            |t| {
-                let en = find_entry_by_key(t, b"a");
-                ChildId::node(entry_value_node(t, en).unwrap()).unwrap()
-            },
-            MK::ValueReplace,
-            EE::Limit(CstLimitError::NodeLimitExceeded),
-        );
-
+        assert_outer_depth_ok(cascading.as_bytes());
         // 2. Enclosing `&outer` already exceeds depth at `*outer` while `target_alias` succeeds.
         let static_overflow =
             alloc::format!("leaf: &leaf 1\nouter: &outer {{ a: *leaf, b: [1] }}\nd: {deep_ref}\n");
-        assert_prepare_fails_atomically(
-            static_overflow.as_bytes(),
-            |t| {
-                let en = find_entry_by_key(t, b"a");
-                ChildId::node(entry_value_node(t, en).unwrap()).unwrap()
-            },
-            MK::ValueReplace,
-            EE::Limit(CstLimitError::NodeLimitExceeded),
-        );
+        for src in [cascading, static_overflow] {
+            assert_prepare_fails_atomically(
+                src.as_bytes(),
+                |t| {
+                    ChildId::node(entry_value_node(t, find_entry_by_key(t, b"a")).unwrap()).unwrap()
+                },
+                MK::ValueReplace,
+                EE::Limit(CstLimitError::NodeLimitExceeded),
+            );
+        }
     }
 
     #[test]
@@ -901,25 +910,11 @@ mod tests {
         let nested_growth = alloc::format!(
             "outer: &outer {{ inner: &inner [1], nest: [*inner] }}\nd: {deep_outer}\n"
         );
-        let pre = parse_yaml_cst(SourceBuf::from_utf8(nested_growth.as_bytes().to_vec()).unwrap())
-            .expect("nested-growth YAML parses");
-        let outer_node = entry_value_node(&pre, find_entry_by_key(&pre, b"outer")).unwrap();
-        let outer_alias = (0..pre.nodes().len() as u32)
-            .map(NodeId)
-            .find(|&n| {
-                pre.is_kind(n, SK::YAML_ALIAS) && alias_bytes(&pre, n) == Some(b"outer".as_slice())
-            })
-            .expect("`*outer` alias present");
-        let (alias_parent, _) = node_parent_and_slot(&pre, outer_alias).unwrap();
-        assert!(
-            check_yaml_depth_for_subtree(&pre, alias_parent, &pre, outer_node).is_ok(),
-            "pre-mutation depth must pass so failure is strictly due to inner->outer growth"
-        );
+        assert_outer_depth_ok(nested_growth.as_bytes());
         assert_prepare_fails_atomically(
             nested_growth.as_bytes(),
             |t| {
-                let en = find_entry_by_key(t, b"inner");
-                ChildId::node(entry_value_node(t, en).unwrap()).unwrap()
+                ChildId::node(entry_value_node(t, find_entry_by_key(t, b"inner")).unwrap()).unwrap()
             },
             MK::ValueReplace,
             EE::Limit(CstLimitError::NodeLimitExceeded),
@@ -936,19 +931,7 @@ mod tests {
         );
         assert_prepare_fails_atomically(
             anchored_into_merge.as_bytes(),
-            |t| {
-                let m_map = (0..t.nodes().len() as u32)
-                    .map(NodeId)
-                    .find(|&n| t.is_kind(n, SK::MAPPING) && t.node_has_flag(n, NF::MERGED_MAP))
-                    .expect("merged mapping `outer` present");
-                let en = t
-                    .children_of(m_map)
-                    .iter()
-                    .filter_map(|c| c.as_node())
-                    .find(|&n| t.is_kind(n, SK::ENTRY))
-                    .expect("direct `target_key` entry present in `outer`");
-                ChildId::node(en).unwrap()
-            },
+            find_merged_first_entry,
             MK::DeleteEntry,
             EE::Limit(CstLimitError::NodeLimitExceeded),
         );
@@ -956,33 +939,6 @@ mod tests {
 
     #[test]
     fn prepare_mutation_rejects_cyclic_and_oversized_merge_walks_atomically() {
-        let cyclic_cases: &[&[u8]] = &[
-            b"a: &a { x: 1 }\nm: { x: 2, <<: &s [*a, *s] }\n",
-            b"a: &a { x: 1 }\nm: &m { x: 2, <<: &s [*a, *s] }\nr: *m\n",
-            b"a: &a { x: 1 }\nm: { x: 2, <<: [*a, &c { <<: *c }] }\n",
-            b"a: &a { x: 1 }\nm: &m { x: 2, <<: [*a, &c { <<: *c }] }\nr: *m\n",
-        ];
-        for &src in cyclic_cases {
-            assert_prepare_fails_atomically(
-                src,
-                |t| {
-                    let m_map = (0..t.nodes().len() as u32)
-                        .map(NodeId)
-                        .find(|&n| t.is_kind(n, SK::MAPPING) && t.node_has_flag(n, NF::MERGED_MAP))
-                        .expect("merged mapping `m` present");
-                    let x_entry = t
-                        .children_of(m_map)
-                        .iter()
-                        .filter_map(|c| c.as_node())
-                        .find(|&n| t.is_kind(n, SK::ENTRY))
-                        .expect("direct `x` entry present in `m`");
-                    ChildId::node(x_entry).unwrap()
-                },
-                MK::DeleteEntry,
-                EE::SyntaxError,
-            );
-        }
-
         // More than 64 visited merge nodes must fail with `NodeLimitExceeded` instead of
         // silently truncating.
         let mut oversized = String::from("a: &a { x: 1 }\nm: { x: 2, <<: [*a");
@@ -990,23 +946,36 @@ mod tests {
             oversized.push_str(", {}");
         }
         oversized.push_str("] }\n");
-        assert_prepare_fails_atomically(
-            oversized.as_bytes(),
-            |t| {
-                let m_map = (0..t.nodes().len() as u32)
-                    .map(NodeId)
-                    .find(|&n| t.is_kind(n, SK::MAPPING) && t.node_has_flag(n, NF::MERGED_MAP))
-                    .expect("merged mapping `m` present");
-                let x_entry = t
-                    .children_of(m_map)
-                    .iter()
-                    .filter_map(|c| c.as_node())
-                    .find(|&n| t.is_kind(n, SK::ENTRY))
-                    .expect("direct `x` entry present in `m`");
-                ChildId::node(x_entry).unwrap()
-            },
-            MK::DeleteEntry,
-            EE::Limit(CstLimitError::NodeLimitExceeded),
-        );
+
+        let cases: &[(&[u8], EE)] = &[
+            (
+                b"a: &a { x: 1 }\nm: { x: 2, <<: &s [*a, *s] }\n",
+                EE::SyntaxError,
+            ),
+            (
+                b"a: &a { x: 1 }\nm: &m { x: 2, <<: &s [*a, *s] }\nr: *m\n",
+                EE::SyntaxError,
+            ),
+            (
+                b"a: &a { x: 1 }\nm: { x: 2, <<: [*a, &c { <<: *c }] }\n",
+                EE::SyntaxError,
+            ),
+            (
+                b"a: &a { x: 1 }\nm: &m { x: 2, <<: [*a, &c { <<: *c }] }\nr: *m\n",
+                EE::SyntaxError,
+            ),
+            (
+                oversized.as_bytes(),
+                EE::Limit(CstLimitError::NodeLimitExceeded),
+            ),
+        ];
+        for &(src, expected_err) in cases {
+            assert_prepare_fails_atomically(
+                src,
+                find_merged_first_entry,
+                MK::DeleteEntry,
+                expected_err,
+            );
+        }
     }
 }

@@ -301,16 +301,22 @@ pub(crate) enum ForTerminal {
     Group(Box<GroupBlock>),
 }
 
-/// `for pat in source [where cond] { clauses... [order by ...] [limit ...] [offset ...] terminal }`
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct ForBlock {
-    pub(crate) pat: Pattern,
-    pub(crate) source: Expr,
+/// Shared query tail (`where`, clauses, `order by`, `limit`, `offset`) of `for` and `group` blocks.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct QueryTail {
     pub(crate) header_where: Option<Expr>,
     pub(crate) clauses: Vec<ForClause>,
     pub(crate) order_by: Vec<OrderKey>,
     pub(crate) limit: Option<Expr>,
     pub(crate) offset: Option<Expr>,
+}
+
+/// `for pat in source [where cond] { clauses... [order by ...] [limit ...] [offset ...] terminal }`
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ForBlock {
+    pub(crate) pat: Pattern,
+    pub(crate) source: Expr,
+    pub(crate) tail: QueryTail,
     pub(crate) terminal: ForTerminal,
     pub(crate) span: Span,
 }
@@ -335,6 +341,58 @@ pub(crate) enum GroupByMode {
     },
 }
 
+impl GroupByMode {
+    #[inline]
+    pub(crate) fn keys(&self) -> &[GroupKey] {
+        match self {
+            Self::Plain(ks)
+            | Self::Rollup(ks)
+            | Self::Cube(ks)
+            | Self::GroupingSets { keys: ks, .. } => ks,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn keys_mut(&mut self) -> &mut [GroupKey] {
+        match self {
+            Self::Plain(ks)
+            | Self::Rollup(ks)
+            | Self::Cube(ks)
+            | Self::GroupingSets { keys: ks, .. } => ks,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn into_keys(self) -> Vec<GroupKey> {
+        match self {
+            Self::Plain(ks)
+            | Self::Rollup(ks)
+            | Self::Cube(ks)
+            | Self::GroupingSets { keys: ks, .. } => ks,
+        }
+    }
+
+    pub(crate) fn to_aggregate_spec(
+        &self,
+        gcols: Vec<usize>,
+        aggs: Vec<crate::ir::AggOp>,
+    ) -> crate::ir::AggregateSpec {
+        use crate::ir::AggregateSpec;
+        match self {
+            Self::Plain(_) => AggregateSpec::new(gcols, aggs),
+            Self::Rollup(_) => AggregateSpec::rollup(gcols, aggs),
+            Self::Cube(_) => AggregateSpec::cube(gcols, aggs),
+            Self::GroupingSets { sets, .. } => {
+                let gs = sets
+                    .iter()
+                    .map(|s| s.iter().map(|&i| gcols[i]).collect())
+                    .collect();
+                AggregateSpec::with_grouping_sets(gcols, aggs, gs)
+            }
+        }
+    }
+}
+
 /// `group [pat in source] [by ...] into rows [where cond] { clauses... yield expr }`
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct GroupBlock {
@@ -342,11 +400,7 @@ pub(crate) struct GroupBlock {
     pub(crate) nested_item: Option<Expr>,
     pub(crate) by: GroupByMode,
     pub(crate) into_name: String,
-    pub(crate) header_where: Option<Expr>,
-    pub(crate) clauses: Vec<ForClause>,
-    pub(crate) order_by: Vec<OrderKey>,
-    pub(crate) limit: Option<Expr>,
-    pub(crate) offset: Option<Expr>,
+    pub(crate) tail: QueryTail,
     pub(crate) yield_expr: Expr,
     pub(crate) span: Span,
 }
@@ -622,16 +676,11 @@ impl Drop for Expr {
                 st.push(e);
             }
         };
-        let drain_tail = |st: &mut Vec<Expr>,
-                          hw: Option<Expr>,
-                          clauses: Vec<ForClause>,
-                          order_by: Vec<OrderKey>,
-                          lim: Option<Expr>,
-                          off: Option<Expr>| {
-            for e in [hw, lim, off].into_iter().flatten() {
+        let drain_tail = |st: &mut Vec<Expr>, t: QueryTail| {
+            for e in [t.header_where, t.limit, t.offset].into_iter().flatten() {
                 push(st, e);
             }
-            for cl in clauses {
+            for cl in t.clauses {
                 match cl {
                     ForClause::Let { value: e, .. } | ForClause::Where { cond: e, .. } => {
                         push(st, e);
@@ -642,7 +691,7 @@ impl Drop for Expr {
                     }
                 }
             }
-            for ok in order_by {
+            for ok in t.order_by {
                 push(st, ok.expr);
             }
         };
@@ -659,14 +708,7 @@ impl Drop for Expr {
                 ExprKind::Lambda { body, .. } => push(st, *body),
                 ExprKind::For(fb) => {
                     push(st, fb.source);
-                    drain_tail(
-                        st,
-                        fb.header_where,
-                        fb.clauses,
-                        fb.order_by,
-                        fb.limit,
-                        fb.offset,
-                    );
+                    drain_tail(st, fb.tail);
                     match fb.terminal {
                         ForTerminal::Yield(e) => push(st, e),
                         ForTerminal::For(i) => {
@@ -684,24 +726,10 @@ impl Drop for Expr {
                     {
                         push(st, e);
                     }
-                    match gb.by {
-                        GroupByMode::Plain(ks)
-                        | GroupByMode::Rollup(ks)
-                        | GroupByMode::Cube(ks)
-                        | GroupByMode::GroupingSets { keys: ks, .. } => {
-                            for k in ks {
-                                push(st, k.expr);
-                            }
-                        }
+                    for k in gb.by.into_keys() {
+                        push(st, k.expr);
                     }
-                    drain_tail(
-                        st,
-                        gb.header_where,
-                        gb.clauses,
-                        gb.order_by,
-                        gb.limit,
-                        gb.offset,
-                    );
+                    drain_tail(st, gb.tail);
                     push(st, gb.yield_expr);
                 }
                 ExprKind::Match(m) => {

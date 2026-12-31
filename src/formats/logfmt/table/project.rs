@@ -6,14 +6,12 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::super::clf::{
-    DetectedLogFormat, is_clf_line, parse_clf_line_into_sink, sniff_log_format,
-};
+use super::super::clf::{DetectedLogFormat, sniff_log_format};
 use super::super::parse::{
     FunnelLexer128, LineScratch, RawValSpan, classify_unquoted_scalar, is_blank_or_comment,
-    parse_logfmt_line_into_sink,
+    run_line_into_sink,
 };
-use super::super::{LogfmtMode, LogfmtOptions, stream_logfmt_zero_dom_with_bom};
+use super::super::{LogfmtOptions, stream_logfmt_zero_dom_with_bom};
 use super::schema::{
     ProjColBuilder, ProjectedKeySlot, eval_raw_predicate, sniff_log_format_read_at,
     supports_raw_byte_predicate,
@@ -444,28 +442,7 @@ impl LogfmtProjectedCursor<'_> {
                 row_start_off: 0,
                 err: None,
             };
-            #[allow(clippy::let_unit_value)]
-            let mut regs = sink.init_regs();
-            let res = match self.src.opts.mode {
-                LogfmtMode::Clf => parse_clf_line_into_sink(
-                    line,
-                    0,
-                    self.src.opts.max_nodes,
-                    &mut sc.bytes,
-                    &mut sink,
-                    &mut regs,
-                ),
-                LogfmtMode::Auto if is_clf_line(line) => parse_clf_line_into_sink(
-                    line,
-                    0,
-                    self.src.opts.max_nodes,
-                    &mut sc.bytes,
-                    &mut sink,
-                    &mut regs,
-                ),
-                _ => parse_logfmt_line_into_sink(line, 0, self.src.opts, sc, &mut sink, &mut regs),
-            };
-            sink.finish_regs(regs);
+            let res = run_line_into_sink(line, 0, self.src.opts, sc, &mut sink);
             if let Some(e) = sink.err {
                 return Err(e);
             }

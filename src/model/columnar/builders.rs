@@ -873,76 +873,48 @@ mod tests {
     fn adaptive_col_storage_preserves_gt_2p53() {
         use crate::model::columnar::VariantRef;
 
+        let g = PackGrowth::DEFAULT_FIXED_1M;
+        let build = |v: i64, int_first: bool| {
+            let mut c = AdaptiveColStorage::AllNull;
+            if int_first {
+                c.push_null(0);
+                c.push_int(1, v, 4, g, None).unwrap();
+                c.push_float(2, 1.5, 4, g, None).unwrap();
+                let out = c.finish(3, None).unwrap();
+                assert!(!out.is_valid(0) && out.is_valid(1) && out.is_valid(2));
+                (out, 1, 2)
+            } else {
+                c.push_float(0, 1.5, 4, g, None).unwrap();
+                c.push_int(1, v, 4, g, None).unwrap();
+                (c.finish(2, None).unwrap(), 1, 0)
+            }
+        };
+        let assert_f64_pair = |boundary: i64| {
+            for int_first in [true, false] {
+                let (out, i, f) = build(boundary, int_first);
+                assert_eq!(out.logical_type, LogicalType::Float64);
+                let ColumnData::FlatF64(vals) = &out.data else {
+                    panic!("expected FlatF64 for boundary {boundary} (int_first={int_first})");
+                };
+                assert_eq!((vals[i], vals[f]), (boundary as f64, 1.5));
+            }
+        };
+        let assert_variant_pair = |large: i64| {
+            for int_first in [true, false] {
+                let (out, i, f) = build(large, int_first);
+                assert_eq!(out.logical_type, LogicalType::Variant);
+                assert!(matches!(out.variant_ref_at(i), Some(VariantRef::Int64(v)) if v == large));
+                assert!(matches!(out.variant_ref_at(f), Some(VariantRef::Float64(v)) if v == 1.5));
+            }
+        };
+
         // Exact ±2^53 boundaries still widen losslessly to Float64 (both int->float and float->int).
         for boundary in [1i64 << 53, -(1i64 << 53)] {
-            let mut col = AdaptiveColStorage::AllNull;
-            col.push_null(0);
-            col.push_int(1, boundary, 4, PackGrowth::DEFAULT_FIXED_1M, None)
-                .unwrap();
-            col.push_float(2, 1.5, 4, PackGrowth::DEFAULT_FIXED_1M, None)
-                .unwrap();
-            let out = col.finish(3, None).unwrap();
-            assert_eq!(out.logical_type, LogicalType::Float64);
-            assert!(!out.is_valid(0));
-            assert!(out.is_valid(1));
-            assert!(out.is_valid(2));
-            let ColumnData::FlatF64(vals) = &out.data else {
-                panic!("expected FlatF64 for boundary {boundary}");
-            };
-            assert_eq!(vals[1], boundary as f64);
-            assert_eq!(vals[2], 1.5);
-
-            let mut rev = AdaptiveColStorage::AllNull;
-            rev.push_float(0, 1.5, 4, PackGrowth::DEFAULT_FIXED_1M, None)
-                .unwrap();
-            rev.push_int(1, boundary, 4, PackGrowth::DEFAULT_FIXED_1M, None)
-                .unwrap();
-            let rev_out = rev.finish(2, None).unwrap();
-            assert_eq!(rev_out.logical_type, LogicalType::Float64);
-            let ColumnData::FlatF64(vals) = &rev_out.data else {
-                panic!("expected FlatF64 for reverse boundary {boundary}");
-            };
-            assert_eq!(vals[0], 1.5);
-            assert_eq!(vals[1], boundary as f64);
+            assert_f64_pair(boundary);
         }
-
         // Magnitudes > 2^53 (positive, negative, and i64::MIN) promote directly to Variant.
         for large in [(1i64 << 53) + 1, -(1i64 << 53) - 1, i64::MIN] {
-            let mut col = AdaptiveColStorage::AllNull;
-            col.push_null(0);
-            col.push_int(1, large, 4, PackGrowth::DEFAULT_FIXED_1M, None)
-                .unwrap();
-            col.push_float(2, 1.5, 4, PackGrowth::DEFAULT_FIXED_1M, None)
-                .unwrap();
-            let out = col.finish(3, None).unwrap();
-            assert_eq!(out.logical_type, LogicalType::Variant);
-            assert!(!out.is_valid(0));
-            assert!(out.is_valid(1));
-            assert!(out.is_valid(2));
-            assert!(matches!(
-                out.variant_ref_at(1),
-                Some(VariantRef::Int64(v)) if v == large
-            ));
-            assert!(matches!(
-                out.variant_ref_at(2),
-                Some(VariantRef::Float64(f)) if f == 1.5
-            ));
-
-            let mut rev = AdaptiveColStorage::AllNull;
-            rev.push_float(0, 1.5, 4, PackGrowth::DEFAULT_FIXED_1M, None)
-                .unwrap();
-            rev.push_int(1, large, 4, PackGrowth::DEFAULT_FIXED_1M, None)
-                .unwrap();
-            let rev_out = rev.finish(2, None).unwrap();
-            assert_eq!(rev_out.logical_type, LogicalType::Variant);
-            assert!(matches!(
-                rev_out.variant_ref_at(0),
-                Some(VariantRef::Float64(f)) if f == 1.5
-            ));
-            assert!(matches!(
-                rev_out.variant_ref_at(1),
-                Some(VariantRef::Int64(v)) if v == large
-            ));
+            assert_variant_pair(large);
         }
     }
 

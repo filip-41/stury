@@ -67,6 +67,76 @@ fn seed_doc_row(d: &SeedDoc) -> Vec<ScalarValue> {
     ]
 }
 
+#[inline(always)]
+fn populate_dbsty_docs(dir: &Path, docs: &[SeedDoc]) -> Result<Arc<DbEngine>, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("mkdir dbsty: {e}"))?;
+    let vfs: Arc<dyn StoreVfs> = Arc::new(OsStoreVfs::new(dir.to_path_buf()));
+    let mut opts = DbOptions::default();
+    opts.durability = Durability::Buffered;
+    let db = DbEngine::open(vfs, opts).map_err(|e| format!("dbsty open: {e}"))?;
+    let cols = [
+        ("id", LogicalType::Int64),
+        ("category", LogicalType::Utf8),
+        ("score", LogicalType::Int64),
+        ("title", LogicalType::Utf8),
+        ("body", LogicalType::Utf8),
+    ]
+    .into_iter()
+    .map(|(name, logical_type)| ColumnSpec {
+        name: name.into(),
+        logical_type,
+        nullable: false,
+    })
+    .collect();
+    let mut tx = db.begin_write().map_err(|e| format!("begin write: {e}"))?;
+    tx.create_table("docs", cols, vec![0])
+        .map_err(|e| format!("create table: {e}"))?;
+    for d in docs {
+        tx.put("docs", seed_doc_row(d))
+            .map_err(|e| format!("put: {e}"))?;
+    }
+    tx.commit().map_err(|e| format!("commit: {e}"))?;
+    Ok(db)
+}
+
+#[inline(always)]
+fn populate_sqlite_docs(
+    path: &Path,
+    docs: &[SeedDoc],
+    with_fts5: bool,
+) -> Result<Connection, String> {
+    let mut conn = Connection::open(path).map_err(|e| format!("sqlite open: {e}"))?;
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+         CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT NOT NULL, score INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);",
+    )
+    .map_err(|e| format!("sqlite ddl: {e}"))?;
+    if with_fts5 {
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE docs_fts USING fts5(title, body, content='docs', content_rowid='id');",
+        )
+        .map_err(|e| format!("sqlite fts5 ddl: {e}"))?;
+    }
+    let tx = conn.transaction().map_err(|e| format!("sqlite tx: {e}"))?;
+    {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO docs (id, category, score, title, body) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )
+            .map_err(|e| format!("prep: {e}"))?;
+        for d in docs {
+            stmt.execute(params![d.id, d.category, d.score, d.title, d.body])
+                .map_err(|e| format!("insert: {e}"))?;
+        }
+    }
+    if with_fts5 {
+        tx.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')", [])
+            .map_err(|e| format!("fts5 rebuild: {e}"))?;
+    }
+    tx.commit().map_err(|e| format!("sqlite commit: {e}"))?;
+    Ok(conn)
+}
+
 #[derive(Debug, Deserialize)]
 struct SeedDoc {
     id: i64,
@@ -373,23 +443,6 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     let sqlite_path = bench_dir.join("bench.sqlite");
     let sqlite_ver = format!("{}-bundled", rusqlite::version());
 
-    let doc_cols = || {
-        [
-            ("id", LogicalType::Int64),
-            ("category", LogicalType::Utf8),
-            ("score", LogicalType::Int64),
-            ("title", LogicalType::Utf8),
-            ("body", LogicalType::Utf8),
-        ]
-        .into_iter()
-        .map(|(name, logical_type)| ColumnSpec {
-            name: name.into(),
-            logical_type,
-            nullable: false,
-        })
-        .collect()
-    };
-
     // B1. Batch insert (5,000 rows in one transaction): .dbsty/ (Buffered WAL) vs SQLite WAL (SYNCHRONOUS=NORMAL)
     {
         let insert_cfg = BenchConfig {
@@ -407,18 +460,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
             insert_cfg,
             || {
                 let _ = fs::remove_dir_all(&ins_dir);
-                fs::create_dir_all(&ins_dir).expect("mkdir");
-                let vfs: Arc<dyn StoreVfs> = Arc::new(OsStoreVfs::new(ins_dir.clone()));
-                let mut opts = DbOptions::default();
-                opts.durability = Durability::Buffered;
-                let db = DbEngine::open(vfs, opts).expect("dbsty open");
-                let mut tx = db.begin_write().expect("begin write");
-                tx.create_table("docs", doc_cols(), vec![0])
-                    .expect("create table");
-                for d in &docs {
-                    tx.put("docs", seed_doc_row(d)).expect("put");
-                }
-                tx.commit().expect("commit");
+                let db = populate_dbsty_docs(&ins_dir, &docs).expect("populate dbsty");
                 db.close().expect("close");
                 ProbeOutcome::count(doc_count)
             },
@@ -434,25 +476,7 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
                 let _ = fs::remove_file(&ins_sq);
                 let _ = fs::remove_file(ins_sq.with_extension("sqlite-wal"));
                 let _ = fs::remove_file(ins_sq.with_extension("sqlite-shm"));
-                let mut conn = Connection::open(&ins_sq).expect("sqlite open");
-                conn.execute_batch(
-                    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-                     CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT NOT NULL, score INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);",
-                )
-                .expect("sqlite setup");
-                let tx = conn.transaction().expect("tx");
-                {
-                    let mut stmt = tx
-                        .prepare_cached(
-                            "INSERT INTO docs (id, category, score, title, body) VALUES (?1, ?2, ?3, ?4, ?5)",
-                        )
-                        .expect("prep");
-                    for d in &docs {
-                        stmt.execute(params![d.id, d.category, d.score, d.title, d.body])
-                            .expect("insert");
-                    }
-                }
-                tx.commit().expect("commit");
+                populate_sqlite_docs(&ins_sq, &docs, false).expect("populate sqlite");
                 ProbeOutcome::count(doc_count)
             },
         ));
@@ -467,51 +491,13 @@ pub fn run(fixtures_dir: &Path, cfg: BenchConfig) -> Result<Vec<CaseRecord>, Str
     }
 
     // Prepare persistent populated `.dbsty/` (with `.sidx` BM25F search index) and SQLite WAL + FTS5
-    fs::create_dir_all(&dbsty_path).expect("mkdir dbsty");
-    let vfs: Arc<dyn StoreVfs> = Arc::new(OsStoreVfs::new(dbsty_path.clone()));
-    let mut db_opts = DbOptions::default();
-    db_opts.durability = Durability::Buffered;
-    let db = DbEngine::open(vfs, db_opts).map_err(|e| format!("dbsty open: {e}"))?;
-    {
-        let mut tx = db.begin_write().map_err(|e| format!("begin write: {e}"))?;
-        tx.create_table("docs", doc_cols(), vec![0])
-            .map_err(|e| format!("create table: {e}"))?;
-        for d in &docs {
-            tx.put("docs", seed_doc_row(d))
-                .map_err(|e| format!("put: {e}"))?;
-        }
-        tx.commit().map_err(|e| format!("commit: {e}"))?;
-        db.create_index("docs", "docs_fts", vec![3, 4], IndexKind::Search)
-            .map_err(|e| format!("create search index: {e}"))?;
-        db.flush_and_checkpoint()
-            .map_err(|e| format!("flush_and_checkpoint: {e}"))?;
-    }
+    let db = populate_dbsty_docs(&dbsty_path, &docs)?;
+    db.create_index("docs", "docs_fts", vec![3, 4], IndexKind::Search)
+        .map_err(|e| format!("create search index: {e}"))?;
+    db.flush_and_checkpoint()
+        .map_err(|e| format!("flush_and_checkpoint: {e}"))?;
 
-    let mut sq_conn = Connection::open(&sqlite_path).map_err(|e| format!("sqlite open: {e}"))?;
-    sq_conn
-        .execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
-             CREATE TABLE docs (id INTEGER PRIMARY KEY, category TEXT NOT NULL, score INTEGER NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL);
-             CREATE VIRTUAL TABLE docs_fts USING fts5(title, body, content='docs', content_rowid='id');",
-        )
-        .map_err(|e| format!("sqlite ddl: {e}"))?;
-    {
-        let tx = sq_conn
-            .transaction()
-            .map_err(|e| format!("sqlite tx: {e}"))?;
-        {
-            let mut stmt = tx
-                .prepare("INSERT INTO docs (id, category, score, title, body) VALUES (?1, ?2, ?3, ?4, ?5)")
-                .map_err(|e| format!("prep: {e}"))?;
-            for d in &docs {
-                stmt.execute(params![d.id, d.category, d.score, d.title, d.body])
-                    .map_err(|e| format!("ins: {e}"))?;
-            }
-        }
-        tx.execute("INSERT INTO docs_fts(docs_fts) VALUES('rebuild')", [])
-            .map_err(|e| format!("fts5 rebuild: {e}"))?;
-        tx.commit().map_err(|e| format!("sqlite commit: {e}"))?;
-    }
+    let sq_conn = populate_sqlite_docs(&sqlite_path, &docs, true)?;
 
     // B2. Point lookups by primary key (1,000 lookups)
     {

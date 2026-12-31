@@ -39,6 +39,9 @@ jobs:
             label: windows-x86_64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      EXE: ${{ startsWith(matrix.os, 'windows') && '.exe' || '' }}
+      QUICK_FLAG: ${{ inputs.quick && '--quick' || '' }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -100,8 +103,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          EXE=""
-          if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
           "bench/target/release/stury-bench${EXE}" fixtures
           "bench/target/release/stury-bench${EXE}" fixtures --check
 
@@ -109,13 +110,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          EXE=""
-          if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
           mkdir -p bench/results
-          QUICK_FLAG=""
-          if [ "${{ inputs.quick }}" = "true" ]; then
-            QUICK_FLAG="--quick"
-          fi
           "bench/target/release/stury-bench${EXE}" lib $QUICK_FLAG \
             --json "bench/results/lib-${{ matrix.label }}.json" \
             --md "bench/results/lib-${{ matrix.label }}.md"
@@ -124,12 +119,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          EXE=""
-          if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
-          QUICK_FLAG=""
-          if [ "${{ inputs.quick }}" = "true" ]; then
-            QUICK_FLAG="--quick"
-          fi
           "bench/target/release/stury-bench${EXE}" cli $QUICK_FLAG \
             --stury "target/release-cli/stury${EXE}" \
             --json "bench/results/cli-${{ matrix.label }}.json" \

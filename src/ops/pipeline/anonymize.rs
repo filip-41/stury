@@ -115,7 +115,7 @@ fn value_view_to_string<'a>(view: ValueView<'_>, buf: &'a mut String) -> Option<
             let _ = core::fmt::write(buf, format_args!("{f}"));
         }
         ValueView::Utf8(b) => buf.push_str(core::str::from_utf8(b).ok()?),
-        ValueView::Binary(b) => crate::model::write::encode_hex_lower(b, buf),
+        ValueView::Binary(b) => crate::model::write::encode_hex_lower_sink(b, buf),
         ValueView::Variant(raw) => {
             let (meta, val) = decode_variant_framed(raw)?;
             return variant_ref_to_string(VariantRef::decode(meta, val)?, buf);
@@ -235,402 +235,373 @@ fn redact_column(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn anonymize_column(
-    col: ColumnVector<'static>,
-    path: &mut Vec<String>,
-    anonymizer: &mut Anonymizer,
-    key_bytes: &[u8],
-    salt_tag: Option<&str>,
+struct AnonColCtx<'a> {
+    path: Vec<String>,
+    anonymizer: &'a mut Anonymizer,
+    key_bytes: &'a [u8],
+    salt_tag: Option<&'a str>,
     stage_per_field: bool,
-    entity_vals: Option<&[Option<String>]>,
-    stats: &mut AnonBatchStats,
-    scratch: &mut String,
-    cancel: &dyn CancelToken,
-) -> Result<Option<ColumnVector<'static>>, PipelineError> {
-    if cancel.is_cancelled() {
-        return Err(PipelineError::Cancelled);
-    }
-    let n_rows = col.len();
-    let matched_rule = anonymizer.match_rule(path).cloned();
+    stats: &'a mut AnonBatchStats,
+    scratch: String,
+    cancel: &'a dyn CancelToken,
+}
 
-    // Handle container columns (`Struct` / `List`, including `Constant` containers) safely.
-    let is_const_container = matches!(
-        &col.data,
-        ColumnData::Constant {
-            value: ScalarValue::Struct(_) | ScalarValue::List(_),
-            ..
+impl AnonColCtx<'_> {
+    fn anonymize_column(
+        &mut self,
+        col: ColumnVector<'static>,
+        entity_vals: Option<&[Option<String>]>,
+    ) -> Result<Option<ColumnVector<'static>>, PipelineError> {
+        if self.cancel.is_cancelled() {
+            return Err(PipelineError::Cancelled);
         }
-    );
-    if is_const_container
-        || matches!(
-            col.data,
-            ColumnData::Struct { .. } | ColumnData::List { .. }
-        )
-    {
-        if let Some(ref rule) = matched_rule {
-            match rule.class {
-                AnonClass::Drop => {
-                    stats.columns_dropped += 1;
+        let n_rows = col.len();
+        let matched_rule = self.anonymizer.match_rule(&self.path).cloned();
+
+        // Handle container columns (`Struct` / `List`, including `Constant` containers) safely.
+        let is_const_container = matches!(
+            &col.data,
+            ColumnData::Constant {
+                value: ScalarValue::Struct(_) | ScalarValue::List(_),
+                ..
+            }
+        );
+        if is_const_container
+            || matches!(
+                col.data,
+                ColumnData::Struct { .. } | ColumnData::List { .. }
+            )
+        {
+            if let Some(ref rule) = matched_rule {
+                match rule.class {
+                    AnonClass::Drop => {
+                        self.stats.columns_dropped += 1;
+                        return Ok(None);
+                    }
+                    AnonClass::Keep => return Ok(Some(col)),
+                    AnonClass::Redact => {
+                        return Ok(Some(redact_column(&col, n_rows, self.stats)?));
+                    }
+                    AnonClass::Token => {
+                        return Err(PipelineError::Stage(format!(
+                            "cannot apply token class to container column '{}' (fail-closed)",
+                            format_rule_path(&self.path)
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+
+            let validity = col.validity().cloned();
+            let absent = col.absent().cloned().map(Box::new);
+            let orig_ty = col.logical_type.clone();
+            if is_const_container {
+                let ColumnData::Constant { value, len } = col.data else {
+                    unreachable!()
+                };
+                let target_ty = match (&orig_ty, &value) {
+                    (LogicalType::Struct(fs), ScalarValue::Struct(sv)) => {
+                        let typed: Vec<_> = sv
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (fname, fval))| {
+                                let fty = fs
+                                    .get(i)
+                                    .filter(|(n, _)| n == fname)
+                                    .map(|(_, t)| t.clone())
+                                    .unwrap_or_else(|| fval.logical_type());
+                                (fname.clone(), fty)
+                            })
+                            .collect();
+                        LogicalType::Struct(typed.into())
+                    }
+                    (LogicalType::List(el), _) if **el != LogicalType::Null => orig_ty,
+                    (_, ScalarValue::List(items)) => LogicalType::List(Box::new(
+                        items.iter().fold(LogicalType::Null, |t, it| {
+                            widen_logical_type(&t, &it.logical_type())
+                        }),
+                    )),
+                    _ => value.logical_type(),
+                };
+                if len > 1
+                    && entity_vals.is_some()
+                    && self.anonymizer.has_date_shift_under(&self.path)
+                {
+                    let mut rows = alloc::vec![ScalarValue::Null; len];
+                    for (r, slot) in rows.iter_mut().enumerate() {
+                        if validity.as_ref().is_none_or(|bm| bm.is_valid(r)) {
+                            *slot = value.clone();
+                        }
+                    }
+                    let mut mat =
+                        ColumnVector::try_from_scalars(target_ty, &rows).ok_or_else(|| {
+                            PipelineError::Stage(String::from(
+                                "constant container materialization failed",
+                            ))
+                        })?;
+                    mat.set_validity_and_absent(validity, absent);
+                    return self.anonymize_column(mat, entity_vals);
+                }
+                let valid_rows = (0..len)
+                    .filter(|&r| validity.as_ref().is_none_or(|bm| bm.is_valid(r)))
+                    .count() as u64;
+                let one = ColumnVector::try_from_scalars(target_ty, &[value]).ok_or_else(|| {
+                    PipelineError::Stage(String::from("constant container materialization failed"))
+                })?;
+                let ent_one = entity_vals
+                    .and_then(|e| e.first())
+                    .map(core::slice::from_ref);
+                let saved = core::mem::take(self.stats);
+                let res = self.anonymize_column(one, ent_one);
+                let sub = core::mem::replace(self.stats, saved);
+                let Some(out1) = res? else {
+                    self.stats.columns_dropped += sub.columns_dropped;
                     return Ok(None);
-                }
-                AnonClass::Keep => return Ok(Some(col)),
-                AnonClass::Redact => {
-                    return Ok(Some(redact_column(&col, n_rows, stats)?));
-                }
-                AnonClass::Token => {
-                    return Err(PipelineError::Stage(format!(
-                        "cannot apply token class to container column '{}' (fail-closed)",
-                        format_rule_path(path)
-                    )));
-                }
-                _ => {}
-            }
-        }
-
-        let validity = col.validity().cloned();
-        let absent = col.absent().cloned().map(Box::new);
-        let orig_ty = col.logical_type.clone();
-        if is_const_container {
-            let ColumnData::Constant { value, len } = col.data else {
-                unreachable!()
-            };
-            let target_ty = match (&orig_ty, &value) {
-                (LogicalType::Struct(fs), ScalarValue::Struct(sv)) => {
-                    let typed: Vec<_> = sv
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (fname, fval))| {
-                            let fty = fs
-                                .get(i)
-                                .filter(|(n, _)| n == fname)
-                                .map(|(_, t)| t.clone())
-                                .unwrap_or_else(|| fval.logical_type());
-                            (fname.clone(), fty)
-                        })
-                        .collect();
-                    LogicalType::Struct(typed.into())
-                }
-                (LogicalType::List(el), _) if **el != LogicalType::Null => orig_ty,
-                (_, ScalarValue::List(items)) => {
-                    LogicalType::List(Box::new(items.iter().fold(LogicalType::Null, |t, it| {
-                        widen_logical_type(&t, &it.logical_type())
-                    })))
-                }
-                _ => value.logical_type(),
-            };
-            if len > 1 && entity_vals.is_some() && anonymizer.has_date_shift_under(path) {
-                let mut rows = alloc::vec![ScalarValue::Null; len];
-                for (r, slot) in rows.iter_mut().enumerate() {
-                    if validity.as_ref().is_none_or(|bm| bm.is_valid(r)) {
-                        *slot = value.clone();
-                    }
-                }
-                let mut mat =
-                    ColumnVector::try_from_scalars(target_ty, &rows).ok_or_else(|| {
-                        PipelineError::Stage(String::from(
-                            "constant container materialization failed",
-                        ))
-                    })?;
-                mat.set_validity_and_absent(validity, absent);
-                return anonymize_column(
-                    mat,
-                    path,
-                    anonymizer,
-                    key_bytes,
-                    salt_tag,
-                    stage_per_field,
-                    entity_vals,
-                    stats,
-                    scratch,
-                    cancel,
-                );
-            }
-            let valid_rows = (0..len)
-                .filter(|&r| validity.as_ref().is_none_or(|bm| bm.is_valid(r)))
-                .count() as u64;
-            let one = ColumnVector::try_from_scalars(target_ty, &[value]).ok_or_else(|| {
-                PipelineError::Stage(String::from("constant container materialization failed"))
-            })?;
-            let mut sub = AnonBatchStats::default();
-            let ent_one = entity_vals
-                .and_then(|e| e.first())
-                .map(core::slice::from_ref);
-            let Some(out1) = anonymize_column(
-                one,
-                path,
-                anonymizer,
-                key_bytes,
-                salt_tag,
-                stage_per_field,
-                ent_one,
-                &mut sub,
-                scratch,
-                cancel,
-            )?
-            else {
-                stats.columns_dropped += sub.columns_dropped;
-                return Ok(None);
-            };
-            stats.cells_transformed += sub.cells_transformed.saturating_mul(valid_rows);
-            stats.dates_clamped += sub.dates_clamped.saturating_mul(valid_rows);
-            stats.columns_dropped += sub.columns_dropped;
-            return Ok(Some(ColumnVector::with_validity_and_absent(
-                out1.logical_type.clone(),
-                ColumnData::Constant {
-                    value: out1.slice_row_typed_scalar(0),
-                    len,
-                },
-                validity,
-                absent,
-            )));
-        }
-
-        match col.data {
-            ColumnData::Struct { fields, len } => {
-                let mut new_fields = Vec::with_capacity(fields.len());
-                let mut new_types = Vec::with_capacity(fields.len());
-                for (fname, fcol) in fields {
-                    path.push(String::from(fname.as_ref()));
-                    let res = anonymize_column(
-                        fcol,
-                        path,
-                        anonymizer,
-                        key_bytes,
-                        salt_tag,
-                        stage_per_field,
-                        entity_vals,
-                        stats,
-                        scratch,
-                        cancel,
-                    )?;
-                    path.pop();
-                    if let Some(nf) = res {
-                        new_types.push((fname.clone(), nf.logical_type.clone()));
-                        new_fields.push((fname, nf));
-                    }
-                }
-                let ty = LogicalType::Struct(new_types.into());
+                };
+                self.stats.cells_transformed += sub.cells_transformed.saturating_mul(valid_rows);
+                self.stats.dates_clamped += sub.dates_clamped.saturating_mul(valid_rows);
+                self.stats.columns_dropped += sub.columns_dropped;
                 return Ok(Some(ColumnVector::with_validity_and_absent(
-                    ty,
-                    ColumnData::Struct {
-                        fields: new_fields,
+                    out1.logical_type.clone(),
+                    ColumnData::Constant {
+                        value: out1.slice_row_typed_scalar(0),
                         len,
                     },
                     validity,
                     absent,
                 )));
             }
-            ColumnData::List { offsets, values } => {
-                // Expand per-row entity values to per-element only when needed, padding leading
-                // `offsets[0]` elements so sliced `ColumnData::List` aligns with `values`.
-                let expanded_entity: Option<Vec<Option<String>>> = entity_vals.map(|ev| {
-                    let total_elems = values.len();
-                    let mut out = Vec::with_capacity(total_elems);
-                    let start_pad =
-                        (offsets.first().copied().unwrap_or(0) as usize).min(total_elems);
-                    out.resize(start_pad, None);
-                    for (r, win) in offsets.windows(2).enumerate() {
-                        let count = (win[1].saturating_sub(win[0])) as usize;
-                        let ent = ev.get(r).and_then(|o| o.as_ref());
-                        for _ in 0..count {
-                            out.push(ent.cloned());
+
+            match col.data {
+                ColumnData::Struct { fields, len } => {
+                    let mut new_fields = Vec::with_capacity(fields.len());
+                    let mut new_types = Vec::with_capacity(fields.len());
+                    for (fname, fcol) in fields {
+                        self.path.push(String::from(fname.as_ref()));
+                        let res = self.anonymize_column(fcol, entity_vals)?;
+                        self.path.pop();
+                        if let Some(nf) = res {
+                            new_types.push((fname.clone(), nf.logical_type.clone()));
+                            new_fields.push((fname, nf));
                         }
                     }
-                    out
-                });
-                path.push(String::from("*"));
-                let elem_res = anonymize_column(
-                    *values,
-                    path,
-                    anonymizer,
-                    key_bytes,
-                    salt_tag,
-                    stage_per_field,
-                    expanded_entity.as_deref(),
-                    stats,
-                    scratch,
-                    cancel,
-                )?;
-                path.pop();
-                let (new_offsets, new_values) = match elem_res {
-                    Some(nv) => (offsets, nv),
-                    None => (
-                        alloc::vec![0u32; n_rows + 1],
-                        ColumnVector::new(
-                            LogicalType::Null,
-                            ColumnData::Constant {
-                                value: crate::model::columnar::ScalarValue::Null,
-                                len: 0,
-                            },
+                    let ty = LogicalType::Struct(new_types.into());
+                    return Ok(Some(ColumnVector::with_validity_and_absent(
+                        ty,
+                        ColumnData::Struct {
+                            fields: new_fields,
+                            len,
+                        },
+                        validity,
+                        absent,
+                    )));
+                }
+                ColumnData::List { offsets, values } => {
+                    // Expand per-row entity values to per-element only when needed, padding leading
+                    // `offsets[0]` elements so sliced `ColumnData::List` aligns with `values`.
+                    let expanded_entity: Option<Vec<Option<String>>> = entity_vals.map(|ev| {
+                        let total_elems = values.len();
+                        let mut out = Vec::with_capacity(total_elems);
+                        let start_pad =
+                            (offsets.first().copied().unwrap_or(0) as usize).min(total_elems);
+                        out.resize(start_pad, None);
+                        for (r, win) in offsets.windows(2).enumerate() {
+                            let count = (win[1].saturating_sub(win[0])) as usize;
+                            let ent = ev.get(r).and_then(|o| o.as_ref());
+                            for _ in 0..count {
+                                out.push(ent.cloned());
+                            }
+                        }
+                        out
+                    });
+                    self.path.push(String::from("*"));
+                    let elem_res = self.anonymize_column(*values, expanded_entity.as_deref())?;
+                    self.path.pop();
+                    let (new_offsets, new_values) = match elem_res {
+                        Some(nv) => (offsets, nv),
+                        None => (
+                            alloc::vec![0u32; n_rows + 1],
+                            ColumnVector::new(
+                                LogicalType::Null,
+                                ColumnData::Constant {
+                                    value: crate::model::columnar::ScalarValue::Null,
+                                    len: 0,
+                                },
+                            ),
                         ),
-                    ),
-                };
-                let ty = LogicalType::List(Box::new(new_values.logical_type.clone()));
-                return Ok(Some(ColumnVector::with_validity_and_absent(
-                    ty,
-                    ColumnData::List {
-                        offsets: new_offsets,
-                        values: Box::new(new_values),
-                    },
-                    validity,
-                    absent,
-                )));
+                    };
+                    let ty = LogicalType::List(Box::new(new_values.logical_type.clone()));
+                    return Ok(Some(ColumnVector::with_validity_and_absent(
+                        ty,
+                        ColumnData::List {
+                            offsets: new_offsets,
+                            values: Box::new(new_values),
+                        },
+                        validity,
+                        absent,
+                    )));
+                }
+                _ => unreachable!(),
             }
-            _ => unreachable!(),
         }
-    }
 
-    let Some(rule) = matched_rule else {
-        // Unmatched column: O(1) zero-copy passthrough preserving exact logical type.
-        return Ok(Some(col));
-    };
+        let Some(rule) = matched_rule else {
+            // Unmatched column: O(1) zero-copy passthrough preserving exact logical type.
+            return Ok(Some(col));
+        };
 
-    let effective_per_field = rule.per_field || stage_per_field;
-    let ty = &col.logical_type;
-    let path_slice: &[String] = path;
-    let date_shift = |max_days: i32| {
-        let static_shift = entity_vals.is_none().then(|| {
-            compute_date_shift(
-                key_bytes,
-                salt_tag,
-                effective_per_field,
-                path_slice,
-                max_days,
-                None,
-            )
-        });
-        move |r: usize| {
-            static_shift.unwrap_or_else(|| {
+        let effective_per_field = rule.per_field || self.stage_per_field;
+        let ty = &col.logical_type;
+        let (key_bytes, salt_tag, path_slice) =
+            (self.key_bytes, self.salt_tag, self.path.as_slice());
+        let date_shift = |max_days: i32| {
+            let static_shift = entity_vals.is_none().then(|| {
                 compute_date_shift(
                     key_bytes,
                     salt_tag,
                     effective_per_field,
                     path_slice,
                     max_days,
-                    entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref())),
+                    None,
                 )
-            })
-        }
-    };
-
-    match &rule.class {
-        AnonClass::Drop => {
-            stats.columns_dropped += 1;
-            Ok(None)
-        }
-        AnonClass::Keep => Ok(Some(col)),
-        AnonClass::Redact => Ok(Some(redact_column(&col, n_rows, stats)?)),
-        AnonClass::DateShift { max_days } if matches!(ty.unwrap_dict(), LogicalType::Date32) => {
-            let shift_for = date_shift(*max_days);
-            let dec = col.decode();
-            let (vals, valid) = build_nullable_flat(n_rows, 0i32, |r| {
-                let Some(ValueView::Date32(d)) = dec.row_view(r) else {
-                    return None;
-                };
-                let shifted = i64::from(d) + i64::from(shift_for(r));
-                let clamped = shifted.clamp(MIN_CIVIL_DAYS, MAX_CIVIL_DAYS);
-                stats.dates_clamped += u64::from(clamped != shifted);
-                stats.cells_transformed += 1;
-                Some(clamped as i32)
             });
-            Ok(Some(ColumnVector::with_validity(
-                LogicalType::Date32,
-                ColumnData::FlatI32(vals),
-                valid,
-            )))
-        }
-        AnonClass::DateShift { max_days }
-            if matches!(ty.unwrap_dict(), LogicalType::Timestamp64 { .. }) =>
-        {
-            let LogicalType::Timestamp64 { unit, tz_id } = *ty.unwrap_dict() else {
-                unreachable!()
-            };
-            let ticks_per_day: i128 = match unit {
-                TimeUnit::Second => 86_400,
-                TimeUnit::Millisecond => 86_400_000,
-                TimeUnit::Microsecond => 86_400_000_000,
-                TimeUnit::Nanosecond => 86_400_000_000_000,
-            };
-            let min_ticks = (i128::from(MIN_CIVIL_DAYS) * ticks_per_day).max(i128::from(i64::MIN));
-            let max_ticks = (i128::from(MAX_CIVIL_DAYS) * ticks_per_day + (ticks_per_day - 1))
-                .min(i128::from(i64::MAX));
-            let shift_for = date_shift(*max_days);
-            let dec = col.decode();
-            let (vals, valid) = build_nullable_flat(n_rows, 0i64, |r| {
-                let Some(ValueView::Timestamp64 { ticks, .. }) = dec.row_view(r) else {
-                    return None;
-                };
-                let shifted = i128::from(ticks) + i128::from(shift_for(r)) * ticks_per_day;
-                let clamped = shifted.clamp(min_ticks, max_ticks);
-                stats.dates_clamped += u64::from(clamped != shifted);
-                stats.cells_transformed += 1;
-                Some(clamped as i64)
-            });
-            Ok(Some(ColumnVector::with_validity(
-                LogicalType::Timestamp64 { unit, tz_id },
-                ColumnData::FlatI64(vals),
-                valid,
-            )))
-        }
-        AnonClass::NumericBucket { width } => {
-            let dec = col.decode();
-            let (vals, valid) = build_nullable_flat(n_rows, 0.0f64, |r| {
-                let v = dec
-                    .row_view(r)
-                    .or_else(|| dec.row_variant_ref(r).and_then(variant_ref_to_scalar_view))
-                    .and_then(value_view_to_f64)?;
-                let bucketed = anon_numeric_bucket(v, *width)?;
-                stats.cells_transformed += 1;
-                Some(bucketed)
-            });
-            Ok(Some(ColumnVector::with_validity(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vals),
-                valid,
-            )))
-        }
-        AnonClass::NumericJitter { rel } => {
-            let dec = col.decode();
-            let scope = build_scope(salt_tag, effective_per_field, path);
-            let (vals, valid) = build_nullable_flat(n_rows, 0.0f64, |r| {
-                let raw = row_raw_str(&dec, r, scratch)?;
-                let jittered = anon_numeric_jitter(key_bytes, &scope, raw, *rel)?;
-                stats.cells_transformed += 1;
-                Some(jittered)
-            });
-            Ok(Some(ColumnVector::with_validity(
-                LogicalType::Float64,
-                ColumnData::FlatF64(vals),
-                valid,
-            )))
-        }
-        _ => {
-            // String-output classes: Email, Ipv4, Ipv6, Uuid, Phone, StringShape, Token,
-            // or DateShift on Utf8. Built directly into `StringView` with zero `ScalarValue` copy.
-            let dec = col.decode();
-            let mut packer = StringViewPacker::with_capacity(n_rows, PackGrowth::DEFAULT_FIXED_1M);
-            let mut valid = None;
-            for r in 0..n_rows {
-                if (r & 127) == 0 && cancel.is_cancelled() {
-                    return Err(PipelineError::Cancelled);
-                }
-                let Some(raw_str) = row_raw_str(&dec, r, scratch) else {
-                    push_utf8_opt(&mut packer, &mut valid, None)?;
-                    continue;
-                };
-                let ent = entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref()));
-                let (replaced, _, clamped, changed) =
-                    anonymizer.transform_str_with_status(&rule, path, raw_str, ent);
-                if clamped {
-                    stats.dates_clamped += 1;
-                }
-                if changed {
-                    stats.cells_transformed += 1;
-                }
-                push_utf8_opt(&mut packer, &mut valid, replaced.as_deref())?;
+            move |r: usize| {
+                static_shift.unwrap_or_else(|| {
+                    compute_date_shift(
+                        key_bytes,
+                        salt_tag,
+                        effective_per_field,
+                        path_slice,
+                        max_days,
+                        entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref())),
+                    )
+                })
             }
-            Ok(Some(finish_utf8_packer(packer, valid)?))
+        };
+
+        match &rule.class {
+            AnonClass::Drop => {
+                self.stats.columns_dropped += 1;
+                Ok(None)
+            }
+            AnonClass::Keep => Ok(Some(col)),
+            AnonClass::Redact => Ok(Some(redact_column(&col, n_rows, self.stats)?)),
+            AnonClass::DateShift { max_days }
+                if matches!(ty.unwrap_dict(), LogicalType::Date32) =>
+            {
+                let shift_for = date_shift(*max_days);
+                let dec = col.decode();
+                let (vals, valid) = build_nullable_flat(n_rows, 0i32, |r| {
+                    let Some(ValueView::Date32(d)) = dec.row_view(r) else {
+                        return None;
+                    };
+                    let shifted = i64::from(d) + i64::from(shift_for(r));
+                    let clamped = shifted.clamp(MIN_CIVIL_DAYS, MAX_CIVIL_DAYS);
+                    self.stats.dates_clamped += u64::from(clamped != shifted);
+                    self.stats.cells_transformed += 1;
+                    Some(clamped as i32)
+                });
+                Ok(Some(ColumnVector::with_validity(
+                    LogicalType::Date32,
+                    ColumnData::FlatI32(vals),
+                    valid,
+                )))
+            }
+            AnonClass::DateShift { max_days }
+                if matches!(ty.unwrap_dict(), LogicalType::Timestamp64 { .. }) =>
+            {
+                let LogicalType::Timestamp64 { unit, tz_id } = *ty.unwrap_dict() else {
+                    unreachable!()
+                };
+                let ticks_per_day: i128 = match unit {
+                    TimeUnit::Second => 86_400,
+                    TimeUnit::Millisecond => 86_400_000,
+                    TimeUnit::Microsecond => 86_400_000_000,
+                    TimeUnit::Nanosecond => 86_400_000_000_000,
+                };
+                let min_ticks =
+                    (i128::from(MIN_CIVIL_DAYS) * ticks_per_day).max(i128::from(i64::MIN));
+                let max_ticks = (i128::from(MAX_CIVIL_DAYS) * ticks_per_day + (ticks_per_day - 1))
+                    .min(i128::from(i64::MAX));
+                let shift_for = date_shift(*max_days);
+                let dec = col.decode();
+                let (vals, valid) = build_nullable_flat(n_rows, 0i64, |r| {
+                    let Some(ValueView::Timestamp64 { ticks, .. }) = dec.row_view(r) else {
+                        return None;
+                    };
+                    let shifted = i128::from(ticks) + i128::from(shift_for(r)) * ticks_per_day;
+                    let clamped = shifted.clamp(min_ticks, max_ticks);
+                    self.stats.dates_clamped += u64::from(clamped != shifted);
+                    self.stats.cells_transformed += 1;
+                    Some(clamped as i64)
+                });
+                Ok(Some(ColumnVector::with_validity(
+                    LogicalType::Timestamp64 { unit, tz_id },
+                    ColumnData::FlatI64(vals),
+                    valid,
+                )))
+            }
+            AnonClass::NumericBucket { width } => {
+                let dec = col.decode();
+                let (vals, valid) = build_nullable_flat(n_rows, 0.0f64, |r| {
+                    let v = dec
+                        .row_view(r)
+                        .or_else(|| dec.row_variant_ref(r).and_then(variant_ref_to_scalar_view))
+                        .and_then(value_view_to_f64)?;
+                    let bucketed = anon_numeric_bucket(v, *width)?;
+                    self.stats.cells_transformed += 1;
+                    Some(bucketed)
+                });
+                Ok(Some(ColumnVector::with_validity(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(vals),
+                    valid,
+                )))
+            }
+            AnonClass::NumericJitter { rel } => {
+                let dec = col.decode();
+                let scope = build_scope(salt_tag, effective_per_field, path_slice);
+                let (vals, valid) = build_nullable_flat(n_rows, 0.0f64, |r| {
+                    let raw = row_raw_str(&dec, r, &mut self.scratch)?;
+                    let jittered = anon_numeric_jitter(key_bytes, &scope, raw, *rel)?;
+                    self.stats.cells_transformed += 1;
+                    Some(jittered)
+                });
+                Ok(Some(ColumnVector::with_validity(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(vals),
+                    valid,
+                )))
+            }
+            _ => {
+                // String-output classes: Email, Ipv4, Ipv6, Uuid, Phone, StringShape, Token,
+                // or DateShift on Utf8. Built directly into `StringView` with zero `ScalarValue` copy.
+                let dec = col.decode();
+                let mut packer =
+                    StringViewPacker::with_capacity(n_rows, PackGrowth::DEFAULT_FIXED_1M);
+                let mut valid = None;
+                for r in 0..n_rows {
+                    if (r & 127) == 0 && self.cancel.is_cancelled() {
+                        return Err(PipelineError::Cancelled);
+                    }
+                    let Some(raw_str) = row_raw_str(&dec, r, &mut self.scratch) else {
+                        push_utf8_opt(&mut packer, &mut valid, None)?;
+                        continue;
+                    };
+                    let ent = entity_vals.and_then(|v| v.get(r).and_then(|o| o.as_deref()));
+                    let (replaced, _, clamped, changed) = self
+                        .anonymizer
+                        .transform_str_with_status(&rule, &self.path, raw_str, ent);
+                    if clamped {
+                        self.stats.dates_clamped += 1;
+                    }
+                    if changed {
+                        self.stats.cells_transformed += 1;
+                    }
+                    push_utf8_opt(&mut packer, &mut valid, replaced.as_deref())?;
+                }
+                Ok(Some(finish_utf8_packer(packer, valid)?))
+            }
         }
     }
 }
@@ -681,24 +652,21 @@ pub(crate) fn anonymize_batch_in_process(
     let mut out_cols = Vec::with_capacity(batch.columns.len());
     let mut out_names = Vec::with_capacity(col_names.len());
     let mut out_schema = Vec::with_capacity(schema.len());
-    let mut scratch = String::new();
-    let mut path = Vec::with_capacity(4);
+    let mut ctx = AnonColCtx {
+        path: Vec::with_capacity(4),
+        anonymizer,
+        key_bytes,
+        salt_tag,
+        stage_per_field,
+        stats,
+        scratch: String::new(),
+        cancel,
+    };
 
     for (col, name) in batch.columns.into_iter().zip(col_names.iter()) {
-        path.clear();
-        path.push(name.clone());
-        if let Some(new_col) = anonymize_column(
-            col,
-            &mut path,
-            anonymizer,
-            key_bytes,
-            salt_tag,
-            stage_per_field,
-            entity_vals.as_deref(),
-            stats,
-            &mut scratch,
-            cancel,
-        )? {
+        ctx.path.clear();
+        ctx.path.push(name.clone());
+        if let Some(new_col) = ctx.anonymize_column(col, entity_vals.as_deref())? {
             out_schema.push(new_col.logical_type.clone());
             out_cols.push(new_col);
             out_names.push(name.clone());

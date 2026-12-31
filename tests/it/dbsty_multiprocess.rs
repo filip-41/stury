@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use stury::host::{OsStoreVfs, StoreVfs, os_seed};
+use crate::common::mocks::TempDir;
+use stury::host::{OsStoreVfs, StoreVfs};
 use stury::model::columnar::{LogicalType, ScalarValue};
 use stury::ops::store::{ColumnSpec, DbEngine, DbError, DbOptions};
 
@@ -31,6 +32,14 @@ fn user_cols() -> Vec<ColumnSpec> {
     ]
 }
 
+fn user_row(id: i64, name: impl Into<String>, score: f64) -> Vec<ScalarValue> {
+    vec![
+        ScalarValue::Int64(id),
+        ScalarValue::Utf8(name.into()),
+        ScalarValue::Float64(score),
+    ]
+}
+
 fn test_opts() -> DbOptions {
     let mut o = DbOptions::read_write();
     (
@@ -41,11 +50,36 @@ fn test_opts() -> DbOptions {
     o
 }
 
+fn ro_opts(busy_timeout_ms: u64) -> DbOptions {
+    let mut o = DbOptions::read_only();
+    o.busy_timeout_ms = busy_timeout_ms;
+    o
+}
+
+fn open_seeded_db(
+    tag: &str,
+    table: &str,
+    seed_row: Vec<ScalarValue>,
+    checkpoint: bool,
+) -> (TempDir, Arc<OsStoreVfs>, Arc<DbEngine>) {
+    let dir = TempDir::new(tag);
+    let vfs = Arc::new(OsStoreVfs::new(dir.root().to_path_buf()));
+    let rw = DbEngine::open(vfs.clone(), test_opts()).unwrap();
+    let mut w = rw.begin_write().unwrap();
+    w.create_table(table, user_cols(), vec![0]).unwrap();
+    w.put(table, seed_row).unwrap();
+    let seq = w.commit().unwrap();
+    assert_eq!(seq, 1);
+    if checkpoint {
+        rw.flush_and_checkpoint().unwrap();
+    }
+    (dir, vfs, rw)
+}
+
 #[test]
 fn busy_timeout_waits_for_lock_and_gc_lock() {
-    let base = std::env::temp_dir().join(format!("stury-busy-{:016x}", os_seed()));
-    std::fs::create_dir_all(&base).unwrap();
-    let vfs = Arc::new(OsStoreVfs::new(base.clone()));
+    let dir = TempDir::new("dbsty-busy");
+    let vfs = Arc::new(OsStoreVfs::new(dir.root().to_path_buf()));
     {
         let db = DbEngine::open(vfs.clone(), test_opts()).unwrap();
         db.close().unwrap();
@@ -77,36 +111,15 @@ fn busy_timeout_waits_for_lock_and_gc_lock() {
         std::thread::sleep(Duration::from_millis(40));
         drop(gc_guard);
     });
-    let mut ro_opts = DbOptions::read_only();
-    ro_opts.busy_timeout_ms = 2_000;
-    let ro = DbEngine::open_read_only(vfs.clone(), ro_opts).unwrap();
+    let ro = DbEngine::open_read_only(vfs.clone(), ro_opts(2_000)).unwrap();
     releaser2.join().unwrap();
     ro.close().unwrap();
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
 fn multithread_os_rw_writer_and_ro_readers_stress() {
-    let base = std::env::temp_dir().join(format!("stury-mp-stress-{:016x}", os_seed()));
-    std::fs::create_dir_all(&base).unwrap();
-    let vfs = Arc::new(OsStoreVfs::new(base.clone()));
-    let rw = DbEngine::open(vfs.clone(), test_opts()).unwrap();
-    {
-        let mut w = rw.begin_write().unwrap();
-        w.create_table("events", user_cols(), vec![0]).unwrap();
-        w.put(
-            "events",
-            vec![
-                ScalarValue::Int64(0),
-                ScalarValue::Utf8("seed".into()),
-                ScalarValue::Float64(0.0),
-            ],
-        )
-        .unwrap();
-        w.commit().unwrap();
-        rw.flush_and_checkpoint().unwrap();
-    }
+    let (_dir, vfs, rw) =
+        open_seeded_db("dbsty-mp-stress", "events", user_row(0, "seed", 0.0), true);
 
     let done = Arc::new(AtomicBool::new(false));
     let writer_db = Arc::clone(&rw);
@@ -114,25 +127,11 @@ fn multithread_os_rw_writer_and_ro_readers_stress() {
     let writer = std::thread::spawn(move || {
         for i in 1..=25i64 {
             let mut w = writer_db.begin_write().unwrap();
-            w.put(
-                "events",
-                vec![
-                    ScalarValue::Int64(i),
-                    ScalarValue::Utf8(format!("ev_{i}")),
-                    ScalarValue::Float64(i as f64),
-                ],
-            )
-            .unwrap();
-            if i % 3 == 0 {
-                w.put(
-                    "events",
-                    vec![
-                        ScalarValue::Int64(0),
-                        ScalarValue::Utf8(format!("head_{i}")),
-                        ScalarValue::Float64(i as f64),
-                    ],
-                )
+            w.put("events", user_row(i, format!("ev_{i}"), i as f64))
                 .unwrap();
+            if i % 3 == 0 {
+                w.put("events", user_row(0, format!("head_{i}"), i as f64))
+                    .unwrap();
             }
             w.commit().unwrap();
             if i % 5 == 0 {
@@ -148,9 +147,8 @@ fn multithread_os_rw_writer_and_ro_readers_stress() {
         let vfs_r = Arc::clone(&vfs);
         let done_r = Arc::clone(&done);
         readers.push(std::thread::spawn(move || {
-            let mut ro_opts = DbOptions::read_only();
-            ro_opts.busy_timeout_ms = 5_000;
-            let ro = DbEngine::open_read_only(vfs_r.clone(), ro_opts.clone()).unwrap();
+            let opts = ro_opts(5_000);
+            let ro = DbEngine::open_read_only(vfs_r.clone(), opts.clone()).unwrap();
             let pinned = ro.begin_read().unwrap();
             let pinned_seq = pinned.read_seq();
             let pinned_head = pinned.get("events", &[ScalarValue::Int64(0)]).unwrap();
@@ -161,7 +159,7 @@ fn multithread_os_rw_writer_and_ro_readers_stress() {
                 assert!(s.read_seq() >= last_seq);
                 last_seq = s.read_seq();
                 assert!(s.get("events", &[ScalarValue::Int64(0)]).unwrap().is_some());
-                let ro2 = DbEngine::open_read_only(vfs_r.clone(), ro_opts.clone()).unwrap();
+                let ro2 = DbEngine::open_read_only(vfs_r.clone(), opts.clone()).unwrap();
                 assert!(
                     ro2.begin_read()
                         .unwrap()
@@ -196,35 +194,18 @@ fn multithread_os_rw_writer_and_ro_readers_stress() {
         ScalarValue::Utf8("ev_25".into())
     );
     rw.close().unwrap();
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
 fn concurrent_begin_read_and_refresh_never_mismatches_seq_and_view() {
-    let base = std::env::temp_dir().join(format!("stury-refresh-seq-{:016x}", os_seed()));
-    std::fs::create_dir_all(&base).unwrap();
-    let vfs = Arc::new(OsStoreVfs::new(base.clone()));
-    let rw = DbEngine::open(vfs.clone(), test_opts()).unwrap();
-    {
-        let mut w = rw.begin_write().unwrap();
-        w.create_table("seqtbl", user_cols(), vec![0]).unwrap();
-        w.put(
-            "seqtbl",
-            vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Utf8("seq_1".into()),
-                ScalarValue::Float64(1.0),
-            ],
-        )
-        .unwrap();
-        let seq = w.commit().unwrap();
-        assert_eq!(seq, 1);
-        rw.flush_and_checkpoint().unwrap();
-    }
+    let (_dir, vfs, rw) = open_seeded_db(
+        "dbsty-refresh-seq",
+        "seqtbl",
+        user_row(1, "seq_1", 1.0),
+        true,
+    );
 
-    let mut ro_opts = DbOptions::read_only();
-    ro_opts.busy_timeout_ms = 5_000;
-    let ro = DbEngine::open_read_only(vfs.clone(), ro_opts).unwrap();
+    let ro = DbEngine::open_read_only(vfs.clone(), ro_opts(5_000)).unwrap();
     let done = Arc::new(AtomicBool::new(false));
 
     let rw_c = Arc::clone(&rw);
@@ -232,15 +213,8 @@ fn concurrent_begin_read_and_refresh_never_mismatches_seq_and_view() {
     let writer = std::thread::spawn(move || {
         for i in 2..=40i64 {
             let mut w = rw_c.begin_write().unwrap();
-            w.put(
-                "seqtbl",
-                vec![
-                    ScalarValue::Int64(1),
-                    ScalarValue::Utf8(format!("seq_{i}")),
-                    ScalarValue::Float64(i as f64),
-                ],
-            )
-            .unwrap();
+            w.put("seqtbl", user_row(1, format!("seq_{i}"), i as f64))
+                .unwrap();
             let seq = w.commit().unwrap();
             assert_eq!(seq, i as u64);
             if i % 2 == 0 {
@@ -285,35 +259,15 @@ fn concurrent_begin_read_and_refresh_never_mismatches_seq_and_view() {
     }
     ro.close().unwrap();
     rw.close().unwrap();
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
 fn concurrent_ro_close_and_refresh_is_safe() {
-    let base = std::env::temp_dir().join(format!("stury-close-ref-{:016x}", os_seed()));
-    std::fs::create_dir_all(&base).unwrap();
-    let vfs = Arc::new(OsStoreVfs::new(base.clone()));
-    {
-        let rw = DbEngine::open(vfs.clone(), test_opts()).unwrap();
-        let mut w = rw.begin_write().unwrap();
-        w.create_table("t", user_cols(), vec![0]).unwrap();
-        w.put(
-            "t",
-            vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Utf8("seed".into()),
-                ScalarValue::Float64(1.0),
-            ],
-        )
-        .unwrap();
-        w.commit().unwrap();
-        rw.close().unwrap();
-    }
+    let (_dir, vfs, rw) = open_seeded_db("dbsty-close-ref", "t", user_row(1, "seed", 1.0), false);
+    rw.close().unwrap();
 
     for _ in 0..20 {
-        let mut ro_opts = DbOptions::read_only();
-        ro_opts.busy_timeout_ms = 2_000;
-        let ro = DbEngine::open_read_only(vfs.clone(), ro_opts).unwrap();
+        let ro = DbEngine::open_read_only(vfs.clone(), ro_opts(2_000)).unwrap();
         let ro_c = Arc::clone(&ro);
         let ro_r = Arc::clone(&ro);
         let closer = std::thread::spawn(move || {
@@ -330,31 +284,11 @@ fn concurrent_ro_close_and_refresh_is_safe() {
         assert_eq!(ro.state(), stury::ops::store::EngineState::Closed);
         assert!(vfs.try_lock_exclusive("GC.lock").is_ok());
     }
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
 fn open_read_only_racing_with_wal_rollover() {
-    let base = std::env::temp_dir().join(format!("stury-wal-roll-{:016x}", os_seed()));
-    std::fs::create_dir_all(&base).unwrap();
-    let vfs = Arc::new(OsStoreVfs::new(base.clone()));
-    let rw = DbEngine::open(vfs.clone(), test_opts()).unwrap();
-    {
-        let mut w = rw.begin_write().unwrap();
-        w.create_table("roll", user_cols(), vec![0]).unwrap();
-        w.put(
-            "roll",
-            vec![
-                ScalarValue::Int64(0),
-                ScalarValue::Utf8("init".into()),
-                ScalarValue::Float64(0.0),
-            ],
-        )
-        .unwrap();
-        w.commit().unwrap();
-        rw.flush_and_checkpoint().unwrap();
-    }
+    let (_dir, vfs, rw) = open_seeded_db("dbsty-wal-roll", "roll", user_row(0, "init", 0.0), true);
 
     let done = Arc::new(AtomicBool::new(false));
     let rw_w = Arc::clone(&rw);
@@ -362,15 +296,8 @@ fn open_read_only_racing_with_wal_rollover() {
     let writer = std::thread::spawn(move || {
         for i in 1..=30i64 {
             let mut w = rw_w.begin_write().unwrap();
-            w.put(
-                "roll",
-                vec![
-                    ScalarValue::Int64(i),
-                    ScalarValue::Utf8(format!("r_{i}")),
-                    ScalarValue::Float64(i as f64),
-                ],
-            )
-            .unwrap();
+            w.put("roll", user_row(i, format!("r_{i}"), i as f64))
+                .unwrap();
             w.commit().unwrap();
             rw_w.flush_and_checkpoint().unwrap();
         }
@@ -379,9 +306,7 @@ fn open_read_only_racing_with_wal_rollover() {
 
     let mut opens = 0usize;
     while !done.load(Ordering::Acquire) {
-        let mut ro_opts = DbOptions::read_only();
-        ro_opts.busy_timeout_ms = 5_000;
-        let ro = DbEngine::open_read_only(vfs.clone(), ro_opts).unwrap();
+        let ro = DbEngine::open_read_only(vfs.clone(), ro_opts(5_000)).unwrap();
         assert!(
             ro.begin_read()
                 .unwrap()
@@ -396,33 +321,15 @@ fn open_read_only_racing_with_wal_rollover() {
     assert!(opens > 0);
     assert!(rw.verify().is_ok());
     rw.close().unwrap();
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[cfg(feature = "cli")]
 #[test]
 fn real_multiprocess_lock_contention_smoke() {
-    use std::process::Command;
+    use crate::common::cli::cli_ok_contains;
 
-    let base = std::env::temp_dir().join(format!("stury-proc-lock-{:016x}", os_seed()));
-    std::fs::create_dir_all(&base).unwrap();
-    let vfs = Arc::new(OsStoreVfs::new(base.clone()));
-    {
-        let rw = DbEngine::open(vfs.clone(), test_opts()).unwrap();
-        let mut w = rw.begin_write().unwrap();
-        w.create_table("p", user_cols(), vec![0]).unwrap();
-        w.put(
-            "p",
-            vec![
-                ScalarValue::Int64(1),
-                ScalarValue::Utf8("ok".into()),
-                ScalarValue::Float64(1.0),
-            ],
-        )
-        .unwrap();
-        w.commit().unwrap();
-        rw.close().unwrap();
-    }
+    let (dir, vfs, rw) = open_seeded_db("dbsty-proc-lock", "p", user_row(1, "ok", 1.0), false);
+    rw.close().unwrap();
 
     // Hold exclusive GC.lock briefly while a child `stury db status` waits via busy_timeout_ms.
     let gc_guard = vfs.try_lock_exclusive("GC.lock").unwrap();
@@ -430,20 +337,6 @@ fn real_multiprocess_lock_contention_smoke() {
         std::thread::sleep(Duration::from_millis(80));
         drop(gc_guard);
     });
-    let bin = env!("CARGO_BIN_EXE_stury");
-    let out = Command::new(bin)
-        .args(["db", "status", &base.to_string_lossy()])
-        .output()
-        .expect("spawn stury db status");
+    cli_ok_contains(&["db", "status", &dir.root_s()], None, &["\"p\""]);
     releaser.join().unwrap();
-    assert!(
-        out.status.success(),
-        "stury db status failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("\"p\""), "{stdout}");
-
-    let _ = std::fs::remove_dir_all(&base);
 }

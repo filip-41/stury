@@ -546,16 +546,7 @@ impl<'a> Binder<'a> {
             &scope,
         );
         let vis = scope.cols.len();
-        let rec = self.apply_order_limit(
-            rec,
-            &scope,
-            &so.order_by,
-            so.order_by_all,
-            so.limit,
-            so.offset,
-            &[],
-            vis,
-        )?;
+        let rec = self.apply_order_limit(rec, &scope, &so.order_limit, &[], vis)?;
         Ok((rec, scope))
     }
 
@@ -751,16 +742,7 @@ impl<'a> Binder<'a> {
                 self.add_distinct(j, &out_scope)
             }
         };
-        let cur = self.apply_order_limit(
-            cur,
-            &out_scope,
-            &so.order_by,
-            so.order_by_all,
-            so.limit,
-            so.offset,
-            &[],
-            ncols,
-        )?;
+        let cur = self.apply_order_limit(cur, &out_scope, &so.order_limit, &[], ncols)?;
         Ok((cur, out_scope))
     }
 
@@ -1007,7 +989,11 @@ impl<'a> Binder<'a> {
         let has_agg = !matches!(sel.group_by, GroupByClause::None)
             || sel.having.is_some()
             || expanded.iter().any(|(e, _)| expr_contains_agg(e))
-            || sel.order_by.iter().any(|o| expr_contains_agg(&o.expr))
+            || sel
+                .order_limit
+                .order_by
+                .iter()
+                .any(|o| expr_contains_agg(&o.expr))
             || sel.qualify.as_ref().is_some_and(expr_contains_agg);
         let (items, eff_order_by, eff_qualify) = if has_agg {
             let (agg_id, agg_scope, post_items, post_having, post_order, post_qualify) =
@@ -1019,25 +1005,25 @@ impl<'a> Binder<'a> {
             }
             (post_items, post_order, post_qualify)
         } else {
-            (expanded, sel.order_by.clone(), sel.qualify.clone())
+            (
+                expanded,
+                sel.order_limit.order_by.clone(),
+                sel.qualify.clone(),
+            )
         };
-        self.bind_post_agg_stages(cur, scope, sel, &items, &eff_order_by, eff_qualify.as_ref())
+        self.bind_post_agg_stages(cur, scope, sel, &items, eff_order_by, eff_qualify.as_ref())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_order_limit(
         &mut self,
         mut cur: PlanId,
         scope: &Scope,
-        order_by: &[OrderByItem],
-        order_by_all: Option<(bool, Option<bool>)>,
-        limit: Option<usize>,
-        offset: usize,
+        ol: &OrderLimit,
         hidden_order_cols: &[Option<usize>],
         visible_count: usize,
     ) -> Result<PlanId, SqlError> {
-        let expanded_all = expand_order_by_all(order_by_all, visible_count);
-        let eff_order_by = expanded_all.as_deref().unwrap_or(order_by);
+        let expanded_all = expand_order_by_all(ol.order_by_all, visible_count);
+        let eff_order_by = expanded_all.as_deref().unwrap_or(&ol.order_by);
         let mut work = scope.clone();
         let keys = if !eff_order_by.is_empty() {
             let (keys, extra_exprs, extra_cols) =
@@ -1047,7 +1033,8 @@ impl<'a> Binder<'a> {
         } else {
             Vec::new()
         };
-        cur = crate::lang::emit_order_limit(cur, keys, limit, offset, |op| self.add(op, &work));
+        cur =
+            crate::lang::emit_order_limit(cur, keys, ol.limit, ol.offset, |op| self.add(op, &work));
         if work.cols.len() > scope.cols.len() {
             cur = self.add_col_project(cur, 0..scope.cols.len(), scope);
         }

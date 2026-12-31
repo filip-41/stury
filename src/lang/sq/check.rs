@@ -978,14 +978,17 @@ impl<'a> Checker<'a> {
 
     fn check_for_block(&mut self, fb: &mut ForBlock) -> Result<(), SqError> {
         let et = elem_ty(self.check_expr(&mut fb.source)?.1);
-        self.check_lim_off(&mut fb.limit, &mut fb.offset)?;
+        self.check_lim_off(&mut fb.tail.limit, &mut fb.tail.offset)?;
         let prev = core::mem::replace(&mut self.in_row_scope, true);
         let res = self.with_scope(|ck| {
             let mut rv = pat_vars(&fb.pat);
             ck.bind_val(&fb.pat, et, false)?;
-            ck.sv_opt(fb.header_where.as_mut(), "header 'where' condition")?;
-            ck.check_clauses(&mut fb.clauses, Some(&mut rv))?;
-            fb.order_by.iter_mut().try_for_each(|k| ck.sv(&mut k.expr, "'order by' key"))?;
+            ck.sv_opt(fb.tail.header_where.as_mut(), "header 'where' condition")?;
+            ck.check_clauses(&mut fb.tail.clauses, Some(&mut rv))?;
+            fb.tail
+                .order_by
+                .iter_mut()
+                .try_for_each(|k| ck.sv(&mut k.expr, "'order by' key"))?;
             match &mut fb.terminal {
                 ForTerminal::Yield(e) => {
                     if let ExprKind::Ident(n) = &e.kind
@@ -1015,18 +1018,13 @@ impl<'a> Checker<'a> {
             (None, Some(ni)) => self.check_expr(ni)?.1,
             (None, None) => None,
         };
-        let keys: &mut [GroupKey] = match &mut gb.by {
-            GroupByMode::Plain(ks) | GroupByMode::Rollup(ks) => ks,
-            GroupByMode::Cube(ks) => {
-                let n = ks.len();
-                let m = format!("cube(...) supports at most {MAX_CUBE_KEYS} keys, got {n}");
-                self.fail_if(n > MAX_CUBE_KEYS, gb.span.start, &m)?;
-                ks
-            }
-            GroupByMode::GroupingSets { keys, .. } => keys,
-        };
+        if let GroupByMode::Cube(ks) = &gb.by {
+            let n = ks.len();
+            let m = format!("cube(...) supports at most {MAX_CUBE_KEYS} keys, got {n}");
+            self.fail_if(n > MAX_CUBE_KEYS, gb.span.start, &m)?;
+        }
         let mut binds = Vec::new();
-        for k in keys.iter_mut() {
+        for k in gb.by.keys_mut() {
             let kt = self.check_val(&mut k.expr, "group by key must be a single scalar value")?;
             if let Some(a) = &k.alias {
                 binds.push((a.clone(), kt, k.span.start));
@@ -1035,7 +1033,7 @@ impl<'a> Checker<'a> {
         if gb.source.is_some() {
             self.scopes.pop();
         }
-        self.check_lim_off(&mut gb.limit, &mut gb.offset)?;
+        self.check_lim_off(&mut gb.tail.limit, &mut gb.tail.offset)?;
 
         let saved = core::mem::take(&mut self.scopes);
         for sc in &saved {
@@ -1052,9 +1050,9 @@ impl<'a> Checker<'a> {
                 top.insert(String::from("grouping"), VarInfo::val(None));
             }
             ck.bind_name(&gb.into_name, gb.span.start, VarInfo::seq(et))?;
-            ck.sv_opt(gb.header_where.as_mut(), "group 'where' condition")?;
-            ck.check_clauses(&mut gb.clauses, None)?;
-            for k in &mut gb.order_by {
+            ck.sv_opt(gb.tail.header_where.as_mut(), "group 'where' condition")?;
+            ck.check_clauses(&mut gb.tail.clauses, None)?;
+            for k in &mut gb.tail.order_by {
                 ck.sv(&mut k.expr, "'order by' key")?;
             }
             ck.check_expr(&mut gb.yield_expr).map(|_| ())
@@ -1306,27 +1304,19 @@ fn visit_clauses(
     }
 }
 
-type QueryTailMut<'a> = (
-    &'a mut Option<Expr>,
-    &'a mut [ForClause],
-    &'a mut [OrderKey],
-    &'a mut Option<Expr>,
-    &'a mut Option<Expr>,
-);
-
 fn visit_query_tail(
-    (hw, clauses, order_by, lim, off): QueryTailMut<'_>,
+    tail: &mut QueryTail,
     sh: &mut BTreeSet<String>,
     f: &mut impl FnMut(&mut String, &BTreeSet<String>),
 ) {
-    if let Some(hw) = hw {
+    if let Some(hw) = &mut tail.header_where {
         visit(hw, sh, f);
     }
-    visit_clauses(clauses, sh, f);
-    order_by
+    visit_clauses(&mut tail.clauses, sh, f);
+    tail.order_by
         .iter_mut()
         .for_each(|ok| visit(&mut ok.expr, sh, f));
-    for e in [lim, off].into_iter().flatten() {
+    for e in [&mut tail.limit, &mut tail.offset].into_iter().flatten() {
         visit(e, sh, f);
     }
 }
@@ -1339,14 +1329,7 @@ fn visit_for(
     visit(&mut fb.source, sh, f);
     let mut sh2 = sh.clone();
     add_pat_vars(&fb.pat, &mut sh2);
-    let tail = (
-        &mut fb.header_where,
-        fb.clauses.as_mut_slice(),
-        fb.order_by.as_mut_slice(),
-        &mut fb.limit,
-        &mut fb.offset,
-    );
-    visit_query_tail(tail, &mut sh2, f);
+    visit_query_tail(&mut fb.tail, &mut sh2, f);
     match &mut fb.terminal {
         ForTerminal::Yield(ye) => visit(ye, &sh2, f),
         ForTerminal::For(inner) => visit_for(inner, &sh2, f),
@@ -1367,14 +1350,8 @@ fn visit_group(
     if let Some(ni) = &mut gb.nested_item {
         visit(ni, &pre, f);
     }
-    let keys = match &mut gb.by {
-        GroupByMode::Plain(ks)
-        | GroupByMode::Rollup(ks)
-        | GroupByMode::Cube(ks)
-        | GroupByMode::GroupingSets { keys: ks, .. } => ks,
-    };
     let mut post = sh.clone();
-    for k in keys {
+    for k in gb.by.keys_mut() {
         visit(&mut k.expr, &pre, f);
         if let Some(a) = &k.alias {
             post.insert(a.clone());
@@ -1382,14 +1359,7 @@ fn visit_group(
     }
     post.insert(gb.into_name.clone());
     post.insert(String::from("grouping"));
-    let tail = (
-        &mut gb.header_where,
-        gb.clauses.as_mut_slice(),
-        gb.order_by.as_mut_slice(),
-        &mut gb.limit,
-        &mut gb.offset,
-    );
-    visit_query_tail(tail, &mut post, f);
+    visit_query_tail(&mut gb.tail, &mut post, f);
     visit(&mut gb.yield_expr, &post, f);
 }
 

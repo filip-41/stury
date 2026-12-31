@@ -2284,6 +2284,33 @@ fn try_union_pass<'py, I: ValInput<'py>>(
     Ok(false)
 }
 
+#[inline]
+fn insert_validated_entry<'a, 'py>(
+    ctx: &mut ValCtx<'a, 'py>,
+    out: &Bound<'py, PyDict>,
+    k_str: &str,
+    ec: &mut ErrorCollector,
+    val_key: impl FnOnce(
+        &mut ValCtx<'a, 'py>,
+        &mut ErrorCollector,
+    ) -> PyResult<Option<Bound<'py, PyAny>>>,
+    val_val: impl FnOnce(
+        &mut ValCtx<'a, 'py>,
+        &mut ErrorCollector,
+    ) -> PyResult<Option<Bound<'py, PyAny>>>,
+) -> PyResult<()> {
+    ec.push_field(k_str);
+    let res = match val_key(ctx, ec) {
+        Ok(ko) => val_val(ctx, ec).map(|vo| (ko, vo)),
+        Err(e) => Err(e),
+    };
+    ec.pop();
+    if let (Some(ko), Some(vo)) = res? {
+        out.set_item(ko, vo)?;
+    }
+    Ok(())
+}
+
 #[inline(never)]
 fn validate_dict<'py, I: ValInput<'py>>(
     ctx: &mut ValCtx<'_, 'py>,
@@ -2310,31 +2337,19 @@ fn validate_dict<'py, I: ValInput<'py>>(
     let res: PyResult<(Bound<'py, PyDict>, usize)> = if let Some(dict) = input.as_py_dict() {
         let seen_len = dict.len();
         let out = PyDict::new(py);
-        let mut loop_err = Ok(());
-        for (k, v) in dict.iter() {
-            let k_str = k.str().map(|s| s.to_string()).unwrap_or_default();
-            ec.push_field(&k_str);
-            let kv = validate_py_value(ctx, key_node, &k, cfg_strict, ec);
-            let vv = match kv {
-                Ok(ko) => validate_py_value(ctx, val_node, &v, cfg_strict, ec).map(|vo| (ko, vo)),
-                Err(e) => Err(e),
-            };
-            ec.pop();
-            match vv {
-                Ok((Some(ko), Some(vo))) => {
-                    if let Err(e) = out.set_item(ko, vo) {
-                        loop_err = Err(e);
-                        break;
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    loop_err = Err(e);
-                    break;
-                }
-            }
-        }
-        loop_err.map(|()| (out, seen_len))
+        dict.iter()
+            .try_for_each(|(k, v)| {
+                let k_str = k.str().map(|s| s.to_string()).unwrap_or_default();
+                insert_validated_entry(
+                    ctx,
+                    &out,
+                    &k_str,
+                    ec,
+                    |ctx, ec| validate_py_value(ctx, key_node, &k, cfg_strict, ec),
+                    |ctx, ec| validate_py_value(ctx, val_node, &v, cfg_strict, ec),
+                )
+            })
+            .map(|()| (out, seen_len))
     } else if let Some(entries) = input.as_captured_object() {
         let dup_mode = ctx.container_dup_mode();
         let mut key_index: HashMap<&str, usize> = HashMap::new();
@@ -2362,30 +2377,19 @@ fn validate_dict<'py, I: ValInput<'py>>(
         }
         let seen_len = winners.len();
         let out = PyDict::new(py);
-        let mut loop_err = Ok(());
-        for (k_str, v) in winners {
-            ec.push_field(k_str);
-            let kv = validate_captured_str_key(ctx, key_node, k_str, cfg_strict, ec);
-            let vv = match kv {
-                Ok(ko) => validate_captured(ctx, val_node, v, cfg_strict, ec).map(|vo| (ko, vo)),
-                Err(e) => Err(e),
-            };
-            ec.pop();
-            match vv {
-                Ok((Some(ko), Some(vo))) => {
-                    if let Err(e) = out.set_item(ko, vo) {
-                        loop_err = Err(e);
-                        break;
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    loop_err = Err(e);
-                    break;
-                }
-            }
-        }
-        loop_err.map(|()| (out, seen_len))
+        winners
+            .into_iter()
+            .try_for_each(|(k_str, v)| {
+                insert_validated_entry(
+                    ctx,
+                    &out,
+                    k_str,
+                    ec,
+                    |ctx, ec| validate_captured_str_key(ctx, key_node, k_str, cfg_strict, ec),
+                    |ctx, ec| validate_captured(ctx, val_node, v, cfg_strict, ec),
+                )
+            })
+            .map(|()| (out, seen_len))
     } else {
         debug_assert!(
             false,

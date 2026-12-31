@@ -9,8 +9,8 @@ use alloc::string::String;
 use alloc::{vec, vec::Vec};
 
 use crate::ir::{
-    AggOp, AggregateSpec, BinaryOp, BuiltinId, ColId, EvalDialect, ExprArena, ExprId, ExprNode,
-    JoinKind, JoinSpec, NullTreatment, PlanArena, PlanId, PlanOp, ScanSourceId, SortKey,
+    AggOp, BinaryOp, BuiltinId, ColId, EvalDialect, ExprArena, ExprId, ExprNode, JoinKind,
+    JoinSpec, NullTreatment, PlanArena, PlanId, PlanOp, ScanSourceId, SortKey,
     UnaryOp as IrUnaryOp, WindowOp, WindowSpec,
 };
 use crate::model::columnar::{LogicalType, ScalarValue};
@@ -298,6 +298,20 @@ impl PlanLowerer<'_> {
         None
     }
 
+    fn lower_expr(
+        &mut self,
+        expr: &Expr,
+        scope: &RelScope,
+        wmap: Option<&BTreeMap<usize, usize>>,
+    ) -> Option<ExprId> {
+        ExprCtx {
+            scope,
+            const_lets: &self.const_lets,
+            wmap,
+        }
+        .lower(self.plan.exprs_mut(), expr)
+    }
+
     fn lower_for(&mut self, fb: &ForBlock) -> Option<PlanId> {
         let PatternKind::Bind(ref alias) = fb.pat.kind else {
             return self.decline("destructuring-pattern");
@@ -316,22 +330,16 @@ impl PlanLowerer<'_> {
         mut cur: PlanId,
         mut scope: RelScope,
     ) -> Option<PlanId> {
-        if let Some(hw) = &fb.header_where {
-            let pred = lower_expr_into(self.plan.exprs_mut(), hw, &scope, &self.const_lets, None)?;
+        if let Some(hw) = &fb.tail.header_where {
+            let pred = self.lower_expr(hw, &scope, None)?;
             cur = self.add_filter(cur, pred, &scope);
         }
 
-        for cl in &fb.clauses {
+        for cl in &fb.tail.clauses {
             match cl {
                 ForClause::Where { cond, .. } => {
                     let (ncur, nsc, wmap) = self.extract_and_lower_windows(cond, cur, &scope)?;
-                    let pred = lower_expr_into(
-                        self.plan.exprs_mut(),
-                        cond,
-                        &nsc,
-                        &self.const_lets,
-                        Some(&wmap),
-                    )?;
+                    let pred = self.lower_expr(cond, &nsc, Some(&wmap))?;
                     cur = self.add_filter(ncur, pred, &nsc);
                     scope = nsc;
                 }
@@ -347,13 +355,7 @@ impl PlanLowerer<'_> {
                         nsc.direct_cols.insert(lname.clone(), wcol);
                         cur = ncur;
                     } else {
-                        let eid = lower_expr_into(
-                            self.plan.exprs_mut(),
-                            value,
-                            &nsc,
-                            &self.const_lets,
-                            Some(&wmap),
-                        )?;
+                        let eid = self.lower_expr(value, &nsc, Some(&wmap))?;
                         let ty = self
                             .plan
                             .exprs()
@@ -390,7 +392,12 @@ impl PlanLowerer<'_> {
                         .with_dialect(EvalDialect::Sq);
                     if let Some(re) = residual {
                         let mut ra = ExprArena::new();
-                        let rid = lower_expr_into(&mut ra, &re, &combined, &self.const_lets, None)?;
+                        let ctx = ExprCtx {
+                            scope: &combined,
+                            const_lets: &self.const_lets,
+                            wmap: None,
+                        };
+                        let rid = ctx.lower(&mut ra, &re)?;
                         spec = spec.with_residual_arena(ra, rid);
                     }
                     if !matches!(kind, JoinKind::Semi | JoinKind::Anti) {
@@ -415,14 +422,9 @@ impl PlanLowerer<'_> {
         } else {
             None
         };
-        cur = self.lower_order_limit_offset(
-            cur,
-            &scope,
-            &fb.order_by,
-            fb.limit.as_ref(),
-            fb.offset.as_ref(),
-            |s, e| lower_expr_into(s.plan.exprs_mut(), e, &scope, &s.const_lets, wmap.as_ref()),
-        )?;
+        cur = self.lower_order_limit_offset(cur, &scope, &fb.tail, |s, e| {
+            s.lower_expr(e, &scope, wmap.as_ref())
+        })?;
 
         match &fb.terminal {
             ForTerminal::Group(gb) => self.lower_group_over_input(gb, cur, &scope),
@@ -454,9 +456,9 @@ impl PlanLowerer<'_> {
                 );
                 self.lower_for_body(inner, cur, scope)
             }
-            ForTerminal::Yield(yexpr) => self.lower_yield_project(yexpr, cur, |s, e| {
-                lower_expr_into(s.plan.exprs_mut(), e, &scope, &s.const_lets, wmap.as_ref())
-            }),
+            ForTerminal::Yield(yexpr) => {
+                self.lower_yield_project(yexpr, cur, |s, e| s.lower_expr(e, &scope, wmap.as_ref()))
+            }
         }
     }
 
@@ -477,12 +479,7 @@ impl PlanLowerer<'_> {
         mut input: PlanId,
         scope: &RelScope,
     ) -> Option<PlanId> {
-        let (keys, mode, sets): (&[GroupKey], u8, Option<&[Vec<usize>]>) = match &gb.by {
-            GroupByMode::Plain(ks) => (ks, 0, None),
-            GroupByMode::Rollup(ks) => (ks, 1, None),
-            GroupByMode::Cube(ks) => (ks, 2, None),
-            GroupByMode::GroupingSets { keys, sets } => (keys, 3, Some(sets)),
-        };
+        let keys = gb.by.keys();
 
         let mut pre_exprs: Vec<ExprId> = (0..scope.total_cols)
             .map(|c| self.plan.exprs_mut().col(ColId(c as u32)))
@@ -494,13 +491,7 @@ impl PlanLowerer<'_> {
         );
 
         for (idx, k) in keys.iter().enumerate() {
-            let eid = lower_expr_into(
-                self.plan.exprs_mut(),
-                &k.expr,
-                scope,
-                &self.const_lets,
-                None,
-            )?;
+            let eid = self.lower_expr(&k.expr, scope, None)?;
             let alias = k
                 .alias
                 .clone()
@@ -539,17 +530,17 @@ impl PlanLowerer<'_> {
             types: Vec::new(),
             names: Vec::new(),
         };
-        if let Some(hw) = &gb.header_where {
+        if let Some(hw) = &gb.tail.header_where {
             agg.collect(hw)?;
         }
-        for cl in &gb.clauses {
+        for cl in &gb.tail.clauses {
             match cl {
                 ForClause::Where { cond, .. } => agg.collect(cond)?,
                 ForClause::Let { value, .. } => agg.collect(value)?,
                 ForClause::Join { .. } => return None,
             }
         }
-        for k in &gb.order_by {
+        for k in &gb.tail.order_by {
             agg.collect(&k.expr)?;
         }
         agg.collect(&gb.yield_expr)?;
@@ -563,19 +554,7 @@ impl PlanLowerer<'_> {
         out_types.extend(agg.types);
         out_names.extend(agg.names.iter().cloned());
 
-        let spec = match mode {
-            1 => AggregateSpec::rollup(gcols, agg.aggs),
-            2 => AggregateSpec::cube(gcols, agg.aggs),
-            3 => {
-                let gs = sets
-                    .unwrap()
-                    .iter()
-                    .map(|s| s.iter().map(|&i| gcols[i]).collect())
-                    .collect();
-                AggregateSpec::with_grouping_sets(gcols, agg.aggs, gs)
-            }
-            _ => AggregateSpec::new(gcols, agg.aggs),
-        };
+        let spec = gb.by.to_aggregate_spec(gcols, agg.aggs);
         let direct_cols: BTreeMap<String, usize> = aliases
             .into_iter()
             .enumerate()
@@ -598,13 +577,13 @@ impl PlanLowerer<'_> {
         let mut cur = self.add(PlanOp::HashAggregate { input, spec }, &post);
         let lower_post = |s: &mut Self, sc: &RelScope, e: &Expr| -> Option<ExprId> {
             let rewritten = rewrite_group_aggs(e, &gb.into_name, nested_alias, scope, sc);
-            lower_expr_into(s.plan.exprs_mut(), &rewritten, sc, &s.const_lets, None)
+            s.lower_expr(&rewritten, sc, None)
         };
-        if let Some(cond) = &gb.header_where {
+        if let Some(cond) = &gb.tail.header_where {
             let predicate = lower_post(self, &post, cond)?;
             cur = self.add_filter(cur, predicate, &post);
         }
-        for cl in &gb.clauses {
+        for cl in &gb.tail.clauses {
             match cl {
                 ForClause::Where { cond, .. } => {
                     let predicate = lower_post(self, &post, cond)?;
@@ -623,14 +602,8 @@ impl PlanLowerer<'_> {
                 ForClause::Join { .. } => return None,
             }
         }
-        cur = self.lower_order_limit_offset(
-            cur,
-            &post,
-            &gb.order_by,
-            gb.limit.as_ref(),
-            gb.offset.as_ref(),
-            |s, e| lower_post(s, &post, e),
-        )?;
+        cur =
+            self.lower_order_limit_offset(cur, &post, &gb.tail, |s, e| lower_post(s, &post, e))?;
         self.lower_yield_project(&gb.yield_expr, cur, |s, e| lower_post(s, &post, e))
     }
 
@@ -651,13 +624,7 @@ impl PlanLowerer<'_> {
                 .partition_by
                 .iter()
                 .map(|pe| {
-                    let eid = lower_expr_into(
-                        self.plan.exprs_mut(),
-                        pe,
-                        &cur_sc,
-                        &self.const_lets,
-                        None,
-                    )?;
+                    let eid = self.lower_expr(pe, &cur_sc, None)?;
                     self.as_col(eid)
                 })
                 .collect::<Option<_>>()?;
@@ -665,13 +632,7 @@ impl PlanLowerer<'_> {
                 .order_by
                 .iter()
                 .map(|ok| {
-                    let eid = lower_expr_into(
-                        self.plan.exprs_mut(),
-                        &ok.expr,
-                        &cur_sc,
-                        &self.const_lets,
-                        None,
-                    )?;
+                    let eid = self.lower_expr(&ok.expr, &cur_sc, None)?;
                     Some(SortKey {
                         col: self.as_col(eid)?,
                         descending: ok.desc,
@@ -740,9 +701,7 @@ impl PlanLowerer<'_> {
         &mut self,
         mut cur: PlanId,
         scope: &RelScope,
-        order_by: &[OrderKey],
-        limit: Option<&Expr>,
-        offset: Option<&Expr>,
+        tail: &QueryTail,
         mut lower_key: impl FnMut(&mut Self, &Expr) -> Option<ExprId>,
     ) -> Option<PlanId> {
         let nonneg = |e: Option<&Expr>| match e {
@@ -758,9 +717,12 @@ impl PlanLowerer<'_> {
                 }
             }
         };
-        let (lim_n, off_n) = (nonneg(limit)?, nonneg(offset)?.unwrap_or(0));
-        let mut keys = Vec::with_capacity(order_by.len());
-        for ok in order_by {
+        let (lim_n, off_n) = (
+            nonneg(tail.limit.as_ref())?,
+            nonneg(tail.offset.as_ref())?.unwrap_or(0),
+        );
+        let mut keys = Vec::with_capacity(tail.order_by.len());
+        for ok in &tail.order_by {
             let eid = lower_key(self, &ok.expr)?;
             keys.push(SortKey {
                 col: self.as_col(eid)?,
@@ -818,22 +780,6 @@ fn expr_to_scalar_lit(e: &Expr) -> Option<ScalarValue> {
     }
 }
 
-fn is_utf8_expr(expr: &Expr, scope: &RelScope, const_lets: &BTreeMap<String, Expr>) -> bool {
-    if let Some(c) = scope.resolve_expr_col(expr) {
-        return matches!(
-            scope.col_types.get(c).map(LogicalType::unwrap_dict),
-            Some(LogicalType::Utf8)
-        );
-    }
-    match &expr.kind {
-        ExprKind::Lit(Literal::Str(_)) => true,
-        ExprKind::Ident(n) => const_lets
-            .get(n)
-            .is_some_and(|e| is_utf8_expr(e, scope, const_lets)),
-        _ => false,
-    }
-}
-
 fn glob_to_regex_pattern(glob: &str) -> String {
     let mut out = String::with_capacity(glob.len() + 8);
     out.push_str("(?s)^");
@@ -879,155 +825,167 @@ fn encode_sq_pattern_spec(pat: &PatternLit) -> Option<String> {
     }
 }
 
-fn lower_expr_into(
-    arena: &mut ExprArena,
-    expr: &Expr,
-    scope: &RelScope,
-    const_lets: &BTreeMap<String, Expr>,
-    wmap: Option<&BTreeMap<usize, usize>>,
-) -> Option<ExprId> {
-    if let ExprKind::Window(_) = &expr.kind
-        && let Some(col) = wmap.and_then(|m| m.get(&expr.span.start)).copied()
-    {
-        return Some(arena.col(ColId(col as u32)));
-    }
-    if let Some(c) = scope.resolve_expr_col(expr) {
-        return Some(arena.col(ColId(c as u32)));
-    }
-    match &expr.kind {
-        ExprKind::Ident(n) => const_lets
-            .get(n)
-            .and_then(|ce| lower_expr_into(arena, ce, scope, const_lets, None)),
-        ExprKind::Lit(_) => Some(arena.lit_expr(expr_to_scalar_lit(expr)?)),
-        ExprKind::Unary { op, expr: inner } => {
-            let a = lower_expr_into(arena, inner, scope, const_lets, wmap)?;
-            Some(arena.unary(
-                match op {
-                    UnaryOp::Neg => IrUnaryOp::Neg,
-                    UnaryOp::Not => IrUnaryOp::Not,
-                },
-                a,
-            ))
+#[derive(Clone, Copy)]
+struct ExprCtx<'a> {
+    scope: &'a RelScope,
+    const_lets: &'a BTreeMap<String, Expr>,
+    wmap: Option<&'a BTreeMap<usize, usize>>,
+}
+
+impl ExprCtx<'_> {
+    fn is_utf8(&self, expr: &Expr) -> bool {
+        if let Some(c) = self.scope.resolve_expr_col(expr) {
+            return matches!(
+                self.scope.col_types.get(c).map(LogicalType::unwrap_dict),
+                Some(LogicalType::Utf8)
+            );
         }
-        ExprKind::Binary {
-            op: op @ (BinOp::In | BinOp::NotIn),
-            lhs,
-            rhs,
-        } => {
-            let rhs_eff = match &rhs.kind {
-                ExprKind::Ident(n) if !scope.direct_cols.contains_key(n) => {
-                    const_lets.get(n).unwrap_or(rhs)
+        match &expr.kind {
+            ExprKind::Lit(Literal::Str(_)) => true,
+            ExprKind::Ident(n) => self.const_lets.get(n).is_some_and(|e| self.is_utf8(e)),
+            _ => false,
+        }
+    }
+
+    fn lower(&self, arena: &mut ExprArena, expr: &Expr) -> Option<ExprId> {
+        if let ExprKind::Window(_) = &expr.kind
+            && let Some(col) = self.wmap.and_then(|m| m.get(&expr.span.start)).copied()
+        {
+            return Some(arena.col(ColId(col as u32)));
+        }
+        if let Some(c) = self.scope.resolve_expr_col(expr) {
+            return Some(arena.col(ColId(c as u32)));
+        }
+        match &expr.kind {
+            ExprKind::Ident(n) => self.const_lets.get(n).and_then(|ce| {
+                ExprCtx {
+                    wmap: None,
+                    ..*self
                 }
-                _ => rhs,
-            };
-            if let ExprKind::Array(items) = &rhs_eff.kind {
-                if items.is_empty() {
-                    return Some(arena.lit_expr(ScalarValue::Bool(*op == BinOp::NotIn)));
+                .lower(arena, ce)
+            }),
+            ExprKind::Lit(_) => Some(arena.lit_expr(expr_to_scalar_lit(expr)?)),
+            ExprKind::Unary { op, expr: inner } => {
+                let a = self.lower(arena, inner)?;
+                Some(arena.unary(
+                    match op {
+                        UnaryOp::Neg => IrUnaryOp::Neg,
+                        UnaryOp::Not => IrUnaryOp::Not,
+                    },
+                    a,
+                ))
+            }
+            ExprKind::Binary {
+                op: op @ (BinOp::In | BinOp::NotIn),
+                lhs,
+                rhs,
+            } => {
+                let rhs_eff = match &rhs.kind {
+                    ExprKind::Ident(n) if !self.scope.direct_cols.contains_key(n) => {
+                        self.const_lets.get(n).unwrap_or(rhs)
+                    }
+                    _ => rhs,
+                };
+                if let ExprKind::Array(items) = &rhs_eff.kind {
+                    if items.is_empty() {
+                        return Some(arena.lit_expr(ScalarValue::Bool(*op == BinOp::NotIn)));
+                    }
+                    let l = self.lower(arena, lhs)?;
+                    let mut ids = Vec::with_capacity(items.len());
+                    for it in items {
+                        let ArrayItem::Elem(e) = it else {
+                            return None;
+                        };
+                        if matches!(e.kind, ExprKind::Lit(Literal::Absent)) {
+                            return None;
+                        }
+                        ids.push(self.lower(arena, e)?);
+                    }
+                    let mut id = arena.in_list(l, &ids);
+                    if *op == BinOp::NotIn {
+                        id = arena.unary(IrUnaryOp::Not, id);
+                    }
+                    return Some(id);
                 }
-                let l = lower_expr_into(arena, lhs, scope, const_lets, wmap)?;
-                let mut ids = Vec::with_capacity(items.len());
-                for it in items {
-                    let ArrayItem::Elem(e) = it else {
+                if self.is_utf8(rhs_eff) && self.is_utf8(lhs) {
+                    let (l, r) = (self.lower(arena, lhs)?, self.lower(arena, rhs_eff)?);
+                    let mut id = arena.call(BuiltinId::Contains, &[r, l]);
+                    if *op == BinOp::NotIn {
+                        id = arena.unary(IrUnaryOp::Not, id);
+                    }
+                    return Some(id);
+                }
+                None
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (l, r) = (self.lower(arena, lhs)?, self.lower(arena, rhs)?);
+                if *op == BinOp::Coalesce {
+                    return Some(arena.call(BuiltinId::Coalesce, &[l, r]));
+                }
+                let ir = match op {
+                    BinOp::Add => BinaryOp::Add,
+                    BinOp::Sub => BinaryOp::Sub,
+                    BinOp::Mul => BinaryOp::Mul,
+                    BinOp::Div => BinaryOp::Div,
+                    BinOp::Mod => BinaryOp::Mod,
+                    BinOp::Eq => BinaryOp::Eq,
+                    BinOp::Ne => BinaryOp::Ne,
+                    BinOp::Lt => BinaryOp::Lt,
+                    BinOp::Le => BinaryOp::Le,
+                    BinOp::Gt => BinaryOp::Gt,
+                    BinOp::Ge => BinaryOp::Ge,
+                    BinOp::And => BinaryOp::And,
+                    BinOp::Or => BinaryOp::Or,
+                    _ => return None,
+                };
+                Some(arena.binary(ir, l, r))
+            }
+            ExprKind::If { branches, else_br } => {
+                let wt: Vec<_> = branches
+                    .iter()
+                    .map(|(c, b)| Some((self.lower(arena, c)?, self.lower(arena, b)?)))
+                    .collect::<Option<_>>()?;
+                let eb = match else_br {
+                    Some(e) => self.lower(arena, e)?,
+                    None => arena.lit_expr(ScalarValue::Absent),
+                };
+                Some(arena.case_expr(&wt, Some(eb)))
+            }
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Ident(fname) = &callee.kind else {
+                    return None;
+                };
+                if fname == "present" && args.len() == 1 {
+                    let a = self.lower(arena, &args[0])?;
+                    return Some(arena.unary(IrUnaryOp::IsPresent, a));
+                }
+                if fname == "matches" && args.len() == 2 {
+                    if !self.is_utf8(&args[0]) {
+                        return None;
+                    }
+                    let pat_expr = match &args[1].kind {
+                        ExprKind::Ident(n) if !self.scope.direct_cols.contains_key(n) => {
+                            self.const_lets.get(n)?
+                        }
+                        _ => &args[1],
+                    };
+                    let ExprKind::PatternLit(pl) = &pat_expr.kind else {
                         return None;
                     };
-                    if matches!(e.kind, ExprKind::Lit(Literal::Absent)) {
-                        return None;
-                    }
-                    ids.push(lower_expr_into(arena, e, scope, const_lets, wmap)?);
+                    let spec = encode_sq_pattern_spec(pl)?;
+                    let subj = self.lower(arena, &args[0])?;
+                    let lit = arena.lit_expr(ScalarValue::Utf8(spec));
+                    return Some(arena.binary(BinaryOp::RegexMatch, subj, lit));
                 }
-                let mut id = arena.in_list(l, &ids);
-                if *op == BinOp::NotIn {
-                    id = arena.unary(IrUnaryOp::Not, id);
-                }
-                return Some(id);
+                let bid = sq_plan_builtin(fname, args.len())?;
+                let ids: Vec<_> = args
+                    .iter()
+                    .map(|a| self.lower(arena, a))
+                    .collect::<Option<_>>()?;
+                Some(arena.call(bid, &ids))
             }
-            if is_utf8_expr(rhs_eff, scope, const_lets) && is_utf8_expr(lhs, scope, const_lets) {
-                let l = lower_expr_into(arena, lhs, scope, const_lets, wmap)?;
-                let r = lower_expr_into(arena, rhs_eff, scope, const_lets, wmap)?;
-                let mut id = arena.call(BuiltinId::Contains, &[r, l]);
-                if *op == BinOp::NotIn {
-                    id = arena.unary(IrUnaryOp::Not, id);
-                }
-                return Some(id);
-            }
-            None
+            _ => None,
         }
-        ExprKind::Binary { op, lhs, rhs } => {
-            let (l, r) = (
-                lower_expr_into(arena, lhs, scope, const_lets, wmap)?,
-                lower_expr_into(arena, rhs, scope, const_lets, wmap)?,
-            );
-            if *op == BinOp::Coalesce {
-                return Some(arena.call(BuiltinId::Coalesce, &[l, r]));
-            }
-            let ir = match op {
-                BinOp::Add => BinaryOp::Add,
-                BinOp::Sub => BinaryOp::Sub,
-                BinOp::Mul => BinaryOp::Mul,
-                BinOp::Div => BinaryOp::Div,
-                BinOp::Mod => BinaryOp::Mod,
-                BinOp::Eq => BinaryOp::Eq,
-                BinOp::Ne => BinaryOp::Ne,
-                BinOp::Lt => BinaryOp::Lt,
-                BinOp::Le => BinaryOp::Le,
-                BinOp::Gt => BinaryOp::Gt,
-                BinOp::Ge => BinaryOp::Ge,
-                BinOp::And => BinaryOp::And,
-                BinOp::Or => BinaryOp::Or,
-                _ => return None,
-            };
-            Some(arena.binary(ir, l, r))
-        }
-        ExprKind::If { branches, else_br } => {
-            let wt: Vec<_> = branches
-                .iter()
-                .map(|(c, b)| {
-                    Some((
-                        lower_expr_into(arena, c, scope, const_lets, wmap)?,
-                        lower_expr_into(arena, b, scope, const_lets, wmap)?,
-                    ))
-                })
-                .collect::<Option<_>>()?;
-            let eb = match else_br {
-                Some(e) => lower_expr_into(arena, e, scope, const_lets, wmap)?,
-                None => arena.lit_expr(ScalarValue::Absent),
-            };
-            Some(arena.case_expr(&wt, Some(eb)))
-        }
-        ExprKind::Call { callee, args } => {
-            let ExprKind::Ident(fname) = &callee.kind else {
-                return None;
-            };
-            if fname == "present" && args.len() == 1 {
-                let a = lower_expr_into(arena, &args[0], scope, const_lets, wmap)?;
-                return Some(arena.unary(IrUnaryOp::IsPresent, a));
-            }
-            if fname == "matches" && args.len() == 2 {
-                if !is_utf8_expr(&args[0], scope, const_lets) {
-                    return None;
-                }
-                let pat_expr = match &args[1].kind {
-                    ExprKind::Ident(n) if !scope.direct_cols.contains_key(n) => {
-                        const_lets.get(n)?
-                    }
-                    _ => &args[1],
-                };
-                let ExprKind::PatternLit(pl) = &pat_expr.kind else {
-                    return None;
-                };
-                let spec = encode_sq_pattern_spec(pl)?;
-                let subj = lower_expr_into(arena, &args[0], scope, const_lets, wmap)?;
-                let lit = arena.lit_expr(ScalarValue::Utf8(spec));
-                return Some(arena.binary(BinaryOp::RegexMatch, subj, lit));
-            }
-            let bid = sq_plan_builtin(fname, args.len())?;
-            let ids: Vec<_> = args
-                .iter()
-                .map(|a| lower_expr_into(arena, a, scope, const_lets, wmap))
-                .collect::<Option<_>>()?;
-            Some(arena.call(bid, &ids))
-        }
-        _ => None,
     }
 }
 

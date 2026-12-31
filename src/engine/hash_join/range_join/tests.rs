@@ -7,8 +7,9 @@ use crate::engine::hash_join::asof_keys::{
 use crate::engine::hash_join::asof_sort::{lsd_radix_sort_16, lsd_radix_sort_32};
 use crate::engine::pipeline::CollectBatchSink;
 use crate::engine::test_util::{
-    CancelAfterN, CancelAfterSink, FlagCancel, batch_of, col_bool, col_f64, col_i32, col_i64,
-    col_u64, make_outline_utf8_col, total_rows, variant_col_from_scalars,
+    CancelAfterN, CancelAfterSink, FlagCancel, batch_of, bm_with_nulls, col_bool, col_f64, col_i32,
+    col_i64, col_i64s, col_scalars, col_u64, make_outline_utf8_col, mk_dict_col, total_rows,
+    variant_col_from_scalars,
 };
 use crate::host::{InlineExecutor, MemSpillIo, NeverCancel};
 use crate::ir::{AsofSpec, AsofTolerance, ColId, ExprArena, FrameInterval};
@@ -32,12 +33,6 @@ fn chunked_batches(total: usize, mut f: impl FnMut(usize, usize) -> OwnedBatch) 
     (0..total)
         .step_by(BATCH_SIZE)
         .map(|s| f(s, (s + BATCH_SIZE).min(total)))
-        .collect()
-}
-
-fn col_scalars(b: &OwnedBatch, c: usize) -> Vec<ScalarValue> {
-    (0..b.len())
-        .map(|r| b.columns[c].slice_row_typed_scalar(r))
         .collect()
 }
 
@@ -318,15 +313,7 @@ fn assert_tight_range_run(
 }
 
 fn collect_col_i64_sorted(batches: Vec<OwnedBatch>, col: usize) -> Vec<i64> {
-    let mut v: Vec<i64> = batches
-        .into_iter()
-        .flat_map(|b| {
-            (0..b.len()).map(move |i| match b.columns[col].slice_row_typed_scalar(i) {
-                ScalarValue::Int64(x) => x,
-                other => panic!("unexpected {other:?}"),
-            })
-        })
-        .collect();
+    let mut v = col_i64s(&batches, col);
     v.sort_unstable();
     v
 }
@@ -905,9 +892,7 @@ fn gallop_advance_ge_threshold_boundaries() {
 #[test]
 fn spilled_flush_truncates_bitmaps_to_batch_len() {
     let l_b = vec![batch_of(vec![col_i64(vec![10, 20, 30, 1])], 4)];
-    let mut r_val = ValidityBitmap::all_valid(3);
-    r_val.set_null(1);
-    r_val.set_null(2);
+    let r_val = bm_with_nulls(3, [1, 2]);
     let mut r_abs = Box::new(ValidityBitmap::all_null(3));
     r_abs.set_valid(2);
     let r_b = vec![batch_of(
@@ -1092,9 +1077,7 @@ fn multi_run_kway_spill_tie_breaking_ge_vs_le() {
 
 #[test]
 fn dictionary_null_and_absent_preserved_in_gather_splat_and_spill() {
-    let mut v_val = ValidityBitmap::all_valid(3);
-    v_val.set_null(1);
-    v_val.set_null(2);
+    let v_val = bm_with_nulls(3, [1, 2]);
     let mut v_abs = Box::new(ValidityBitmap::all_null(3));
     v_abs.set_valid(2);
     let dict_vals = Arc::new(ColumnVector::with_validity_and_absent(
@@ -1107,12 +1090,11 @@ fn dictionary_null_and_absent_preserved_in_gather_splat_and_spill() {
         key_bits: 16,
         value_type: Box::new(LogicalType::Int64),
     };
-    let dict_col = ColumnVector::new(
+    let dict_col = mk_dict_col(
         dict_ty.clone(),
-        ColumnData::Dictionary {
-            keys: DictKeys::U16(vec![0, 1, 2]),
-            values: dict_vals,
-        },
+        DictKeys::U16(vec![0, 1, 2]),
+        dict_vals,
+        None,
     );
     let b = batch_of(vec![dict_col.clone()], 3);
     let arena = PinnedBatchArena::from_batches(core::slice::from_ref(&b)).unwrap();
@@ -1789,10 +1771,7 @@ fn range_join_bnl_fallbacks_null_eq_rle_splat_and_invalid_kinds() {
     );
 
     // 3. Generic BNL fallback + `execute_range_generic` with `has_eq && null_eq = [true]` on Utf8.
-    let (mut l_eq_val, mut r_eq_val) = (ValidityBitmap::all_valid(3), ValidityBitmap::all_valid(3));
-    l_eq_val.set_null(0);
-    l_eq_val.set_null(1);
-    r_eq_val.set_null(0);
+    let (l_eq_val, r_eq_val) = (bm_with_nulls(3, [0, 1]), bm_with_nulls(3, [0]));
     let null_u1 = || {
         ColumnVector::with_validity(
             LogicalType::Utf8,
@@ -1992,7 +1971,9 @@ fn asof_spilled_tolerances_and_cross_scale_decimal64() {
         )
         .unwrap();
         assert!(sp > 0);
-        col_scalars(&out[0], 1)
+        (0..out[0].len())
+            .map(|r| out[0].columns[1].slice_row_typed_scalar(r))
+            .collect::<Vec<_>>()
     };
 
     let (lb_i, rb_i) = (
@@ -2091,8 +2072,7 @@ fn arena_gather_cache_heterogeneous_encodings_and_validities() {
         };
 
     // 1. Heterogeneous encodings: FlatI64 + Constant + Dictionary.
-    let mut dict_bm = ValidityBitmap::all_valid(2);
-    dict_bm.set_null(1);
+    let dict_bm = bm_with_nulls(2, [1]);
     let het = vec![
         batch_of(vec![col_i64(vec![10, 20, 30])], 3),
         batch_of(
@@ -2106,15 +2086,14 @@ fn arena_gather_cache_heterogeneous_encodings_and_validities() {
             2,
         ),
         batch_of(
-            vec![ColumnVector::new(
+            vec![mk_dict_col(
                 LogicalType::Dict {
                     key_bits: 16,
                     value_type: Box::new(LogicalType::Int64),
                 },
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(vec![0, 1]),
-                    values: Arc::new(col_i64_val(vec![777, 0], dict_bm)),
-                },
+                DictKeys::U16(vec![0, 1]),
+                Arc::new(col_i64_val(vec![777, 0], dict_bm)),
+                None,
             )],
             2,
         ),
@@ -2172,8 +2151,8 @@ fn arena_gather_cache_heterogeneous_encodings_and_validities() {
     );
 
     // 2b. `FlatI64` with `has_absent()` preserves Absent vs Null.
-    let (mut abs_val, mut abs_bm) = (ValidityBitmap::all_valid(2), ValidityBitmap::all_null(2));
-    abs_val.set_null(1);
+    let abs_val = bm_with_nulls(2, [1]);
+    let mut abs_bm = ValidityBitmap::all_null(2);
     abs_bm.set_valid(1);
     let abs = vec![
         batch_of(vec![col_i64(vec![5, 6])], 2),
@@ -2202,11 +2181,7 @@ fn arena_gather_cache_heterogeneous_encodings_and_validities() {
     );
 
     // 3. Homogeneous FlatI64 & FlatF64 with validities and interleaved UNMATCHED/valid/null.
-    let (mut bm_i, mut bm_f) = (ValidityBitmap::all_valid(4), ValidityBitmap::all_valid(4));
-    bm_i.set_null(1);
-    bm_i.set_null(3);
-    bm_f.set_null(0);
-    bm_f.set_null(2);
+    let (bm_i, bm_f) = (bm_with_nulls(4, [1, 3]), bm_with_nulls(4, [0, 2]));
     let val_b = vec![
         batch_of(
             vec![col_i64(vec![100, 200, 300]), col_f64(vec![1.5, 2.5, 3.5])],
@@ -3152,8 +3127,8 @@ fn asof_tiny_probe_succeeds_in_memory_under_tight_budget() {
     assert_eq!((sp_none, total_rows(&out_no_sp)), (0, l_rows));
     for col in 0..4 {
         assert_eq!(
-            col_scalars(&out_no_sp[0], col),
-            col_scalars(&expected[0], col)
+            col_scalars(&out_no_sp[..1], col),
+            col_scalars(&expected[..1], col)
         );
     }
 
@@ -4131,7 +4106,10 @@ fn range_single_threaded_primitive_u64_releases_partitions_before_string_emissio
     );
     for (idx, b) in out.iter().enumerate() {
         assert_eq!(b.seq().0, idx as u64);
-        assert_eq!(col_scalars(b, 1), col_scalars(b, 4));
+        assert_eq!(
+            col_scalars(core::slice::from_ref(b), 1),
+            col_scalars(core::slice::from_ref(b), 4)
+        );
     }
     assert_pool_clean(out, &pool);
 }

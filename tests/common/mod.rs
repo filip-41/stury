@@ -72,6 +72,13 @@ pub fn tab_write_opts() -> stury::model::write::WriteOptions {
     o
 }
 
+#[track_caller]
+pub fn assert_contains_all(haystack: &str, needles: &[&str]) {
+    for &n in needles {
+        assert!(haystack.contains(n), "expected {n:?} in:\n{haystack}");
+    }
+}
+
 pub struct FlagCancel(pub core::sync::atomic::AtomicBool);
 
 impl FlagCancel {

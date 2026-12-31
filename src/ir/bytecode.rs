@@ -1,6 +1,7 @@
 //! Compact 64-bit bytecode instruction set for the resumable fork-stack `JqVm`.
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -753,6 +754,163 @@ impl JqProgram {
         } else {
             self.key_consts.get(ins.imm32 as usize).map(String::as_str)
         }
+    }
+}
+
+fn const_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
+    match (a, b) {
+        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => x.to_bits() == y.to_bits(),
+        _ => a == b,
+    }
+}
+
+/// Shared bytecode emitter state embedded by both the `jq` and `sq` compilers.
+pub(crate) struct JqCodeBuilder {
+    pub(crate) code: Vec<Instr>,
+    pub(crate) consts: Vec<ScalarValue>,
+    pub(crate) key_consts: Vec<String>,
+    key_map: BTreeMap<String, u32>,
+    pub(crate) funcs: Vec<JqFuncMeta>,
+    pub(crate) globals: Vec<String>,
+    pub(crate) global_inits: Vec<Option<(bool, String)>>,
+    pub(crate) global_map: BTreeMap<String, u32>,
+    pub(crate) embeds: Vec<JqEmbedSpec>,
+    pub(crate) dialect: EvalDialect,
+}
+
+impl JqCodeBuilder {
+    #[must_use]
+    pub(crate) fn new(dialect: EvalDialect) -> Self {
+        Self {
+            code: Vec::with_capacity(64),
+            consts: Vec::new(),
+            key_consts: Vec::new(),
+            key_map: BTreeMap::new(),
+            funcs: Vec::new(),
+            globals: Vec::new(),
+            global_inits: Vec::new(),
+            global_map: BTreeMap::new(),
+            embeds: Vec::new(),
+            dialect,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn emit(&mut self, ins: Instr) -> usize {
+        let pc = self.code.len();
+        self.code.push(ins);
+        pc
+    }
+
+    #[inline]
+    pub(crate) fn op(&mut self, op: Op) -> usize {
+        self.emit(Instr::new(op, 0))
+    }
+
+    #[inline]
+    pub(crate) fn op_i(&mut self, op: Op, imm: u32) -> usize {
+        self.emit(Instr::new(op, imm))
+    }
+
+    #[inline]
+    pub(crate) fn op_r(&mut self, op: Op, reg: u16) -> usize {
+        self.emit(Instr::with_reg(op, reg, 0))
+    }
+
+    #[inline]
+    pub(crate) fn op_f(&mut self, op: Op, fl: u8, reg: u16, imm: u32) -> usize {
+        self.emit(Instr::with_flags(op, fl, reg, imm))
+    }
+
+    #[inline]
+    pub(crate) fn patch(&mut self, pc: usize) {
+        self.code[pc].imm32 = self.code.len() as u32;
+    }
+
+    #[inline]
+    pub(crate) fn patch_all(&mut self, pcs: &[usize]) {
+        let pc = self.code.len() as u32;
+        for &j in pcs {
+            self.code[j].imm32 = pc;
+        }
+    }
+
+    pub(crate) fn intern_const(&mut self, val: ScalarValue) -> u32 {
+        if let Some(pos) = self.consts.iter().position(|c| const_eq(c, &val)) {
+            return pos as u32;
+        }
+        let id = self.consts.len() as u32;
+        self.consts.push(val);
+        id
+    }
+
+    #[inline]
+    pub(crate) fn emit_const(&mut self, val: ScalarValue) {
+        let c = self.intern_const(val);
+        self.op_i(Op::PushConst, c);
+    }
+
+    pub(crate) fn intern_key(&mut self, key: &str) -> u32 {
+        if let Some(&id) = self.key_map.get(key) {
+            return id;
+        }
+        let id = self.key_consts.len() as u32;
+        self.key_consts.push(String::from(key));
+        self.key_map.insert(String::from(key), id);
+        id
+    }
+
+    pub(crate) fn intern_global(&mut self, name: &str, init: Option<(bool, String)>) -> u32 {
+        if let Some(&id) = self.global_map.get(name) {
+            if init.is_some() {
+                self.global_inits[id as usize] = init;
+            }
+            return id;
+        }
+        let id = self.globals.len() as u32;
+        self.globals.push(String::from(name));
+        self.global_inits.push(init);
+        self.global_map.insert(String::from(name), id);
+        id
+    }
+
+    pub(crate) fn reserve_func(&mut self, name: &str, num_params: u16) -> u32 {
+        let id = self.funcs.len() as u32;
+        self.funcs.push(JqFuncMeta {
+            name: String::from(name),
+            entry_pc: 0,
+            num_params,
+            num_locals: 0,
+            num_accs: 0,
+        });
+        id
+    }
+
+    #[inline]
+    pub(crate) fn emit_builtin(&mut self, name: &str, arity: u16) {
+        let id = if self.dialect == EvalDialect::Sq {
+            Op::sq_builtin_id(name)
+        } else {
+            Op::jq_builtin_id(name)
+        };
+        if let Some(id) = id {
+            self.emit(Instr::call_builtin_id(arity, id));
+        } else {
+            let kid = self.intern_key(name);
+            self.emit(Instr::with_reg(Op::CallBuiltin, arity, kid));
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn into_program(self, entry_locals: u16, entry_accs: u16) -> JqProgram {
+        let mut prog = JqProgram::new(self.code, self.consts, self.key_consts, self.dialect);
+        prog.funcs = self.funcs;
+        prog.globals = self.globals;
+        prog.global_inits = self.global_inits;
+        prog.embeds = self.embeds;
+        prog.entry_locals = entry_locals;
+        prog.entry_accs = entry_accs;
+        prog
     }
 }
 

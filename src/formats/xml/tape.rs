@@ -432,6 +432,23 @@ impl<'a> TapeState<'a> {
             hash_name16(local),
         )
     }
+    #[inline(always)]
+    fn flush_comments(&mut self, from: usize, pos: &mut usize) -> Result<(), EE> {
+        for i in from..self.aux.comments.len() {
+            let (cs, cl) = self.aux.comments[i];
+            at_node_limit_pos(self.emit_comment(cs, cl), pos, cs - 4)?;
+        }
+        self.aux.comments.truncate(from);
+        Ok(())
+    }
+}
+
+#[inline(always)]
+fn at_node_limit_pos<T>(res: Result<T, EE>, pos: &mut usize, anchor: usize) -> Result<T, EE> {
+    if let Err(EE::Limit(CstLimitError::NodeLimitExceeded)) = &res {
+        *pos = anchor;
+    }
+    res
 }
 
 impl<'a> XmlModePolicy for TapePolicy<'a> {
@@ -450,17 +467,15 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
         match ev {
             DocEv::Start(_) => Ok(()),
             DocEv::Decl(lo, _) => {
-                let res = (|| -> Result<(), EE> {
-                    let _ = s.next_idx()?;
-                    let r = s.sink.on_open(s.regs, lo as u64, NK::Document, NR::Value);
-                    s.chk(r)
-                })();
-                if let Err(err) = res {
-                    if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
-                        *pos = lo;
-                    }
-                    return Err(err);
-                }
+                at_node_limit_pos(
+                    (|| -> Result<(), EE> {
+                        let _ = s.next_idx()?;
+                        let r = s.sink.on_open(s.regs, lo as u64, NK::Document, NR::Value);
+                        s.chk(r)
+                    })(),
+                    pos,
+                    lo,
+                )?;
                 scan_trailing::<Self>(s, pos)
             }
             DocEv::NoDecl => {
@@ -479,17 +494,7 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
                 let _ = s.next_idx()?;
                 let r = s.sink.on_open(s.regs, *pos as u64, NK::Document, NR::Value);
                 s.chk(r)?;
-                for i in 0..s.aux.comments.len() {
-                    let (cs, cl) = s.aux.comments[i];
-                    if let Err(e) = s.emit_comment(cs, cl) {
-                        if matches!(e, EE::Limit(CstLimitError::NodeLimitExceeded)) {
-                            *pos = cs - 4;
-                        }
-                        return Err(e);
-                    }
-                }
-                s.aux.comments.clear();
-                Ok(())
+                s.flush_comments(0, pos)
             }
             DocEv::End(_) => {
                 let r = s.sink.on_close(s.regs, s.src.len() as u64, NK::Document);
@@ -502,29 +507,27 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
             DocEv::Comment(lo, hi) => s.emit_comment(lo + 4, hi - lo - 7),
             DocEv::Pi(lo, te, hi, ds, asc, pres) => {
                 let (ts, dl) = (lo + 2, (hi - 2) - ds);
-                let res = (|| -> Result<(), EE> {
-                    s.emit(
-                        ts as u64,
-                        te - ts,
-                        NK::String,
-                        NR::Key,
-                        fl_if(asc, TF::PURE_ASCII),
-                    )?;
-                    s.emit(
-                        ds as u64,
-                        dl,
-                        NK::Pi,
-                        NR::Value,
-                        fl_if(s.src[ds..ds + dl].is_ascii(), TF::PURE_ASCII),
-                    )?;
-                    Ok(())
-                })();
-                if let Err(err) = res {
-                    if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
-                        *pos = lo;
-                    }
-                    return Err(err);
-                }
+                at_node_limit_pos(
+                    (|| -> Result<(), EE> {
+                        s.emit(
+                            ts as u64,
+                            te - ts,
+                            NK::String,
+                            NR::Key,
+                            fl_if(asc, TF::PURE_ASCII),
+                        )?;
+                        s.emit(
+                            ds as u64,
+                            dl,
+                            NK::Pi,
+                            NR::Value,
+                            fl_if(s.src[ds..ds + dl].is_ascii(), TF::PURE_ASCII),
+                        )?;
+                        Ok(())
+                    })(),
+                    pos,
+                    lo,
+                )?;
                 if !pres {
                     scan_trailing::<Self>(s, pos)?;
                 }
@@ -545,18 +548,7 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
                 return Ok(s.aux.comments.len());
             }
             TrailEv::Comment(lo, hi) => s.aux.comments.push((lo + 4, hi - lo - 7)),
-            TrailEv::Finish(m) => {
-                for i in m..s.aux.comments.len() {
-                    let (cs, cl) = s.aux.comments[i];
-                    if let Err(e) = s.emit_comment(cs, cl) {
-                        if matches!(e, EE::Limit(CstLimitError::NodeLimitExceeded)) {
-                            *pos = cs - 4;
-                        }
-                        return Err(e);
-                    }
-                }
-                s.aux.comments.truncate(m);
-            }
+            TrailEv::Finish(m) => s.flush_comments(m, pos)?,
         }
         Ok(0)
     }
@@ -571,33 +563,29 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
     ) -> Result<bool, EE> {
         let lt = name.0 - 1;
         let tb = &s.src[name.0..name.1];
-        let elem_idx = match (|| -> Result<u32, EE> {
-            let (h16, elem_idx) = (hash_name16(tb), s.next_idx()?);
-            let r = s.sink.on_open(
-                s.regs,
-                pack_element_lo(0, 0, node_ns::NONE, h16),
-                NK::Element,
-                NR::Value,
-            );
-            s.chk(r)?;
-            s.emit_meta(
-                name,
-                NK::String,
-                NR::Key,
-                fl_if(asc, TF::PURE_ASCII),
-                node_ns::NONE,
-                h16,
-            )?;
-            Ok(elem_idx)
-        })() {
-            Ok(v) => v,
-            Err(e) => {
-                if matches!(e, EE::Limit(CstLimitError::NodeLimitExceeded)) {
-                    cx.pos = lt;
-                }
-                return Err(e);
-            }
-        };
+        let elem_idx = at_node_limit_pos(
+            (|| -> Result<u32, EE> {
+                let (h16, elem_idx) = (hash_name16(tb), s.next_idx()?);
+                let r = s.sink.on_open(
+                    s.regs,
+                    pack_element_lo(0, 0, node_ns::NONE, h16),
+                    NK::Element,
+                    NR::Value,
+                );
+                s.chk(r)?;
+                s.emit_meta(
+                    name,
+                    NK::String,
+                    NR::Key,
+                    fl_if(asc, TF::PURE_ASCII),
+                    node_ns::NONE,
+                    h16,
+                )?;
+                Ok(elem_idx)
+            })(),
+            &mut cx.pos,
+            lt,
+        )?;
         cx.pos += 1;
         let pres = cx.frames.last().is_some_and(|f| f.1);
         if let Some(&b0) = s.src.get(cx.pos)
@@ -611,18 +599,17 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
                 && s.src.get(cs..cgt) == Some(tb)
                 && s.src.get(cgt) == Some(&b'>')
             {
-                s.emit(
-                    ts as u64,
-                    te - ts,
-                    NK::Text,
-                    NR::Value,
-                    fl_if(t_asc, TF::PURE_ASCII),
-                )
-                .inspect_err(|e| {
-                    if matches!(e, EE::Limit(CstLimitError::NodeLimitExceeded)) {
-                        cx.pos = ts;
-                    }
-                })?;
+                at_node_limit_pos(
+                    s.emit(
+                        ts as u64,
+                        te - ts,
+                        NK::Text,
+                        NR::Value,
+                        fl_if(t_asc, TF::PURE_ASCII),
+                    ),
+                    &mut cx.pos,
+                    ts,
+                )?;
                 cx.pos = cgt + 1;
                 let r = s.sink.on_close(s.regs, cx.pos as u64, NK::Element);
                 s.chk(r)?;
@@ -635,11 +622,7 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
             cx.ns.enter_plain();
             cx.frames
                 .push((name, pres, (elem_idx, s.aux.ns_stack.len() as u32)));
-            s.push_text(ts, te, t_asc, amp_cr, false).inspect_err(|e| {
-                if matches!(e, EE::Limit(CstLimitError::NodeLimitExceeded)) {
-                    cx.pos = ts;
-                }
-            })?;
+            at_node_limit_pos(s.push_text(ts, te, t_asc, amp_cr, false), &mut cx.pos, ts)?;
             return Ok(true);
         }
         cx.ns.enter_plain();
@@ -651,71 +634,71 @@ impl<'a> XmlModePolicy for TapePolicy<'a> {
         Ok(true)
     }
     fn start_tag(s: &mut Self::Sink, cx: &mut ParseCtx<Self>, h: TagHead) -> Result<(), EE> {
-        let res = (|| -> Result<(), EE> {
-            let ns_lo = s.aux.ns_stack.len() as u32;
-            let (has_ns, has_col) = (h.bit(TH_XMLNS), h.bit(TH_COL));
-            let (cnt, ens, eh16) = if !has_ns && !has_col {
-                let id = if cx.ns.is_empty() {
-                    node_ns::NONE
+        at_node_limit_pos(
+            (|| -> Result<(), EE> {
+                let ns_lo = s.aux.ns_stack.len() as u32;
+                let (has_ns, has_col) = (h.bit(TH_XMLNS), h.bit(TH_COL));
+                let (cnt, ens, eh16) = if !has_ns && !has_col {
+                    let id = if cx.ns.is_empty() {
+                        node_ns::NONE
+                    } else {
+                        intern_ns_uri(&mut s.aux.facts, cx.ns.resolve_default())
+                    };
+                    (cx.attrs.len(), id, hash_name16(&s.src[h.name.0..h.name.1]))
                 } else {
-                    intern_ns_uri(&mut s.aux.facts, cx.ns.resolve_default())
+                    s.collect_ns(&cx.ns, h.name, &cx.attrs, &cx.attr_buf)
                 };
-                (cx.attrs.len(), id, hash_name16(&s.src[h.name.0..h.name.1]))
-            } else {
-                s.collect_ns(&cx.ns, h.name, &cx.attrs, &cx.attr_buf)
-            };
-            let lo = pack_element_lo(
-                cnt.min(u16::MAX as usize) as u16,
-                (s.aux.ns_stack.len() - ns_lo as usize).min(u16::MAX as usize) as u16,
-                ens,
-                eh16,
-            );
-            let elem_idx = s.next_idx()?;
-            let r = s.sink.on_open(s.regs, lo, NK::Element, NR::Value);
-            s.chk(r)?;
-            s.emit_meta(
-                h.name,
-                NK::String,
-                NR::Key,
-                fl_if(h.bit(TH_ASC), TF::PURE_ASCII),
-                ens,
-                eh16,
-            )?;
-            for a in &cx.attrs {
-                let an = &s.src[a.0.0..a.0.1];
-                if has_ns && an.starts_with(b"xmlns") && NamespaceTable::xmlns_prefix(an).is_some()
-                {
-                    continue;
-                }
-                let (ans, ah) = if !has_col || (a.2 & F_N_COL) == 0 {
-                    (NamespaceId::EMPTY.compact_u8(), hash_name16(an))
-                } else {
-                    let (pfx, local) = NamespaceTable::split_qname(an);
-                    (
-                        intern_ns_uri(&mut s.aux.facts, cx.ns.resolve_prefix(pfx)),
-                        hash_name16(local),
-                    )
-                };
-                s.emit_attr(&cx.attr_buf, a, ans, ah)?;
-            }
-            if h.bit(TH_EMPTY) {
-                let r = s.sink.on_close(s.regs, cx.pos as u64, NK::Element);
+                let lo = pack_element_lo(
+                    cnt.min(u16::MAX as usize) as u16,
+                    (s.aux.ns_stack.len() - ns_lo as usize).min(u16::MAX as usize) as u16,
+                    ens,
+                    eh16,
+                );
+                let elem_idx = s.next_idx()?;
+                let r = s.sink.on_open(s.regs, lo, NK::Element, NR::Value);
                 s.chk(r)?;
-                if has_ns || has_col {
-                    cx.ns.pop();
+                s.emit_meta(
+                    h.name,
+                    NK::String,
+                    NR::Key,
+                    fl_if(h.bit(TH_ASC), TF::PURE_ASCII),
+                    ens,
+                    eh16,
+                )?;
+                for a in &cx.attrs {
+                    let an = &s.src[a.0.0..a.0.1];
+                    if has_ns
+                        && an.starts_with(b"xmlns")
+                        && NamespaceTable::xmlns_prefix(an).is_some()
+                    {
+                        continue;
+                    }
+                    let (ans, ah) = if !has_col || (a.2 & F_N_COL) == 0 {
+                        (NamespaceId::EMPTY.compact_u8(), hash_name16(an))
+                    } else {
+                        let (pfx, local) = NamespaceTable::split_qname(an);
+                        (
+                            intern_ns_uri(&mut s.aux.facts, cx.ns.resolve_prefix(pfx)),
+                            hash_name16(local),
+                        )
+                    };
+                    s.emit_attr(&cx.attr_buf, a, ans, ah)?;
                 }
-                s.close_scope(elem_idx, ns_lo);
-            } else {
-                cx.frames.push((h.name, h.bit(TH_EPRES), (elem_idx, ns_lo)));
-            }
-            Ok(())
-        })();
-        if let Err(err) = res {
-            if matches!(err, EE::Limit(CstLimitError::NodeLimitExceeded)) {
-                cx.pos = h.lt;
-            }
-            return Err(err);
-        }
+                if h.bit(TH_EMPTY) {
+                    let r = s.sink.on_close(s.regs, cx.pos as u64, NK::Element);
+                    s.chk(r)?;
+                    if has_ns || has_col {
+                        cx.ns.pop();
+                    }
+                    s.close_scope(elem_idx, ns_lo);
+                } else {
+                    cx.frames.push((h.name, h.bit(TH_EPRES), (elem_idx, ns_lo)));
+                }
+                Ok(())
+            })(),
+            &mut cx.pos,
+            h.lt,
+        )?;
         if !h.bit(TH_APRES) {
             scan_trailing::<Self>(s, &mut cx.pos)?;
         }
@@ -1385,33 +1368,27 @@ mod tests {
         use alloc::string::String;
 
         let n_attrs = if cfg!(miri) { 64usize } else { 2_000usize };
-        let mut plain = String::from("<r");
-        for i in 0..n_attrs {
-            plain.push_str(&format!(" a{i}=\"{i}\""));
+        for (namespaced, dup_tail) in [
+            (false, " a0=\"dup\"/>"),
+            (true, " xmlns:dup=\"urn:0\" dup:k=\"v\"/>"),
+        ] {
+            let mut xml = String::from("<r");
+            for i in 0..n_attrs {
+                if namespaced {
+                    xml.push_str(&format!(" xmlns:p{i}=\"urn:{i}\" p{i}:k=\"v\""));
+                } else {
+                    xml.push_str(&format!(" a{i}=\"{i}\""));
+                }
+            }
+            xml.push_str("/>");
+            assert_matches_cst(xml.as_bytes());
+
+            xml.truncate(xml.len() - 2);
+            xml.push_str(dup_tail);
+            assert!(parse_xml_to_tape(xml.as_bytes()).is_err());
+            #[cfg(feature = "cst")]
+            assert!(parse_xml_cst(SourceBuf::from_utf8(xml.into_bytes()).unwrap()).is_err());
         }
-        plain.push_str("/>");
-        assert_matches_cst(plain.as_bytes());
-
-        let mut plain_dup = plain.clone();
-        plain_dup.truncate(plain_dup.len() - 2);
-        plain_dup.push_str(" a0=\"dup\"/>");
-        assert!(parse_xml_to_tape(plain_dup.as_bytes()).is_err());
-        #[cfg(feature = "cst")]
-        assert!(parse_xml_cst(SourceBuf::from_utf8(plain_dup.into_bytes()).unwrap()).is_err());
-
-        let mut ns = String::from("<r");
-        for i in 0..n_attrs {
-            ns.push_str(&format!(" xmlns:p{i}=\"urn:{i}\" p{i}:k=\"v\""));
-        }
-        ns.push_str("/>");
-        assert_matches_cst(ns.as_bytes());
-
-        let mut ns_dup = ns.clone();
-        ns_dup.truncate(ns_dup.len() - 2);
-        ns_dup.push_str(" xmlns:dup=\"urn:0\" dup:k=\"v\"/>");
-        assert!(parse_xml_to_tape(ns_dup.as_bytes()).is_err());
-        #[cfg(feature = "cst")]
-        assert!(parse_xml_cst(SourceBuf::from_utf8(ns_dup.into_bytes()).unwrap()).is_err());
     }
 
     fn tape_to_compact_json(tape: &TreeTape<'_>) -> String {
@@ -1423,6 +1400,11 @@ mod tests {
         write_tape_json(tape, &mut sink, &mut scratch, false).unwrap();
         sink.flush_buf().unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    fn proj_json(xml: &[u8], opts: &XmlReadOptions) -> String {
+        let (tape, _) = parse_xml_tape_with_options(xml, opts).unwrap();
+        tape_to_compact_json(&tape)
     }
 
     #[test]
@@ -1438,12 +1420,15 @@ mod tests {
 
     #[test]
     fn xml_read_options_forced_arrays() {
-        let xml = br#"<root><meta>ok</meta><item>only-one</item></root>"#;
         let opts = XmlReadOptions {
             arrays: alloc::vec![String::from("item")],
             ..XmlReadOptions::default()
         };
-        let (tape, facts) = parse_xml_tape_with_options(xml, &opts).unwrap();
+        let (tape, facts) = parse_xml_tape_with_options(
+            br#"<root><meta>ok</meta><item>only-one</item></root>"#,
+            &opts,
+        )
+        .unwrap();
         assert!(facts.is_none());
         assert_eq!(tape.nodes()[0].kind(), Some(NK::Object));
         assert_eq!(
@@ -1451,21 +1436,16 @@ mod tests {
             r#"{"root":{"meta":"ok","item":["only-one"]}}"#
         );
 
-        // Multiple occurrences are NOT double-wrapped.
-        let xml_multi = br#"<root><item>a</item><item>b</item></root>"#;
-        let (tape_multi, _) = parse_xml_tape_with_options(xml_multi, &opts).unwrap();
-        assert_eq!(
-            tape_to_compact_json(&tape_multi),
-            r#"{"root":{"item":["a","b"]}}"#
-        );
-
-        // Forcing the root element tag wraps the root value in a single-element array.
-        let opts_root = XmlReadOptions {
-            arrays: alloc::vec![String::from("item")],
-            ..XmlReadOptions::default()
-        };
-        let (tape_root, _) = parse_xml_tape_with_options(b"<item>solo</item>", &opts_root).unwrap();
-        assert_eq!(tape_to_compact_json(&tape_root), r#"{"item":["solo"]}"#);
+        // Multiple occurrences are NOT double-wrapped; forcing the root tag wraps it in a 1-element array.
+        for &(xml, want) in &[
+            (
+                br#"<root><item>a</item><item>b</item></root>"#.as_slice(),
+                r#"{"root":{"item":["a","b"]}}"#,
+            ),
+            (b"<item>solo</item>".as_slice(), r#"{"item":["solo"]}"#),
+        ] {
+            assert_eq!(proj_json(xml, &opts), want);
+        }
     }
 
     #[test]
@@ -1489,9 +1469,8 @@ mod tests {
             (br#"<r><empty/></r>"#, r#"{"r":{"empty":null}}"#),
         ];
         for &(xml, want) in cases {
-            let (tape, _) = parse_xml_tape_with_options(xml, &opts).unwrap();
             assert_eq!(
-                tape_to_compact_json(&tape),
+                proj_json(xml, &opts),
                 want,
                 "xml={}",
                 core::str::from_utf8(xml).unwrap()
@@ -1504,10 +1483,8 @@ mod tests {
             with_attrs: true,
             ..XmlReadOptions::default()
         };
-        let (tape, _) =
-            parse_xml_tape_with_options(br#"<r id="7"><c k="v">x</c></r>"#, &combo).unwrap();
         assert_eq!(
-            tape_to_compact_json(&tape),
+            proj_json(br#"<r id="7"><c k="v">x</c></r>"#, &combo),
             r##"{"r":{"@id":"7","c":[{"@k":"v","#text":"x"}]}}"##
         );
     }
@@ -1515,100 +1492,57 @@ mod tests {
     #[test]
     fn xml_read_options_mixed_modes() {
         let xml = br#"<doc><title>T</title><p id="1">Hello <b class="x">world</b>!</p></doc>"#;
-
-        // Preserve (object projection triggered by `with_attrs`): preserves `#text` runs alongside child elements.
-        let (t_pres, _) = parse_xml_tape_with_options(
-            xml,
-            &XmlReadOptions {
-                mixed_mode: XmlMixedMode::Preserve,
-                with_attrs: true,
+        let cases: &[(&[u8], XmlMixedMode, bool, &str)] = &[
+            (
+                xml,
+                XmlMixedMode::Preserve,
+                true,
+                r##"{"doc":{"title":"T","p":{"@id":"1","#text":["Hello ","!"],"b":{"@class":"x","#text":"world"}}}}"##,
+            ),
+            (
+                xml,
+                XmlMixedMode::Text,
+                false,
+                r#"{"doc":{"title":"T","p":"Hello world!"}}"#,
+            ),
+            (
+                xml,
+                XmlMixedMode::Text,
+                true,
+                r##"{"doc":{"title":"T","p":{"@id":"1","#text":"Hello world!"}}}"##,
+            ),
+            (
+                xml,
+                XmlMixedMode::Structured,
+                false,
+                r##"{"doc":{"title":"T","p":[{"#text":"Hello "},{"b":"world"},{"#text":"!"}]}}"##,
+            ),
+            (
+                xml,
+                XmlMixedMode::Structured,
+                true,
+                r##"{"doc":{"title":"T","p":{"@id":"1","#children":[{"#text":"Hello "},{"b":{"@class":"x","#text":"world"}},{"#text":"!"}]}}}"##,
+            ),
+            (
+                br#"<p>a<!-- c -->b<b>x</b></p>"#,
+                XmlMixedMode::Structured,
+                false,
+                r##"{"p":[{"#text":"ab"},{"b":"x"}]}"##,
+            ),
+        ];
+        for &(input, mixed_mode, with_attrs, want) in cases {
+            let opts = XmlReadOptions {
+                mixed_mode,
+                with_attrs,
                 ..XmlReadOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            tape_to_compact_json(&t_pres),
-            r##"{"doc":{"title":"T","p":{"@id":"1","#text":["Hello ","!"],"b":{"@class":"x","#text":"world"}}}}"##
-        );
-
-        // Text mode (without attrs): flattens mixed element `<p>` into concatenated descendant text
-        // while keeping non-mixed `<doc>` structured.
-        let (t_text, _) = parse_xml_tape_with_options(
-            xml,
-            &XmlReadOptions {
-                mixed_mode: XmlMixedMode::Text,
-                ..XmlReadOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            tape_to_compact_json(&t_text),
-            r#"{"doc":{"title":"T","p":"Hello world!"}}"#
-        );
-
-        // Text mode with `with_attrs`: preserves `@id` on `<p>` alongside flattened `#text`.
-        let (t_text_attrs, _) = parse_xml_tape_with_options(
-            xml,
-            &XmlReadOptions {
-                mixed_mode: XmlMixedMode::Text,
-                with_attrs: true,
-                ..XmlReadOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            tape_to_compact_json(&t_text_attrs),
-            r##"{"doc":{"title":"T","p":{"@id":"1","#text":"Hello world!"}}}"##
-        );
-
-        // Structured mode (without attrs): preserves exact interleaving order.
-        let (t_struct, _) = parse_xml_tape_with_options(
-            xml,
-            &XmlReadOptions {
-                mixed_mode: XmlMixedMode::Structured,
-                ..XmlReadOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            tape_to_compact_json(&t_struct),
-            r##"{"doc":{"title":"T","p":[{"#text":"Hello "},{"b":"world"},{"#text":"!"}]}}"##
-        );
-
-        // Structured mode with `with_attrs`: preserves `@id` and `#children` plus nested `@class`.
-        let (t_struct_attrs, _) = parse_xml_tape_with_options(
-            xml,
-            &XmlReadOptions {
-                mixed_mode: XmlMixedMode::Structured,
-                with_attrs: true,
-                ..XmlReadOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            tape_to_compact_json(&t_struct_attrs),
-            r##"{"doc":{"title":"T","p":{"@id":"1","#children":[{"#text":"Hello "},{"b":{"@class":"x","#text":"world"}},{"#text":"!"}]}}}"##
-        );
-
-        // Comment-split text runs inside mixed content coalesce cleanly in Structured mode.
-        let (t_comment, _) = parse_xml_tape_with_options(
-            br#"<p>a<!-- c -->b<b>x</b></p>"#,
-            &XmlReadOptions {
-                mixed_mode: XmlMixedMode::Structured,
-                ..XmlReadOptions::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            tape_to_compact_json(&t_comment),
-            r##"{"p":[{"#text":"ab"},{"b":"x"}]}"##
-        );
+            };
+            assert_eq!(proj_json(input, &opts), want);
+        }
 
         // Depth limits and syntax errors still apply under non-default options.
-        let deep = b"<a><b><c/></b></a>";
         assert!(
             parse_xml_tape_with_options(
-                deep,
+                b"<a><b><c/></b></a>",
                 &XmlReadOptions {
                     with_attrs: true,
                     max_depth: 2,

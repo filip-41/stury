@@ -351,7 +351,7 @@ fn trim_json_obj_inner(json: &str) -> Option<&str> {
 
 fn json_str_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    crate::model::write::write_json_escaped_str_sink(s.as_bytes(), false, &mut out);
+    crate::model::write::write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, &mut out);
     out
 }
 

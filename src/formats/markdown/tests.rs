@@ -130,26 +130,71 @@ fn first_attr_for_key<'a>(tape: &'a TreeTape<'a>, key: &[u8]) -> Option<&'a str>
     collect_attr_for_key(tape, key).into_iter().next()
 }
 
-fn first_code_text(md: &str) -> String {
-    let (tape, _) = parse_flat(md.as_bytes());
+fn scan_def(md: &[u8]) -> super::MarkdownIndex {
+    scan_markdown_bytes(md, &MarkdownOptions::default(), &NeverCancel).unwrap()
+}
+
+fn val_depth(md: &[u8], max_depth: usize) -> Result<(), MarkdownError> {
+    validate_markdown(
+        md,
+        &MarkdownOptions {
+            max_depth,
+            ..Default::default()
+        },
+        &NeverCancel,
+    )
+}
+
+fn val_stream_depth(md: &[u8], max_depth: usize) -> Result<(), MarkdownError> {
+    validate_markdown_read_at(
+        &SliceReadAt::new(md),
+        &MarkdownOptions {
+            max_depth,
+            ..Default::default()
+        },
+        &NeverCancel,
+    )
+}
+
+fn find_elem_idx(tape: &TreeTape<'_>, tag: &[u8]) -> Option<usize> {
     let nodes = tape.nodes();
-    for (i, n) in nodes.iter().enumerate() {
-        if n.kind() == Some(NodeKind::Element)
-            && nodes.get(i + 1).and_then(|t| tape.raw_bytes(*t)) == Some(b"code")
+    nodes.iter().enumerate().find_map(|(i, n)| {
+        (n.kind() == Some(NodeKind::Element)
+            && nodes.get(i + 1).and_then(|t| tape.raw_bytes(*t)) == Some(tag))
+        .then_some(i)
+    })
+}
+
+fn collect_tag_texts(tape: &TreeTape<'_>, tags: &[&[u8]]) -> Vec<String> {
+    let (mut out, nodes, mut i) = (Vec::new(), tape.nodes(), 0usize);
+    while i < nodes.len() {
+        if nodes[i].kind() == Some(NodeKind::Element)
+            && nodes
+                .get(i + 1)
+                .and_then(|t| tape.raw_bytes(*t))
+                .is_some_and(|t| tags.contains(&t))
         {
-            let end = (i + n.n().max(1) as usize).min(nodes.len());
-            let mut out = String::new();
-            for cn in &nodes[i + 2..end] {
-                if cn.kind() == Some(NodeKind::Text)
-                    && let Some(raw) = tape.raw_bytes(*cn)
-                {
-                    out.push_str(core::str::from_utf8(raw).unwrap());
-                }
-            }
-            return out;
+            let end = (i + nodes[i].n().max(1) as usize).min(nodes.len());
+            let text: String = nodes[i + 2..end]
+                .iter()
+                .filter(|n| n.kind() == Some(NodeKind::Text))
+                .filter_map(|n| tape.raw_bytes(*n))
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect();
+            out.push(text);
+            i = end;
+            continue;
         }
+        i += 1;
     }
-    panic!("no <code> element parsed for {md:?}");
+    out
+}
+
+fn first_code_text(md: &str) -> String {
+    collect_tag_texts(&parse_flat(md.as_bytes()).0, &[b"code"])
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("no <code> element parsed for {md:?}"))
 }
 
 fn render_html_inner(md: &[u8], opts: &MarkdownOptions, with_attrs: bool) -> String {
@@ -280,54 +325,39 @@ fn build_p_text_tape(text: &str) -> TreeTape<'static> {
 }
 
 fn build_p_link_tape(href: &str, title: Option<&str>, text: &str) -> TreeTape<'static> {
-    let mut b = TestTapeBuilder::new_doc();
-    b.open_elem(b"p", &[]);
+    let mut attrs = vec![(b"href".as_slice(), href.as_bytes())];
     if let Some(t) = title {
-        b.open_elem(
-            b"a",
-            &[(b"href", href.as_bytes()), (b"title", t.as_bytes())],
-        );
-    } else {
-        b.open_elem(b"a", &[(b"href", href.as_bytes())]);
+        attrs.push((b"title", t.as_bytes()));
     }
-    b.text(text.as_bytes()).close_elem().close_elem();
+    let mut b = TestTapeBuilder::new_doc();
+    b.open_elem(b"p", &[])
+        .open_elem(b"a", &attrs)
+        .text(text.as_bytes())
+        .close_elem()
+        .close_elem();
     b.finish_doc()
 }
 
 fn build_p_img_tape(src: &str, alt: &str, title: Option<&str>) -> TreeTape<'static> {
-    let mut b = TestTapeBuilder::new_doc();
-    b.open_elem(b"p", &[]);
+    let mut attrs = vec![
+        (b"src".as_slice(), src.as_bytes()),
+        (b"alt", alt.as_bytes()),
+    ];
     if let Some(t) = title {
-        b.open_elem(
-            b"img",
-            &[
-                (b"src", src.as_bytes()),
-                (b"alt", alt.as_bytes()),
-                (b"title", t.as_bytes()),
-            ],
-        );
-    } else {
-        b.open_elem(
-            b"img",
-            &[(b"src", src.as_bytes()), (b"alt", alt.as_bytes())],
-        );
+        attrs.push((b"title", t.as_bytes()));
     }
-    b.close_elem().close_elem();
+    let mut b = TestTapeBuilder::new_doc();
+    b.open_elem(b"p", &[])
+        .open_elem(b"img", &attrs)
+        .close_elem()
+        .close_elem();
     b.finish_doc()
 }
 
 fn assert_followed_by_p(md: &[u8], container_tag: &[u8]) {
     let (tape, _) = parse_flat(md);
     let nodes = tape.nodes();
-    let idx = nodes
-        .iter()
-        .enumerate()
-        .find_map(|(i, n)| {
-            (n.kind() == Some(NodeKind::Element)
-                && nodes.get(i + 1).and_then(|t| tape.raw_bytes(*t)) == Some(container_tag))
-            .then_some(i)
-        })
-        .expect("container element");
+    let idx = find_elem_idx(&tape, container_tag).expect("container element");
     let after = tape.next_sibling(idx);
     assert!(
         after < nodes.len()
@@ -351,19 +381,24 @@ fn read_view_ra(ra: Arc<dyn ReadAt>, opts: MarkdownTableOptions) -> MarkdownTabl
 }
 
 #[cfg(feature = "__columnar")]
+fn read_view_ra_v(ra: Arc<dyn ReadAt>, view: MarkdownView) -> MarkdownTableResult {
+    read_view_ra(
+        ra,
+        MarkdownTableOptions {
+            view,
+            ..Default::default()
+        },
+    )
+}
+
+#[cfg(feature = "__columnar")]
 fn read_view_opts(md: &[u8], opts: MarkdownTableOptions) -> MarkdownTableResult {
     read_view_ra(Arc::new(OwnedReadAt::from_vec(md.to_vec())), opts)
 }
 
 #[cfg(feature = "__columnar")]
 fn read_view(md: &[u8], view: MarkdownView) -> MarkdownTableResult {
-    read_view_opts(
-        md,
-        MarkdownTableOptions {
-            view,
-            ..Default::default()
-        },
-    )
+    read_view_ra_v(Arc::new(OwnedReadAt::from_vec(md.to_vec())), view)
 }
 
 #[cfg(feature = "__columnar")]
@@ -386,13 +421,7 @@ fn col_strs(res: &MarkdownTableResult, col: usize) -> Vec<String> {
 
 #[cfg(feature = "__columnar")]
 fn links_triples(ra: Arc<dyn ReadAt>) -> Vec<(String, String, i64)> {
-    let res = read_view_ra(
-        ra,
-        MarkdownTableOptions {
-            view: MarkdownView::Links,
-            ..Default::default()
-        },
-    );
+    let res = read_view_ra_v(ra, MarkdownView::Links);
     res.batches
         .iter()
         .flat_map(|b| {
@@ -852,16 +881,7 @@ print(1)
         find_elem_style(&tape, &facts, "h2"),
         Some(FactStyle::Setext)
     );
-    let first_pre_idx = tape
-        .nodes()
-        .iter()
-        .enumerate()
-        .find(|(i, n)| {
-            n.kind() == Some(NodeKind::Element)
-                && tape.nodes().get(i + 1).and_then(|t| tape.raw_bytes(*t)) == Some(b"pre")
-        })
-        .map(|(i, _)| i as u32)
-        .unwrap();
+    let first_pre_idx = find_elem_idx(&tape, b"pre").unwrap() as u32;
     assert!(
         facts
             .facts_for(first_pre_idx)
@@ -1553,13 +1573,7 @@ fn markdown_table_source_all_views_empty_preamble_and_projection() {
         (3, ScalarValue::Null, ScalarValue::Float64(99.5))
     );
 
-    let code = read_view_ra(
-        Arc::clone(&ra),
-        MarkdownTableOptions {
-            view: MarkdownView::Code,
-            ..Default::default()
-        },
-    );
+    let code = read_view_ra_v(Arc::clone(&ra), MarkdownView::Code);
     assert_eq!((code.names.len(), code.batches[0].len()), (14, 1));
     assert_eq!(
         (cell(&code, 1, 0), cell(&code, 2, 0), cell(&code, 5, 0)),
@@ -1570,13 +1584,7 @@ fn markdown_table_source_all_views_empty_preamble_and_projection() {
         )
     );
 
-    let links = read_view_ra(
-        ra,
-        MarkdownTableOptions {
-            view: MarkdownView::Links,
-            ..Default::default()
-        },
-    );
+    let links = read_view_ra_v(ra, MarkdownView::Links);
     assert_eq!((links.names.len(), links.batches[0].len()), (10, 3));
     assert_eq!(col_strs(&links, 1), vec!["link", "autolink", "image"]);
     assert_eq!(
@@ -1626,7 +1634,6 @@ fn gfm_autolinks_preserve_underscores_ampersands_tildes_and_bangs() {
 
 #[test]
 fn adversarial_50k_delimiters_stay_linear() {
-    let md_opts = MarkdownOptions::default();
     for sample in [
         "<".repeat(50_000),
         format!("https://example.com/{}", ")".repeat(50_000)),
@@ -1634,7 +1641,7 @@ fn adversarial_50k_delimiters_stay_linear() {
         format!("{}]", "[".repeat(50_000)),
         format!("{} ", "`".repeat(25_000)),
     ] {
-        let idx = scan_markdown_bytes(sample.as_bytes(), &md_opts, &NeverCancel).unwrap();
+        let idx = scan_def(sample.as_bytes());
         assert_eq!(idx.stats.bytes, sample.len() as u64);
         assert!(!roundtrip_md(sample.as_bytes()).is_empty());
     }
@@ -1643,8 +1650,7 @@ fn adversarial_50k_delimiters_stay_linear() {
 #[test]
 fn nul_bytes_sanitized_in_code_attrs_and_index() {
     let md = "```rust\0evil foo\0bar\ncode\n```\n";
-    let idx =
-        scan_markdown_bytes(md.as_bytes(), &MarkdownOptions::default(), &NeverCancel).unwrap();
+    let idx = scan_def(md.as_bytes());
     assert_eq!(idx.code_blocks.len(), 1);
     assert!(
         !idx.code_blocks[0].lang.contains('\0') && idx.code_blocks[0].lang.contains('\u{FFFD}')
@@ -1672,7 +1678,7 @@ fn indented_nested_list_depth_and_utf8_fence_prefix_in_scanner_and_validator() {
     }
     let opts = MarkdownOptions::default();
     assert_eq!(
-        validate_markdown_read_at(&SliceReadAt::new(deep.as_bytes()), &opts, &NeverCancel),
+        val_stream_depth(deep.as_bytes(), opts.max_depth),
         Err(MarkdownError::DepthLimitExceeded)
     );
     assert_eq!(
@@ -1686,11 +1692,7 @@ fn indented_nested_list_depth_and_utf8_fence_prefix_in_scanner_and_validator() {
         "> ".repeat(200)
     );
     assert_eq!(
-        validate_markdown_read_at(
-            &SliceReadAt::new(utf8_fence.as_bytes()),
-            &opts,
-            &NeverCancel
-        ),
+        val_stream_depth(utf8_fence.as_bytes(), opts.max_depth),
         Ok(())
     );
 }
@@ -1918,13 +1920,7 @@ fn streaming_crlf_split_and_mixed_case_www() {
     doc.resize(65_535, b'a');
     doc.extend_from_slice(b"\r\nSee [r1] and Www.example.com\n");
 
-    let res = read_view_ra(
-        Arc::new(NonSliceReadAt(doc)),
-        MarkdownTableOptions {
-            view: MarkdownView::Links,
-            ..Default::default()
-        },
-    );
+    let res = read_view_ra_v(Arc::new(NonSliceReadAt(doc)), MarkdownView::Links);
     let hrefs = col_strs(&res, 3);
     assert!(hrefs.iter().any(|h| h == "https://ref.example"));
     assert!(hrefs.iter().any(|h| h == "http://Www.example.com"));
@@ -1934,17 +1930,7 @@ fn streaming_crlf_split_and_mixed_case_www() {
 fn bare_nested_list_markers_enforced_by_max_depth() {
     let md = b"-\n  -\n    -\n";
     for (max_depth, exp) in [(2, Err(MarkdownError::DepthLimitExceeded)), (3, Ok(()))] {
-        assert_eq!(
-            validate_markdown(
-                md,
-                &MarkdownOptions {
-                    max_depth,
-                    ..Default::default()
-                },
-                &NeverCancel
-            ),
-            exp
-        );
+        assert_eq!(val_depth(md, max_depth), exp);
     }
 }
 
@@ -2126,40 +2112,28 @@ fn ref_defs_across_blockquotes_lists_999_cap_and_indented_title() {
 
 #[test]
 fn validate_thematic_breaks_and_real_nesting_depth() {
-    let opts2 = MarkdownOptions {
-        max_depth: 2,
-        ..Default::default()
-    };
-    let def = MarkdownOptions::default();
+    let def_d = MarkdownOptions::default().max_depth;
     let long_tb = "- ".repeat(130);
-
-    for (src, opts) in [
-        ("- - -\n", &opts2),
-        ("* * *\n", &opts2),
-        ("_ _ _\n", &opts2),
-        ("> - - -\n", &opts2),
-        ("-     -     -\n", &opts2),
-        (long_tb.as_str(), &def),
-    ] {
-        assert_eq!(
-            validate_markdown(src.as_bytes(), opts, &NeverCancel),
-            Ok(())
-        );
-    }
     let long_tb_spaces = format!("{long_tb}    -\n");
-    assert_eq!(
-        validate_markdown(long_tb_spaces.as_bytes(), &def, &NeverCancel),
-        Ok(())
-    );
-
-    for (src, opts) in [
-        (format!("{long_tb}x\n"), &def),
-        (format!("{long_tb}-- x\n"), &def),
-        (String::from("- * -\n"), &opts2),
-        ("+ ".repeat(130), &def),
+    for (src, d, exp) in [
+        ("- - -\n", 2, Ok(())),
+        ("* * *\n", 2, Ok(())),
+        ("_ _ _\n", 2, Ok(())),
+        ("> - - -\n", 2, Ok(())),
+        ("-     -     -\n", 2, Ok(())),
+        (long_tb.as_str(), def_d, Ok(())),
+        (long_tb_spaces.as_str(), def_d, Ok(())),
+        ("- * -\n", 2, Err(MarkdownError::DepthLimitExceeded)),
+    ] {
+        assert_eq!(val_depth(src.as_bytes(), d), exp);
+    }
+    for src in [
+        format!("{long_tb}x\n"),
+        format!("{long_tb}-- x\n"),
+        "+ ".repeat(130),
     ] {
         assert_eq!(
-            validate_markdown(src.as_bytes(), opts, &NeverCancel),
+            val_depth(src.as_bytes(), def_d),
             Err(MarkdownError::DepthLimitExceeded)
         );
     }
@@ -2167,78 +2141,62 @@ fn validate_thematic_breaks_and_real_nesting_depth() {
 
 #[test]
 fn scan_list_fences_post_bq_indented_code_type6_html_and_ref_setext() {
-    let opts = MarkdownOptions::default();
-
-    let idx1 = scan_markdown_bytes(
-        b"10. ```rust\n    fn ok() {}\n    ```\n\n# After Closed\n",
-        &opts,
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(
+    type Case<'a> = (
+        &'a [u8],
+        usize,
+        Option<(&'a str, u8, Option<u32>)>,
+        &'a [&'a str],
+    );
+    let cases: &[Case<'_>] = &[
         (
-            idx1.code_blocks.len(),
-            idx1.code_blocks[0].lang.as_str(),
-            idx1.code_blocks[0].line_end
+            b"10. ```rust\n    fn ok() {}\n    ```\n\n# After Closed\n",
+            1,
+            Some(("rust", b'`', Some(3))),
+            &["After Closed"],
         ),
-        (1, "rust", 3)
-    );
-    assert_eq!(
-        (idx1.headings.len(), idx1.headings[0].title.as_str()),
-        (1, "After Closed")
-    );
-
-    let idx2 = scan_markdown_bytes(
-        b"10. ```rust\n    fn ok() {}\n# Chapter 2\n",
-        &opts,
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(
         (
-            idx2.code_blocks.len(),
-            idx2.headings.len(),
-            idx2.headings[0].title.as_str()
+            b"10. ```rust\n    fn ok() {}\n# Chapter 2\n",
+            1,
+            None,
+            &["Chapter 2"],
         ),
-        (1, 1, "Chapter 2")
-    );
-
-    let idx3 = scan_markdown_bytes(
-        b"- item\n\n> quote\n\n    indented_after_bq()\n",
-        &opts,
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(
-        (idx3.code_blocks.len(), idx3.code_blocks[0].fence_char),
-        (1, b' ')
-    );
-
-    let idx4 = scan_markdown_bytes(
-        b"- item\n\n # Indented Heading\n\n    indented_after_hdr()\n",
-        &opts,
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(
         (
-            idx4.headings.len(),
-            idx4.code_blocks.len(),
-            idx4.code_blocks[0].fence_char
+            b"- item\n\n> quote\n\n    indented_after_bq()\n",
+            1,
+            Some(("", b' ', None)),
+            &[],
         ),
-        (1, 1, b' ')
-    );
-
-    let idx5 = scan_markdown_bytes(
-        b"<div>\n# Not a heading\n</div>\n\n[ref]: https://example.com\n---\n\n[ref2]:\n  https://example.org\n---\n\n# Real Heading\n",
-        &opts,
-        &NeverCancel,
-    )
-    .unwrap();
-    assert_eq!(
-        (idx5.headings.len(), idx5.headings[0].title.as_str()),
-        (1, "Real Heading")
-    );
+        (
+            b"- item\n\n # Indented Heading\n\n    indented_after_hdr()\n",
+            1,
+            Some(("", b' ', None)),
+            &["Indented Heading"],
+        ),
+        (
+            b"<div>\n# Not a heading\n</div>\n\n[ref]: https://example.com\n---\n\n[ref2]:\n  https://example.org\n---\n\n# Real Heading\n",
+            0,
+            None,
+            &["Real Heading"],
+        ),
+    ];
+    for &(md, code_len, code_info, heading_titles) in cases {
+        let idx = scan_def(md);
+        assert_eq!(idx.code_blocks.len(), code_len);
+        if let Some((lang, fc, le)) = code_info {
+            assert_eq!(
+                (
+                    idx.code_blocks[0].lang.as_str(),
+                    idx.code_blocks[0].fence_char
+                ),
+                (lang, fc)
+            );
+            if let Some(end) = le {
+                assert_eq!(idx.code_blocks[0].line_end, end);
+            }
+        }
+        let titles: Vec<&str> = idx.headings.iter().map(|h| h.title.as_str()).collect();
+        assert_eq!(titles, heading_titles);
+    }
 }
 
 #[cfg(feature = "__columnar")]
@@ -2284,20 +2242,8 @@ fn columnar_views_edge_cases() {
     let pre_md = "Preamble [link](https://pre.example).\n\n```rust\nfn pre() {}\n```\n\n# One\n\nSection [link2](https://one.example).\n\n```rust\nfn one() {}\n```\n";
     let pre_ra: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(pre_md.as_bytes().to_vec()));
     let sec = read_view_ra(Arc::clone(&pre_ra), MarkdownTableOptions::default());
-    let code = read_view_ra(
-        Arc::clone(&pre_ra),
-        MarkdownTableOptions {
-            view: MarkdownView::Code,
-            ..Default::default()
-        },
-    );
-    let links = read_view_ra(
-        pre_ra,
-        MarkdownTableOptions {
-            view: MarkdownView::Links,
-            ..Default::default()
-        },
-    );
+    let code = read_view_ra_v(Arc::clone(&pre_ra), MarkdownView::Code);
+    let links = read_view_ra_v(pre_ra, MarkdownView::Links);
     assert_eq!(
         (cell(&sec, 0, 0), cell(&sec, 2, 0)),
         (ScalarValue::Int64(0), ScalarValue::Utf8(String::new()))
@@ -2330,14 +2276,11 @@ fn columnar_views_edge_cases() {
         ScalarValue::Utf8(String::from("C Title"))
     );
 
-    let cr_lres = read_view_ra(
+    let cr_lres = read_view_ra_v(
         Arc::new(NonSliceReadAt(
             b"[r]: https://cr.test\r\rSee [r] and https://cr2.test\r".to_vec(),
         )),
-        MarkdownTableOptions {
-            view: MarkdownView::Links,
-            ..Default::default()
-        },
+        MarkdownView::Links,
     );
     assert_eq!(
         (cr_lres.batches[0].len(), cell(&cr_lres, 7, 0)),
@@ -2536,9 +2479,8 @@ fn cr_lines_tight_list_defs_bq_code_setext_dash_and_stop_offset() {
             b"Hello world"
         );
     }
-    let opts = MarkdownOptions::default();
-    let idx_lf = scan_markdown_bytes(lf.as_bytes(), &opts, &NeverCancel).unwrap();
-    let idx_cr = scan_markdown_bytes(cr.as_bytes(), &opts, &NeverCancel).unwrap();
+    let idx_lf = scan_def(lf.as_bytes());
+    let idx_cr = scan_def(cr.as_bytes());
     assert_eq!(
         (
             idx_lf.headings.len(),
@@ -2624,7 +2566,7 @@ fn block_scan_html345_long_fences_nested_lists_and_bq_html_index() {
         vec!["https://list.example"]
     );
 
-    let opts = MarkdownOptions::default();
+    let def_d = MarkdownOptions::default().max_depth;
     let bqs = "> ".repeat(130);
     let f70 = "`".repeat(70);
     for (doc, exp) in [
@@ -2646,15 +2588,10 @@ fn block_scan_html345_long_fences_nested_lists_and_bq_html_index() {
         ),
         (format!("```{bqs}x`\n"), Ok(())),
     ] {
-        assert_eq!(validate_markdown(doc.as_bytes(), &opts, &NeverCancel), exp);
+        assert_eq!(val_depth(doc.as_bytes(), def_d), exp);
     }
 
-    let idx_s3 = scan_markdown_bytes(
-        b"- - - item\n      ```rust\n      fn nested() {}\n      ```\n",
-        &opts,
-        &NeverCancel,
-    )
-    .unwrap();
+    let idx_s3 = scan_def(b"- - - item\n      ```rust\n      fn nested() {}\n      ```\n");
     assert_eq!(
         (
             idx_s3.code_blocks.len(),
@@ -2666,7 +2603,7 @@ fn block_scan_html345_long_fences_nested_lists_and_bq_html_index() {
     assert_eq!(idx_s3.code_prefix_ops(&idx_s3.code_blocks[0]), &[2, 2, 2]);
 
     let n3_doc = "> <!--\n> ```rust\n> fn in_comment() {}\n> ```\n> -->\n\n> <![CDATA[\n> ```rust\n> fn in_cdata() {}\n> ```\n> ]]>\n\n> <?php\n> ```rust\n> fn in_pi() {}\n> ```\n> ?>\n\n> <!DOCTYPE\n> ```rust\n> fn in_decl() {}\n> ```\n> >\n\n> <pre>\n> ```rust\n> fn in_pre() {}\n> ```\n> </pre>\n\n> ```rust\n> fn real_code() {}\n> ```\n";
-    let idx_n3 = scan_markdown_bytes(n3_doc.as_bytes(), &opts, &NeverCancel).unwrap();
+    let idx_n3 = scan_def(n3_doc.as_bytes());
     assert_eq!(idx_n3.code_blocks.len(), 1);
     assert_eq!(idx_n3.code_prefix_ops(&idx_n3.code_blocks[0]), &[0]);
 }
@@ -2699,13 +2636,7 @@ fn columnar_cr_bom_code_strip_list_fence_and_preamble_tables() {
         Arc::new(SliceReadAt::new(bom_md.as_slice())) as Arc<dyn ReadAt>,
         Arc::new(OwnedReadAt::from_vec(bom_md.to_vec())) as Arc<dyn ReadAt>,
     ] {
-        let r = read_view_ra(
-            ra,
-            MarkdownTableOptions {
-                view: MarkdownView::Links,
-                ..Default::default()
-            },
-        );
+        let r = read_view_ra_v(ra, MarkdownView::Links);
         assert_eq!(col_strs(&r, 3), vec!["https://bom.example"]);
     }
 
@@ -2739,42 +2670,24 @@ fn columnar_cr_bom_code_strip_list_fence_and_preamble_tables() {
 fn list_cont_stairs_type7_bq_html_cross_link_type1_bq_fence() {
     let opts = MarkdownOptions::default();
 
-    let idx_atx = scan_markdown_bytes(
-        b"- item\n\n  # Inner heading\n\n# Top Heading\n",
-        &opts,
-        &NeverCancel,
-    )
-    .unwrap();
+    let idx_atx = scan_def(b"- item\n\n  # Inner heading\n\n# Top Heading\n");
     assert_eq!(
         (idx_atx.headings.len(), idx_atx.headings[0].title.as_str()),
         (1, "Top Heading")
     );
+    assert!(scan_def(b"- item\n\n  para\n---\n").headings.is_empty());
     assert!(
-        scan_markdown_bytes(b"- item\n\n  para\n---\n", &opts, &NeverCancel)
-            .unwrap()
-            .headings
+        scan_def(b"- item\n\n  | a | b |\n  | - | - |\n  | 1 | 2 |\n")
+            .tables
             .is_empty()
-    );
-    assert!(
-        scan_markdown_bytes(
-            b"- item\n\n  | a | b |\n  | - | - |\n  | 1 | 2 |\n",
-            &opts,
-            &NeverCancel
-        )
-        .unwrap()
-        .tables
-        .is_empty()
     );
 
     let stairs: String = (0..140)
         .map(|i| format!("{}- item\n", " ".repeat(i)))
         .collect();
     assert!(parse_markdown(stairs.as_bytes()).is_ok());
-    assert!(scan_markdown_bytes(stairs.as_bytes(), &opts, &NeverCancel).is_ok());
-    assert_eq!(
-        validate_markdown_read_at(&SliceReadAt::new(stairs.as_bytes()), &opts, &NeverCancel),
-        Ok(())
-    );
+    let _ = scan_def(stairs.as_bytes());
+    assert_eq!(val_stream_depth(stairs.as_bytes(), opts.max_depth), Ok(()));
 
     let deep_nested: String = (0..130)
         .map(|i| format!("{}- item\n", "  ".repeat(i)))
@@ -2788,24 +2701,19 @@ fn list_cont_stairs_type7_bq_html_cross_link_type1_bq_fence() {
         Err(MarkdownError::DepthLimitExceeded)
     );
     assert_eq!(
-        validate_markdown_read_at(
-            &SliceReadAt::new(deep_nested.as_bytes()),
-            &opts,
-            &NeverCancel
-        ),
+        val_stream_depth(deep_nested.as_bytes(), opts.max_depth),
         Err(MarkdownError::DepthLimitExceeded)
     );
 
     let m3_doc =
         b"<span>\n[fake_t7]: https://bad.example\n# Not A Heading\n\n[fake_t7]\n\n# Real Heading\n";
     assert_eq!(first_attr_for_key(&parse_flat(m3_doc).0, b"href"), None);
-    let idx_m3 = scan_markdown_bytes(m3_doc, &opts, &NeverCancel).unwrap();
+    let idx_m3 = scan_def(m3_doc);
     assert_eq!(
         (idx_m3.headings.len(), idx_m3.headings[0].title.as_str()),
         (1, "Real Heading")
     );
-    let idx_m3p =
-        scan_markdown_bytes(b"para\n<span>\n# Real After Para\n", &opts, &NeverCancel).unwrap();
+    let idx_m3p = scan_def(b"para\n<span>\n# Real After Para\n");
     assert_eq!(
         (idx_m3p.headings.len(), idx_m3p.headings[0].title.as_str()),
         (1, "Real After Para")
@@ -2844,7 +2752,7 @@ fn list_cont_stairs_type7_bq_html_cross_link_type1_bq_fence() {
 
     let s1_doc = b"<pre>\n</script>\n# After\n";
     assert!(find_elem_tags(&parse_flat(s1_doc).0).contains(&String::from("h1")));
-    let idx_s1 = scan_markdown_bytes(s1_doc, &opts, &NeverCancel).unwrap();
+    let idx_s1 = scan_def(s1_doc);
     assert_eq!(
         (idx_s1.headings.len(), idx_s1.headings[0].title.as_str()),
         (1, "After")
@@ -2874,10 +2782,7 @@ fn list_cont_stairs_type7_bq_html_cross_link_type1_bq_fence() {
             Err(MarkdownError::DepthLimitExceeded),
         ),
     ] {
-        assert_eq!(
-            validate_markdown_read_at(&SliceReadAt::new(doc.as_bytes()), &opts, &NeverCancel),
-            exp
-        );
+        assert_eq!(val_stream_depth(doc.as_bytes(), opts.max_depth), exp);
     }
 
     for (tag, url) in [
@@ -2932,83 +2837,40 @@ fn section_split_cap1_crlf_and_top_level_code_crlf_norm() {
 
 #[test]
 fn validate_stream_list_fences_indented_bq_and_digit_lines() {
-    let opts = |d: usize| MarkdownOptions {
-        max_depth: d,
-        ..Default::default()
-    };
-    let (o2, o3, o4) = (opts(2), opts(3), opts(4));
-
-    for (doc, o, exp) in [
+    let err = Err(MarkdownError::DepthLimitExceeded);
+    for (doc, d, exp) in [
         (
             "- a\n  - b\n    ```\n    - - - - not a list\n    ```\n",
-            &o3,
+            3,
             Ok(()),
         ),
-        ("- ```\n  - - - - not a list\n  ```\n", &o3, Ok(())),
-        ("1. ```\n   - - - - not a list\n   ```\n", &o3, Ok(())),
+        ("- ```\n  - - - - not a list\n  ```\n", 3, Ok(())),
+        ("1. ```\n   - - - - not a list\n   ```\n", 3, Ok(())),
         (
             "- item\n  ```\n\n  - - - - still fenced after blank\n  ```\n",
-            &o3,
+            3,
             Ok(()),
         ),
-        (
-            "- item\n  ```\n  code\n> > > > deep\n",
-            &o3,
-            Err(MarkdownError::DepthLimitExceeded),
-        ),
+        ("- item\n  ```\n  code\n> > > > deep\n", 3, err),
         (
             "- item\n  ```\n  code\n  ```\n> > > > deep after close\n",
-            &o3,
-            Err(MarkdownError::DepthLimitExceeded),
+            3,
+            err,
         ),
-        (
-            "- - - - ```\n  code\n  ```\n",
-            &o3,
-            Err(MarkdownError::DepthLimitExceeded),
-        ),
-        (
-            "- a\n  - b\n    > > > > > > > > deep\n",
-            &o4,
-            Err(MarkdownError::DepthLimitExceeded),
-        ),
-        (
-            "- a\n  > > > x\n",
-            &o3,
-            Err(MarkdownError::DepthLimitExceeded),
-        ),
-        ("- a\n  > > x\n", &o3, Ok(())),
-        (
-            "- a\n  > b\n  - c\n    - d\n      - e\n",
-            &o3,
-            Err(MarkdownError::DepthLimitExceeded),
-        ),
-        ("- a\n\n1\n  - b\n    - c\n", &o2, Ok(())),
-        ("- a\n\n123456789\n  - b\n    - c\n", &o2, Ok(())),
-        ("- a\n\n_\n  - b\n    - c\n", &o2, Ok(())),
-        (
-            "- a\n1\n  - b\n    - c\n",
-            &o2,
-            Err(MarkdownError::DepthLimitExceeded),
-        ),
-        ("- a\n1\n  - b\n    - c\n", &o3, Ok(())),
-        (
-            "- a\n123456789\n  - b\n    - c\n",
-            &o2,
-            Err(MarkdownError::DepthLimitExceeded),
-        ),
-        ("- a\n123456789\n  - b\n    - c\n", &o3, Ok(())),
-        (
-            "- a\n_\n  - b\n    - c\n",
-            &o2,
-            Err(MarkdownError::DepthLimitExceeded),
-        ),
-        ("- a\n_\n  - b\n    - c\n", &o3, Ok(())),
+        ("- - - - ```\n  code\n  ```\n", 3, err),
+        ("- a\n  - b\n    > > > > > > > > deep\n", 4, err),
+        ("- a\n  > > > x\n", 3, err),
+        ("- a\n  > > x\n", 3, Ok(())),
+        ("- a\n  > b\n  - c\n    - d\n      - e\n", 3, err),
     ] {
-        assert_eq!(
-            validate_markdown_read_at(&SliceReadAt::new(doc.as_bytes()), o, &NeverCancel),
-            exp,
-            "doc={doc:?}"
-        );
+        assert_eq!(val_stream_depth(doc.as_bytes(), d), exp, "doc={doc:?}");
+    }
+    for tok in ["1", "123456789", "_"] {
+        let blank = format!("- a\n\n{tok}\n  - b\n    - c\n");
+        assert_eq!(val_stream_depth(blank.as_bytes(), 2), Ok(()), "tok={tok}");
+        let tight = format!("- a\n{tok}\n  - b\n    - c\n");
+        assert_eq!(val_stream_depth(tight.as_bytes(), 2), err, "tok={tok}");
+        assert_eq!(val_stream_depth(tight.as_bytes(), 3), Ok(()), "tok={tok}");
     }
 }
 
@@ -3016,12 +2878,11 @@ fn validate_stream_list_fences_indented_bq_and_digit_lines() {
 fn index_builder_inner_para_blocks_type7_and_type7_rejects_self_closing_type1() {
     use super::inline::is_html_block_type7_line;
 
-    let opts = MarkdownOptions::default();
     for doc in [
         "> paragraph\n> <span class=\"x\">\n> ```rust\n> fn main() {}\n> ```\n",
         "- paragraph\n  <span class=\"x\">\n  ```rust\n  fn main() {}\n  ```\n",
     ] {
-        let idx = scan_markdown_bytes(doc.as_bytes(), &opts, &NeverCancel).unwrap();
+        let idx = scan_def(doc.as_bytes());
         assert_eq!(
             (idx.code_blocks.len(), idx.code_blocks[0].lang.as_str()),
             (1, "rust")
@@ -3032,13 +2893,7 @@ fn index_builder_inner_para_blocks_type7_and_type7_rejects_self_closing_type1() 
         "- <span class=\"x\">\n  ```rust\n  fn main() {}\n  ```\n",
         "> # Heading\n> <span class=\"x\">\n> ```rust\n> fn main() {}\n> ```\n",
     ] {
-        assert_eq!(
-            scan_markdown_bytes(doc.as_bytes(), &opts, &NeverCancel)
-                .unwrap()
-                .code_blocks
-                .len(),
-            0
-        );
+        assert_eq!(scan_def(doc.as_bytes()).code_blocks.len(), 0);
     }
 
     for rejected in ["<pre/>", "<script/>", "<style/>", "<textarea/>", "<PRE/>"] {
@@ -3245,33 +3100,19 @@ fn block_and_inline_state_machine_edges() {
     let tbl_html = render_flat_html_no_attrs("Intro\na | b\n- | -\n1 | 2\n");
     assert!(tbl_html.contains("<p>Intro</p>") && tbl_html.contains("<table>"));
 
-    let opts = MarkdownOptions::default();
-    assert_eq!(
-        scan_markdown_bytes(b"---\ntitle: Hi\n---\n\nBody\n", &opts, &NeverCancel)
-            .unwrap()
-            .stats
-            .lines,
-        5
-    );
+    assert_eq!(scan_def(b"---\ntitle: Hi\n---\n\nBody\n").stats.lines, 5);
     assert_eq!(
         classify_line_start("| --- | :---: |"),
         LineStartKind::BlockMarker
     );
     assert_eq!(classify_line_start("--- | ---"), LineStartKind::BlockMarker);
     assert_eq!(
-        scan_markdown_bytes(b"---\na: 1\n---\n\xEF\xBB\xBF# H1\n", &opts, &NeverCancel)
-            .unwrap()
+        scan_def(b"---\na: 1\n---\n\xEF\xBB\xBF# H1\n")
             .headings
             .len(),
         0
     );
-    assert!(
-        scan_markdown_bytes(b"> - a\n", &opts, &NeverCancel)
-            .unwrap()
-            .stats
-            .max_depth
-            >= 2
-    );
+    assert!(scan_def(b"> - a\n").stats.max_depth >= 2);
 }
 
 #[test]
@@ -3509,26 +3350,18 @@ fn commonmark_and_gfm_edge_cases() {
     assert_eq!(render_html_with_opts(b"~~a~~", &cap_opts), "<p>~~a~~</p>");
 
     // Index / Stats accuracy.
-    let opts = MarkdownOptions::default();
     let doc11 = b"# [Top](https://a.com) ###\n\n| h |\n| - |\n| [cell](https://b.com) |\n\n<div>\nhi\n</div>\n\n[ref]: /x\n\n";
-    let idx11 = scan_markdown_bytes(doc11, &opts, &NeverCancel).unwrap();
+    let idx11 = scan_def(doc11);
     assert_eq!((idx11.stats.lines, idx11.stats.links), (12, 2));
     assert_eq!(
         &doc11[idx11.headings[0].title_start as usize..idx11.headings[0].title_end as usize],
         b"[Top](https://a.com)"
     );
-    assert_eq!(
-        scan_markdown_bytes(b"> - a\n", &opts, &NeverCancel)
-            .unwrap()
-            .stats
-            .blocks,
-        1
-    );
+    assert_eq!(scan_def(b"> - a\n").stats.blocks, 1);
 
-    let idx_pt =
-        scan_markdown_bytes(b"hello\n| a | b |\n| - | - |\n", &opts, &NeverCancel).unwrap();
+    let idx_pt = scan_def(b"hello\n| a | b |\n| - | - |\n");
     assert_eq!((idx_pt.tables.len(), idx_pt.stats.blocks), (1, 2));
-    let idx_ot = scan_markdown_bytes(b"| a | b |\n| - | - |\n", &opts, &NeverCancel).unwrap();
+    let idx_ot = scan_def(b"| a | b |\n| - | - |\n");
     assert_eq!((idx_ot.tables.len(), idx_ot.stats.blocks), (1, 1));
 
     // extract_alt_from_marks normalizes `\n`, `\0`, and `\|` in table cells.
@@ -3547,7 +3380,12 @@ fn commonmark_and_gfm_edge_cases() {
         let mut big = prefix.as_bytes().to_vec();
         big.resize(big.len() + 70_000, b'x');
         big.extend_from_slice(suffix.as_bytes());
-        let idx = scan_markdown_read_at(&NonSliceReadAt(big), &opts, &NeverCancel).unwrap();
+        let idx = scan_markdown_read_at(
+            &NonSliceReadAt(big),
+            &MarkdownOptions::default(),
+            &NeverCancel,
+        )
+        .unwrap();
         assert_eq!(
             (idx.headings.len(), idx.headings[0].title.as_str()),
             (1, "After")
@@ -3600,7 +3438,7 @@ fn commonmark_and_gfm_edge_cases() {
             .iter()
             .any(|n| n.kind() == Some(NodeKind::Attr) && th_code.raw_bytes(*n) == Some(b"foo bar"))
     );
-    let idx_h = scan_markdown_bytes(h_code, &opts, &NeverCancel).unwrap();
+    let idx_h = scan_def(h_code);
     assert_eq!(
         (
             idx_h.headings[0].title.as_str(),
@@ -3624,7 +3462,7 @@ fn commonmark_and_gfm_edge_cases() {
     );
 
     let tbl_pair = b"| a |\n| - |\n\n| b |\n| - |\n| 1 |\n\nend\n";
-    let idx_tp = scan_markdown_bytes(tbl_pair, &opts, &NeverCancel).unwrap();
+    let idx_tp = scan_def(tbl_pair);
     assert_eq!(idx_tp.tables.len(), 2);
     assert_eq!(
         &tbl_pair[idx_tp.tables[0].byte_start as usize..idx_tp.tables[0].byte_end as usize],
@@ -3894,12 +3732,7 @@ fn code_view_list_indented_blockquote_fence_and_links_nul_sanitization() {
             .batches
             .is_empty()
     );
-    let top_idx = scan_markdown_bytes(
-        b"```rs\nlet a = 1;\n```\n\n    let b = 2;\n",
-        &MarkdownOptions::default(),
-        &NeverCancel,
-    )
-    .unwrap();
+    let top_idx = scan_def(b"```rs\nlet a = 1;\n```\n\n    let b = 2;\n");
     assert_eq!(top_idx.code_blocks.len(), 2);
     assert!(top_idx.code_prefix_ops.is_empty());
 }
@@ -4041,12 +3874,7 @@ fn virtual_tabs_writer_table_delim_nbsp_fm_ref_budget_and_task_table() {
             .any(|t| t == "a")
     );
     let nbsp_fence = "```\u{00A0}rust\n```\n";
-    let nbsp_idx = scan_markdown_bytes(
-        nbsp_fence.as_bytes(),
-        &MarkdownOptions::default(),
-        &NeverCancel,
-    )
-    .unwrap();
+    let nbsp_idx = scan_def(nbsp_fence.as_bytes());
     assert_eq!(
         (
             nbsp_idx.code_blocks.len(),
@@ -4063,7 +3891,6 @@ fn virtual_tabs_writer_table_delim_nbsp_fm_ref_budget_and_task_table() {
         "---{}\nk: v\n---\n# Heading\n",
         " ".repeat(super::block::MAX_FRONTMATTER_BYTES + 128)
     );
-    let opts = MarkdownOptions::default();
     let (idx_lo_s, idx_lo_c) = scan_both(long_open_fm.as_bytes());
     assert!(idx_lo_s.frontmatter.is_none() && idx_lo_c.frontmatter.is_none());
     assert!(
@@ -4095,8 +3922,7 @@ fn virtual_tabs_writer_table_delim_nbsp_fm_ref_budget_and_task_table() {
         find_elem_tags(&parse_flat(b"- [ ] | a | b |\n  | - | - |\n").0),
         vec!["ul", "li", "input"]
     );
-    let tp_idx =
-        scan_markdown_bytes(b"- [ ] | a | b |\n  | - | - |\n", &opts, &NeverCancel).unwrap();
+    let tp_idx = scan_def(b"- [ ] | a | b |\n  | - | - |\n");
     assert_eq!((tp_idx.tables.len(), tp_idx.stats.tasks_unchecked), (0, 1));
 }
 
@@ -4130,8 +3956,6 @@ fn links_view_multiline_links_and_multiline_code_spans() {
 #[test]
 fn markdown_block_frontmatter_writer_and_casefold() {
     use super::block::MAX_FRONTMATTER_BYTES;
-
-    let opts = MarkdownOptions::default();
 
     let bq_tab_html = format!("> \t<!-- {} -->\n# Heading\n", "a".repeat(70_000));
     let (idx_s, idx_c) = scan_both(bq_tab_html.as_bytes());
@@ -4168,13 +3992,7 @@ fn markdown_block_frontmatter_writer_and_casefold() {
     ] {
         assert_eq!(render_html(md.as_bytes()), expected);
         if tbls == 0 {
-            assert_eq!(
-                scan_markdown_bytes(md.as_bytes(), &opts, &NeverCancel)
-                    .unwrap()
-                    .tables
-                    .len(),
-                0
-            );
+            assert_eq!(scan_def(md.as_bytes()).tables.len(), 0);
         }
     }
 
@@ -4197,66 +4015,55 @@ fn markdown_block_frontmatter_writer_and_casefold() {
     );
 
     // Frontmatter 64 KiB closing-delimiter boundary cases.
-    let fm_eof = format!(
-        "---\nk: {}\n---extra\n# Heading\n",
-        "a".repeat(MAX_FRONTMATTER_BYTES - 3 - "k: ".len() - 1)
-    );
-    let (idx_eof_s, idx_eof_c) = scan_both(fm_eof.as_bytes());
-    assert!(idx_eof_s.frontmatter.is_none() && idx_eof_c.frontmatter.is_none());
-    assert!(
-        !find_elem_tags(&parse_markdown(fm_eof.as_bytes()).unwrap().0)
-            .iter()
-            .any(|t| t == "frontmatter")
-    );
-
-    let fm_cr = format!(
-        "---\nk: {}\n---\r\n# Heading\n",
-        "a".repeat(MAX_FRONTMATTER_BYTES - 4 - "k: ".len() - 1)
-    );
-    let (idx_cr_s, idx_cr_c) = scan_both(fm_cr.as_bytes());
-    assert!(idx_cr_s.frontmatter.is_none() && idx_cr_c.frontmatter.is_none());
-    assert_eq!(
+    for (sub, tail, has_fm, exp_lines, exp_h_len, exp_h_last) in [
+        (3usize, "---extra\n# Heading\n", false, None, None, None),
         (
-            idx_cr_s.stats.lines,
-            idx_cr_c.stats.lines,
-            idx_cr_s.headings.len(),
-            idx_cr_c.headings.len()
+            4,
+            "---\r\n# Heading\n",
+            false,
+            Some(4u64),
+            Some(2usize),
+            Some(("Heading", 4u32)),
         ),
-        (4, 4, 2, 2)
-    );
-    assert_eq!(
         (
-            idx_cr_s.headings[1].title.as_str(),
-            idx_cr_s.headings[1].line_start,
-            idx_cr_c.headings[1].line_start
+            5,
+            "---\r\n# Heading\n",
+            true,
+            None,
+            Some(1),
+            Some(("Heading", 4)),
         ),
-        ("Heading", 4, 4)
-    );
-    assert!(
-        !find_elem_tags(&parse_markdown(fm_cr.as_bytes()).unwrap().0)
-            .iter()
-            .any(|t| t == "frontmatter")
-    );
-
-    let fm_fit = format!(
-        "---\nk: {}\n---\r\n# Heading\n",
-        "a".repeat(MAX_FRONTMATTER_BYTES - 5 - "k: ".len() - 1)
-    );
-    let (idx_fit_s, idx_fit_c) = scan_both(fm_fit.as_bytes());
-    assert!(idx_fit_s.frontmatter.is_some() && idx_fit_s.frontmatter == idx_fit_c.frontmatter);
-    assert_eq!(
-        (
-            idx_fit_s.headings.len(),
-            idx_fit_s.headings[0].line_start,
-            idx_fit_c.headings[0].line_start
-        ),
-        (1, 4, 4)
-    );
-    assert!(
-        find_elem_tags(&parse_markdown(fm_fit.as_bytes()).unwrap().0)
-            .iter()
-            .any(|t| t == "frontmatter")
-    );
+    ] {
+        let fm = format!(
+            "---\nk: {}\n{tail}",
+            "a".repeat(MAX_FRONTMATTER_BYTES - sub - "k: ".len() - 1)
+        );
+        let (idx_s, idx_c) = scan_both(fm.as_bytes());
+        assert_eq!(idx_s.frontmatter.is_some(), has_fm);
+        assert_eq!(idx_s.frontmatter, idx_c.frontmatter);
+        assert_eq!(
+            find_elem_tags(&parse_markdown(fm.as_bytes()).unwrap().0)
+                .iter()
+                .any(|t| t == "frontmatter"),
+            has_fm
+        );
+        if let Some(lines) = exp_lines {
+            assert_eq!((idx_s.stats.lines, idx_c.stats.lines), (lines, lines));
+        }
+        if let Some(hlen) = exp_h_len {
+            assert_eq!((idx_s.headings.len(), idx_c.headings.len()), (hlen, hlen));
+        }
+        if let Some((title, line_start)) = exp_h_last {
+            let (hs, hc) = (
+                idx_s.headings.last().unwrap(),
+                idx_c.headings.last().unwrap(),
+            );
+            assert_eq!(
+                (hs.title.as_str(), hs.line_start, hc.line_start),
+                (title, line_start, line_start)
+            );
+        }
+    }
 
     let overlong_href = "&#0000000000000000000000000000000065;";
     let md_ent = write_md_str(&build_p_link_tape(overlong_href, None, "x"), None);
@@ -4425,46 +4232,26 @@ fn frontmatter_utf8_multibyte_straddling_64k_boundary() {
 
 #[test]
 fn table_roundtrip_backslashes_before_pipe_idempotent() {
-    let collect_cell_texts = |tape: &TreeTape<'_>| -> Vec<String> {
-        let (mut out, nodes, mut i) = (Vec::new(), tape.nodes(), 0usize);
-        while i < nodes.len() {
-            if nodes[i].kind() == Some(NodeKind::Element)
-                && matches!(
-                    nodes.get(i + 1).and_then(|t| tape.raw_bytes(*t)),
-                    Some(b"th" | b"td")
-                )
-            {
-                let end = (i + nodes[i].n().max(1) as usize).min(nodes.len());
-                let cell: String = nodes[i + 2..end]
-                    .iter()
-                    .filter(|n| n.kind() == Some(NodeKind::Text))
-                    .filter_map(|n| tape.raw_bytes(*n))
-                    .map(|b| String::from_utf8_lossy(b).into_owned())
-                    .collect();
-                out.push(cell);
-                i = end;
-                continue;
-            }
-            i += 1;
+    let cell_texts = |tape: &TreeTape<'_>| collect_tag_texts(tape, &[b"th", b"td"]);
+    let assert_idempotent_3 = |w1: &str, expected: &[&str]| {
+        let mut cur = String::from(w1);
+        for _ in 1..=3 {
+            let (tr, fr) = parse_flat(cur.as_bytes());
+            assert_eq!(cell_texts(&tr), expected);
+            cur = write_md_str(&tr, fr.as_ref());
+            assert_eq!(cur, w1);
         }
-        out
     };
 
     let src = "| A | B |\n| --- | --- |\n| a\\|b | a\\\\\\|b |\n| a\\\\\\\\\\|b | a\\\\ |\n| `a\\` | `a\\|b` |\n| `a\\\\|b` | `a\\\\\\|b` |\n";
-    let expected_cells = vec![
+    let expected_cells = [
         "A", "B", "a|b", "a\\|b", "a\\\\|b", "a\\", "a\\", "a|b", "a\\|b", "a\\\\|b",
     ];
     let (t0, f0) = parse_flat(src.as_bytes());
-    assert_eq!(collect_cell_texts(&t0), expected_cells);
+    assert_eq!(cell_texts(&t0), expected_cells);
     let w1 = write_md_str(&t0, f0.as_ref());
     assert_eq!(w1, src);
-    let mut cur_md = w1.clone();
-    for _ in 1..=3 {
-        let (tr, fr) = parse_flat(cur_md.as_bytes());
-        assert_eq!(collect_cell_texts(&tr), expected_cells);
-        cur_md = write_md_str(&tr, fr.as_ref());
-        assert_eq!(cur_md, w1);
-    }
+    assert_idempotent_3(&w1, &expected_cells);
 
     let mut b = TestTapeBuilder::new_doc();
     b.open_elem(b"table", &[])
@@ -4483,16 +4270,10 @@ fn table_roundtrip_backslashes_before_pipe_idempotent() {
         .close_elem();
     let syn_w1 = write_md_str(&b.finish_doc(), None);
     assert!(syn_w1.contains("| `a\\\\|b` |"));
-    let mut syn_cur = syn_w1.clone();
-    for _ in 1..=3 {
-        let (tr, fr) = parse_flat(syn_cur.as_bytes());
-        assert_eq!(collect_cell_texts(&tr), vec!["H", "a\\|b"]);
-        syn_cur = write_md_str(&tr, fr.as_ref());
-        assert_eq!(syn_cur, syn_w1);
-    }
+    assert_idempotent_3(&syn_w1, &["H", "a\\|b"]);
 
     assert_eq!(
-        collect_cell_texts(&parse_flat(b"| `a \\| b |\n| --- |\n| `c \\| d |\n").0),
+        cell_texts(&parse_flat(b"| `a \\| b |\n| --- |\n| `c \\| d |\n").0),
         vec!["`a | b", "`c | d"]
     );
 
@@ -4518,7 +4299,7 @@ fn table_roundtrip_backslashes_before_pipe_idempotent() {
         obj_md.contains("| a\\|b | a\\\\\\|b | a\\\\\\\\\\|b | a\\\\\\\\ | a\\\\ | a\\\\\\b |")
     );
     assert_eq!(
-        collect_cell_texts(&parse_flat(obj_md.as_bytes()).0),
+        cell_texts(&parse_flat(obj_md.as_bytes()).0),
         vec![
             "k0", "k1", "k2", "k3", "k4", "k5", "a|b", "a\\|b", "a\\\\|b", "a\\\\", "a\\", "a\\\\b"
         ]
@@ -4592,7 +4373,7 @@ fn table_header_escaped_backtick_and_indented_body_row() {
         let idx = if check_parity {
             assert_scan_parity(src)
         } else {
-            scan_markdown_bytes(src, &MarkdownOptions::default(), &NeverCancel).unwrap()
+            scan_def(src)
         };
         assert_eq!(
             (idx.tables.len(), idx.tables[0].headers.as_slice()),
@@ -4618,7 +4399,7 @@ fn table_header_escaped_backtick_and_indented_body_row() {
         ]
     );
     assert_eq!(collect_texts(&tape4), vec!["a", "b", "1", "2"]);
-    let idx4 = scan_markdown_bytes(body4, &MarkdownOptions::default(), &NeverCancel).unwrap();
+    let idx4 = scan_def(body4);
     assert_eq!(
         (
             idx4.tables.len(),
@@ -4695,8 +4476,7 @@ fn anti_dos_unmatched_backtick_runs_and_angle_runs_linear() {
     bt_doc.push_str(" [ok](https://example.com)\n");
 
     let (tape, _) = parse_flat(bt_doc.as_bytes());
-    let idx =
-        scan_markdown_bytes(bt_doc.as_bytes(), &MarkdownOptions::default(), &NeverCancel).unwrap();
+    let idx = scan_def(bt_doc.as_bytes());
     assert_eq!(idx.stats.links, 1);
     let tags = find_elem_tags(&tape);
     assert!(tags.iter().any(|t| t == "a") && !tags.iter().any(|t| t == "code"));

@@ -16,7 +16,7 @@ use crate::model::hex_nibble;
 use crate::model::typed_model::TapeBuilder;
 use crate::model::write::{
     FormatWriter, WriteError, WriteOptions, WriteReport, emit_comments_with, for_each_obj_pair,
-    present_facts, write_f64_json_bytes, write_quoted_escaped_str,
+    present_facts, write_f64_json_bytes, write_quoted_escaped_str_sink,
 };
 use crate::model::{MAX_SCALAR_LEN, NodeKind, TreeTape, node_flags};
 
@@ -965,7 +965,7 @@ fn emit_tp_scalar_node(
                     .map_err(|_| WriteError::UnsupportedValue("bad escaped string"))?;
                 sc.as_slice()
             };
-            write_quoted_escaped_str(bytes, b'"', ascii, out);
+            write_quoted_escaped_str_sink(bytes, b'"', ascii, out);
         }
         Some(NodeKind::Bytes) => {
             let raw = tape.raw_bytes(n).unwrap_or(&[]);

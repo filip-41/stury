@@ -13,7 +13,7 @@
     all(any(target_arch = "aarch64", target_arch = "x86_64"), not(miri))
 ))]
 use crate::kern::IsaTier;
-use crate::kern::{ClampedTier, prefix_xor_u64};
+use crate::kern::{ClampedTier, odd_backslash_escape, prefix_xor_u64};
 
 /// Cross-block carry state for sequential 64-byte `logfmt` classification.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -229,23 +229,6 @@ fn step_crlf_block(
     }
     *prev_in_q = ((in_q as i64) >> 63) as u64;
     false
-}
-
-/// Branchless 8-instruction odd-length backslash run resolver.
-///
-/// Returns `(escaped_bits, next_prev_odd_bs)`.
-#[inline(always)]
-const fn odd_backslash_escape(bs: u64, prev_odd_ends: u64) -> (u64, u64) {
-    const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
-    const ODD_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA;
-    let bs_active = bs & !prev_odd_ends;
-    let starts = bs_active & !(bs_active << 1);
-    let odd_starts = starts & ODD_BITS;
-    let in_odd_run = bs_active.wrapping_add(odd_starts) ^ bs_active;
-    let escaping_bs = bs_active & (in_odd_run ^ EVEN_BITS);
-    let escaped = (escaping_bs << 1) | prev_odd_ends;
-    let next_odd_ends = escaping_bs >> 63;
-    (escaped, next_odd_ends)
 }
 
 #[cfg(any(

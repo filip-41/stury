@@ -886,32 +886,22 @@ struct StoreRead<'a> {
     vlogs: &'a VlogMap,
 }
 
+#[inline]
+fn mem_wins<M, B>(m: Option<(CommitSeq, M)>, b: Option<(CommitSeq, B)>) -> Option<Result<M, B>> {
+    match (m, b) {
+        (Some((ms, mv)), Some((bs, _))) if ms >= bs => Some(Ok(mv)),
+        (Some((_, mv)), None) => Some(Ok(mv)),
+        (_, Some((_, bv))) => Some(Err(bv)),
+        (None, None) => None,
+    }
+}
+
 impl<'a> StoreRead<'a> {
     fn get_sty(&self, id: SegmentId) -> Result<StyEntry, DbError> {
         self.sty.get(&id).cloned().map_or_else(
             || open_sty(self.vfs, id, None, StripeCacheBudget::new(0)),
             Ok,
         )
-    }
-    fn resolve_latest<'m, M>(
-        &self,
-        dom: PageDomain,
-        m: Option<(CommitSeq, &'m M)>,
-        uk: &[u8],
-        seq: CommitSeq,
-    ) -> Result<Option<Result<&'m M, Vec<u8>>>, DbError> {
-        let r = self.roots.root(dom.root_index());
-        let b = if r.0 == 0 {
-            None
-        } else {
-            seek_mvcc_cached(self.idx, dom, r, uk, seq)?
-        };
-        Ok(match (m, b) {
-            (Some((ms, mv)), Some((bs, _))) if ms >= bs => Some(Ok(mv)),
-            (Some((_, mv)), None) => Some(Ok(mv)),
-            (_, Some((_, bv))) => Some(Err(bv)),
-            (None, None) => None,
-        })
     }
     fn resolve_pk(
         &self,
@@ -925,11 +915,10 @@ impl<'a> StoreRead<'a> {
         } else {
             seek_mvcc_pk_cached(self.idx, self.idx_epoch, r, uk, seq)?
         };
-        match (m, b) {
-            (Some((ms, mv)), Some((bs, _))) if ms >= bs => Ok(Some(mv.to_row_src())),
-            (Some((_, mv)), None) => Ok(Some(mv.to_row_src())),
-            (_, Some((_, lv))) => Ok(Some(leaf_to_src(lv)?)),
-            (None, None) => Ok(None),
+        match mem_wins(m, b) {
+            Some(Ok(mv)) => Ok(Some(mv.to_row_src())),
+            Some(Err(lv)) => Ok(Some(leaf_to_src(lv)?)),
+            None => Ok(None),
         }
     }
     fn get_row(
@@ -953,7 +942,13 @@ impl<'a> StoreRead<'a> {
         seq: CommitSeq,
     ) -> Result<Option<Vec<u8>>, DbError> {
         let m = lookup_mvcc_layers(layers, sec_uk, seq)?;
-        match self.resolve_latest(PageDomain::SecIdx, m, sec_uk, seq)? {
+        let r = self.roots.root(PageDomain::SecIdx.root_index());
+        let b = if r.0 == 0 {
+            None
+        } else {
+            seek_mvcc_cached(self.idx, PageDomain::SecIdx, r, sec_uk, seq)?
+        };
+        match mem_wins(m, b) {
             Some(Ok(v)) => Ok(decode_sec_leaf(v)?.map(<[u8]>::to_vec)),
             Some(Err(v)) => Ok(decode_sec_leaf(&v)?.map(<[u8]>::to_vec)),
             None => Ok(None),
@@ -1696,7 +1691,7 @@ impl DbEngine {
             let clean_shutdown =
                 strict && gc_guard.is_some() && ws.catalog.retired_files.is_empty();
             let sync_slot = strict || !ws.rt.pending_maint_edits.is_empty();
-            self.persist_superblock_flip_opt_sync(
+            self.persist_superblock_flip(
                 ws,
                 &[],
                 ws.roots,

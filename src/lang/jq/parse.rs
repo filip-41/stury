@@ -942,7 +942,7 @@ fn write_const_json(
                     .key
                     .as_static_str()
                     .ok_or_else(|| nc("Module metadata keys must be constant strings"))?;
-                crate::model::write::write_json_escaped_str_sink(k.as_bytes(), false, out);
+                crate::model::write::write_quoted_escaped_str_sink(k.as_bytes(), b'"', false, out);
                 out.push(':');
                 let v = ent
                     .value

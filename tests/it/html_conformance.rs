@@ -7,6 +7,7 @@
 
 use std::error::Error as _;
 
+use crate::common::assert_contains_all;
 use stury::formats::html::{
     HtmlError, HtmlParseOptions, HtmlWriter, Namespace, QuirksMode, SpecMode, is_void_element,
     parse_html, parse_html_fragment, parse_html_fragment_in_namespace, parse_html_with_options,
@@ -120,29 +121,16 @@ fn html5_rcdata_rawtext_script_and_leading_newline() {
     let src = b"<!DOCTYPE html><head><title>A &amp; <b>B</b></title><style>.x > .y &amp; { content: \"</p>\"; }</style></head><body><textarea>\nline1 &lt;2&gt;</textarea><pre>\nfirst</pre><script>if (a < b && c > d) { var s = \"<b>x</b>\"; }</script><script><!-- <script></script> still script -->ok()</script></body>";
     let (tape, _) = parse_html(src).expect("parse rawtext");
     let out = serialize_compact(&tape);
-    assert!(
-        out.contains("<title>A &amp; &lt;b&gt;B&lt;/b&gt;</title>"),
-        "title rcdata: {out}"
-    );
-    assert!(
-        out.contains("<style>.x > .y &amp; { content: \"</p>\"; }</style>"),
-        "style rawtext: {out}"
-    );
-    assert!(
-        out.contains("<textarea>line1 &lt;2&gt;</textarea>"),
-        "textarea rcdata + leading LF strip: {out}"
-    );
-    assert!(
-        out.contains("<pre>first</pre>"),
-        "pre leading LF strip: {out}"
-    );
-    assert!(
-        out.contains("<script>if (a < b && c > d) { var s = \"<b>x</b>\"; }</script>"),
-        "script unescaped: {out}"
-    );
-    assert!(
-        out.contains("<script><!-- <script></script> still script -->ok()</script>"),
-        "script double-escaped: {out}"
+    assert_contains_all(
+        &out,
+        &[
+            "<title>A &amp; &lt;b&gt;B&lt;/b&gt;</title>",
+            "<style>.x > .y &amp; { content: \"</p>\"; }</style>",
+            "<textarea>line1 &lt;2&gt;</textarea>",
+            "<pre>first</pre>",
+            "<script>if (a < b && c > d) { var s = \"<b>x</b>\"; }</script>",
+            "<script><!-- <script></script> still script -->ok()</script>",
+        ],
     );
 }
 
@@ -165,41 +153,19 @@ fn html5_foreign_svg_and_mathml_case_preservation_and_cdata() {
     </div>";
     let (tape, facts) = parse_html(src).expect("parse foreign");
     let out = serialize_compact(&tape);
-    assert!(
-        out.contains("<svg viewBox=\"0 0 100 100\" preserveAspectRatio=\"xMidYMid\">"),
-        "{out}"
-    );
-    assert!(
-        out.contains("<linearGradient id=\"g1\"><stop offset=\"0\"></stop></linearGradient>"),
-        "{out}"
-    );
-    assert!(
-        out.contains("<clipPath id=\"cp\"><rect width=\"10\" height=\"10\"></rect></clipPath>"),
-        "{out}"
-    );
-    assert!(
-        out.contains("<feGaussianBlur stdDeviation=\"2\"></feGaussianBlur>"),
-        "{out}"
-    );
-    assert!(
-        out.contains("<a xlink:href=\"#top\"><textPath>hi</textPath></a>"),
-        "{out}"
-    );
-    assert!(
-        out.contains("<foreignObject><p>HTML in SVG</p></foreignObject>"),
-        "{out}"
-    );
-    assert!(
-        out.contains("<desc>raw &lt;tag&gt; &amp; data</desc>"),
-        "{out}"
-    );
-    assert!(
-        out.contains("<csymbol definitionURL=\"http://example.com\">f</csymbol>"),
-        "{out}"
-    );
-    assert!(
-        out.contains("<annotation-xml encoding=\"text/html\"><span>html</span></annotation-xml>"),
-        "{out}"
+    assert_contains_all(
+        &out,
+        &[
+            "<svg viewBox=\"0 0 100 100\" preserveAspectRatio=\"xMidYMid\">",
+            "<linearGradient id=\"g1\"><stop offset=\"0\"></stop></linearGradient>",
+            "<clipPath id=\"cp\"><rect width=\"10\" height=\"10\"></rect></clipPath>",
+            "<feGaussianBlur stdDeviation=\"2\"></feGaussianBlur>",
+            "<a xlink:href=\"#top\"><textPath>hi</textPath></a>",
+            "<foreignObject><p>HTML in SVG</p></foreignObject>",
+            "<desc>raw &lt;tag&gt; &amp; data</desc>",
+            "<csymbol definitionURL=\"http://example.com\">f</csymbol>",
+            "<annotation-xml encoding=\"text/html\"><span>html</span></annotation-xml>",
+        ],
     );
 
     // TreeFacts must record SVG + MathML namespace scopes.
@@ -469,44 +435,26 @@ fn html5_tape_queries_with_css4_and_xpath() {
             .collect()
     };
 
-    // CSS4 selectors (case-insensitive HTML tags, classes, attrs, combinators, :has, :not, :nth-child, :disabled)
-    assert_eq!(
-        ids(&eval_nodes(&tape, &css::compile("NAV > ul li a.active").unwrap()).unwrap()),
-        vec!["l1"]
-    );
-    assert_eq!(
-        ids(&eval_nodes(&tape, &css::compile(r#"a[href^="https://"]"#).unwrap()).unwrap()),
-        vec!["l1", "l2"]
-    );
-    assert_eq!(
-        ids(&eval_nodes(&tape, &css::compile("a.nav-link:not(.disabled)").unwrap()).unwrap()),
-        vec!["l1", "l2"]
-    );
-    assert_eq!(
-        ids(&eval_nodes(&tape, &css::compile("li:has(> a.active) > a").unwrap()).unwrap()),
-        vec!["l1"]
-    );
-    assert_eq!(
-        ids(&eval_nodes(&tape, &css::compile("h1 + p").unwrap()).unwrap()),
-        vec!["p1"]
-    );
-    assert_eq!(
-        ids(&eval_nodes(&tape, &css::compile("h1 ~ p").unwrap()).unwrap()),
-        vec!["p1", "p2"]
-    );
-    assert_eq!(
-        ids(&eval_nodes(&tape, &css::compile("option:disabled").unwrap()).unwrap()),
-        vec!["o1"]
-    );
-    assert_eq!(
-        ids(&eval_nodes(&tape, &css::compile("option:enabled").unwrap()).unwrap()),
-        vec!["o2"]
-    );
-    // Foreign SVG camelCase tag & attribute matching!
-    assert_eq!(
-        ids(&eval_nodes(&tape, &css::compile("svg[viewBox] clipPath").unwrap()).unwrap()),
-        vec!["cp1"]
-    );
+    // CSS4 selectors (case-insensitive HTML tags, classes, attrs, combinators, :has, :not, :nth-child, :disabled,
+    // plus foreign SVG camelCase tag & attribute matching)
+    let css_cases: &[(&str, &[&str])] = &[
+        ("NAV > ul li a.active", &["l1"]),
+        (r#"a[href^="https://"]"#, &["l1", "l2"]),
+        ("a.nav-link:not(.disabled)", &["l1", "l2"]),
+        ("li:has(> a.active) > a", &["l1"]),
+        ("h1 + p", &["p1"]),
+        ("h1 ~ p", &["p1", "p2"]),
+        ("option:disabled", &["o1"]),
+        ("option:enabled", &["o2"]),
+        ("svg[viewBox] clipPath", &["cp1"]),
+    ];
+    for &(sel, want) in css_cases {
+        assert_eq!(
+            ids(&eval_nodes(&tape, &css::compile(sel).unwrap()).unwrap()),
+            want,
+            "selector={sel}"
+        );
+    }
 
     // XPath 1.0 queries directly over parsed HTML TreeTape!
     let title = eval_plan(
@@ -603,14 +551,13 @@ fn html5_writer_compact_pretty_escaping_rawtext_and_roundtrip() {
     })
     .expect("pretty write");
     let pretty_str = String::from_utf8(pretty_bytes).expect("utf8");
-    assert!(pretty_str.contains("\n  <head>"), "{pretty_str}");
-    assert!(
-        pretty_str.contains("<pre>  keep\n    indent</pre>"),
-        "{pretty_str}"
-    );
-    assert!(
-        pretty_str.contains("<script>1 < 2 && 3 > 1</script>"),
-        "{pretty_str}"
+    assert_contains_all(
+        &pretty_str,
+        &[
+            "\n  <head>",
+            "<pre>  keep\n    indent</pre>",
+            "<script>1 < 2 && 3 > 1</script>",
+        ],
     );
 
     // Round-trip: parsing compact serialized output produces identical canonical serialization!
@@ -665,9 +612,14 @@ fn html5_foster_parented_text_and_repeated_root_attr_merge_linear_scaling() {
     merge_doc.push_str("<body b0=\"override\"></body></html>");
     let (mtape, _) = parse_html(merge_doc.as_bytes()).expect("repeated attr merge");
     let mser = serialize_compact(&mtape);
-    assert!(mser.contains("<html a0=\"first\" a1=\"v1\""));
-    assert!(mser.contains("a3999=\"v3999\""));
-    assert!(mser.contains("<body b0=\"w0\" b1=\"w1\""));
+    assert_contains_all(
+        &mser,
+        &[
+            "<html a0=\"first\" a1=\"v1\"",
+            "a3999=\"v3999\"",
+            "<body b0=\"w0\" b1=\"w1\"",
+        ],
+    );
     assert!(!mser.contains("override"));
 
     // Large attribute list on a single tag must scale linearly in the parser.
@@ -679,8 +631,7 @@ fn html5_foster_parented_text_and_repeated_root_attr_merge_linear_scaling() {
     wide.push_str("></div>");
     let (wtape, _) = parse_html(wide.as_bytes()).expect("wide attrs parse");
     let wser = serialize_compact(&wtape);
-    assert!(wser.contains("<div a0=\"first\" a1=\"1\""));
-    assert!(wser.contains("a3999=\"3999\""));
+    assert_contains_all(&wser, &["<div a0=\"first\" a1=\"1\"", "a3999=\"3999\""]);
 }
 
 #[test]
@@ -1329,9 +1280,14 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
         .unwrap();
     let html = String::from_utf8(out).unwrap();
     assert_eq!(rep.dropped_facts, FactMask::NONE);
-    assert!(html.contains("xmlns=\"urn:example\""), "got: {html}");
-    assert!(html.contains("xmlns:x=\"urn:x\""), "got: {html}");
-    assert!(html.contains("<!-- note -->"), "got: {html}");
+    assert_contains_all(
+        &html,
+        &[
+            "xmlns=\"urn:example\"",
+            "xmlns:x=\"urn:x\"",
+            "<!-- note -->",
+        ],
+    );
 
     // 2. XML CDATA is accurately reported as dropped and refused under FactsPolicy::Refuse.
     let xml_cdata = b"<root><![CDATA[raw <tag>]]></root>";
@@ -1367,8 +1323,7 @@ fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
         .unwrap();
     let thtml = String::from_utf8(tout).unwrap();
     assert!(!trep.dropped_facts.contains(FactMask::COMMENT));
-    assert!(thtml.contains("<!--# top note-->"), "got: {thtml}");
-    assert!(thtml.contains("<!--# inline note-->"), "got: {thtml}");
+    assert_contains_all(&thtml, &["<!--# top note-->", "<!--# inline note-->"]);
 }
 
 fn format_wpt_doctype(raw_inner: &[u8]) -> String {

@@ -8,9 +8,9 @@ use alloc::string::{String, ToString};
 use alloc::{vec, vec::Vec};
 
 use crate::ir::{
-    AggregateSpec, EvalDialect, FACT_ATTR, Instr, JqBinOp, JqEmbedSpec, JqFuncMeta, JqProgram, Op,
-    STEP_OPT, SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec, SqSortDir,
-    SqSpecs, SqStructPat, SqTypeSpec, SqWindowSpec,
+    EvalDialect, FACT_ATTR, Instr, JqBinOp, JqCodeBuilder, JqEmbedSpec, JqProgram, Op, STEP_OPT,
+    SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPatternKind, SqPatternSpec, SqSortDir, SqSpecs,
+    SqStructPat, SqTypeSpec, SqWindowSpec,
 };
 use crate::model::columnar::ScalarValue;
 
@@ -33,7 +33,7 @@ pub(crate) fn try_lower_to_vm(
     // Pre-register all `def` function ids so forward & mutual recursion work cleanly.
     for decl in &prog.decls {
         if let Decl::Def(dd) = decl {
-            let fid = c.push_func_meta(dd.name.clone(), dd.params.len() as u16);
+            let fid = c.reserve_func(&dd.name, dd.params.len() as u16);
             c.def_ids.insert(dd.name.clone(), fid);
             c.def_meta.insert(dd.name.clone(), dd.clone());
         }
@@ -77,7 +77,7 @@ pub(crate) fn try_lower_to_vm(
         }
     }
 
-    c.patch_here(jump_main);
+    c.patch(jump_main);
 
     if let Some(ty) = input_type
         && matches!(prog.body, ProgramBody::Expr(_))
@@ -130,14 +130,10 @@ pub(crate) fn try_lower_to_vm(
     if c.failed {
         return None;
     }
-    let mut program = JqProgram::new(c.code, c.consts, c.key_consts, EvalDialect::Sq);
-    program.funcs = c.funcs;
-    program.globals = c.globals;
-    program.embeds = c.embeds;
+    let (entry_locals, entry_accs) = (c.frames[0].next_local, c.frames[0].next_acc);
+    let mut program = c.b.into_program(entry_locals, entry_accs);
     program.patterns = c.patterns;
     program.sq_specs = (!c.sq_specs.is_empty()).then(|| alloc::boxed::Box::new(c.sq_specs));
-    program.entry_locals = c.frames[0].next_local;
-    program.entry_accs = c.frames[0].next_acc;
     Some(program)
 }
 
@@ -167,12 +163,7 @@ impl Frame {
 }
 
 struct VmCompiler<'a> {
-    code: Vec<Instr>,
-    consts: Vec<ScalarValue>,
-    key_consts: Vec<String>,
-    funcs: Vec<JqFuncMeta>,
-    globals: Vec<String>,
-    embeds: Vec<JqEmbedSpec>,
+    b: JqCodeBuilder,
     patterns: Vec<SqPatternSpec>,
     sq_specs: SqSpecs,
     def_ids: BTreeMap<String, u32>,
@@ -182,6 +173,21 @@ struct VmCompiler<'a> {
     frames: Vec<Frame>,
     win_slots: BTreeMap<usize, u16>,
     failed: bool,
+}
+
+impl core::ops::Deref for VmCompiler<'_> {
+    type Target = JqCodeBuilder;
+    #[inline]
+    fn deref(&self) -> &JqCodeBuilder {
+        &self.b
+    }
+}
+
+impl core::ops::DerefMut for VmCompiler<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut JqCodeBuilder {
+        &mut self.b
+    }
 }
 
 impl<'a> VmCompiler<'a> {
@@ -196,12 +202,7 @@ impl<'a> VmCompiler<'a> {
             sq_specs.shapes.push((sd.name.clone(), tid));
         }
         Self {
-            code: Vec::new(),
-            consts: Vec::new(),
-            key_consts: Vec::new(),
-            funcs: Vec::new(),
-            globals: Vec::new(),
-            embeds: Vec::new(),
+            b: JqCodeBuilder::new(EvalDialect::Sq),
             patterns: Vec::new(),
             sq_specs,
             def_ids: BTreeMap::new(),
@@ -212,18 +213,6 @@ impl<'a> VmCompiler<'a> {
             win_slots: BTreeMap::new(),
             failed: false,
         }
-    }
-
-    fn push_func_meta(&mut self, name: String, num_params: u16) -> u32 {
-        let fid = self.funcs.len() as u32;
-        self.funcs.push(JqFuncMeta {
-            name,
-            entry_pc: 0,
-            num_params,
-            num_locals: num_params,
-            num_accs: 0,
-        });
-        fid
     }
 
     fn compile_func(&mut self, fid: u32, num_params: u16, body: impl FnOnce(&mut Self)) {
@@ -301,34 +290,11 @@ impl<'a> VmCompiler<'a> {
         self.lookup_local_info(name).map(|(h, s, _)| (h, s))
     }
 
-    fn emit(&mut self, i: Instr) -> usize {
-        let idx = self.code.len();
-        self.code.push(i);
-        idx
-    }
-    fn op(&mut self, o: Op) -> usize {
-        self.emit(Instr::new(o, 0))
-    }
-    fn op_r(&mut self, o: Op, r: u16) -> usize {
-        self.emit(Instr::with_reg(o, r, 0))
-    }
-    fn op_f(&mut self, o: Op, f: u8, imm: u32) -> usize {
-        self.emit(Instr::with_flags(o, f, 0, imm))
-    }
     fn bop(&mut self, b: JqBinOp) {
-        self.op_f(Op::BinOp, b as u8, 0);
+        self.op_f(Op::BinOp, b as u8, 0, 0);
     }
     fn j_if_absent(&mut self) -> usize {
-        self.op_f(Op::JumpIfAbsent, STEP_OPT, 0)
-    }
-    fn patch_here(&mut self, idx: usize) {
-        self.code[idx].imm32 = self.code.len() as u32;
-    }
-    fn patch_all(&mut self, jumps: &[usize]) {
-        let pc = self.code.len() as u32;
-        for &j in jumps {
-            self.code[j].imm32 = pc;
-        }
+        self.op_f(Op::JumpIfAbsent, STEP_OPT, 0, 0)
     }
     fn load(&mut self, s: u16) {
         self.op_r(Op::LoadLocal, s);
@@ -361,20 +327,15 @@ impl<'a> VmCompiler<'a> {
         }
     }
     fn load_global(&mut self, name: &str) {
-        let g = intern(&mut self.globals, String::from(name));
-        self.emit(Instr::new(Op::LoadGlobal, g));
+        let g = self.intern_global(name, None);
+        self.op_i(Op::LoadGlobal, g);
     }
     fn field(&mut self, name: &str, opt: bool) {
-        let k = intern(&mut self.key_consts, String::from(name));
-        self.op_f(Op::Field, if opt { STEP_OPT } else { 0 }, k);
+        let k = self.intern_key(name);
+        self.op_f(Op::Field, if opt { STEP_OPT } else { 0 }, 0, k);
     }
     fn builtin(&mut self, name: &str, arity: u16) {
-        if let Some(id) = Op::sq_builtin_id(name) {
-            self.emit(Instr::call_builtin_id(arity, id));
-        } else {
-            let k = intern(&mut self.key_consts, String::from(name));
-            self.emit(Instr::with_reg(Op::CallBuiltin, arity, k));
-        }
+        self.emit_builtin(name, arity);
     }
     fn iter_arr(&mut self) {
         self.builtin("__sq_iter_arr", 1);
@@ -384,8 +345,7 @@ impl<'a> VmCompiler<'a> {
         self.op(Op::Select);
     }
     fn k(&mut self, v: ScalarValue) {
-        let c = intern(&mut self.consts, v);
-        self.emit(Instr::new(Op::PushConst, c));
+        self.emit_const(v);
     }
     fn k_str(&mut self, s: &str) {
         self.k(ScalarValue::Utf8(String::from(s)));
@@ -412,7 +372,7 @@ impl<'a> VmCompiler<'a> {
         j
     }
     fn end_fork(&mut self, j: usize) {
-        self.patch_here(j);
+        self.patch(j);
         self.op(Op::Pop);
     }
     fn fork_push(&mut self, acc: u16, body: impl FnOnce(&mut Self)) {
@@ -426,7 +386,7 @@ impl<'a> VmCompiler<'a> {
         body(self);
         let j_skip = self.j_if_absent();
         self.op_r(Op::ArrayPush, acc);
-        self.patch_here(j_skip);
+        self.patch(j_skip);
         self.op(Op::Empty);
         self.end_fork(j);
     }
@@ -497,7 +457,7 @@ impl<'a> VmCompiler<'a> {
         let j_ok = self.op(Op::Jump);
         self.patch_all(&fail);
         on_fail(self);
-        self.patch_here(j_ok);
+        self.patch(j_ok);
     }
 
     fn pat_or_empty(&mut self, pat: &Pattern, subj: u16) {
@@ -512,9 +472,9 @@ impl<'a> VmCompiler<'a> {
         let j_fast = self.op(Op::JumpIfTrue);
         self.iter_arr();
         let j_done = self.op(Op::Jump);
-        self.patch_here(j_fast);
+        self.patch(j_fast);
         self.op(Op::Iter);
-        self.patch_here(j_done);
+        self.patch(j_done);
     }
 
     fn bind_non_absent(&mut self, name: &str) -> u16 {
@@ -522,9 +482,9 @@ impl<'a> VmCompiler<'a> {
         let s = self.cur_block_slot(name);
         self.store(s);
         let j_ok = self.op(Op::Jump);
-        self.patch_here(j_abs);
+        self.patch(j_abs);
         self.op(Op::Empty);
-        self.patch_here(j_ok);
+        self.patch(j_ok);
         s
     }
 
@@ -552,7 +512,7 @@ impl<'a> VmCompiler<'a> {
         self.k(ScalarValue::Bool(true));
         self.op_r(Op::AccStep, matched);
         self.op_r(Op::Break, lbl);
-        self.patch_here(j_lbl);
+        self.patch(j_lbl);
         self.op(Op::Empty);
         self.end_fork(j_after);
         matched
@@ -618,7 +578,7 @@ impl<'a> VmCompiler<'a> {
             self.op(Op::Pop);
             self.op(Op::TryEnd);
             let j_done = self.op(Op::Jump);
-            self.patch_here(j_ok);
+            self.patch(j_ok);
             let err_s = self.store_temp();
             self.emit_finding(
                 acc,
@@ -628,7 +588,7 @@ impl<'a> VmCompiler<'a> {
                     c.op(Op::LoadInput);
                 },
             );
-            self.patch_here(j_done);
+            self.patch(j_done);
         }
         if let Some(items) = items {
             self.op(Op::LoadInput);
@@ -694,8 +654,8 @@ impl<'a> VmCompiler<'a> {
     fn compile_expr(&mut self, expr: &Expr) {
         match &expr.kind {
             ExprKind::Lit(Literal::BigInt(s)) => {
-                let k = intern(&mut self.key_consts, s.clone());
-                self.emit(Instr::new(Op::PushBigInt, k));
+                let k = self.intern_key(s);
+                self.op_i(Op::PushBigInt, k);
             }
             ExprKind::Lit(lit) => self.k(lit.to_scalar().unwrap()),
             ExprKind::Ident(name) => {
@@ -783,7 +743,7 @@ impl<'a> VmCompiler<'a> {
                     let j_next = self.op(Op::JumpIfFalse);
                     self.compile_expr(br);
                     ends.push(self.op(Op::Jump));
-                    self.patch_here(j_next);
+                    self.patch(j_next);
                 }
                 match else_br {
                     Some(eb) => self.compile_expr(eb),
@@ -813,7 +773,7 @@ impl<'a> VmCompiler<'a> {
             } => {
                 self.compile_expr(base);
                 self.compile_expr(index);
-                self.op_f(Op::Index, if *optional { STEP_OPT } else { 0 }, 0);
+                self.op_f(Op::Index, if *optional { STEP_OPT } else { 0 }, 0, 0);
             }
             ExprKind::Slice {
                 base,
@@ -828,7 +788,7 @@ impl<'a> VmCompiler<'a> {
                         None => self.k(ScalarValue::Null),
                     }
                 }
-                self.op_f(Op::Slice, if *optional { STEP_OPT } else { 0 }, 0);
+                self.op_f(Op::Slice, if *optional { STEP_OPT } else { 0 }, 0, 0);
             }
             ExprKind::ProjectAll(base) => {
                 self.compile_expr(base);
@@ -843,8 +803,8 @@ impl<'a> VmCompiler<'a> {
                 is_attr,
             } => {
                 self.compile_expr(base);
-                let k = intern(&mut self.key_consts, name.clone());
-                self.op_f(Op::FactStep, if *is_attr { FACT_ATTR } else { 0 }, k);
+                let k = self.intern_key(name);
+                self.op_f(Op::FactStep, if *is_attr { FACT_ATTR } else { 0 }, 0, k);
             }
             ExprKind::WithFacts { base, entries } => {
                 self.compile_expr(base);
@@ -858,15 +818,14 @@ impl<'a> VmCompiler<'a> {
             ExprKind::Lambda { params, body } => {
                 let fid = self.funcs.len() as u32;
                 let j_skip = self.op(Op::Jump);
-                let fid =
-                    self.push_func_meta(alloc::format!("<lambda#{fid}>"), params.len() as u16);
+                let fid = self.reserve_func(&alloc::format!("<lambda#{fid}>"), params.len() as u16);
                 self.compile_func(fid, params.len() as u16, |c| {
                     for (i, p) in params.iter().enumerate() {
                         c.bind_local(p.clone(), i as u16);
                     }
                     c.compile_expr(body);
                 });
-                self.patch_here(j_skip);
+                self.patch(j_skip);
                 self.emit(Instr::new(Op::MakeValClosure, fid));
             }
             ExprKind::Call { callee, args } => self.compile_call(callee, args),
@@ -917,11 +876,11 @@ impl<'a> VmCompiler<'a> {
         self.compile_expr(lhs);
         match op {
             BinOp::Coalesce => {
-                let j_rhs = self.op_f(Op::JumpIfAbsent, STEP_OPT | 2, 0);
+                let j_rhs = self.op_f(Op::JumpIfAbsent, STEP_OPT | 2, 0, 0);
                 let j_end = self.op(Op::Jump);
-                self.patch_here(j_rhs);
+                self.patch(j_rhs);
                 self.compile_expr(rhs);
-                self.patch_here(j_end);
+                self.patch(j_end);
             }
             BinOp::And | BinOp::Or => {
                 let is_and = op == BinOp::And;
@@ -934,9 +893,9 @@ impl<'a> VmCompiler<'a> {
                 self.op(Op::Not);
                 self.op(Op::Not);
                 let j_end = self.op(Op::Jump);
-                self.patch_here(j_short);
+                self.patch(j_short);
                 self.k(ScalarValue::Bool(!is_and));
-                self.patch_here(j_end);
+                self.patch(j_end);
             }
             BinOp::NotIn => {
                 self.compile_expr(rhs);
@@ -975,10 +934,10 @@ impl<'a> VmCompiler<'a> {
         self.compile_iter_source(src);
         let j_skip = self.j_if_absent();
         step(self, acc, lbl);
-        self.patch_here(j_skip);
+        self.patch(j_skip);
         self.op(Op::Empty);
         if let Some(jl) = j_lbl {
-            self.patch_here(jl);
+            self.patch(jl);
             self.op(Op::Empty);
         }
         self.end_fork(j_after);
@@ -1060,7 +1019,7 @@ impl<'a> VmCompiler<'a> {
                         let j_skip2 = c.j_if_absent();
                         c.op_r(Op::AccStep, sum_acc);
                         let _ = c.inc_acc(cnt_acc);
-                        c.patch_here(j_skip2);
+                        c.patch(j_skip2);
                     },
                     |c, sum_acc| {
                         c.op_r(Op::AccLoad, sum_acc);
@@ -1084,7 +1043,7 @@ impl<'a> VmCompiler<'a> {
                         c.k(ScalarValue::Bool(is_any));
                         c.op_r(Op::AccStep, acc);
                         c.op_r(Op::Break, lbl.unwrap());
-                        c.patch_here(j_skip2);
+                        c.patch(j_skip2);
                     },
                     Self::fold_acc_load,
                 );
@@ -1187,7 +1146,7 @@ impl<'a> VmCompiler<'a> {
                 self.load(subj);
                 let j_ok = self.op(Op::JumpIfAbsent);
                 fail.push(self.op(Op::Jump));
-                self.patch_here(j_ok);
+                self.patch(j_ok);
             }
             PatternKind::Bind(name) => {
                 self.load(subj);
@@ -1303,25 +1262,25 @@ impl<'a> VmCompiler<'a> {
 
     fn compile_for(&mut self, fb: &ForBlock) {
         let mut clause_has_wins = false;
-        for cl in &fb.clauses {
+        for cl in &fb.tail.clauses {
             let mut cw = Vec::new();
             collect_clause_windows(cl, &mut cw);
             clause_has_wins |= !cw.is_empty();
         }
         let mut post_wins = Vec::new();
-        for ok in &fb.order_by {
+        for ok in &fb.tail.order_by {
             collect_window_exprs(&ok.expr, &mut post_wins);
         }
         if let ForTerminal::Yield(y) = &fb.terminal {
             collect_window_exprs(y, &mut post_wins);
         }
-        let needs_mat = !fb.order_by.is_empty()
-            || fb.limit.is_some()
-            || fb.offset.is_some()
+        let needs_mat = !fb.tail.order_by.is_empty()
+            || fb.tail.limit.is_some()
+            || fb.tail.offset.is_some()
             || clause_has_wins
             || !post_wins.is_empty()
             || matches!(fb.terminal, ForTerminal::Group(_))
-            || fb.clauses.iter().any(|c| {
+            || fb.tail.clauses.iter().any(|c| {
                 matches!(
                     c,
                     ForClause::Join {
@@ -1333,8 +1292,8 @@ impl<'a> VmCompiler<'a> {
 
         if !needs_mat {
             self.in_block(|c| {
-                c.emit_for_step(&fb.pat, &fb.source, fb.header_where.as_ref());
-                for cl in &fb.clauses {
+                c.emit_for_step(&fb.pat, &fb.source, fb.tail.header_where.as_ref());
+                for cl in &fb.tail.clauses {
                     c.compile_streaming_clause(cl);
                 }
                 c.compile_for_terminal(&fb.terminal);
@@ -1342,16 +1301,16 @@ impl<'a> VmCompiler<'a> {
             return;
         }
 
-        let lim_s = self.eval_opt_temp(fb.limit.as_ref());
-        let off_s = self.eval_opt_temp(fb.offset.as_ref());
+        let lim_s = self.eval_opt_temp(fb.tail.limit.as_ref());
+        let off_s = self.eval_opt_temp(fb.tail.offset.as_ref());
         let mut vars = Vec::new();
         collect_pat_names(&fb.pat, &mut vars);
         let rows = self.collect_fork(|c| {
-            c.emit_for_step(&fb.pat, &fb.source, fb.header_where.as_ref());
+            c.emit_for_step(&fb.pat, &fb.source, fb.tail.header_where.as_ref());
             c.pack_row_obj(&vars);
         });
 
-        for cl in &fb.clauses {
+        for cl in &fb.tail.clauses {
             self.compile_materialized_clause(cl, rows, &mut vars);
         }
         let user_vars = vars.clone();
@@ -1372,7 +1331,7 @@ impl<'a> VmCompiler<'a> {
                 c.pack_row_obj(&vars);
             });
         }
-        self.finalize_rows_with_wins(rows, &vars, &win_fields, &fb.order_by, off_s, lim_s);
+        self.finalize_rows_with_wins(rows, &vars, &win_fields, &fb.tail.order_by, off_s, lim_s);
 
         if let ForTerminal::Group(gb) = &fb.terminal {
             self.compile_group(gb, Some((rows, user_vars)));
@@ -1418,7 +1377,7 @@ impl<'a> VmCompiler<'a> {
             self.k(ScalarValue::Absent);
             self.store(s);
         }
-        self.patch_here(j_done);
+        self.patch(j_done);
     }
 
     fn eval_window_cols(
@@ -1664,8 +1623,8 @@ impl<'a> VmCompiler<'a> {
     // -----------------------------------------------------------------------
 
     fn compile_group(&mut self, gb: &GroupBlock, nested: Option<(u16, Vec<String>)>) {
-        let lim_s = self.eval_opt_temp(gb.limit.as_ref());
-        let off_s = self.eval_opt_temp(gb.offset.as_ref());
+        let lim_s = self.eval_opt_temp(gb.tail.limit.as_ref());
+        let off_s = self.eval_opt_temp(gb.tail.offset.as_ref());
         let (keys, group_spec) = lower_group_spec(&gb.by);
         let knames = group_spec.0.clone();
         let gid = intern(&mut self.sq_specs.groups, group_spec);
@@ -1734,10 +1693,10 @@ impl<'a> VmCompiler<'a> {
                     c.mark_seq_local(String::from(ln));
                 }
             }
-            if let Some(ref hw) = gb.header_where {
+            if let Some(ref hw) = gb.tail.header_where {
                 c.select_expr(hw);
             }
-            for cl in &gb.clauses {
+            for cl in &gb.tail.clauses {
                 c.compile_streaming_clause(cl);
                 if let ForClause::Let { pat, .. } = cl {
                     collect_pat_names(pat, &mut g_vars);
@@ -1746,7 +1705,7 @@ impl<'a> VmCompiler<'a> {
             c.pack_row_obj(&g_vars);
         });
 
-        self.finalize_rows_with_wins(grows, &g_vars, &[], &gb.order_by, off_s, lim_s);
+        self.finalize_rows_with_wins(grows, &g_vars, &[], &gb.tail.order_by, off_s, lim_s);
 
         self.in_block(|c| {
             c.iter_rows(grows, &g_vars);
@@ -1792,7 +1751,7 @@ impl<'a> VmCompiler<'a> {
                             None => c.load(def_view),
                         },
                     );
-                    self.patch_here(j_pass);
+                    self.patch(j_pass);
                 }
                 CheckItem::For {
                     pat,
@@ -1819,7 +1778,7 @@ impl<'a> VmCompiler<'a> {
                             let es = c.bind_non_absent(var);
                             c.compile_check_items(body, es, acc);
                         });
-                        self.patch_here(j_done);
+                        self.patch(j_done);
                         continue;
                     }
                     self.fork_block(|c| {
@@ -2039,7 +1998,7 @@ impl<'a> VmCompiler<'a> {
                     self.fork_push(p_acc.unwrap(), |c| c.load(is));
                     self.load(cur_val);
                     self.load(is);
-                    self.op_f(Op::Index, STEP_OPT, 0);
+                    self.op_f(Op::Index, STEP_OPT, 0, 0);
                     self.store(cur_val);
                 }
                 LValueStep::Fact(f) => facet = Some(alloc::format!("@{f}")),
@@ -2169,17 +2128,12 @@ fn lower_window_spec(w: &WindowExpr) -> SqWindowSpec {
 }
 
 fn lower_group_spec(by: &GroupByMode) -> (&[GroupKey], SqGroupSpec) {
-    let (keys, sets): (&[GroupKey], Vec<Vec<usize>>) = match by {
-        GroupByMode::Plain(ks) => (ks, vec![(0..ks.len()).collect()]),
-        GroupByMode::Rollup(ks) => (
-            ks,
-            AggregateSpec::rollup((0..ks.len()).collect(), Vec::new()).grouping_sets,
-        ),
-        GroupByMode::Cube(ks) => (
-            ks,
-            AggregateSpec::cube((0..ks.len()).collect(), Vec::new()).grouping_sets,
-        ),
-        GroupByMode::GroupingSets { keys, sets } => (keys, sets.clone()),
+    let keys = by.keys();
+    let sets = if matches!(by, GroupByMode::Plain(_)) {
+        vec![(0..keys.len()).collect()]
+    } else {
+        by.to_aggregate_spec((0..keys.len()).collect(), Vec::new())
+            .grouping_sets
     };
     let key_names = keys
         .iter()

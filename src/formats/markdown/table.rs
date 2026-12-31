@@ -1782,7 +1782,7 @@ fn build_nested_set_intervals(index: &MarkdownIndex, has_preamble: bool) -> Nest
 fn write_sha256_hex(bytes: &[u8], out: &mut String) {
     let digest = crate::io::checksum::sha256(bytes);
     out.clear();
-    crate::model::write::encode_hex_lower(&digest, out);
+    crate::model::write::encode_hex_lower_sink(&digest, out);
 }
 
 fn normalize_direct_body(raw: &str) -> Cow<'_, str> {
@@ -1822,7 +1822,7 @@ fn format_json_str_array(items: &[String]) -> String {
         if i > 0 {
             out.push(',');
         }
-        crate::model::write::write_json_escaped_str_sink(item.as_bytes(), false, &mut out);
+        crate::model::write::write_quoted_escaped_str_sink(item.as_bytes(), b'"', false, &mut out);
     }
     out.push(']');
     out

@@ -17,7 +17,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 
 use super::spec::{
     AliasStep, DefaultKind, HookTables, LiteralValue, NumConstraints, PlanConfig, SeqConstraints,
-    SerializerHook, StrConstraints, ValidatorHook, ValidatorKind, opt_bool, opt_str, opt_u32,
+    SerializerHook, StrConstraints, ValidatorHook, ValidatorKind, opt_bool, opt_extract,
     parse_aliases, parse_config, parse_literal, parse_num_constraints, parse_seq_constraints,
     parse_serializer_hook, parse_serializer_hooks, parse_str_constraints, parse_validator_hooks,
 };
@@ -534,7 +534,7 @@ impl PlanCompiler {
         d: &Bound<'_, PyDict>,
         hooks: &mut HookTables,
     ) -> PyResult<StructPlanId> {
-        let name = opt_str(d, "name")?.unwrap_or_else(|| String::from("Model"));
+        let name = opt_extract::<String>(d, "name")?.unwrap_or_else(|| String::from("Model"));
         let mut config = match d.get_item("config")? {
             Some(cfg_obj) if !cfg_obj.is_none() => parse_config(cfg_obj.cast::<PyDict>()?)?,
             _ => PlanConfig::default(),
@@ -586,7 +586,7 @@ impl PlanCompiler {
                 let fnode = self.compile_node_py(&node_obj, hooks)?;
                 let fi_u32 = fields.len() as u32;
 
-                let default = match opt_str(fd, "default_kind")?
+                let default = match opt_extract::<String>(fd, "default_kind")?
                     .as_deref()
                     .unwrap_or("required")
                 {
@@ -612,12 +612,12 @@ impl PlanCompiler {
                 };
 
                 let aliases = parse_aliases(fd)?;
-                let serialization_alias = opt_str(fd, "serialization_alias")?;
+                let serialization_alias = opt_extract::<String>(fd, "serialization_alias")?;
                 let validators = parse_validator_hooks(fd, "validators", hooks)?;
                 let serializer = parse_serializer_hook(fd, "serializer", hooks)?;
                 let exclude = opt_bool(fd, "exclude")?.unwrap_or(false);
-                let title = opt_str(fd, "title")?;
-                let description = opt_str(fd, "description")?;
+                let title = opt_extract::<String>(fd, "title")?;
+                let description = opt_extract::<String>(fd, "description")?;
 
                 let has_validators = !validators.is_empty();
                 let has_pre_or_wrap = validators.iter().any(|v| {
@@ -723,7 +723,7 @@ impl PlanCompiler {
                         SturyInvalidOptionError::new_err("computed_field missing 'name'")
                     })?
                     .extract()?;
-                let alias = opt_str(cd, "alias")?;
+                let alias = opt_extract::<String>(cd, "alias")?;
                 let fn_obj = cd.get_item("fn")?.ok_or_else(|| {
                     SturyInvalidOptionError::new_err("computed_field missing 'fn'")
                 })?;
@@ -832,8 +832,8 @@ impl PlanCompiler {
             },
             "decimal" => PlanNode::Decimal {
                 constraints: parse_num_constraints(d)?,
-                max_digits: opt_u32(d, "max_digits")?,
-                decimal_places: opt_u32(d, "decimal_places")?,
+                max_digits: opt_extract::<u32>(d, "max_digits")?,
+                decimal_places: opt_extract::<u32>(d, "decimal_places")?,
                 allow_inf_nan: opt_bool(d, "allow_inf_nan")?,
                 strict: opt_bool(d, "strict")?,
             },
@@ -936,7 +936,7 @@ impl PlanCompiler {
                 PlanNode::Union(ids.into_boxed_slice())
             }
             "discriminated_union" => {
-                let disc = opt_str(d, "discriminator")?.ok_or_else(|| {
+                let disc = opt_extract::<String>(d, "discriminator")?.ok_or_else(|| {
                     SturyInvalidOptionError::new_err(
                         "discriminated_union spec missing 'discriminator'",
                     )

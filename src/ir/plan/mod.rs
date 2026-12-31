@@ -885,26 +885,24 @@ impl FrameInterval {
             "nanosecond" | "nanoseconds" | "ns" => (0, 0, 1),
             _ => return Err("unknown interval unit"),
         };
-        if m != 0 {
+        fn add_scaled<T: Copy + Into<i128> + TryFrom<i128>>(
+            dst: &mut T,
+            count: i64,
+            scale: i64,
+        ) -> Result<(), &'static str> {
             let add = i128::from(count)
-                .checked_mul(i128::from(m))
+                .checked_mul(i128::from(scale))
                 .ok_or("interval overflow")?;
-            let next = i128::from(self.months) + add;
-            self.months = i32::try_from(next).map_err(|_| "interval overflow")?;
-        } else if d != 0 {
-            let add = i128::from(count)
-                .checked_mul(i128::from(d))
-                .ok_or("interval overflow")?;
-            let next = i128::from(self.days) + add;
-            self.days = i32::try_from(next).map_err(|_| "interval overflow")?;
-        } else {
-            let add = i128::from(count)
-                .checked_mul(i128::from(ns))
-                .ok_or("interval overflow")?;
-            let next = i128::from(self.nanos) + add;
-            self.nanos = i64::try_from(next).map_err(|_| "interval overflow")?;
+            *dst = T::try_from((*dst).into() + add).map_err(|_| "interval overflow")?;
+            Ok(())
         }
-        Ok(())
+        if m != 0 {
+            add_scaled(&mut self.months, count, m)
+        } else if d != 0 {
+            add_scaled(&mut self.days, count, d)
+        } else {
+            add_scaled(&mut self.nanos, count, ns)
+        }
     }
     /// Parses a SQL interval string such as `'5 minutes'`, `'1 day'`, `'1 h'`, or `'0 hours 1 day'`.
     pub fn parse_str(raw: &str) -> Result<Self, &'static str> {

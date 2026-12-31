@@ -1978,13 +1978,60 @@ fn plan_any(plan: &PlanArena, id: PlanId, pred: &impl Fn(&PlanOp) -> bool) -> bo
     found
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct DagSubtreeState {
     can_lower: bool,
     trapped_ctes: BTreeSet<u32>,
     trapped_delims: BTreeSet<u32>,
     unbound_ctes: BTreeSet<u32>,
     unbound_delims: BTreeSet<u32>,
+}
+
+impl DagSubtreeState {
+    fn merge_scoped(
+        mut outer: Self,
+        inner: Self,
+        ok: bool,
+        bound_cte: Option<u32>,
+        bound_delim: Option<u32>,
+    ) -> Self {
+        outer.unbound_ctes.extend(
+            inner
+                .unbound_ctes
+                .into_iter()
+                .filter(|&c| Some(c) != bound_cte),
+        );
+        outer.unbound_delims.extend(
+            inner
+                .unbound_delims
+                .into_iter()
+                .filter(|&d| Some(d) != bound_delim),
+        );
+        let (trapped_ctes, trapped_delims) = if ok {
+            outer.trapped_ctes.extend(
+                inner
+                    .trapped_ctes
+                    .into_iter()
+                    .filter(|&c| Some(c) != bound_cte),
+            );
+            outer.trapped_delims.extend(
+                inner
+                    .trapped_delims
+                    .into_iter()
+                    .filter(|&d| Some(d) != bound_delim),
+            );
+            (outer.trapped_ctes, outer.trapped_delims)
+        } else {
+            (outer.unbound_ctes.clone(), outer.unbound_delims.clone())
+        };
+        Self {
+            can_lower: ok,
+            trapped_ctes,
+            trapped_delims,
+            unbound_ctes: outer.unbound_ctes,
+            unbound_delims: outer.unbound_delims,
+        }
+    }
 }
 
 fn is_op_locally_dag_lowerable(plan: &PlanArena, node: &crate::ir::PlanNode) -> bool {
@@ -2053,69 +2100,23 @@ fn eval_dag_state(
         return cached.clone();
     }
     let Some(node) = plan.node(id) else {
-        return DagSubtreeState {
-            can_lower: false,
-            trapped_ctes: BTreeSet::new(),
-            trapped_delims: BTreeSet::new(),
-            unbound_ctes: BTreeSet::new(),
-            unbound_delims: BTreeSet::new(),
-        };
+        return DagSubtreeState::default();
     };
     let state = match &node.op {
-        PlanOp::SharedCteScan { cte_id } => {
-            let mut unbound_ctes = BTreeSet::new();
-            unbound_ctes.insert(*cte_id);
-            DagSubtreeState {
-                can_lower: true,
-                trapped_ctes: BTreeSet::new(),
-                trapped_delims: BTreeSet::new(),
-                unbound_ctes,
-                unbound_delims: BTreeSet::new(),
-            }
-        }
-        PlanOp::DelimGet { delim_id, .. } => {
-            let mut unbound_delims = BTreeSet::new();
-            unbound_delims.insert(*delim_id);
-            DagSubtreeState {
-                can_lower: false,
-                trapped_ctes: BTreeSet::new(),
-                trapped_delims: BTreeSet::new(),
-                unbound_ctes: BTreeSet::new(),
-                unbound_delims,
-            }
-        }
+        PlanOp::SharedCteScan { cte_id } => DagSubtreeState {
+            can_lower: true,
+            unbound_ctes: BTreeSet::from([*cte_id]),
+            ..Default::default()
+        },
+        PlanOp::DelimGet { delim_id, .. } => DagSubtreeState {
+            unbound_delims: BTreeSet::from([*delim_id]),
+            ..Default::default()
+        },
         PlanOp::WithCte { cte_id, def, body } => {
             let d = eval_dag_state(plan, *def, memo);
             let b = eval_dag_state(plan, *body, memo);
             let ok = b.can_lower && !b.trapped_ctes.contains(cte_id);
-            let mut unbound_ctes = d.unbound_ctes;
-            for &c in &b.unbound_ctes {
-                if c != *cte_id {
-                    unbound_ctes.insert(c);
-                }
-            }
-            let mut unbound_delims = d.unbound_delims;
-            unbound_delims.extend(b.unbound_delims);
-            let (trapped_ctes, trapped_delims) = if ok {
-                let mut tc = d.trapped_ctes;
-                for &c in &b.trapped_ctes {
-                    if c != *cte_id {
-                        tc.insert(c);
-                    }
-                }
-                let mut td = d.trapped_delims;
-                td.extend(b.trapped_delims);
-                (tc, td)
-            } else {
-                (unbound_ctes.clone(), unbound_delims.clone())
-            };
-            DagSubtreeState {
-                can_lower: ok,
-                trapped_ctes,
-                trapped_delims,
-                unbound_ctes,
-                unbound_delims,
-            }
+            DagSubtreeState::merge_scoped(d, b, ok, Some(*cte_id), None)
         }
         PlanOp::DelimJoin {
             left,
@@ -2130,61 +2131,28 @@ fn eval_dag_state(
                 && spec.range.is_none()
                 && !spec.left_keys.is_empty()
                 && !r.trapped_delims.contains(delim_id);
-            let mut unbound_ctes = l.unbound_ctes;
-            unbound_ctes.extend(r.unbound_ctes);
-            let mut unbound_delims = l.unbound_delims;
-            for &d in &r.unbound_delims {
-                if d != *delim_id {
-                    unbound_delims.insert(d);
-                }
-            }
-            let (trapped_ctes, trapped_delims) = if ok {
-                let mut tc = l.trapped_ctes;
-                tc.extend(r.trapped_ctes);
-                let mut td = l.trapped_delims;
-                for &d in &r.trapped_delims {
-                    if d != *delim_id {
-                        td.insert(d);
-                    }
-                }
-                (tc, td)
-            } else {
-                (unbound_ctes.clone(), unbound_delims.clone())
-            };
-            DagSubtreeState {
-                can_lower: ok,
-                trapped_ctes,
-                trapped_delims,
-                unbound_ctes,
-                unbound_delims,
-            }
+            DagSubtreeState::merge_scoped(l, r, ok, None, Some(*delim_id))
         }
         _ => {
             let ok = is_op_locally_dag_lowerable(plan, node);
-            let mut trapped_ctes = BTreeSet::new();
-            let mut trapped_delims = BTreeSet::new();
-            let mut unbound_ctes = BTreeSet::new();
-            let mut unbound_delims = BTreeSet::new();
+            let mut st = DagSubtreeState {
+                can_lower: ok,
+                ..Default::default()
+            };
             node.op.for_each_child(|c| {
                 let cs = eval_dag_state(plan, c, memo);
                 if ok {
-                    trapped_ctes.extend(cs.trapped_ctes);
-                    trapped_delims.extend(cs.trapped_delims);
+                    st.trapped_ctes.extend(cs.trapped_ctes);
+                    st.trapped_delims.extend(cs.trapped_delims);
                 }
-                unbound_ctes.extend(cs.unbound_ctes);
-                unbound_delims.extend(cs.unbound_delims);
+                st.unbound_ctes.extend(cs.unbound_ctes);
+                st.unbound_delims.extend(cs.unbound_delims);
             });
             if !ok {
-                trapped_ctes = unbound_ctes.clone();
-                trapped_delims = unbound_delims.clone();
+                st.trapped_ctes = st.unbound_ctes.clone();
+                st.trapped_delims = st.unbound_delims.clone();
             }
-            DagSubtreeState {
-                can_lower: ok,
-                trapped_ctes,
-                trapped_delims,
-                unbound_ctes,
-                unbound_delims,
-            }
+            st
         }
     };
     if let Some(slot) = memo.get_mut(idx) {

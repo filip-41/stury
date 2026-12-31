@@ -11,7 +11,7 @@ use crate::formats::markdown::cst::{
 };
 use crate::model::cst::SyntaxKind as SK;
 use crate::model::cst::driver::{
-    EditStep, FactEdit, FactSelector, InsertSpec, Position, ValueSpec, parse_canonical_index,
+    EditStep, FactEdit, FactSelector, InsertSpec, Position, ValueSpec,
 };
 use crate::model::cst::layout::EditError;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId};
@@ -327,7 +327,7 @@ pub(super) fn md_insert_path(
                     if is_seq && let InsertSpec::Member { key, value } = spec {
                         let seq_pos = if key == "-" {
                             Position::Last
-                        } else if let Some(idx) = parse_canonical_index(&key) {
+                        } else if let Some(idx) = crate::model::pointer::parse_array_index(&key) {
                             Position::At(idx)
                         } else {
                             return Err(EditError::InvalidTarget);

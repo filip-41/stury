@@ -473,7 +473,7 @@ impl<'src, S: MarkdownSink> TapeOut<'src, S> {
             if S::CAN_SKIP && self.skip_depth > 0 {
                 break;
             }
-            if kern_md::memchr_byte(0, v).is_none() {
+            if memchr::memchr(0, v).is_none() {
                 let _ = self.emit_scalar_inner(v, NodeKind::Attr, NodeRole::Value, 0, ah)?;
             } else {
                 let clean = replace_nul_bytes(v);
@@ -588,7 +588,7 @@ impl<'src, S: MarkdownSink> TapeOut<'src, S> {
 
     #[inline]
     fn emit_text(&mut self, bytes: &[u8]) -> Result<(), EmitErr> {
-        if kern_md::memchr_byte(0, bytes).is_some() {
+        if memchr::memchr(0, bytes).is_some() {
             let clean_owned = replace_nul_bytes(bytes);
             return self.emit_text_no_nul(&clean_owned);
         }
@@ -598,7 +598,7 @@ impl<'src, S: MarkdownSink> TapeOut<'src, S> {
     #[inline]
     fn emit_raw_html(&mut self, bytes: &[u8]) -> Result<(), EmitErr> {
         let clean_owned;
-        let slice = if kern_md::memchr_byte(0, bytes).is_some() {
+        let slice = if memchr::memchr(0, bytes).is_some() {
             clean_owned = replace_nul_bytes(bytes);
             clean_owned.as_slice()
         } else {
@@ -617,7 +617,7 @@ impl<'src, S: MarkdownSink> TapeOut<'src, S> {
     #[inline]
     fn emit_comment(&mut self, bytes: &[u8]) -> Result<(), EmitErr> {
         let clean_owned;
-        let slice = if kern_md::memchr_byte(0, bytes).is_some() {
+        let slice = if memchr::memchr(0, bytes).is_some() {
             clean_owned = replace_nul_bytes(bytes);
             clean_owned.as_slice()
         } else {
@@ -650,7 +650,7 @@ impl<'src> TapeOut<'src, TapeSink<'src>> {
 fn replace_nul_bytes(src: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(src.len() + 2);
     let mut start = 0usize;
-    while let Some(rel) = kern_md::memchr_byte(0, &src[start..]) {
+    while let Some(rel) = memchr::memchr(0, &src[start..]) {
         out.extend_from_slice(&src[start..start + rel]);
         out.extend_from_slice("\u{FFFD}".as_bytes());
         start += rel + 1;
@@ -792,7 +792,7 @@ impl SpineData {
                     let e = self.cur_leaf_src_end as usize;
                     let mut cnt = 0u32;
                     while p <= e {
-                        let nl = kern_md::memchr_byte(b'\n', &src[p..e]).map_or(e, |r| p + r);
+                        let nl = memchr::memchr(b'\n', &src[p..e]).map_or(e, |r| p + r);
                         self.line_spans
                             .push(LineSpan::from_src(p as u32, nl as u32));
                         cnt += 1;
@@ -818,7 +818,7 @@ impl SpineData {
                 let e = self.cur_leaf_src_end as usize;
                 let mut cnt = 0u32;
                 while p <= e {
-                    let nl = kern_md::memchr_byte(b'\n', &src[p..e]).map_or(e, |r| p + r);
+                    let nl = memchr::memchr(b'\n', &src[p..e]).map_or(e, |r| p + r);
                     self.line_spans
                         .push(LineSpan::from_src(p as u32, nl as u32));
                     cnt += 1;
@@ -971,12 +971,7 @@ impl SpineData {
             return Cow::Borrowed("");
         }
         if cnt == 1 {
-            let ls = self.line_spans[first];
-            let raw = if ls.in_arena() {
-                &self.arena[ls.start as usize..ls.end() as usize]
-            } else {
-                src.get(ls.start as usize..ls.end() as usize).unwrap_or(&[])
-            };
+            let raw = line_span_bytes(src, &self.arena, self.line_spans[first]);
             let txt = core::str::from_utf8(raw).unwrap_or("");
             return Cow::Borrowed(if trim_lines {
                 txt.trim_matches([' ', '\t'])
@@ -989,12 +984,7 @@ impl SpineData {
             if k > 0 {
                 out.push('\n');
             }
-            let ls = self.line_spans[first + k];
-            let raw = if ls.in_arena() {
-                &self.arena[ls.start as usize..ls.end() as usize]
-            } else {
-                src.get(ls.start as usize..ls.end() as usize).unwrap_or(&[])
-            };
+            let raw = line_span_bytes(src, &self.arena, self.line_spans[first + k]);
             let txt = core::str::from_utf8(raw).unwrap_or("");
             if trim_lines {
                 let t = txt.trim_start_matches([' ', '\t']);
@@ -1011,10 +1001,50 @@ impl SpineData {
     }
 }
 
+#[inline(always)]
+fn line_span_bytes<'a>(src: &'a [u8], arena: &'a [u8], ls: LineSpan) -> &'a [u8] {
+    if ls.in_arena() {
+        &arena[ls.start as usize..ls.end() as usize]
+    } else {
+        src.get(ls.start as usize..ls.end() as usize).unwrap_or(&[])
+    }
+}
+
 struct SpineBlockSink<'src> {
     src: &'src [u8],
     data: SpineData,
     saw_first_line_in_leaf: bool,
+}
+
+impl<'src> SpineBlockSink<'src> {
+    #[inline(always)]
+    fn open_leaf(
+        &mut self,
+        kind: BlockKind,
+        flags: u8,
+        aux_u8: u8,
+        extra: u32,
+        meta: LineMeta,
+        saw_first: bool,
+    ) -> u32 {
+        let idx = self.data.push_block(
+            BlockEntry {
+                kind,
+                flags,
+                aux_u8,
+                start_or_aux: 0,
+                end_or_count: 0,
+                extra,
+            },
+            meta.byte_start as u32,
+            meta.byte_end as u32,
+        );
+        self.data.cur_leaf = Some(idx);
+        self.data.cur_leaf_first_ls = self.data.line_spans.len() as u32;
+        self.data.cur_leaf_ls_count = 0;
+        self.saw_first_line_in_leaf = saw_first;
+        idx
+    }
 }
 
 impl<'src> BlockSink for SpineBlockSink<'src> {
@@ -1206,25 +1236,10 @@ impl<'src> BlockSink for SpineBlockSink<'src> {
             ci
         };
         let fl = BLK_ORDERED | if fence_char != b'`' { BLK_ALT_STYLE } else { 0 };
-        let idx = self.data.push_block(
-            BlockEntry {
-                kind: BlockKind::CodeBlock,
-                flags: fl,
-                aux_u8: 0,
-                start_or_aux: 0,
-                end_or_count: 0,
-                extra: info_idx,
-            },
-            meta.byte_start as u32,
-            meta.byte_end as u32,
-        );
-        self.data.cur_leaf = Some(idx);
+        self.open_leaf(BlockKind::CodeBlock, fl, 0, info_idx, meta, false);
         self.data.cur_leaf_contiguous = true;
         self.data.cur_leaf_src_start = meta.next_byte as u32;
         self.data.cur_leaf_src_end = meta.next_byte as u32;
-        self.data.cur_leaf_first_ls = self.data.line_spans.len() as u32;
-        self.data.cur_leaf_ls_count = 0;
-        self.saw_first_line_in_leaf = false;
         if depth == 0 {
             self.data.top_fence_open = Some((fence_char, fence_len, findent as u16));
         }
@@ -1264,22 +1279,8 @@ impl<'src> BlockSink for SpineBlockSink<'src> {
         _first_line_lead_spaces: u8,
         meta: LineMeta,
     ) -> Result<(), MarkdownError> {
-        let idx = self.data.push_block(
-            BlockEntry {
-                kind: BlockKind::CodeBlock,
-                flags: 0, // Indented code (BLK_ORDERED == 0)
-                aux_u8: 0,
-                start_or_aux: 0,
-                end_or_count: 0,
-                extra: u32::MAX,
-            },
-            meta.byte_start as u32,
-            meta.byte_end as u32,
-        );
-        self.data.cur_leaf = Some(idx);
-        self.data.cur_leaf_first_ls = self.data.line_spans.len() as u32;
-        self.data.cur_leaf_ls_count = 0;
-        self.saw_first_line_in_leaf = false;
+        // Indented code (BLK_ORDERED == 0)
+        self.open_leaf(BlockKind::CodeBlock, 0, 0, u32::MAX, meta, false);
         Ok(())
     }
 
@@ -1311,13 +1312,7 @@ impl<'src> BlockSink for SpineBlockSink<'src> {
             while self.data.cur_leaf_ls_count > 0 {
                 let last_ls =
                     self.data.line_spans[first + self.data.cur_leaf_ls_count as usize - 1];
-                let bytes = if last_ls.in_arena() {
-                    &self.data.arena[last_ls.start as usize..last_ls.end() as usize]
-                } else {
-                    self.src
-                        .get(last_ls.start as usize..last_ls.end() as usize)
-                        .unwrap_or(&[])
-                };
+                let bytes = line_span_bytes(self.src, &self.data.arena, last_ls);
                 if bytes.iter().all(|&b| matches!(b, b' ' | b'\t')) {
                     self.data.line_spans.pop();
                     self.data.cur_leaf_ls_count -= 1;
@@ -1345,27 +1340,12 @@ impl<'src> BlockSink for SpineBlockSink<'src> {
                 .trim_start_matches([' ', '\t'])
                 .strip_prefix("<!--")
                 .is_some_and(|after| after.starts_with('>') || after.starts_with("->"));
-        let is_comment = kind == HtmlBlockType::Type2 && !is_short_comment;
-        let idx = self.data.push_block(
-            BlockEntry {
-                kind: if is_comment {
-                    BlockKind::HtmlComment
-                } else {
-                    BlockKind::HtmlBlock
-                },
-                flags: 0,
-                aux_u8: kind as u8,
-                start_or_aux: 0,
-                end_or_count: 0,
-                extra: 0,
-            },
-            meta.byte_start as u32,
-            meta.byte_end as u32,
-        );
-        self.data.cur_leaf = Some(idx);
-        self.data.cur_leaf_first_ls = self.data.line_spans.len() as u32;
-        self.data.cur_leaf_ls_count = 0;
-        self.saw_first_line_in_leaf = true;
+        let blk_kind = if kind == HtmlBlockType::Type2 && !is_short_comment {
+            BlockKind::HtmlComment
+        } else {
+            BlockKind::HtmlBlock
+        };
+        self.open_leaf(blk_kind, 0, kind as u8, 0, meta, true);
         self.data
             .push_line_span(first_line, self.src, true, meta.has_nul)?;
         Ok(())
@@ -1388,29 +1368,12 @@ impl<'src> BlockSink for SpineBlockSink<'src> {
         text: &str,
         meta: LineMeta,
     ) -> Result<(), MarkdownError> {
-        if self.data.cur_leaf.is_none() {
-            let idx = self.data.push_block(
-                BlockEntry {
-                    kind: BlockKind::Paragraph,
-                    flags: 0,
-                    aux_u8: 0,
-                    start_or_aux: 0,
-                    end_or_count: 0,
-                    extra: 0,
-                },
-                meta.byte_start as u32,
-                meta.byte_end as u32,
-            );
-            self.data.cur_leaf = Some(idx);
-            self.data.cur_leaf_first_ls = self.data.line_spans.len() as u32;
-            self.data.cur_leaf_ls_count = 0;
-            self.saw_first_line_in_leaf = true;
-            self.data
-                .push_line_span(text, self.src, true, meta.has_nul)?;
-        } else {
-            self.data
-                .push_line_span(text, self.src, false, meta.has_nul)?;
+        let is_first = self.data.cur_leaf.is_none();
+        if is_first {
+            self.open_leaf(BlockKind::Paragraph, 0, 0, 0, meta, true);
         }
+        self.data
+            .push_line_span(text, self.src, is_first, meta.has_nul)?;
         Ok(())
     }
 
@@ -1476,14 +1439,11 @@ impl<'src> BlockSink for SpineBlockSink<'src> {
                 let first = self.data.cur_leaf_first_ls as usize;
                 let cnt = self.data.cur_leaf_ls_count as usize;
                 let all_blank = (0..cnt).all(|k| {
-                    let ls = self.data.line_spans[first + k];
-                    let bytes = if ls.in_arena() {
-                        &self.data.arena[ls.start as usize..ls.end() as usize]
-                    } else {
-                        self.src
-                            .get(ls.start as usize..ls.end() as usize)
-                            .unwrap_or(&[])
-                    };
+                    let bytes = line_span_bytes(
+                        self.src,
+                        &self.data.arena,
+                        self.data.line_spans[first + k],
+                    );
                     bytes.iter().all(|&b| matches!(b, b' ' | b'\t'))
                 });
                 if all_blank {
@@ -1536,23 +1496,8 @@ impl<'src> BlockSink for SpineBlockSink<'src> {
         let (off, len) = self.data.push_arena(delim_line.as_bytes())?;
         let ti = self.data.table_delims.len() as u32;
         self.data.table_delims.push((off, len));
-        let idx = self.data.push_block(
-            BlockEntry {
-                kind: BlockKind::Table,
-                flags: 0,
-                aux_u8: 0,
-                start_or_aux: 0,
-                end_or_count: 0,
-                extra: ti,
-            },
-            meta.byte_start as u32,
-            meta.byte_end as u32,
-        );
-        self.data.cur_leaf = Some(idx);
+        self.open_leaf(BlockKind::Table, 0, 0, ti, meta, false);
         self.data.cur_leaf_contiguous = false;
-        self.data.cur_leaf_first_ls = self.data.line_spans.len() as u32;
-        self.data.cur_leaf_ls_count = 0;
-        self.saw_first_line_in_leaf = false;
         Ok(())
     }
 
@@ -1634,7 +1579,7 @@ fn run_spine_pass1(
                 Some((b_rel, a_rel)) => (pos + b_rel, Some(pos + a_rel)),
                 None => (src.len(), None),
             };
-            let has_nul = kern_md::memchr_byte(0, &src[pos..body_end]).is_some();
+            let has_nul = memchr::memchr(0, &src[pos..body_end]).is_some();
             if let Some(leaf_idx) = machine.sink.data.cur_leaf {
                 if has_nul {
                     machine.sink.data.blocks[leaf_idx as usize].flags |= BLK_HAS_NUL;
@@ -1792,7 +1737,7 @@ impl<'b, 'src, S: MarkdownSink> InlineEmitSink<'b> for TapeInlineSink<'_, 'src, 
             raw
         };
         let end = self.end_off;
-        let has_nl = kern_md::memchr_byte(b'\n', inner.as_bytes()).is_some();
+        let has_nl = memchr::memchr(b'\n', inner.as_bytes()).is_some();
         if !has_nl {
             let r = self
                 .out
@@ -1992,7 +1937,7 @@ fn emit_spine<'src, S: MarkdownSink>(
         out.open_elem(b"frontmatter", &[(b"lang", fk.lang().as_bytes())])?;
         let body = &src[body_s as usize..body_e as usize];
         if !body.is_empty() {
-            if kern_md::memchr_byte(b'\r', body).is_none() {
+            if memchr::memchr(b'\r', body).is_none() {
                 out.emit_text(body)?;
             } else {
                 let norm = core::str::from_utf8(body)
@@ -2299,12 +2244,12 @@ fn emit_spine<'src, S: MarkdownSink>(
                         let needs_nl = !matches!(body[body.len() - 1], b'\n' | b'\r');
                         if !needs_nl
                             && (entry.flags & BLK_HAS_NUL) == 0
-                            && kern_md::memchr_byte(b'\r', body).is_none()
+                            && memchr::memchr(b'\r', body).is_none()
                         {
                             out.emit_text_no_nul(body)?;
-                        } else if !needs_nl && kern_md::memchr_byte(b'\r', body).is_none() {
+                        } else if !needs_nl && memchr::memchr(b'\r', body).is_none() {
                             out.emit_text(body)?;
-                        } else if kern_md::memchr_byte(b'\r', body).is_none() {
+                        } else if memchr::memchr(b'\r', body).is_none() {
                             tmp_buf.clear();
                             tmp_buf.extend_from_slice(body);
                             tmp_buf.push(b'\n');
@@ -2554,12 +2499,7 @@ fn emit_table_row<'src, S: MarkdownSink>(
     tmp_str: &mut String,
     out: &mut TapeOut<'src, S>,
 ) -> Result<(), EmitErr> {
-    let ls = spine.line_spans[span_idx];
-    let bytes = if ls.in_arena() {
-        &spine.arena[ls.start as usize..ls.end() as usize]
-    } else {
-        src.get(ls.start as usize..ls.end() as usize).unwrap_or(&[])
-    };
+    let bytes = line_span_bytes(src, &spine.arena, spine.line_spans[span_idx]);
     let line = core::str::from_utf8(bytes).unwrap_or("");
     let cells = split_table_row(line);
     let limit = if is_header {

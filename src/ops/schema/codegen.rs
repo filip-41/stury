@@ -9,7 +9,7 @@ use super::ir::{
     node_flags, quote_json_str as qstr, sql_decimal_type, sql_quote_ident, sql_quote_str,
     sql_scalar_literal, sql_str_type, tarjan_scc,
 };
-use crate::model::write::encode_hex_lower;
+use crate::model::write::encode_hex_lower_sink;
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -1775,7 +1775,7 @@ fn sql_lit(lit: &SchemaLiteral) -> (&'static str, String) {
         SchemaLiteral::Binary(b) => {
             let mut h = String::with_capacity(b.len() * 2 + 4);
             h.push_str("'\\x");
-            encode_hex_lower(b, &mut h);
+            encode_hex_lower_sink(b, &mut h);
             h.push('\'');
             ("BYTEA", h)
         }

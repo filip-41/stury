@@ -300,6 +300,58 @@ impl<'a> AvroCursor<'a> {
         }
     }
 
+    /// Enforces collection count bounds against available bytes (or zero-byte element budget).
+    fn check_collection_count(
+        &mut self,
+        count: usize,
+        avail: usize,
+        min_elem: usize,
+        msg: &'static str,
+    ) -> Result<(), AvroError> {
+        if let Some(max_c) = avail.checked_div(min_elem) {
+            ensure(count <= max_c, msg)
+        } else {
+            self.charge_zero_byte_elems(count)
+        }
+    }
+
+    /// Reads blocked collection items (`Array` or `Map`), enforcing count bounds and negative-count
+    /// sub-cursor byte-size invariants.
+    fn read_collection_items<T>(
+        &mut self,
+        min_elem: usize,
+        count_err: &'static str,
+        size_err: &'static str,
+        mut read_item: impl FnMut(&mut Self) -> Result<T, AvroError>,
+    ) -> Result<Vec<T>, AvroError> {
+        let mut items = Vec::new();
+        while let Some((count, block_end)) = self.read_collection_block()? {
+            let avail = block_end.map_or(self.remaining(), |end| end - self.pos);
+            self.check_collection_count(count, avail, min_elem, count_err)?;
+            items
+                .try_reserve(count)
+                .map_err(|_| AvroError::OutOfMemory)?;
+            if let Some(end) = block_end {
+                let mut sub = AvroCursor::with_zero_byte_budget(
+                    &self.src[self.pos..end],
+                    self.max_depth,
+                    self.zero_byte_elems,
+                );
+                for _ in 0..count {
+                    items.push(read_item(&mut sub)?);
+                }
+                self.zero_byte_elems = sub.zero_byte_elems;
+                ensure(sub.pos == sub.src.len(), size_err)?;
+                self.pos = end;
+            } else {
+                for _ in 0..count {
+                    items.push(read_item(self)?);
+                }
+            }
+        }
+        Ok(items)
+    }
+
     /// Validates and skips a datum without allocating (used for projected-out columns).
     pub(crate) fn skip_value(&mut self, ty: &AvroType, depth: usize) -> Result<(), AvroError> {
         ensure(
@@ -366,24 +418,20 @@ impl<'a> AvroCursor<'a> {
                 while let Some((count, block_end)) = self.read_collection_block()? {
                     let min_el = min_encoded_size(elem, depth + 1, self.max_depth);
                     if let Some(end) = block_end {
-                        if let Some(max_c) = (end - self.pos).checked_div(min_el) {
-                            ensure(
-                                count <= max_c,
-                                "Avro array block count exceeds block byte size",
-                            )?;
-                        } else {
-                            self.charge_zero_byte_elems(count)?;
-                        }
+                        self.check_collection_count(
+                            count,
+                            end - self.pos,
+                            min_el,
+                            "Avro array block count exceeds block byte size",
+                        )?;
                         self.pos = end;
                     } else {
-                        if let Some(max_c) = self.remaining().checked_div(min_el) {
-                            ensure(
-                                count <= max_c,
-                                "Avro array block count exceeds remaining bytes",
-                            )?;
-                        } else {
-                            self.charge_zero_byte_elems(count)?;
-                        }
+                        self.check_collection_count(
+                            count,
+                            self.remaining(),
+                            min_el,
+                            "Avro array block count exceeds remaining bytes",
+                        )?;
                         for _ in 0..count {
                             self.skip_value(elem, depth + 1)?;
                         }
@@ -396,14 +444,18 @@ impl<'a> AvroCursor<'a> {
                     let min_entry =
                         1usize.saturating_add(min_encoded_size(val, depth + 1, self.max_depth));
                     if let Some(end) = block_end {
-                        ensure(
-                            count <= (end - self.pos) / min_entry,
+                        self.check_collection_count(
+                            count,
+                            end - self.pos,
+                            min_entry,
                             "Avro map block count exceeds block byte size",
                         )?;
                         self.pos = end;
                     } else {
-                        ensure(
-                            count <= self.remaining() / min_entry,
+                        self.check_collection_count(
+                            count,
+                            self.remaining(),
+                            min_entry,
                             "Avro map block count exceeds remaining bytes",
                         )?;
                         for _ in 0..count {
@@ -497,88 +549,31 @@ impl<'a> AvroCursor<'a> {
                 Ok(ScalarValue::Utf8(e.symbols[idx as usize].clone()))
             }
             AvroType::Array(elem) => {
-                let mut items = Vec::new();
-                while let Some((count, block_end)) = self.read_collection_block()? {
-                    let avail = block_end.map_or(self.remaining(), |end| end - self.pos);
-                    let min_el = min_encoded_size(elem, depth + 1, self.max_depth);
-                    if let Some(max_c) = avail.checked_div(min_el) {
-                        ensure(
-                            count <= max_c,
-                            "Avro array block count exceeds remaining bytes",
-                        )?;
-                    } else {
-                        self.charge_zero_byte_elems(count)?;
-                    }
-                    items
-                        .try_reserve(count)
-                        .map_err(|_| AvroError::OutOfMemory)?;
-                    if let Some(end) = block_end {
-                        let mut sub = AvroCursor::with_zero_byte_budget(
-                            &self.src[self.pos..end],
-                            self.max_depth,
-                            self.zero_byte_elems,
-                        );
-                        for _ in 0..count {
-                            items.push(sub.read_scalar(elem, depth + 1)?);
-                        }
-                        self.zero_byte_elems = sub.zero_byte_elems;
-                        ensure(
-                            sub.pos == sub.src.len(),
-                            "Avro array negative-count block byte size mismatch",
-                        )?;
-                        self.pos = end;
-                    } else {
-                        for _ in 0..count {
-                            items.push(self.read_scalar(elem, depth + 1)?);
-                        }
-                    }
-                }
+                let min_el = min_encoded_size(elem, depth + 1, self.max_depth);
+                let items = self.read_collection_items(
+                    min_el,
+                    "Avro array block count exceeds remaining bytes",
+                    "Avro array negative-count block byte size mismatch",
+                    |cur| cur.read_scalar(elem, depth + 1),
+                )?;
                 Ok(ScalarValue::List(items))
             }
             AvroType::Map(val) => {
-                let mut entries = Vec::new();
-                while let Some((count, block_end)) = self.read_collection_block()? {
-                    let avail = block_end.map_or(self.remaining(), |end| end - self.pos);
-                    let min_entry =
-                        1usize.saturating_add(min_encoded_size(val, depth + 1, self.max_depth));
-                    ensure(
-                        count <= avail / min_entry,
-                        "Avro map block count exceeds remaining bytes",
-                    )?;
-                    entries
-                        .try_reserve(count)
-                        .map_err(|_| AvroError::OutOfMemory)?;
-                    if let Some(end) = block_end {
-                        let mut sub = AvroCursor::with_zero_byte_budget(
-                            &self.src[self.pos..end],
-                            self.max_depth,
-                            self.zero_byte_elems,
-                        );
-                        for _ in 0..count {
-                            let k = sub.read_str()?.to_string();
-                            let v = sub.read_scalar(val, depth + 1)?;
-                            entries.push(ScalarValue::Struct(vec![
-                                (Box::from("key"), ScalarValue::Utf8(k)),
-                                (Box::from("value"), v),
-                            ]));
-                        }
-                        self.zero_byte_elems = sub.zero_byte_elems;
-                        ensure(
-                            sub.pos == sub.src.len(),
-                            "Avro map negative-count block byte size mismatch",
-                        )?;
-                        self.pos = end;
-                    } else {
-                        for _ in 0..count {
-                            let k = self.read_str()?.to_string();
-                            let v = self.read_scalar(val, depth + 1)?;
-                            entries.push(ScalarValue::Struct(vec![
-                                (Box::from("key"), ScalarValue::Utf8(k)),
-                                (Box::from("value"), v),
-                            ]));
-                        }
-                    }
-                }
+                let min_entry =
+                    1usize.saturating_add(min_encoded_size(val, depth + 1, self.max_depth));
+                let entries = self.read_collection_items(
+                    min_entry,
+                    "Avro map block count exceeds remaining bytes",
+                    "Avro map negative-count block byte size mismatch",
+                    |cur| {
+                        let k = cur.read_str()?.to_string();
+                        let v = cur.read_scalar(val, depth + 1)?;
+                        Ok(ScalarValue::Struct(vec![
+                            (Box::from("key"), ScalarValue::Utf8(k)),
+                            (Box::from("value"), v),
+                        ]))
+                    },
+                )?;
                 Ok(ScalarValue::List(entries))
             }
             AvroType::Record(r) => {

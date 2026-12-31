@@ -558,28 +558,10 @@ pub(crate) fn kll_capacity_at(k: usize, num_levels: usize, level: usize) -> usiz
     (if (c as f64) < cap { c + 1 } else { c }).max(2)
 }
 
-/// Maps an `f64` to an order-preserving `u64` key (`-inf < finite < +inf < NaN`, `-0.0 == +0.0`).
-#[allow(dead_code)] // Used under query-core / schema feature slices.
-#[inline(always)]
-#[must_use]
-pub(crate) const fn f64_kll_key(v: f64) -> u64 {
-    if v.is_nan() {
-        u64::MAX
-    } else if v == 0.0 {
-        1u64 << 63
-    } else {
-        let b = v.to_bits();
-        if (b >> 63) != 0 { !b } else { b ^ (1u64 << 63) }
-    }
-}
-
-/// Maps a signed `i64` to an unsigned order-preserving `u64` key.
-#[allow(dead_code)] // Used under query-core feature slice.
-#[inline(always)]
-#[must_use]
-pub(crate) const fn i64_kll_key(v: i64) -> u64 {
-    (v as u64) ^ (1u64 << 63)
-}
+#[allow(unused_imports)] // Re-exported for query-core / schema feature slices.
+pub(crate) use crate::model::num::{
+    f64_to_minmax_u64 as f64_kll_key, i64_to_sortable_u64 as i64_kll_key,
+};
 
 /// Contiguous single-buffer KLL compactor store (`items` laid out top-level-first so level 0
 /// appends at the tail with `O(1)` push and zero-allocation in-place compaction).

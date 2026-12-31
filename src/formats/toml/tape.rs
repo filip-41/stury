@@ -168,7 +168,7 @@ const fn bloom_mask_bytes(bytes: &[u8]) -> u64 {
 }
 
 #[inline(always)]
-const fn slot_hash(p: u32, kh: u64) -> u64 {
+pub(super) const fn slot_hash(p: u32, kh: u64) -> u64 {
     let h = kh ^ (p as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (h ^ (h >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
@@ -191,7 +191,7 @@ const fn dom_node(parent: u32, key_lo: u32, key_len: u32, kind: u8, flags: u8) -
 }
 
 #[inline(always)]
-fn hash_key(bytes: &[u8], seed: u64) -> u64 {
+pub(super) fn hash_key(bytes: &[u8], seed: u64) -> u64 {
     const K: u64 = 0x517c_c1b7_2722_0a95;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ seed ^ (bytes.len() as u64);
     let (chunks, rem) = bytes.as_chunks::<8>();
@@ -413,14 +413,19 @@ impl DomArena {
         self.fallback = Some(map);
     }
 
+    #[cold]
+    fn insert_fallback(&mut self, src: &[u8], parent: u32, cid: u32) {
+        let kb: Box<[u8]> = self.key_bytes(src, cid).into();
+        if let Some(map) = &mut self.fallback {
+            map.entry(parent).or_default().insert(kb, cid);
+        }
+        self.indexed += 1;
+    }
+
     #[inline]
     fn insert_index(&mut self, src: &[u8], parent: u32, cid: u32, kh: u64) {
         if self.fallback.is_some() {
-            let kb: Box<[u8]> = self.key_bytes(src, cid).into();
-            if let Some(map) = &mut self.fallback {
-                map.entry(parent).or_default().insert(kb, cid);
-            }
-            self.indexed += 1;
+            self.insert_fallback(src, parent, cid);
             return;
         }
         if (self.indexed + 1) * 10 >= self.index.len() * 7 {
@@ -446,27 +451,15 @@ impl DomArena {
             }
             if overflowed {
                 self.promote_to_fallback(src);
-                let kb: Box<[u8]> = self.key_bytes(src, cid).into();
-                self.fallback
-                    .as_mut()
-                    .unwrap()
-                    .entry(parent)
-                    .or_default()
-                    .insert(kb, cid);
-                self.indexed += 1;
+                self.insert_fallback(src, parent, cid);
                 return;
             }
             self.index = new_index;
         }
         if !place_slot(&mut self.index, slot_hash(parent, kh), cid) {
             self.promote_to_fallback(src);
-            let kb: Box<[u8]> = self.key_bytes(src, cid).into();
-            self.fallback
-                .as_mut()
-                .unwrap()
-                .entry(parent)
-                .or_default()
-                .insert(kb, cid);
+            self.insert_fallback(src, parent, cid);
+            return;
         }
         self.indexed += 1;
     }

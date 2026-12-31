@@ -147,6 +147,44 @@ pub(crate) fn classify_strict_json_number(raw: &[u8]) -> Option<u16> {
     })
 }
 
+/// Maps a signed `i64` to an unsigned order-preserving `u64` key.
+#[inline]
+#[must_use]
+pub(crate) const fn i64_to_sortable_u64(v: i64) -> u64 {
+    (v as u64) ^ (1u64 << 63)
+}
+
+/// Maps an `f64` into an order-preserving `u64` key for radix sort, total ordering, and hashing.
+#[inline]
+#[must_use]
+pub const fn f64_to_sortable_u64(v: f64) -> u64 {
+    let raw = v.to_bits();
+    let abs = raw & 0x7fff_ffff_ffff_ffff;
+    if abs > 0x7ff0_0000_0000_0000 {
+        return 0;
+    }
+    if abs == 0 {
+        return 1u64 << 63;
+    }
+    if (raw & (1u64 << 63)) != 0 {
+        !raw
+    } else {
+        raw ^ (1u64 << 63)
+    }
+}
+
+/// Maps an `f64` to an order-preserving `u64` key for `MIN`/`MAX` aggregation and KLL sketches
+/// (`-inf < finite < +inf < NaN`, with `-0.0 == +0.0`).
+#[inline(always)]
+#[must_use]
+pub(crate) const fn f64_to_minmax_u64(v: f64) -> u64 {
+    if v.is_nan() {
+        u64::MAX
+    } else {
+        f64_to_sortable_u64(v)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

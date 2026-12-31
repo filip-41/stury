@@ -71,7 +71,7 @@ use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
 ))]
 use crate::model::facts::{FactKind, FactSpan, TreeFacts};
 #[cfg(feature = "fmt-json")]
-use crate::model::write::write_quoted_escaped_str;
+use crate::model::write::write_quoted_escaped_str_sink;
 #[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
 use crate::model::write::{JsonSink, WriteError, write_tape_json};
 
@@ -163,6 +163,18 @@ pub(crate) fn format_int_with_radix(
     allow_upper_x: bool,
     allow_octal: bool,
 ) -> Vec<u8> {
+    format_int_with_radix_opts(value, existing, allow_upper_x, allow_octal, false)
+}
+
+/// Formats `value` preserving hex (and optionally octal / binary) radix/case style from `existing`.
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
+pub(crate) fn format_int_with_radix_opts(
+    value: i64,
+    existing: Option<&[u8]>,
+    allow_upper_x: bool,
+    allow_octal: bool,
+    allow_binary: bool,
+) -> Vec<u8> {
     if value >= 0
         && let Some(raw) = existing
     {
@@ -187,6 +199,9 @@ pub(crate) fn format_int_with_radix(
         }
         if allow_octal && body.starts_with(b"0o") {
             return alloc::format!("0o{value:o}").into_bytes();
+        }
+        if allow_binary && body.starts_with(b"0b") {
+            return alloc::format!("0b{value:b}").into_bytes();
         }
     }
     alloc::format!("{value}").into_bytes()
@@ -585,7 +600,7 @@ pub(crate) fn resolve_entry_in_container(
 #[cfg(feature = "fmt-json")]
 #[inline]
 pub(crate) fn format_quoted_string(s: &str, quote: QuoteStyle, out: &mut Vec<u8>) {
-    write_quoted_escaped_str(s.as_bytes(), quote.byte(), false, out);
+    write_quoted_escaped_str_sink(s.as_bytes(), quote.byte(), false, out);
 }
 
 pub(crate) fn push_indent_trivia(

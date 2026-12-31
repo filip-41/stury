@@ -581,7 +581,7 @@ pub fn decode_key_scalar(
 #[must_use]
 pub fn format_uuid_hex(bytes: &[u8; 16]) -> String {
     let mut out = String::with_capacity(32);
-    crate::model::write::encode_hex_lower(bytes, &mut out);
+    crate::model::write::encode_hex_lower_sink(bytes, &mut out);
     out
 }
 
@@ -1135,14 +1135,42 @@ mod test_vfs {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     use crate::host::{IoError, ReadAt, StoreFile, StoreLock, StoreVfs, SyncLock, WriteAt};
+    use crate::model::columnar::{LogicalType, ScalarValue};
+
+    pub(crate) fn col(name: &str, logical_type: LogicalType, nullable: bool) -> super::ColumnSpec {
+        super::ColumnSpec {
+            name: String::from(name),
+            logical_type,
+            nullable,
+        }
+    }
+
+    pub(crate) fn s_i64(v: i64) -> ScalarValue {
+        ScalarValue::Int64(v)
+    }
+
+    pub(crate) fn s_str(v: &str) -> ScalarValue {
+        ScalarValue::Utf8(String::from(v))
+    }
+
+    pub(crate) fn test_opts(vlog_threshold: Option<usize>) -> super::DbOptions {
+        let mut o = super::DbOptions::read_write();
+        (o.page_size_exp, o.auto_maintenance_mult) = (12, 0);
+        if let Some(v) = vlog_threshold {
+            o.vlog_threshold_bytes = v;
+        }
+        o
+    }
+
+    pub(crate) fn open_mem_db(vlog_threshold: Option<usize>) -> Arc<super::DbEngine> {
+        super::DbEngine::open(Arc::new(MemStoreVfs::new()), test_opts(vlog_threshold)).unwrap()
+    }
 
     #[derive(Default)]
     struct MemState {
         files: BTreeMap<String, Vec<u8>>,
         exclusive_locks: BTreeSet<String>,
         shared_locks: BTreeMap<String, usize>,
-        sync_data_count: usize,
-        sync_dir_count: usize,
     }
 
     #[derive(Clone)]
@@ -1254,10 +1282,7 @@ mod test_vfs {
             if self.vfs.fail_sync.load(Ordering::Acquire) {
                 return Err(IoError::Other);
             }
-            self.vfs.state.with(|s| {
-                s.sync_data_count += 1;
-                Ok(())
-            })
+            Ok(())
         }
         fn sync_all(&self) -> Result<(), IoError> {
             self.sync_data()
@@ -1310,10 +1335,7 @@ mod test_vfs {
             if self.fail_sync.load(Ordering::Acquire) {
                 return Err(IoError::Other);
             }
-            self.state.with(|s| {
-                s.sync_dir_count += 1;
-                Ok(())
-            })
+            Ok(())
         }
         fn try_lock_exclusive(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
             self.state.with(|s| {

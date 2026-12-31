@@ -964,20 +964,8 @@ impl DbEngine {
         Ok(next)
     }
 
-    pub(super) fn persist_superblock_flip(
-        &self,
-        ws: &mut WriterState,
-        edits: &[VersionEdit],
-        new_roots: CowRoots,
-        new_alloc: u64,
-        ckpt: Option<(CommitSeq, SegmentId)>,
-        clean: bool,
-    ) -> Result<(), DbError> {
-        self.persist_superblock_flip_opt_sync(ws, edits, new_roots, new_alloc, ckpt, clean, true)
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn persist_superblock_flip_opt_sync(
+    pub(super) fn persist_superblock_flip(
         &self,
         ws: &mut WriterState,
         edits: &[VersionEdit],
@@ -1071,7 +1059,7 @@ impl DbEngine {
                 effective_gc_h,
             ))?;
             self.guard_sync(ws.btree.sync_data())?;
-            self.persist_superblock_flip(ws, edits, nr, na, ckpt, false)?;
+            self.persist_superblock_flip(ws, edits, nr, na, ckpt, false, true)?;
             on_synced(ws);
             self.publish_view(ws);
             Ok(rec)

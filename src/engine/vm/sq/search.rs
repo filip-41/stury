@@ -963,22 +963,51 @@ mod tests {
         EvalLimits::UNBOUNDED
     }
 
-    #[test]
-    fn search_scope_path_and_invalid_scope() {
-        let mut st = VmStore::new(&[]);
-        let mut hooks = JqRuntimeHooks::default();
-        let prog = JqProgram::new(
+    fn opt_obj(st: &mut VmStore<'_>, key: &str, val: &str) -> VH {
+        let v = st.alloc_owned_str(val.as_bytes());
+        make_obj(vec![(String::from(key), v)], st)
+    }
+
+    fn sq_prog() -> JqProgram {
+        JqProgram::new(
             Vec::new(),
             Vec::new(),
             Vec::new(),
             crate::ir::EvalDialect::Sq,
-        );
+        )
+    }
+
+    fn hit_path(h: VH, st: &VmStore<'_>) -> ScalarValue {
+        let ScalarValue::Struct(fields) = handle_to_scalar(h, st) else {
+            panic!("expected struct hit");
+        };
+        fields
+            .into_iter()
+            .find(|(k, _)| k.as_ref() == "path")
+            .unwrap()
+            .1
+    }
+
+    fn matches_pat4(
+        val: VH,
+        specs: &SqSpecs,
+        st: &mut VmStore<'_>,
+        hooks: &mut JqRuntimeHooks<'_>,
+    ) -> bool {
+        let mut work = 0;
+        match_struct_pat(val, 4, specs, st, hooks, &mut work, default_limits(), 0)
+            .unwrap()
+            .is_some()
+    }
+
+    #[test]
+    fn search_scope_path_and_invalid_scope() {
+        let mut st = VmStore::new(&[]);
+        let mut hooks = JqRuntimeHooks::default();
+        let prog = sq_prog();
 
         // { "foo_key": ["bar", { "foo_nested": "foo_val" }] }
-        let inner = make_obj(
-            vec![(String::from("foo_nested"), st.alloc_owned_str(b"foo_val"))],
-            &mut st,
-        );
+        let inner = opt_obj(&mut st, "foo_nested", "foo_val");
         let bar = st.alloc_owned_str(b"bar");
         let arr = st.alloc_array(vec![bar, inner]);
         let root = make_obj(vec![(String::from("foo_key"), arr)], &mut st);
@@ -988,13 +1017,8 @@ mod tests {
         let hits = eval_sq_search(&[root, pat], &prog, &mut st, &mut hooks, default_limits())
             .expect("values search");
         assert_eq!(hits.len(), 1);
-        let hit0 = handle_to_scalar(hits[0], &st);
-        let ScalarValue::Struct(fields) = hit0 else {
-            panic!("expected struct hit");
-        };
-        let path_val = fields.iter().find(|(k, _)| k.as_ref() == "path").unwrap();
         assert_eq!(
-            path_val.1,
+            hit_path(hits[0], &st),
             ScalarValue::List(vec![
                 ScalarValue::Utf8(String::from("foo_key")),
                 ScalarValue::Int64(1),
@@ -1003,10 +1027,7 @@ mod tests {
         );
 
         // scope: "keys"
-        let opt_keys = make_obj(
-            vec![(String::from("scope"), st.alloc_owned_str(b"keys"))],
-            &mut st,
-        );
+        let opt_keys = opt_obj(&mut st, "scope", "keys");
         let key_hits = eval_sq_search(
             &[root, pat, opt_keys],
             &prog,
@@ -1016,18 +1037,7 @@ mod tests {
         )
         .expect("keys search");
         assert_eq!(key_hits.len(), 2);
-        let paths: Vec<ScalarValue> = key_hits
-            .iter()
-            .map(|&h| {
-                let ScalarValue::Struct(fs) = handle_to_scalar(h, &st) else {
-                    panic!("expected struct");
-                };
-                fs.into_iter()
-                    .find(|(k, _)| k.as_ref() == "path")
-                    .unwrap()
-                    .1
-            })
-            .collect();
+        let paths: Vec<ScalarValue> = key_hits.iter().map(|&h| hit_path(h, &st)).collect();
         assert_eq!(
             paths,
             vec![
@@ -1041,10 +1051,7 @@ mod tests {
         );
 
         // scope: "all"
-        let opt_all = make_obj(
-            vec![(String::from("scope"), st.alloc_owned_str(b"all"))],
-            &mut st,
-        );
+        let opt_all = opt_obj(&mut st, "scope", "all");
         let all_hits = eval_sq_search(
             &[root, pat, opt_all],
             &prog,
@@ -1056,10 +1063,7 @@ mod tests {
         assert_eq!(all_hits.len(), 3);
 
         // Invalid scope string rejected
-        let opt_bad = make_obj(
-            vec![(String::from("scope"), st.alloc_owned_str(b"bogus"))],
-            &mut st,
-        );
+        let opt_bad = opt_obj(&mut st, "scope", "bogus");
         let err = eval_sq_search(
             &[root, pat, opt_bad],
             &prog,
@@ -1077,12 +1081,7 @@ mod tests {
         let mut host = MockPegHost {
             seen_rules: Vec::new(),
         };
-        let mut prog = JqProgram::new(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            crate::ir::EvalDialect::Sq,
-        );
+        let mut prog = sq_prog();
         prog.patterns.push(SqPatternSpec {
             kind: SqPatternKind::Peg,
             source: String::from("entry <- 'hit'"),
@@ -1092,10 +1091,7 @@ mod tests {
         });
         let text = st.alloc_owned_str(b"xxhityy");
         let pat = VH::from_pattern(SqPatternKind::Peg as u8, 0);
-        let opts = make_obj(
-            vec![(String::from("rule"), st.alloc_owned_str(b"entry"))],
-            &mut st,
-        );
+        let opts = opt_obj(&mut st, "rule", "entry");
         let mut hooks = JqRuntimeHooks {
             sq_host: Some(&mut host),
             ..JqRuntimeHooks::default()
@@ -1145,48 +1141,8 @@ mod tests {
         let arr_ok = st.alloc_array(vec![s_ok, VH::from_i64(2)]);
         let arr_bad = st.alloc_array(vec![s_ok, VH::from_i64(3)]);
         let arr_long = st.alloc_array(vec![s_ok, VH::from_i64(2), VH::from_i64(9)]);
-        let mut work = 0;
-        assert!(
-            match_struct_pat(
-                arr_ok,
-                4,
-                &specs,
-                &mut st,
-                &mut hooks,
-                &mut work,
-                default_limits(),
-                0
-            )
-            .unwrap()
-            .is_some()
-        );
-        assert!(
-            match_struct_pat(
-                arr_bad,
-                4,
-                &specs,
-                &mut st,
-                &mut hooks,
-                &mut work,
-                default_limits(),
-                0
-            )
-            .unwrap()
-            .is_none()
-        );
-        assert!(
-            match_struct_pat(
-                arr_long,
-                4,
-                &specs,
-                &mut st,
-                &mut hooks,
-                &mut work,
-                default_limits(),
-                0
-            )
-            .unwrap()
-            .is_none()
-        );
+        assert!(matches_pat4(arr_ok, &specs, &mut st, &mut hooks));
+        assert!(!matches_pat4(arr_bad, &specs, &mut st, &mut hooks));
+        assert!(!matches_pat4(arr_long, &specs, &mut st, &mut hooks));
     }
 }

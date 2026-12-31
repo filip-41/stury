@@ -210,99 +210,78 @@ impl AdaptiveCol {
 
     #[inline(never)]
     fn convert_to_mixed(&mut self) {
+        fn map_valid_scalars<T>(
+            vals: impl IntoIterator<Item = T>,
+            valid: Option<ValidityBitmap>,
+            mut to_scalar: impl FnMut(usize, T) -> ScalarValue,
+        ) -> Vec<ScalarValue> {
+            vals.into_iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if valid.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
+                        ScalarValue::Null
+                    } else {
+                        to_scalar(i, v)
+                    }
+                })
+                .collect()
+        }
+
         let old = core::mem::replace(self, Self::Null { len: 0 });
         let (ty, vals, has_gt_2p53) = match old {
             Self::Null { len } => (LogicalType::Null, vec![ScalarValue::Null; len], false),
-            Self::Bool { vals, valid } => {
-                let out = vals
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, b)| {
-                        if valid.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
-                            ScalarValue::Null
-                        } else {
-                            ScalarValue::Bool(b != 0)
-                        }
-                    })
-                    .collect();
-                (LogicalType::Bool, out, false)
-            }
+            Self::Bool { vals, valid } => (
+                LogicalType::Bool,
+                map_valid_scalars(vals, valid, |_, b| ScalarValue::Bool(b != 0)),
+                false,
+            ),
             Self::I64 {
                 vals,
                 valid,
                 has_gt_2p53,
-            } => {
-                let out = vals
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        if valid.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
-                            ScalarValue::Null
-                        } else {
-                            ScalarValue::Int64(v)
-                        }
-                    })
-                    .collect();
-                (LogicalType::Int64, out, has_gt_2p53)
-            }
+            } => (
+                LogicalType::Int64,
+                map_valid_scalars(vals, valid, |_, v| ScalarValue::Int64(v)),
+                has_gt_2p53,
+            ),
             Self::U64 {
                 vals,
                 valid,
                 has_gt_2p53,
-            } => {
-                let out = vals
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        if valid.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
-                            ScalarValue::Null
-                        } else {
-                            ScalarValue::UInt64(v)
-                        }
-                    })
-                    .collect();
-                (LogicalType::UInt64, out, has_gt_2p53)
-            }
+            } => (
+                LogicalType::UInt64,
+                map_valid_scalars(vals, valid, |_, v| ScalarValue::UInt64(v)),
+                has_gt_2p53,
+            ),
             Self::F64 {
                 vals,
                 valid,
                 was_int,
-            } => {
-                let out = vals
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| {
-                        if valid.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
-                            ScalarValue::Null
-                        } else if was_int.as_ref().is_some_and(|wi| wi.is_valid(i)) {
-                            ScalarValue::Int64(v as i64)
-                        } else {
-                            ScalarValue::Float64(v)
-                        }
-                    })
-                    .collect();
-                (LogicalType::Float64, out, false)
-            }
+            } => (
+                LogicalType::Float64,
+                map_valid_scalars(vals, valid, |i, v| {
+                    if was_int.as_ref().is_some_and(|wi| wi.is_valid(i)) {
+                        ScalarValue::Int64(v as i64)
+                    } else {
+                        ScalarValue::Float64(v)
+                    }
+                }),
+                false,
+            ),
             Self::Utf8 {
                 views,
                 buffers,
                 pack,
                 valid,
                 ..
-            } => {
-                let mut out = Vec::with_capacity(views.len());
-                for (i, sv) in views.iter().enumerate() {
-                    if valid.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
-                        out.push(ScalarValue::Null);
-                    } else {
-                        let b = resolve_string_view(sv, &buffers, &pack);
-                        out.push(ScalarValue::Utf8(String::from(
-                            core::str::from_utf8(b).unwrap_or(""),
-                        )));
-                    }
-                }
-                (LogicalType::Utf8, out, false)
-            }
+            } => (
+                LogicalType::Utf8,
+                map_valid_scalars(&views, valid, |_, sv| {
+                    let b = resolve_string_view(sv, &buffers, &pack);
+                    ScalarValue::Utf8(String::from(core::str::from_utf8(b).unwrap_or("")))
+                }),
+                false,
+            ),
             Self::Mixed {
                 ty,
                 vals,
@@ -348,13 +327,7 @@ impl AdaptiveCol {
                 }
             }
             Self::Utf8 { views, valid, .. } => {
-                let cur_len = views.len();
-                bm_set_null(valid, cur_len, ri);
-                if ri < cur_len {
-                    views[ri] = StringView::EMPTY;
-                } else {
-                    views.push(StringView::EMPTY);
-                }
+                write_null_slot(views, valid, ri, StringView::EMPTY);
             }
             Self::Mixed { vals, .. } => {
                 if ri < vals.len() {

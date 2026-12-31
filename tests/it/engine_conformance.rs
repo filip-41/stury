@@ -15,7 +15,10 @@
 
 use std::sync::Arc;
 
-use crate::common::columnar::{col_i64, col_utf8_opt, collect_rows, collect_rows_sorted};
+use crate::common::columnar::{
+    col_bytes_view, col_i64, col_utf8, col_utf8_opt, collect_rows, collect_rows_sorted,
+    collect_rows_typed, variant_col_from_scalars,
+};
 use crate::common::mocks::{TempFileGuard, duckdb_bin, run_duckdb_null};
 use crate::common::parquet_fixture::build_indexed_i64_parquet;
 
@@ -126,6 +129,43 @@ fn exec_csv(
     pipe.execute(&src, exec, &NeverCancel, clock).unwrap().0
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_pq_and_csv_1t_4t(
+    tag: &str,
+    pipe: &PipelineGraph,
+    pq_path: &std::path::Path,
+    csv: Option<(&[u8], &CsvSchema, Option<usize>)>,
+    pushed: &[ScanPredicate],
+    pool4: &ThreadPoolExecutor,
+    clock: &MonotonicClock,
+    mut check: impl FnMut(&str, Vec<OwnedBatch>, Option<stury::engine::QueryProfile>),
+) {
+    for (suffix, exec) in [
+        ("pq-1t", &InlineExecutor as &dyn Executor),
+        ("pq-4t", pool4 as &dyn Executor),
+    ] {
+        let (batches, prof) = exec_parquet(pipe, pq_path, pushed.to_vec(), exec, clock);
+        check(&format!("{tag}-{suffix}"), batches, Some(prof));
+    }
+    if let Some((csv_bytes, csv_schema, chunk_size)) = csv {
+        for (suffix, exec) in [
+            ("csv-1t", &InlineExecutor as &dyn Executor),
+            ("csv-4t", pool4 as &dyn Executor),
+        ] {
+            let batches = exec_csv(
+                pipe,
+                csv_bytes,
+                csv_schema,
+                chunk_size,
+                pushed.to_vec(),
+                exec,
+                clock,
+            );
+            check(&format!("{tag}-{suffix}"), batches, None);
+        }
+    }
+}
+
 fn assert_1t_4t_batch_slice_parity(
     pipe: &PipelineGraph,
     schema: &[LogicalType],
@@ -234,39 +274,28 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
         assert_f64_close(mx, want_max, &format!("{label} max"));
     };
 
-    // Parquet 1t & 4t
     let mut pq_1t_rows = Vec::new();
-    for (label, exec) in [
-        ("pq-1t", &InlineExecutor as &dyn Executor),
-        ("pq-4t", &pool4 as &dyn Executor),
-    ] {
-        let (batches, prof) = exec_parquet(&pipe, pq_tmp.path(), pushed.clone(), exec, &clock);
-        assert!(!prof.format_explain_analyze().is_empty());
-        let rows = collect_rows(&batches);
-        check_result(&rows, label);
-        if label == "pq-1t" {
-            pq_1t_rows = rows;
-        } else {
-            assert_eq!(rows[0][0], pq_1t_rows[0][0]);
-        }
-    }
-
-    // CSV 1t & 4t (force small chunk_size so 4t splits across multiple chunks)
-    for (label, exec) in [
-        ("csv-1t", &InlineExecutor as &dyn Executor),
-        ("csv-4t", &pool4 as &dyn Executor),
-    ] {
-        let batches = exec_csv(
-            &pipe,
-            &csv_bytes,
-            &csv_schema,
-            Some(32 * 1024),
-            pushed.clone(),
-            exec,
-            &clock,
-        );
-        check_result(&collect_rows(&batches), label);
-    }
+    run_pq_and_csv_1t_4t(
+        "q1",
+        &pipe,
+        pq_tmp.path(),
+        Some((&csv_bytes, &csv_schema, Some(32 * 1024))),
+        &pushed,
+        &pool4,
+        &clock,
+        |label, batches, prof| {
+            if let Some(p) = prof {
+                assert!(!p.format_explain_analyze().is_empty());
+            }
+            let rows = collect_rows(&batches);
+            check_result(&rows, label);
+            if label == "q1-pq-1t" {
+                pq_1t_rows = rows;
+            } else if label == "q1-pq-4t" {
+                assert_eq!(rows[0][0], pq_1t_rows[0][0]);
+            }
+        },
+    );
 }
 
 #[test]
@@ -382,29 +411,16 @@ fn q2_low_cardinality_group_by_nulls_and_string_view_csv_and_parquet() {
         }
     };
 
-    for (label, exec) in [
-        ("q2-pq-1t", &InlineExecutor as &dyn Executor),
-        ("q2-pq-4t", &pool4 as &dyn Executor),
-    ] {
-        let (batches, _) = exec_parquet(&pipe, pq_tmp.path(), Vec::new(), exec, &clock);
-        verify(&batches, label);
-    }
-
-    for (label, exec) in [
-        ("q2-csv-1t", &InlineExecutor as &dyn Executor),
-        ("q2-csv-4t", &pool4 as &dyn Executor),
-    ] {
-        let batches = exec_csv(
-            &pipe,
-            &csv_bytes,
-            &csv_schema,
-            Some(32 * 1024),
-            Vec::new(),
-            exec,
-            &clock,
-        );
-        verify(&batches, label);
-    }
+    run_pq_and_csv_1t_4t(
+        "q2",
+        &pipe,
+        pq_tmp.path(),
+        Some((&csv_bytes, &csv_schema, Some(32 * 1024))),
+        &[],
+        &pool4,
+        &clock,
+        |label, batches, _| verify(&batches, label),
+    );
 }
 
 #[test]
@@ -533,68 +549,51 @@ fn q3_high_cardinality_partitioned_int64_and_string_view_csv_and_parquet() {
 
     // Int64 group-by: Parquet 1t/4t + CSV 1t/4t exact parity & DuckDB checksums
     let mut ref_int = Vec::new();
-    for (is_csv, exec) in [
-        (false, &InlineExecutor as &dyn Executor),
-        (false, &pool4 as &dyn Executor),
-        (true, &InlineExecutor as &dyn Executor),
-        (true, &pool4 as &dyn Executor),
-    ] {
-        let batches = if is_csv {
-            exec_csv(
-                &pipe_int,
-                &csv_bytes,
-                &csv_schema,
-                Some(128 * 1024),
-                Vec::new(),
-                exec,
-                &clock,
-            )
-        } else {
-            exec_parquet(&pipe_int, pq_tmp.path(), Vec::new(), exec, &clock).0
-        };
-        let rows = summarize_int(&batches);
-        assert_eq!(rows.len() as i128, p_int[0]);
-        assert_eq!(rows.iter().map(|r| i128::from(r.1)).sum::<i128>(), p_int[1]);
-        assert_eq!(rows.iter().map(|r| r.2).sum::<i128>(), p_int[2]);
-        assert_eq!(rows.iter().map(|r| i128::from(r.3)).sum::<i128>(), p_int[3]);
-        assert_eq!(rows.iter().map(|r| i128::from(r.4)).sum::<i128>(), p_int[4]);
-        if ref_int.is_empty() {
-            ref_int = rows;
-        } else {
-            assert_eq!(rows, ref_int);
-        }
-    }
+    run_pq_and_csv_1t_4t(
+        "q3-int",
+        &pipe_int,
+        pq_tmp.path(),
+        Some((&csv_bytes, &csv_schema, Some(128 * 1024))),
+        &[],
+        &pool4,
+        &clock,
+        |_, batches, _| {
+            let rows = summarize_int(&batches);
+            assert_eq!(rows.len() as i128, p_int[0]);
+            assert_eq!(rows.iter().map(|r| i128::from(r.1)).sum::<i128>(), p_int[1]);
+            assert_eq!(rows.iter().map(|r| r.2).sum::<i128>(), p_int[2]);
+            assert_eq!(rows.iter().map(|r| i128::from(r.3)).sum::<i128>(), p_int[3]);
+            assert_eq!(rows.iter().map(|r| i128::from(r.4)).sum::<i128>(), p_int[4]);
+            if ref_int.is_empty() {
+                ref_int = rows;
+            } else {
+                assert_eq!(rows, ref_int);
+            }
+        },
+    );
 
-    // StringView group-by (inline + out-of-line > 12 B): Parquet 1t/4t + CSV 4t exact parity
+    // StringView group-by (inline + out-of-line > 12 B): Parquet 1t/4t + CSV 1t/4t exact parity
     let mut ref_str = Vec::new();
-    for (is_csv, exec) in [
-        (false, &InlineExecutor as &dyn Executor),
-        (false, &pool4 as &dyn Executor),
-        (true, &pool4 as &dyn Executor),
-    ] {
-        let batches = if is_csv {
-            exec_csv(
-                &pipe_str,
-                &csv_bytes,
-                &csv_schema,
-                Some(128 * 1024),
-                Vec::new(),
-                exec,
-                &clock,
-            )
-        } else {
-            exec_parquet(&pipe_str, pq_tmp.path(), Vec::new(), exec, &clock).0
-        };
-        let rows = summarize_str(&batches);
-        assert_eq!(rows.len() as i128, p_str[0]);
-        assert_eq!(rows.iter().map(|r| i128::from(r.1)).sum::<i128>(), p_str[1]);
-        assert_eq!(rows.iter().map(|r| r.2).sum::<i128>(), p_str[2]);
-        if ref_str.is_empty() {
-            ref_str = rows;
-        } else {
-            assert_eq!(rows, ref_str);
-        }
-    }
+    run_pq_and_csv_1t_4t(
+        "q3-str",
+        &pipe_str,
+        pq_tmp.path(),
+        Some((&csv_bytes, &csv_schema, Some(128 * 1024))),
+        &[],
+        &pool4,
+        &clock,
+        |_, batches, _| {
+            let rows = summarize_str(&batches);
+            assert_eq!(rows.len() as i128, p_str[0]);
+            assert_eq!(rows.iter().map(|r| i128::from(r.1)).sum::<i128>(), p_str[1]);
+            assert_eq!(rows.iter().map(|r| r.2).sum::<i128>(), p_str[2]);
+            if ref_str.is_empty() {
+                ref_str = rows;
+            } else {
+                assert_eq!(rows, ref_str);
+            }
+        },
+    );
 }
 
 #[test]
@@ -676,71 +675,62 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
     let csv_bytes = std::fs::read(csv_tmp.path()).unwrap();
     let csv_schema = sniff_csv(&csv_bytes, &CsvOptions::default()).unwrap();
 
-    for (label, is_csv, exec) in [
-        ("q4-rows-pq-1t", false, &InlineExecutor as &dyn Executor),
-        ("q4-rows-pq-4t", false, &pool4 as &dyn Executor),
-        ("q4-rows-csv-4t", true, &pool4 as &dyn Executor),
-    ] {
-        let batches = if is_csv {
-            exec_csv(
-                &pipe_rows,
-                &csv_bytes,
-                &csv_schema,
-                None,
-                Vec::new(),
-                exec,
-                &clock,
-            )
-        } else {
-            exec_parquet(&pipe_rows, pq_tmp.path(), Vec::new(), exec, &clock).0
-        };
+    run_pq_and_csv_1t_4t(
+        "q4-rows",
+        &pipe_rows,
+        pq_tmp.path(),
+        Some((&csv_bytes, &csv_schema, None)),
+        &[],
+        &pool4,
+        &clock,
+        |label, batches, _| {
+            let mut got = collect_rows(&batches);
+            got.sort_by_key(|r| {
+                let ScalarValue::Int64(p) = r[0] else {
+                    panic!()
+                };
+                let ScalarValue::Int64(o) = r[1] else {
+                    panic!()
+                };
+                let ScalarValue::Int64(id) = r[2] else {
+                    panic!()
+                };
+                (p, o, id)
+            });
 
-        let mut got = collect_rows(&batches);
-        got.sort_by_key(|r| {
-            let ScalarValue::Int64(p) = r[0] else {
-                panic!()
-            };
-            let ScalarValue::Int64(o) = r[1] else {
-                panic!()
-            };
-            let ScalarValue::Int64(id) = r[2] else {
-                panic!()
-            };
-            (p, o, id)
-        });
-
-        let want_lines: Vec<&str> = duck_rows.lines().collect();
-        assert_eq!(got.len(), want_lines.len(), "{label} row count");
-        for (i, (g, line)) in got.iter().zip(want_lines.iter()).enumerate() {
-            let w: Vec<&str> = line.split(',').collect();
-            assert_eq!(
-                g[4],
-                ScalarValue::Int64(w[3].parse().unwrap()),
-                "{label} rn {i}"
-            );
-            assert_eq!(
-                g[5],
-                ScalarValue::Int64(w[4].parse().unwrap()),
-                "{label} rank {i}"
-            );
-            assert_eq!(
-                g[6],
-                ScalarValue::Int64(w[5].parse().unwrap()),
-                "{label} dense {i}"
-            );
-            for (col_i, duck_i) in [(7, 6), (8, 7), (9, 8), (10, 9), (11, 10), (12, 11)] {
-                match (&g[col_i], parse_opt::<f64>(w[duck_i])) {
-                    (ScalarValue::Null, None) => {}
-                    (ScalarValue::Float64(gv), Some(wv)) => {
-                        assert_f64_close(*gv, wv, &format!("{label} row={i} col={col_i}"));
-                    }
-                    (got_v, want_v) => {
-                        panic!("{label} row={i} col={col_i}: {got_v:?} vs {want_v:?}")
+            let want_lines: Vec<&str> = duck_rows.lines().collect();
+            assert_eq!(got.len(), want_lines.len(), "{label} row count");
+            for (i, (g, line)) in got.iter().zip(want_lines.iter()).enumerate() {
+                let w: Vec<&str> = line.split(',').collect();
+                assert_eq!(
+                    g[4],
+                    ScalarValue::Int64(w[3].parse().unwrap()),
+                    "{label} rn {i}"
+                );
+                assert_eq!(
+                    g[5],
+                    ScalarValue::Int64(w[4].parse().unwrap()),
+                    "{label} rank {i}"
+                );
+                assert_eq!(
+                    g[6],
+                    ScalarValue::Int64(w[5].parse().unwrap()),
+                    "{label} dense {i}"
+                );
+                for (col_i, duck_i) in [(7, 6), (8, 7), (9, 8), (10, 9), (11, 10), (12, 11)] {
+                    match (&g[col_i], parse_opt::<f64>(w[duck_i])) {
+                        (ScalarValue::Null, None) => {}
+                        (ScalarValue::Float64(gv), Some(wv)) => {
+                            assert_f64_close(*gv, wv, &format!("{label} row={i} col={col_i}"));
+                        }
+                        (got_v, want_v) => {
+                            panic!("{label} row={i} col={col_i}: {got_v:?} vs {want_v:?}")
+                        }
                     }
                 }
             }
-        }
-    }
+        },
+    );
 
     // Part B: RANGE BETWEEN 3 PRECEDING AND CURRENT ROW (with peer ties on ord_k!).
     let duck_range = run_duckdb(&format!(
@@ -854,11 +844,24 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
             ],
         );
         let pipe = PipelineGraph::new().with_sink(Sink::Window(spec_single));
-        let (b1, _) = exec_parquet(&pipe, big_pq.path(), Vec::new(), &InlineExecutor, &clock);
-        let (b4, _) = exec_parquet(&pipe, big_pq.path(), Vec::new(), &pool4, &clock);
-
-        let rows1 = collect_rows(&b1);
-        let rows4 = collect_rows(&b4);
+        let mut rows1 = Vec::new();
+        let mut rows4 = Vec::new();
+        run_pq_and_csv_1t_4t(
+            "q4-single",
+            &pipe,
+            big_pq.path(),
+            None,
+            &[],
+            &pool4,
+            &clock,
+            |label, batches, _| {
+                if label.ends_with("1t") {
+                    rows1 = collect_rows(&batches);
+                } else {
+                    rows4 = collect_rows(&batches);
+                }
+            },
+        );
         assert_eq!(rows1.len(), 20_000);
         assert_eq!(rows4.len(), 20_000);
         for i in 0..20_000 {
@@ -1561,8 +1564,7 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
     use stury::engine::{EngineError, eval_expr_arena};
     use stury::ir::{BinaryOp, ColId, EvalDialect, ExprArena, UnaryOp};
     use stury::model::columnar::{
-        BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue,
-        StringView, TimeUnit, VariantColumn, VectorBatch, variant_enc,
+        ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, VectorBatch,
     };
 
     // 1. Scaled Decimal32 / Decimal64 / Decimal128 Mul / Div / Mod + div-by-zero + overflow.
@@ -1663,17 +1665,9 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
     assert_eq!(sq_mod.slice_row_typed_scalar(2), ScalarValue::Null);
 
     // 2. CAST(Binary AS VARCHAR) rejects invalid UTF-8; preserves TZ on Timestamp64; Variant CAST & unary neg.
-    let mut bin_arena = Vec::new();
-    let ok_b = b"valid_utf8";
-    let bad_b: &[u8] = &[0xff, 0xfe, 0x80];
-    let ok_sv = StringView::try_new_inline(ok_b).unwrap();
-    let bad_sv = StringView::try_new_inline(bad_b).unwrap();
-    let bin_col = ColumnVector::new(
+    let bin_col = col_bytes_view(
         LogicalType::Binary,
-        ColumnData::StringView {
-            views: vec![ok_sv, bad_sv],
-            buffers: BufferBackingList::Empty,
-        },
+        &[Some(b"valid_utf8"), Some(&[0xff, 0xfe, 0x80])],
     );
     let ts_utc_col = ColumnVector::new(
         LogicalType::Timestamp64 {
@@ -1682,33 +1676,8 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
         },
         ColumnData::FlatI64(vec![1_704_067_200, 0]),
     );
-    let mut vc = VariantColumn::with_capacity(2);
-    let mut raw = Vec::new();
-    for val in [ScalarValue::Int64(5), ScalarValue::Null] {
-        raw.clear();
-        variant_enc::encode_scalar(&mut raw, &val);
-        vc.metadata.push_row_meta(
-            vc.values.len(),
-            &stury::model::columnar::VARIANT_EMPTY_METADATA,
-        );
-        let off = bin_arena.len() as u32;
-        bin_arena.extend_from_slice(&raw);
-        let sv = StringView::try_new_inline(&raw)
-            .unwrap_or_else(|| StringView::new_outline(&raw, 0, off));
-        vc.values.push(sv);
-    }
-    vc.buffers = BufferBackingList::One(BufferBacking::from_vec(bin_arena));
-    let var_col = ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc)));
-
-    let mut vc2 = VariantColumn::with_capacity(2);
-    raw.clear();
-    variant_enc::encode_i64(&mut raw, 2);
-    for idx in 0..2 {
-        vc2.metadata
-            .push_row_meta(idx, &stury::model::columnar::VARIANT_EMPTY_METADATA);
-        vc2.values.push(StringView::try_new_inline(&raw).unwrap());
-    }
-    let var_two = ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc2)));
+    let var_col = variant_col_from_scalars(&[ScalarValue::Int64(5), ScalarValue::Null]);
+    let var_two = variant_col_from_scalars(&[ScalarValue::Int64(2), ScalarValue::Int64(2)]);
 
     let cast_batch = mk_batch(vec![bin_col, ts_utc_col, var_col, var_two], 2);
 
@@ -1853,28 +1822,14 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
 
         // Execute the lowered Project -> HashAggregate pipeline on 7 rows:
         // 'a' has 4 rows with only 2 distinct values (10, 10, 10, 20) — COUNT(*) would wrongly return 4!
-        let schema = vec![LogicalType::Utf8, LogicalType::Utf8, LogicalType::Int64];
-        let mut batch = VectorBatch::new_with_schema(&schema, 7);
-        for (g, c, v) in [
-            ("g1", "a", 10),
-            ("g1", "a", 10),
-            ("g1", "a", 10),
-            ("g1", "a", 20),
-            ("g1", "b", 100),
-            ("g1", "b", 200),
-            ("g1", "b", 300),
-        ] {
-            if let ColumnData::StringView { views, .. } = &mut batch.columns[0].data {
-                views.push(StringView::try_new_inline(g.as_bytes()).unwrap());
-            }
-            if let ColumnData::StringView { views, .. } = &mut batch.columns[1].data {
-                views.push(StringView::try_new_inline(c.as_bytes()).unwrap());
-            }
-            if let ColumnData::FlatI64(vals) = &mut batch.columns[2].data {
-                vals.push(v);
-            }
-        }
-        batch.raw_len = 7;
+        let batch = mk_batch(
+            vec![
+                col_utf8(&["g1"; 7]),
+                col_utf8(&["a", "a", "a", "a", "b", "b", "b"]),
+                col_i64(vec![10, 10, 10, 20, 100, 200, 300]),
+            ],
+            7,
+        );
 
         let mut proj_cols = Vec::with_capacity(exprs.len());
         for &eid in exprs {
@@ -1891,18 +1846,7 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
         let (out_batches, _) = pipe
             .execute(&src, &InlineExecutor, &NeverCancel, &MonotonicClock::new())
             .unwrap();
-        let rows: Vec<Vec<ScalarValue>> = out_batches
-            .iter()
-            .flat_map(|b| {
-                (0..b.len()).map(|r| {
-                    let p = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-                    b.columns
-                        .iter()
-                        .map(|c| c.slice_row_typed_scalar(p))
-                        .collect()
-                })
-            })
-            .collect();
+        let rows = collect_rows_typed(&out_batches);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], ScalarValue::Utf8("g1".into()));
         assert_eq!(rows[0][1], ScalarValue::Int64(2));

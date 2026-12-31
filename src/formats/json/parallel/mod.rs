@@ -1007,6 +1007,56 @@ mod tests {
     use super::*;
     use alloc::vec;
 
+    fn check_mode<const BUILD: bool>(tier: crate::kern::IsaTier, chunk: &[u8], r_prefix: usize) {
+        let nblk = chunk.len().div_ceil(64);
+        let wlen = nblk.div_ceil(64);
+        let mut m0 = vec![MaybeUninit::<BlockMasks>::uninit(); nblk];
+        let mut b0 = vec![0u64; wlen];
+        let mut m1 = vec![MaybeUninit::<BlockMasks>::uninit(); nblk];
+        let mut b1 = vec![0u64; wlen];
+        let mut s0 = scan_parallel_chunk_with_tier::<BUILD>(
+            tier,
+            chunk,
+            0,
+            chunk.len(),
+            0,
+            true,
+            0,
+            &mut m0,
+            &mut b0,
+        );
+        let s1 = scan_parallel_chunk_with_tier::<BUILD>(
+            tier,
+            chunk,
+            0,
+            chunk.len(),
+            0,
+            true,
+            1,
+            &mut m1,
+            &mut b1,
+        );
+        if !rectify_escaped_quote_chunk::<BUILD>(chunk, 0, chunk.len(), &mut s0, &mut m0) {
+            return;
+        }
+        assert_eq!(
+            s0,
+            s1,
+            "ChunkSummary mismatch (build={BUILD}, r={r_prefix}, len={})",
+            chunk.len()
+        );
+        for i in 0..nblk {
+            // SAFETY: Both buffers were initialized by `scan_parallel_chunk_with_tier`.
+            let (a, b) = unsafe { (m0[i].assume_init(), m1[i].assume_init()) };
+            assert_eq!(
+                (a.q_unesc, a.tok0, a.tok1, a.special),
+                (b.q_unesc, b.tok0, b.tok1, b.special),
+                "BlockMasks[{i}] mismatch (build={BUILD}, r={r_prefix}, len={})",
+                chunk.len()
+            );
+        }
+    }
+
     #[test]
     fn rectify_escaped_quote_matches_full_rescan_bit_for_bit() {
         let tier = detect_tier().clamp_supported();
@@ -1028,124 +1078,8 @@ mod tests {
                     for _ in 0..repeat_tail {
                         chunk.extend_from_slice(b",\"k\":[1,{\"x\":\"y\"},true]");
                     }
-                    let nblk = chunk.len().div_ceil(64);
-                    let wlen = nblk.div_ceil(64);
-
-                    let check_mode = |is_build: bool| {
-                        let mut m0 = vec![MaybeUninit::<BlockMasks>::uninit(); nblk];
-                        let mut b0 = vec![0u64; wlen];
-                        let mut m1 = vec![MaybeUninit::<BlockMasks>::uninit(); nblk];
-                        let mut b1 = vec![0u64; wlen];
-                        let (mut s0, s1) = if is_build {
-                            (
-                                scan_parallel_chunk_with_tier::<true>(
-                                    tier,
-                                    &chunk,
-                                    0,
-                                    chunk.len(),
-                                    0,
-                                    true,
-                                    0,
-                                    &mut m0,
-                                    &mut b0,
-                                ),
-                                scan_parallel_chunk_with_tier::<true>(
-                                    tier,
-                                    &chunk,
-                                    0,
-                                    chunk.len(),
-                                    0,
-                                    true,
-                                    1,
-                                    &mut m1,
-                                    &mut b1,
-                                ),
-                            )
-                        } else {
-                            (
-                                scan_parallel_chunk_with_tier::<false>(
-                                    tier,
-                                    &chunk,
-                                    0,
-                                    chunk.len(),
-                                    0,
-                                    true,
-                                    0,
-                                    &mut m0,
-                                    &mut b0,
-                                ),
-                                scan_parallel_chunk_with_tier::<false>(
-                                    tier,
-                                    &chunk,
-                                    0,
-                                    chunk.len(),
-                                    0,
-                                    true,
-                                    1,
-                                    &mut m1,
-                                    &mut b1,
-                                ),
-                            )
-                        };
-                        let ok = if is_build {
-                            rectify_escaped_quote_chunk::<true>(
-                                &chunk,
-                                0,
-                                chunk.len(),
-                                &mut s0,
-                                &mut m0,
-                            )
-                        } else {
-                            rectify_escaped_quote_chunk::<false>(
-                                &chunk,
-                                0,
-                                chunk.len(),
-                                &mut s0,
-                                &mut m0,
-                            )
-                        };
-                        if !ok {
-                            return;
-                        }
-                        assert_eq!(
-                            (
-                                s0.nodes_if_str0,
-                                s0.nodes_if_str1,
-                                s0.r_prefix,
-                                s0.r_suffix,
-                                s0.first_quote_0,
-                                s0.last_quote_0,
-                                s0.num_blocks,
-                                s0.b_star,
-                                s0.flags,
-                            ),
-                            (
-                                s1.nodes_if_str0,
-                                s1.nodes_if_str1,
-                                s1.r_prefix,
-                                s1.r_suffix,
-                                s1.first_quote_0,
-                                s1.last_quote_0,
-                                s1.num_blocks,
-                                s1.b_star,
-                                s1.flags,
-                            ),
-                            "ChunkSummary mismatch (build={is_build}, r={r_prefix}, len={})",
-                            chunk.len()
-                        );
-                        for i in 0..nblk {
-                            // SAFETY: Both buffers were initialized by `scan_parallel_chunk_with_tier`.
-                            let (a, b) = unsafe { (m0[i].assume_init(), m1[i].assume_init()) };
-                            assert_eq!(
-                                (a.q_unesc, a.tok0, a.tok1, a.special),
-                                (b.q_unesc, b.tok0, b.tok1, b.special),
-                                "BlockMasks[{i}] mismatch (build={is_build}, r={r_prefix}, len={})",
-                                chunk.len()
-                            );
-                        }
-                    };
-                    check_mode(false);
-                    check_mode(true);
+                    check_mode::<false>(tier, &chunk, r_prefix);
+                    check_mode::<true>(tier, &chunk, r_prefix);
                 }
             }
         }

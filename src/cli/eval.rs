@@ -15,6 +15,7 @@ use stury::formats::dispatch::{for_each_doc_tape, with_doc_tape};
 use stury::formats::{json as fjson, make_tree_writer};
 use stury::host::{InlineExecutor, MonotonicClock};
 use stury::ir::nav::{DisplaySuffix, NavPlan};
+use stury::lang::CompileError;
 use stury::lang::jq::{CompiledJq, DEFAULT_MAX_JQ_DEPTH, JqCompileOptions};
 use stury::lang::sq::CompiledSq;
 use stury::model::columnar::ScalarValue;
@@ -204,6 +205,33 @@ pub(crate) fn infer_schema_str(
     codegen::emit(&schema, target, &CodegenOptions::default()).map_err(|e| e.to_string())
 }
 
+pub(crate) fn compile_nav_plan(
+    lang: QueryLang,
+    expr: &str,
+    o: &CliOptions,
+) -> Result<NavPlan, CompileError> {
+    let md = o.max_depth.unwrap_or(stury::lang::DEFAULT_MAX_QUERY_DEPTH);
+    match lang {
+        QueryLang::JsonPath => stury::lang::jsonpath::compile_with_depth(expr, md),
+        QueryLang::XPath => stury::lang::xpath::compile_with_options(
+            expr,
+            &stury::lang::xpath::XPathOptions {
+                namespaces: o.xpath_ns.clone(),
+                max_depth: md,
+            },
+        ),
+        QueryLang::Css => stury::lang::css::compile_with_options(
+            expr,
+            &stury::lang::css::CssOptions {
+                namespaces: o.xpath_ns.clone(),
+                max_depth: md,
+                ..Default::default()
+            },
+        ),
+        _ => unreachable!(),
+    }
+}
+
 pub(crate) fn compile_query(
     lang: QueryLang,
     expr: &str,
@@ -230,26 +258,8 @@ pub(crate) fn compile_query(
         }
         QueryLang::Sql => Ok(CompiledQuery::Sql(expr.to_owned())),
         QueryLang::JsonPath | QueryLang::XPath | QueryLang::Css => {
-            let md = o.max_depth.unwrap_or(stury::lang::DEFAULT_MAX_QUERY_DEPTH);
-            let plan = match lang {
-                QueryLang::JsonPath => stury::lang::jsonpath::compile_with_depth(expr, md),
-                QueryLang::XPath => stury::lang::xpath::compile_with_options(
-                    expr,
-                    &stury::lang::xpath::XPathOptions {
-                        namespaces: o.xpath_ns.clone(),
-                        max_depth: md,
-                    },
-                ),
-                _ => stury::lang::css::compile_with_options(
-                    expr,
-                    &stury::lang::css::CssOptions {
-                        namespaces: o.xpath_ns.clone(),
-                        max_depth: md,
-                        ..Default::default()
-                    },
-                ),
-            }
-            .map_err(|e| EvalError::Compile(e.to_string(), Some(e.offset)))?;
+            let plan = compile_nav_plan(lang, expr, o)
+                .map_err(|e| EvalError::Compile(e.to_string(), Some(e.offset)))?;
             Ok(CompiledQuery::Nav(Arc::new(plan)))
         }
         QueryLang::Peg => {

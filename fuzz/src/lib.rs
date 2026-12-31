@@ -8,8 +8,8 @@ use arbitrary::{Arbitrary, Unstructured};
 use stury::host::{ByteRead, IoError, OwnedReadAt, ReadAt, ThreadPoolExecutor};
 use stury::model::columnar::{
     BudgetAccount, BufferBacking, BufferBackingList, CmpOp, ColumnData, ColumnVector, DictKeys,
-    LogicalType, ScalarValue, StringView, TimeUnit, VARIANT_EMPTY_METADATA, ValidityBitmap,
-    VectorBatch, variant_enc,
+    LogicalType, PredicateOp, ScalarValue, ScanPredicate, StringView, TimeUnit,
+    VARIANT_EMPTY_METADATA, ValidityBitmap, VectorBatch, variant_enc,
 };
 use stury::model::cst::{
     CommentPolicy, CstTree, NodeId, SourceBuf, SourceEncoding, TextEdit, apply_edits,
@@ -625,6 +625,59 @@ pub fn cmp_op_for_byte(b: u8) -> CmpOp {
         4 => CmpOp::Gt,
         _ => CmpOp::Ge,
     }
+}
+
+/// Synthesizes a deterministic `ScalarValue` matching `ty` from signed integer `n` and `seed` bits.
+pub fn typed_scalar_for(n: i32, seed: u8, ty: &LogicalType) -> ScalarValue {
+    match ty.unwrap_dict() {
+        LogicalType::Int32 => ScalarValue::Int32(n),
+        LogicalType::Int64 => ScalarValue::Int64(i64::from(n)),
+        LogicalType::UInt64 => ScalarValue::UInt64(u64::from(n.unsigned_abs())),
+        LogicalType::Float64 => ScalarValue::Float64(f64::from(n) * 0.5),
+        LogicalType::Bool => ScalarValue::Bool(((seed ^ (n as u8)) & 1) != 0),
+        LogicalType::Date32 => ScalarValue::Date32(19_000 + n),
+        LogicalType::Timestamp64 { unit, tz_id } => ScalarValue::Timestamp64 {
+            ticks: i64::from(n) * 1_000,
+            tz_id: *tz_id,
+            unit: *unit,
+        },
+        LogicalType::Decimal { precision, scale } => ScalarValue::Decimal128 {
+            value: i128::from(n) * 25,
+            precision: *precision,
+            scale: *scale,
+        },
+        LogicalType::Utf8 => ScalarValue::Utf8(format!("k{}", n.rem_euclid(8))),
+        LogicalType::Binary => ScalarValue::Binary(vec![b'a' + (n.rem_euclid(8) as u8)]),
+        _ => ScalarValue::Null,
+    }
+}
+
+/// Synthesizes a deterministic `ScanPredicate` over `col` matching `ty` from `seed` bits.
+pub fn seed_predicate(seed: u8, col: usize, ty: &LogicalType) -> ScanPredicate {
+    let v = i32::from(seed as i8);
+    let mk = |delta: i32| typed_scalar_for(v.saturating_add(delta), seed, ty);
+    let op = match (seed >> 4) & 7 {
+        0 => PredicateOp::IsNull,
+        1 => PredicateOp::IsNotNull,
+        2 => PredicateOp::Cmp(cmp_op_for_byte(seed), mk(0)),
+        3 => PredicateOp::Cmp(CmpOp::Eq, mk(0)),
+        4 => PredicateOp::Cmp(CmpOp::Lt, mk(0)),
+        5 => PredicateOp::Between {
+            lo: mk(-2),
+            hi: mk(2),
+            lo_inclusive: (seed & 1) != 0,
+            hi_inclusive: (seed & 2) != 0,
+        },
+        6 => PredicateOp::InList(vec![mk(0), mk(1), mk(3)]),
+        _ => match ty.unwrap_dict() {
+            LogicalType::Utf8 => PredicateOp::Prefix(format!("k{}", seed & 3)),
+            _ => PredicateOp::Or(vec![
+                PredicateOp::Cmp(CmpOp::Eq, mk(0)),
+                PredicateOp::Cmp(CmpOp::Ge, mk(4)),
+            ]),
+        },
+    };
+    ScanPredicate { col, op }
 }
 
 /// Returns total active row count across `batches`.

@@ -9,7 +9,7 @@ use super::parse::is_valid_key;
 use crate::model::cst::helpers::{define_config_writer, is_hws};
 use crate::model::facts::{FactMask, FactStyle};
 use crate::model::format::FormatId;
-use crate::model::write::{emit_flat_kv_doc, write_quoted_escaped_str};
+use crate::model::write::{emit_flat_kv_doc, write_quoted_escaped_str_sink};
 
 pub(crate) fn is_safe_bare_value(s: &str, ascii: bool) -> bool {
     let b = s.as_bytes();
@@ -42,7 +42,7 @@ fn fmt_str(s: &str, st: Option<FactStyle>, ascii: bool, out: &mut Vec<u8>) {
     } else if st != Some(FactStyle::Double) && is_safe_bare_value(s, ascii) {
         out.extend_from_slice(s.as_bytes());
     } else {
-        write_quoted_escaped_str(s.as_bytes(), b'"', ascii, out);
+        write_quoted_escaped_str_sink(s.as_bytes(), b'"', ascii, out);
     }
 }
 

@@ -901,46 +901,85 @@ pub(crate) fn tape_obj_entries(
     }
     out
 }
-#[cfg(feature = "fmt-avro")]
-pub(crate) fn tape_to_literal(
+pub(crate) fn tape_to_schema_lit(
     tape: &crate::model::TreeTape<'_>,
     idx: usize,
     depth: usize,
     max_depth: usize,
     buf: &mut Vec<u8>,
-) -> Option<SchemaLiteral> {
+    canonical_objects: bool,
+) -> Result<SchemaLiteral, SchemaError> {
     use crate::model::NodeKind as TapeKind;
     if depth > max_depth {
-        return None;
+        return Err(SchemaError::LimitExceeded {
+            limit: "json schema nesting depth",
+        });
     }
-    let node = *tape.nodes().get(idx)?;
-    match node.kind()? {
-        TapeKind::Null => Some(SchemaLiteral::Null),
-        TapeKind::False => Some(SchemaLiteral::Bool(false)),
-        TapeKind::True => Some(SchemaLiteral::Bool(true)),
-        TapeKind::String => Some(SchemaLiteral::String(tape.decode_string_lossy(node, buf))),
-        TapeKind::Number => {
-            let s = core::str::from_utf8(tape.raw_bytes(node)?).ok()?;
-            Decimal128::from_str_exact(s).map(SchemaLiteral::Number)
+    let node = *tape.nodes().get(idx).ok_or_else(|| SchemaError::Syntax {
+        dialect: SchemaDialect::JsonDraft202012,
+        offset: 0,
+        message: String::from("truncated JSON tape"),
+    })?;
+    Ok(match node.kind() {
+        Some(TapeKind::Null) => SchemaLiteral::Null,
+        Some(TapeKind::False) => SchemaLiteral::Bool(false),
+        Some(TapeKind::True) => SchemaLiteral::Bool(true),
+        Some(TapeKind::String) => SchemaLiteral::String(tape.decode_string_lossy(node, buf)),
+        Some(TapeKind::Number) => {
+            let s = core::str::from_utf8(tape.raw_bytes(node).unwrap_or(&[])).map_err(|_| {
+                SchemaError::Syntax {
+                    dialect: SchemaDialect::JsonDraft202012,
+                    offset: usize::try_from(node.lo()).unwrap_or(usize::MAX),
+                    message: String::from("non-UTF-8 number token"),
+                }
+            })?;
+            let d = Decimal128::from_str_exact(s).ok_or_else(|| {
+                SchemaError::invalid(
+                    "#",
+                    format!("numeric literal `{s}` out of Decimal128 range"),
+                )
+            })?;
+            SchemaLiteral::Number(d)
         }
-        TapeKind::Array => {
+        Some(TapeKind::Array) => {
             let items = tape_children(tape, idx);
             let mut out = Vec::with_capacity(items.len());
             for it in items {
-                out.push(tape_to_literal(tape, it, depth + 1, max_depth, buf)?);
+                out.push(tape_to_schema_lit(
+                    tape,
+                    it,
+                    depth + 1,
+                    max_depth,
+                    buf,
+                    canonical_objects,
+                )?);
             }
-            Some(SchemaLiteral::Array(out))
+            SchemaLiteral::Array(out)
         }
-        TapeKind::Object => {
+        Some(TapeKind::Object) => {
             let entries = tape_obj_entries(tape, idx, buf);
             let mut out = Vec::with_capacity(entries.len());
             for (k, _, v) in entries {
-                out.push((k, tape_to_literal(tape, v, depth + 1, max_depth, buf)?));
+                out.push((
+                    k,
+                    tape_to_schema_lit(tape, v, depth + 1, max_depth, buf, canonical_objects)?,
+                ));
             }
-            Some(SchemaLiteral::object(out))
+            if canonical_objects {
+                SchemaLiteral::object(out)
+            } else {
+                SchemaLiteral::Object(out)
+            }
         }
-        _ => None,
-    }
+        _ if canonical_objects => {
+            return Err(SchemaError::Syntax {
+                dialect: SchemaDialect::Avro,
+                offset: 0,
+                message: String::from("unexpected tape node kind"),
+            });
+        }
+        _ => SchemaLiteral::Null,
+    })
 }
 #[cfg(feature = "schema-tools")]
 pub(crate) fn quote_json_str(s: &str) -> String {
@@ -963,8 +1002,8 @@ pub(crate) fn format_literal_json(
         SchemaLiteral::Binary(b) => {
             let mut s = String::new();
             match enc {
-                BinaryEncoding::Hex => crate::model::write::encode_hex_lower(b, &mut s),
-                BinaryEncoding::Base64 => crate::model::write::encode_base64_std(b, &mut s),
+                BinaryEncoding::Hex => crate::model::write::encode_hex_lower_sink(b, &mut s),
+                BinaryEncoding::Base64 => crate::model::write::encode_base64_std_sink(b, &mut s),
                 BinaryEncoding::Raw => {}
             }
             quote_json_str(&s)

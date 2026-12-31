@@ -2181,13 +2181,6 @@ fn make_all_null_column(
             },
             values: Arc::new(ColumnVector::new_empty((**value_type).clone(), 0)),
         },
-        LogicalType::List(et) => ColumnData::List {
-            offsets: try_alloc_vec(
-                n.checked_add(1).ok_or(StyError::AddressSpaceOverflow)?,
-                0u32,
-            )?,
-            values: Box::new(ColumnVector::new_empty((**et).clone(), 0)),
-        },
         LogicalType::Struct(fs) => {
             let mut fields = try_vec(fs.len())?;
             for (nm, ft) in fs.iter() {
@@ -2202,29 +2195,13 @@ fn make_all_null_column(
             }
             ColumnData::Struct { fields, len: n }
         }
-        _ => match PhysicalType::from_logical(ty) {
-            PhysicalType::Null => ColumnData::Constant {
-                value: ScalarValue::Null,
-                len: n,
-            },
-            PhysicalType::Bool => ColumnData::FlatBool(try_alloc_vec(n, 0u8)?),
-            PhysicalType::Int32 => ColumnData::FlatI32(try_alloc_vec(n, 0i32)?),
-            PhysicalType::Int64 => ColumnData::FlatI64(try_alloc_vec(n, 0i64)?),
-            PhysicalType::UInt64 => ColumnData::FlatU64(try_alloc_vec(n, 0u64)?),
-            PhysicalType::Float64 | PhysicalType::Float32 => {
-                ColumnData::FlatF64(try_alloc_vec(n, 0.0f64)?)
-            }
-            PhysicalType::Int128 => ColumnData::FlatI128(try_alloc_vec(n, 0i128)?),
-            PhysicalType::Utf8 | PhysicalType::Binary => ColumnData::StringView {
-                views: try_alloc_vec(n, StringView::EMPTY)?,
-                buffers: BufferBackingList::Empty,
-            },
-            PhysicalType::Container => ColumnData::Variant(Box::new(VariantColumn::from_parts(
-                Arc::<[u8]>::from(&VARIANT_EMPTY_METADATA[..]),
-                try_alloc_vec(n, VariantColumn::null_view())?,
-                BufferBackingList::Empty,
-            ))),
-        },
+        _ => {
+            let mut col = ColumnVector::try_all_null(ty.clone(), n, &mut |_| Ok(()), || {
+                StyError::OutOfMemory
+            })?;
+            col.set_validity_and_absent(validity, absent);
+            return Ok(col);
+        }
     };
     Ok(ColumnVector::with_validity_and_absent(
         ty.clone(),

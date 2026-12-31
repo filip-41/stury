@@ -207,24 +207,8 @@ fn decode_json_str_bytes(raw: &[u8], flags: u16, unesc_buf: &mut Vec<u8>) -> Str
 #[inline]
 pub(crate) fn decode_scalar_number(raw: &[u8], flags: u16) -> ScalarValue {
     if (flags & node_flags::HAS_FRAC_OR_EXP) == 0 {
-        if !raw.is_empty() && raw.len() <= 18 {
-            let neg = raw[0] == b'-';
-            let digits = &raw[usize::from(neg)..];
-            if !digits.is_empty() {
-                let mut acc = 0i64;
-                let mut ok = true;
-                for &b in digits {
-                    let d = b.wrapping_sub(b'0');
-                    if d > 9 {
-                        ok = false;
-                        break;
-                    }
-                    acc = acc * 10 + i64::from(d);
-                }
-                if ok {
-                    return ScalarValue::Int64(if neg { -acc } else { acc });
-                }
-            }
+        if let Some(iv) = crate::model::num::parse_i64_swar::<false>(raw) {
+            return ScalarValue::Int64(iv);
         }
         let s = core::str::from_utf8(raw).unwrap_or("0");
         if let Ok(iv) = s.parse::<i64>() {

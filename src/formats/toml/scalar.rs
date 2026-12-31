@@ -4,19 +4,20 @@
 #![forbid(unsafe_code)]
 
 use alloc::borrow::Cow;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::cst::TokenKind as TK;
 use crate::model::cst::driver::ValueSpec;
 pub(crate) use crate::model::cst::helpers::next_utf8_char;
-use crate::model::cst::helpers::{hex_nibble, parse_hex_u32, write_escaped_u_str};
+use crate::model::cst::helpers::{
+    format_int_with_radix_opts, hex_nibble, parse_hex_u32, write_escaped_u_str,
+};
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::tree::{CstToken, token_flags as TF};
 use crate::model::datetime::{days_from_civil_i64, days_in_month, parse_ascii_u32};
 use crate::model::facts::FactStyle;
-use crate::model::write::{write_f64_display_bytes, write_i64_bytes};
+use crate::model::write::write_f64_display_bytes;
 
 use super::{TF_MULTILINE, TomlSpec};
 
@@ -655,26 +656,11 @@ pub(crate) fn format_toml_scalar(
             }
             .to_vec(),
         )),
-        ValueSpec::Int(v) => {
-            if *v >= 0
-                && let Some(raw) = ex_b
-            {
-                let styled = match raw.get(..2) {
-                    Some(b"0x") if raw[2..].iter().any(|b| matches!(b, b'A'..=b'F')) => {
-                        Some(format!("0x{v:X}"))
-                    }
-                    Some(b"0x") => Some(format!("0x{v:x}")),
-                    Some(b"0o") => Some(format!("0o{v:o}")),
-                    Some(b"0b") => Some(format!("0b{v:b}")),
-                    _ => None,
-                };
-                if let Some(s) = styled {
-                    return Ok((TK::NUMBER, 0, s.into_bytes()));
-                }
-            }
-            write_i64_bytes(*v, &mut out);
-            Ok((TK::NUMBER, 0, out))
-        }
+        ValueSpec::Int(v) => Ok((
+            TK::NUMBER,
+            0,
+            format_int_with_radix_opts(*v, ex_b, false, true, true),
+        )),
         ValueSpec::Float(f) => {
             write_toml_f64(*f, &mut out);
             Ok((TK::NUMBER, 0, out))

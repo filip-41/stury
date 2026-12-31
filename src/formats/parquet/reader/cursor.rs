@@ -178,6 +178,25 @@ fn append_dict_nullable(keys: &mut DictKeys, take: usize, bm: &ValidityBitmap, s
     }
 }
 
+#[inline(always)]
+fn merge_page_validity(
+    combined_bm: &mut Option<ValidityBitmap>,
+    page_bm: Option<&ValidityBitmap>,
+    rows_written: usize,
+    take: usize,
+) {
+    match (combined_bm.as_mut(), page_bm) {
+        (None, None) => {}
+        (None, Some(pbm)) => {
+            let mut bm = ValidityBitmap::all_valid(rows_written);
+            (0..take).for_each(|i| bm.push(pbm.is_valid(i)));
+            *combined_bm = Some(bm);
+        }
+        (Some(bm), None) => (0..take).for_each(|_| bm.push(true)),
+        (Some(bm), Some(pbm)) => (0..take).for_each(|i| bm.push(pbm.is_valid(i))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_shared_dict_entry(
     entry: &mut SharedDictEntry,
@@ -819,6 +838,47 @@ impl ColumnCursor {
         Ok(false)
     }
 
+    #[inline(always)]
+    fn advance_page_chunk(
+        &mut self,
+        total_rows: usize,
+        ctx: &mut PageReadCtx<'_, '_>,
+        mut decode_chunk: impl FnMut(
+            &ColumnMeta,
+            Option<&DictionaryState>,
+            &mut ActivePage,
+            usize,
+            usize,
+            Option<&ValidityBitmap>,
+        ) -> Result<(), ParquetError>,
+    ) -> Result<Option<ValidityBitmap>, ParquetError> {
+        let (mut rem, mut combined_bm, mut rows_written) = (total_rows, None, 0usize);
+        while rem > 0 {
+            self.ensure_page_loaded(ctx)?;
+            let ap = self.active.as_mut().unwrap();
+            let take = rem.min(ap.rows_remaining);
+            let mut page_bm = None;
+            let valid_count = read_page_validity(ap, take, &mut page_bm)?;
+            merge_page_validity(&mut combined_bm, page_bm.as_ref(), rows_written, take);
+            decode_chunk(
+                &self.meta,
+                self.dict.as_ref(),
+                ap,
+                take,
+                valid_count,
+                page_bm.as_ref(),
+            )?;
+            ap.rows_remaining -= take;
+            self.cur_row += take as u64;
+            rows_written += take;
+            rem -= take;
+            if ap.rows_remaining == 0 {
+                self.close_active_page(ctx.scratch);
+            }
+        }
+        Ok(combined_bm.filter(|bm| !bm.all_are_valid()))
+    }
+
     pub(super) fn decode_rows(
         &mut self,
         total_rows: usize,
@@ -848,48 +908,25 @@ impl ColumnCursor {
             let dict_values = Arc::clone(&self.dict.as_ref().unwrap().values);
             let dict_len = dict_values.len();
             let keys = prep_dict_keys(out_col, &dict_values, emit_mode, total_rows);
-            let (mut rem, mut combined_bm, mut rows_written) = (total_rows, None, 0usize);
-            while rem > 0 {
-                self.ensure_page_loaded(ctx)?;
-                let ap = self.active.as_mut().unwrap();
-                let take = rem.min(ap.rows_remaining);
-                let mut page_bm = None;
-                let valid_count = read_page_validity(ap, take, &mut page_bm)?;
-                match (&mut combined_bm, &page_bm) {
-                    (None, None) => {}
-                    (None, Some(pbm)) => {
-                        let mut bm = ValidityBitmap::all_valid(rows_written);
-                        (0..take).for_each(|i| bm.push(pbm.is_valid(i)));
-                        combined_bm = Some(bm);
-                    }
-                    (Some(bm), None) => (0..take).for_each(|_| bm.push(true)),
-                    (Some(bm), Some(pbm)) => (0..take).for_each(|i| bm.push(pbm.is_valid(i))),
-                }
-                if valid_count == 0 {
+            let validity = self.advance_page_chunk(total_rows, ctx, |_, _, ap, take, vc, bm| {
+                if vc == 0 {
                     append_dict_zeros(keys, take);
                 } else {
-                    let hint = remaining_non_null_hint(ap, valid_count);
+                    let hint = remaining_non_null_hint(ap, vc);
                     let slice = ap.take_rle_dict_codes(
                         dict_len,
                         hint,
-                        valid_count,
+                        vc,
                         "RLE_DICTIONARY codes exhausted",
                     )?;
-                    if let Some(bm) = &page_bm {
-                        append_dict_nullable(keys, take, bm, slice);
-                    } else {
-                        append_dict_slice(keys, slice);
+                    match bm {
+                        Some(bm) => append_dict_nullable(keys, take, bm, slice),
+                        None => append_dict_slice(keys, slice),
                     }
                 }
-                ap.rows_remaining -= take;
-                self.cur_row += take as u64;
-                rows_written += take;
-                rem -= take;
-                if ap.rows_remaining == 0 {
-                    self.close_active_page(ctx.scratch);
-                }
-            }
-            out_col.set_arrow_validity(combined_bm.filter(|bm| !bm.all_are_valid()));
+                Ok(())
+            })?;
+            out_col.set_arrow_validity(validity);
             return Ok(());
         }
 
@@ -897,46 +934,10 @@ impl ColumnCursor {
             *out_col = ColumnVector::new_empty(self.meta.logical_type.clone(), total_rows);
         }
 
-        let (mut rem, mut combined_bm, mut rows_written) = (total_rows, None, 0usize);
-        while rem > 0 {
-            self.ensure_page_loaded(ctx)?;
-            let ap = self.active.as_mut().unwrap();
-            let take = rem.min(ap.rows_remaining);
-            let mut page_bm = None;
-            let valid_count = read_page_validity(ap, take, &mut page_bm)?;
-
-            // Merge page validity into batch validity lazily (zero allocation when all valid).
-            match (&mut combined_bm, &page_bm) {
-                (None, None) => {}
-                (None, Some(pbm)) => {
-                    let mut bm = ValidityBitmap::all_valid(rows_written);
-                    (0..take).for_each(|i| bm.push(pbm.is_valid(i)));
-                    combined_bm = Some(bm);
-                }
-                (Some(bm), None) => (0..take).for_each(|_| bm.push(true)),
-                (Some(bm), Some(pbm)) => (0..take).for_each(|i| bm.push(pbm.is_valid(i))),
-            }
-
-            decode_page_values_chunk(
-                &self.meta,
-                self.dict.as_ref(),
-                ap,
-                take,
-                valid_count,
-                page_bm.as_ref(),
-                out_col,
-            )?;
-
-            ap.rows_remaining -= take;
-            self.cur_row += take as u64;
-            rows_written += take;
-            rem -= take;
-            if ap.rows_remaining == 0 {
-                self.close_active_page(ctx.scratch);
-            }
-        }
-
-        out_col.set_arrow_validity(combined_bm.filter(|bm| !bm.all_are_valid()));
+        let validity = self.advance_page_chunk(total_rows, ctx, |m, d, ap, n, vc, bm| {
+            decode_page_values_chunk(m, d, ap, n, vc, bm, out_col)
+        })?;
+        out_col.set_arrow_validity(validity);
         Ok(())
     }
 }

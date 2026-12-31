@@ -2462,6 +2462,18 @@ fn apply_splices(src: &[u8], splices: &[HtmlSplice]) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    fn parse_ed(html: &str) -> HtmlEditor {
+        HtmlEditor::parse(html.as_bytes()).expect("parse")
+    }
+
+    fn first_tag(ed: &HtmlEditor, tag: &str) -> HtmlNodeId {
+        ed.find_elements_by_tag(tag)[0]
+    }
+
+    fn commit_str(ed: &HtmlEditor) -> String {
+        String::from_utf8(ed.commit_verified().unwrap().bytes).unwrap()
+    }
+
     #[test]
     fn lossless_href_update_preserves_unclosed_li_comments_quotes_and_script_verbatim() {
         let html = concat!(
@@ -2479,7 +2491,7 @@ mod tests {
             "</HTML>\r\n",
         );
 
-        let mut ed = HtmlEditor::parse(html.as_bytes()).expect("parse");
+        let mut ed = parse_ed(html);
         let links = ed.find_elements_by_tag("a");
         assert_eq!(links.len(), 1, "must not parse <a> inside <script>");
         let a = links[0];
@@ -2488,10 +2500,10 @@ mod tests {
 
         ed.set_attribute(a, "href", "/sale").expect("set href");
         let res = ed.commit_verified().expect("commit verified");
-        let out = core::str::from_utf8(&res.bytes).unwrap();
-
-        let expected = html.replace("href='/old'", "href='/sale'");
-        assert_eq!(out, expected);
+        assert_eq!(
+            core::str::from_utf8(&res.bytes).unwrap(),
+            html.replace("href='/old'", "href='/sale'")
+        );
         // Only the 3-byte diff "old" -> "sale" should be spliced!
         assert_eq!(res.splices.len(), 1);
         assert_eq!(res.splices[0].replacement, b"sale");
@@ -2503,97 +2515,77 @@ mod tests {
 
     #[test]
     fn add_update_and_remove_attributes_preserve_spacing_and_quotes() {
-        let html = r#"<div  id="box"  data-x='1'  disabled><img src="a.png" /></div>"#;
-        let mut ed = HtmlEditor::parse(html.as_bytes()).expect("parse");
-        let div = ed.find_elements_by_tag("div")[0];
-        let img = ed.find_elements_by_tag("img")[0];
+        let mut ed = parse_ed(r#"<div  id="box"  data-x='1'  disabled><img src="a.png" /></div>"#);
+        let (div, img) = (first_tag(&ed, "div"), first_tag(&ed, "img"));
 
-        // Update single-quoted attr with special chars (& and ')
         ed.set_attribute(div, "data-x", "a&b'c\"d").unwrap();
-        // Remove middle-ish attr cleanly
         ed.remove_attribute(div, "id").unwrap();
-        // Add new attr before `>`
         ed.set_attribute(div, "title", r#"hi "there" & all"#)
             .unwrap();
-        // Add attr on void element before ` />`
         ed.set_attribute(img, "alt", "logo").unwrap();
 
-        let res = ed.commit_verified().unwrap();
-        let out = core::str::from_utf8(&res.bytes).unwrap();
         assert_eq!(
-            out,
+            commit_str(&ed),
             r#"<div  data-x='a&amp;b&#39;c"d'  disabled title="hi &quot;there&quot; &amp; all"><img src="a.png" alt="logo" /></div>"#
         );
     }
 
     #[test]
     fn remove_attribute_between_glued_attributes_inserts_separator() {
-        let html = r#"<a class="x"href="/old">go</a>"#;
-        let mut ed = HtmlEditor::parse(html.as_bytes()).unwrap();
-        let a = ed.find_elements_by_tag("a")[0];
-        ed.remove_attribute(a, "class").unwrap();
-        let out = String::from_utf8(ed.commit_bytes().unwrap()).unwrap();
-        assert_eq!(out, r#"<a href="/old">go</a>"#);
+        let mut ed = parse_ed(r#"<a class="x"href="/old">go</a>"#);
+        ed.remove_attribute(first_tag(&ed, "a"), "class").unwrap();
+        assert_eq!(
+            String::from_utf8(ed.commit_bytes().unwrap()).unwrap(),
+            r#"<a href="/old">go</a>"#
+        );
     }
 
     #[test]
     fn set_text_escapes_normal_elements_and_guards_rawtext_script_style() {
-        let html =
-            "<p>old</p><script>var x = 1;</script><style>.a{color:red}</style><title>t</title>";
-        let mut ed = HtmlEditor::parse(html.as_bytes()).unwrap();
-        let p = ed.find_elements_by_tag("p")[0];
-        let script = ed.find_elements_by_tag("script")[0];
-        let style = ed.find_elements_by_tag("style")[0];
-        let title = ed.find_elements_by_tag("title")[0];
-
+        let mut ed = parse_ed(
+            "<p>old</p><script>var x = 1;</script><style>.a{color:red}</style><title>t</title>",
+        );
         // Unsafe rawtext breakout must be refused!
-        assert_eq!(
-            ed.set_text(script, "alert(1)</script><img onerror=1>"),
-            Err(HtmlEditError::UnsafeRawText)
-        );
-        assert_eq!(
-            ed.set_text(script, "<!-- <script>"),
-            Err(HtmlEditError::UnsafeRawText)
-        );
-        assert_eq!(
-            ed.set_text(style, "body{} </STYLE>"),
-            Err(HtmlEditError::UnsafeRawText)
-        );
-
+        for (tag, bad) in [
+            ("script", "alert(1)</script><img onerror=1>"),
+            ("script", "<!-- <script>"),
+            ("style", "body{} </STYLE>"),
+        ] {
+            assert_eq!(
+                ed.set_text(first_tag(&ed, tag), bad),
+                Err(HtmlEditError::UnsafeRawText)
+            );
+        }
         // Valid rawtext with `<` and `&` stays unescaped in script/style, escaped in p/title
-        ed.set_text(p, "1 < 2 & 3 > 0").unwrap();
-        ed.set_text(script, "if (a < b && c > d) {}").unwrap();
-        ed.set_text(style, "a > b { content: '&'; }").unwrap();
-        ed.set_text(title, "A & B <title>").unwrap();
-
-        let out = String::from_utf8(ed.commit_verified().unwrap().bytes).unwrap();
+        for (tag, text) in [
+            ("p", "1 < 2 & 3 > 0"),
+            ("script", "if (a < b && c > d) {}"),
+            ("style", "a > b { content: '&'; }"),
+            ("title", "A & B <title>"),
+        ] {
+            ed.set_text(first_tag(&ed, tag), text).unwrap();
+        }
         assert_eq!(
-            out,
+            commit_str(&ed),
             "<p>1 &lt; 2 &amp; 3 &gt; 0</p><script>if (a < b && c > d) {}</script><style>a > b { content: '&'; }</style><title>A &amp; B &lt;title&gt;</title>"
         );
     }
 
     #[test]
     fn remove_element_leaves_unclosed_sibling_li_and_p_untouched() {
-        let html = "<ul><li>one<li>two<li>three</ul><p>alpha<p>beta";
-        let mut ed = HtmlEditor::parse(html.as_bytes()).unwrap();
-        let lis = ed.find_elements_by_tag("li");
-        assert_eq!(lis.len(), 3);
-        let ps = ed.find_elements_by_tag("p");
-        assert_eq!(ps.len(), 2);
-
+        let mut ed = parse_ed("<ul><li>one<li>two<li>three</ul><p>alpha<p>beta");
+        let (lis, ps) = (ed.find_elements_by_tag("li"), ed.find_elements_by_tag("p"));
+        assert_eq!((lis.len(), ps.len()), (3, 2));
         ed.remove_element(lis[1]).unwrap();
         ed.set_text(ps[0], "ALPHA").unwrap();
-        let out = String::from_utf8(ed.commit_verified().unwrap().bytes).unwrap();
-        assert_eq!(out, "<ul><li>one<li>three</ul><p>ALPHA<p>beta");
+        assert_eq!(commit_str(&ed), "<ul><li>one<li>three</ul><p>ALPHA<p>beta");
     }
 
     #[test]
     fn insert_child_replace_element_and_multi_edit_ordering() {
-        let html = "<div><p>first</p><!-- c --><p>second</p></div>";
-        let mut ed = HtmlEditor::parse(html.as_bytes()).unwrap();
-        let div = ed.find_elements_by_tag("div")[0];
-        let ps = ed.find_elements_by_tag("p");
+        let mut ed = parse_ed("<div><p>first</p><!-- c --><p>second</p></div>");
+        let div = first_tag(&ed, "div");
+        let p0 = first_tag(&ed, "p");
 
         let inserted = ed
             .insert_child(
@@ -2608,9 +2600,8 @@ mod tests {
             .unwrap();
         // Mutating the newly inserted synthetic child before commit works too!
         ed.set_attribute(inserted, "id", "s1").unwrap();
-
         ed.replace_element(
-            ps[0],
+            p0,
             HtmlChildSpec::Element {
                 tag: String::from("h1"),
                 attrs: Vec::new(),
@@ -2618,19 +2609,16 @@ mod tests {
             },
         )
         .unwrap();
-
-        let out = String::from_utf8(ed.commit_verified().unwrap().bytes).unwrap();
         assert_eq!(
-            out,
+            commit_str(&ed),
             r#"<div><h1>Title</h1><!-- c --><p>second</p><span class="end" id="s1">3 &lt; 4</span></div>"#
         );
     }
 
     #[test]
     fn void_element_rejects_set_text_and_insert_child() {
-        let html = r#"<div><img src="x.png"><br></div>"#;
-        let mut ed = HtmlEditor::parse(html.as_bytes()).unwrap();
-        let img = ed.find_elements_by_tag("img")[0];
+        let mut ed = parse_ed(r#"<div><img src="x.png"><br></div>"#);
+        let img = first_tag(&ed, "img");
         assert_eq!(ed.set_text(img, "nope"), Err(HtmlEditError::VoidElement));
         assert_eq!(
             ed.insert_child(
@@ -2644,12 +2632,14 @@ mod tests {
 
     #[test]
     fn foreign_svg_self_closing_and_cdata_preserved() {
-        let html = r#"<div><svg viewBox="0 0 10 10"><rect width="5"/><script><![CDATA[if (a < b) {}]]></script></svg></div>"#;
-        let mut ed = HtmlEditor::parse(html.as_bytes()).unwrap();
-        let svg = ed.find_elements_by_tag("svg")[0];
-        let rect = ed.find_elements_by_tag("rect")[0];
-        assert_eq!(ed.namespace(svg), Some(Namespace::Svg));
-        assert_eq!(ed.namespace(rect), Some(Namespace::Svg));
+        let mut ed = parse_ed(
+            r#"<div><svg viewBox="0 0 10 10"><rect width="5"/><script><![CDATA[if (a < b) {}]]></script></svg></div>"#,
+        );
+        let (svg, rect) = (first_tag(&ed, "svg"), first_tag(&ed, "rect"));
+        assert_eq!(
+            (ed.namespace(svg), ed.namespace(rect)),
+            (Some(Namespace::Svg), Some(Namespace::Svg))
+        );
         assert_eq!(
             ed.get_attribute(svg, "viewBox").as_deref(),
             Some("0 0 10 10")
@@ -2657,147 +2647,134 @@ mod tests {
 
         ed.set_attribute(rect, "fill", "red").unwrap();
         ed.set_text(rect, "ok").unwrap();
-        let out = String::from_utf8(ed.commit_verified().unwrap().bytes).unwrap();
         assert_eq!(
-            out,
+            commit_str(&ed),
             r#"<div><svg viewBox="0 0 10 10"><rect width="5" fill="red">ok</rect><script><![CDATA[if (a < b) {}]]></script></svg></div>"#
         );
     }
 
     #[test]
     fn malformed_and_unclosed_tags_handled_gracefully() {
-        let html = "<div><span>unclosed<i>nested</div><p>after</span>stray";
-        let mut ed = HtmlEditor::parse(html.as_bytes()).unwrap();
-        let i_node = ed.find_elements_by_tag("i")[0];
-        let p_node = ed.find_elements_by_tag("p")[0];
-        ed.set_text(i_node, "fixed").unwrap();
-        ed.set_attribute(p_node, "class", "ok").unwrap();
-        let out = String::from_utf8(ed.commit_verified().unwrap().bytes).unwrap();
+        let mut ed = parse_ed("<div><span>unclosed<i>nested</div><p>after</span>stray");
+        ed.set_text(first_tag(&ed, "i"), "fixed").unwrap();
+        ed.set_attribute(first_tag(&ed, "p"), "class", "ok")
+            .unwrap();
         assert_eq!(
-            out,
+            commit_str(&ed),
             r#"<div><span>unclosed<i>fixed</div><p class="ok">after</span>stray"#
         );
     }
 
     #[test]
     fn rename_element_and_attribute_preserves_formatting() {
-        let html = r#"<DIV  data-old = 'val' >hello</DIV>"#;
-        let mut ed = HtmlEditor::parse(html.as_bytes()).unwrap();
-        let div = ed.find_elements_by_tag("div")[0];
+        let mut ed = parse_ed(r#"<DIV  data-old = 'val' >hello</DIV>"#);
+        let div = first_tag(&ed, "div");
         ed.rename_attribute(div, "data-old", "data-new").unwrap();
         ed.rename_element(div, "section").unwrap();
-        let out = String::from_utf8(ed.commit_verified().unwrap().bytes).unwrap();
-        assert_eq!(out, r#"<section  data-new = 'val' >hello</section>"#);
+        assert_eq!(
+            commit_str(&ed),
+            r#"<section  data-new = 'val' >hello</section>"#
+        );
     }
 
     #[test]
     fn reorder_children_preserves_live_raw_bytes_sibling() {
-        let html = b"<ul><li>a</li><li>b</li></ul>";
-        let mut ed = HtmlEditor::parse(html).unwrap();
-        let ul = ed.find_elements_by_tag("ul")[0];
-        let _ = ed
-            .insert_child(
-                ul,
-                HtmlInsertPos::At(1),
-                HtmlChildSpec::RawHtml(String::from("<!--mid-->")),
-            )
-            .unwrap();
+        let mut ed = parse_ed("<ul><li>a</li><li>b</li></ul>");
+        let ul = first_tag(&ed, "ul");
+        ed.insert_child(
+            ul,
+            HtmlInsertPos::At(1),
+            HtmlChildSpec::RawHtml(String::from("<!--mid-->")),
+        )
+        .unwrap();
         ed.reorder_children(ul, &[1, 0]).unwrap();
-        let out = String::from_utf8(ed.commit_verified().unwrap().bytes).unwrap();
-        assert_eq!(out, "<ul><li>b</li><!--mid--><li>a</li></ul>");
+        assert_eq!(commit_str(&ed), "<ul><li>b</li><!--mid--><li>a</li></ul>");
         assert_eq!(ed.children(ul).len(), 2);
     }
 
     #[test]
     fn rename_element_void_guard_and_rawtext_rcdata_breakout_protection() {
-        // 1. Reject void <-> non-void renames on Source nodes.
-        let mut ed = HtmlEditor::parse(b"<div>hi</div><br>").unwrap();
-        let div = ed.find_elements_by_tag("div")[0];
-        let br = ed.find_elements_by_tag("br")[0];
-        assert_eq!(
-            ed.rename_element(div, "br"),
-            Err(HtmlEditError::InvalidTarget)
-        );
-        assert_eq!(
-            ed.rename_element(br, "span"),
-            Err(HtmlEditError::InvalidTarget)
-        );
-
-        // 2. Reject renaming an element to script/title when its inner content breaks out.
-        let mut ed2 =
-            HtmlEditor::parse(b"<div>x</script><img onerror=1></div><p>a</title>b</p>").unwrap();
-        let d2 = ed2.find_elements_by_tag("div")[0];
-        let p2 = ed2.find_elements_by_tag("p")[0];
-        assert_eq!(
-            ed2.rename_element(d2, "script"),
-            Err(HtmlEditError::UnsafeRawText)
-        );
-        assert_eq!(
-            ed2.rename_element(p2, "title"),
-            Err(HtmlEditError::UnsafeRawText)
-        );
+        // 1 & 2. Reject void <-> non-void renames and rawtext/RCDATA breakout renames.
+        for (html, tag, new_tag, err) in [
+            (
+                "<div>hi</div><br>",
+                "div",
+                "br",
+                HtmlEditError::InvalidTarget,
+            ),
+            (
+                "<div>hi</div><br>",
+                "br",
+                "span",
+                HtmlEditError::InvalidTarget,
+            ),
+            (
+                "<div>x</script><img onerror=1></div>",
+                "div",
+                "script",
+                HtmlEditError::UnsafeRawText,
+            ),
+            (
+                "<p>a</title>b</p>",
+                "p",
+                "title",
+                HtmlEditError::UnsafeRawText,
+            ),
+        ] {
+            let mut ed = parse_ed(html);
+            assert_eq!(ed.rename_element(first_tag(&ed, tag), new_tag), Err(err));
+        }
 
         // Safe rename to rawtext/RCDATA succeeds.
-        let mut ed_ok = HtmlEditor::parse(b"<div>var x = 1;</div>").unwrap();
-        let d_ok = ed_ok.find_elements_by_tag("div")[0];
-        ed_ok.rename_element(d_ok, "script").unwrap();
-        assert_eq!(
-            String::from_utf8(ed_ok.commit_verified().unwrap().bytes).unwrap(),
-            "<script>var x = 1;</script>"
-        );
+        let mut ed_ok = parse_ed("<div>var x = 1;</div>");
+        ed_ok
+            .rename_element(first_tag(&ed_ok, "div"), "script")
+            .unwrap();
+        assert_eq!(commit_str(&ed_ok), "<script>var x = 1;</script>");
 
         // 3. Reject RawHtml RCDATA breakout directly in spec_raw_bytes.
-        let mut ed3 = HtmlEditor::parse(b"<title>ok</title><textarea>hi</textarea>").unwrap();
-        let title = ed3.find_elements_by_tag("title")[0];
-        let ta = ed3.find_elements_by_tag("textarea")[0];
-        assert_eq!(
-            ed3.insert_child(
-                title,
-                HtmlInsertPos::Last,
-                HtmlChildSpec::RawHtml(String::from("</title><script>1</script>")),
+        for (html, tag, raw) in [
+            ("<title>ok</title>", "title", "</title><script>1</script>"),
+            (
+                "<textarea>hi</textarea>",
+                "textarea",
+                "</textarea><img src=x>",
             ),
-            Err(HtmlEditError::UnsafeRawText)
-        );
-        assert_eq!(
-            ed3.insert_child(
-                ta,
-                HtmlInsertPos::Last,
-                HtmlChildSpec::RawHtml(String::from("</textarea><img src=x>")),
-            ),
-            Err(HtmlEditError::UnsafeRawText)
-        );
+        ] {
+            let mut ed = parse_ed(html);
+            let node = first_tag(&ed, tag);
+            assert_eq!(
+                ed.insert_child(
+                    node,
+                    HtmlInsertPos::Last,
+                    HtmlChildSpec::RawHtml(String::from(raw))
+                ),
+                Err(HtmlEditError::UnsafeRawText),
+            );
+        }
 
         // 4. Split-child concatenation breakout inside <script> and <title> caught on commit().
-        let mut ed4 = HtmlEditor::parse(b"<script></script>").unwrap();
-        let sc = ed4.find_elements_by_tag("script")[0];
-        ed4.insert_child(
-            sc,
-            HtmlInsertPos::Last,
-            HtmlChildSpec::Text(String::from("</scr")),
-        )
-        .unwrap();
-        ed4.insert_child(
-            sc,
-            HtmlInsertPos::Last,
-            HtmlChildSpec::Text(String::from("ipt><img onerror=1>")),
-        )
-        .unwrap();
-        assert_eq!(ed4.commit(), Err(HtmlEditError::UnsafeRawText));
-
-        let mut ed5 = HtmlEditor::parse(b"<title></title>").unwrap();
-        let ti = ed5.find_elements_by_tag("title")[0];
-        ed5.insert_child(
-            ti,
-            HtmlInsertPos::Last,
-            HtmlChildSpec::RawHtml(String::from("</tit")),
-        )
-        .unwrap();
-        ed5.insert_child(
-            ti,
-            HtmlInsertPos::Last,
-            HtmlChildSpec::RawHtml(String::from("le><b>x</b>")),
-        )
-        .unwrap();
-        assert_eq!(ed5.commit(), Err(HtmlEditError::UnsafeRawText));
+        for (html, tag, is_raw, p1, p2) in [
+            (
+                "<script></script>",
+                "script",
+                false,
+                "</scr",
+                "ipt><img onerror=1>",
+            ),
+            ("<title></title>", "title", true, "</tit", "le><b>x</b>"),
+        ] {
+            let mut ed = parse_ed(html);
+            let node = first_tag(&ed, tag);
+            for part in [p1, p2] {
+                let spec = if is_raw {
+                    HtmlChildSpec::RawHtml(String::from(part))
+                } else {
+                    HtmlChildSpec::Text(String::from(part))
+                };
+                ed.insert_child(node, HtmlInsertPos::Last, spec).unwrap();
+            }
+            assert_eq!(ed.commit(), Err(HtmlEditError::UnsafeRawText));
+        }
     }
 }

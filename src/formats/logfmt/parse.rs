@@ -60,6 +60,26 @@ pub(crate) enum QuotedSpan {
     },
 }
 
+impl QuotedSpan {
+    #[inline]
+    pub(super) fn into_val_ref(self) -> ValRef {
+        match self {
+            Self::Raw { lo, len, flags } => ValRef::Raw {
+                lo,
+                len,
+                kind: NodeKind::String,
+                flags,
+            },
+            Self::Decoded { start, len, flags } => ValRef::Decoded {
+                start,
+                len,
+                kind: NodeKind::String,
+                flags,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ValRef {
     Bool(bool),
@@ -364,16 +384,15 @@ pub(crate) fn decode_quoted_common(
                         i += 4;
                     }
                     (QuotedDialect::Logfmt, b'u') => {
-                        let u_off = i + 2;
-                        let Some(&[h0, h1, h2, h3]) = line.get(u_off..u_off + 4) else {
-                            return Err(ParseError::new(
-                                base_off + u_off,
-                                ParseErrorKind::InvalidEscape,
-                            ));
-                        };
-                        let u1 = decode_hex4_bytes(h0, h1, h2, h3).ok_or_else(|| {
-                            ParseError::new(base_off + u_off, ParseErrorKind::InvalidEscape)
-                        })?;
+                        let decode_u4 =
+                            |off: usize, kind: ParseErrorKind| -> Result<u16, ParseError> {
+                                let Some(&[h0, h1, h2, h3]) = line.get(off..off + 4) else {
+                                    return Err(ParseError::new(base_off + off, kind));
+                                };
+                                decode_hex4_bytes(h0, h1, h2, h3)
+                                    .ok_or_else(|| ParseError::new(base_off + off, kind))
+                            };
+                        let u1 = decode_u4(i + 2, ParseErrorKind::InvalidEscape)?;
                         let next_i = i + 6;
                         let (ch, final_i) = if (0xD800..=0xDBFF).contains(&u1) {
                             if line.get(next_i) != Some(&b'\\')
@@ -384,19 +403,7 @@ pub(crate) fn decode_quoted_common(
                                     ParseErrorKind::InvalidUnicodeEscape,
                                 ));
                             }
-                            let l_off = next_i + 2;
-                            let Some(&[l0, l1, l2, l3]) = line.get(l_off..l_off + 4) else {
-                                return Err(ParseError::new(
-                                    base_off + l_off,
-                                    ParseErrorKind::InvalidUnicodeEscape,
-                                ));
-                            };
-                            let u2 = decode_hex4_bytes(l0, l1, l2, l3).ok_or_else(|| {
-                                ParseError::new(
-                                    base_off + l_off,
-                                    ParseErrorKind::InvalidUnicodeEscape,
-                                )
-                            })?;
+                            let u2 = decode_u4(next_i + 2, ParseErrorKind::InvalidUnicodeEscape)?;
                             if !(0xDC00..=0xDFFF).contains(&u2) {
                                 return Err(ParseError::new(
                                     base_off + next_i,
@@ -466,23 +473,7 @@ fn decode_logfmt_quoted(
     scratch: &mut Vec<u8>,
 ) -> Result<(usize, ValRef), ParseError> {
     let (next, span) = decode_quoted_common(line, base_off, start, scratch, QuotedDialect::Logfmt)?;
-    Ok((
-        next,
-        match span {
-            QuotedSpan::Raw { lo, len, flags } => ValRef::Raw {
-                lo,
-                len,
-                kind: NodeKind::String,
-                flags,
-            },
-            QuotedSpan::Decoded { start, len, flags } => ValRef::Decoded {
-                start,
-                len,
-                kind: NodeKind::String,
-                flags,
-            },
-        },
-    ))
+    Ok((next, span.into_val_ref()))
 }
 
 #[inline]
@@ -1034,6 +1025,37 @@ fn line_is_clf(line: &[u8], mode: LogfmtMode) -> bool {
         LogfmtMode::Clf => true,
         LogfmtMode::Auto => is_clf_line(line),
     }
+}
+
+#[inline]
+pub(super) fn parse_line_into_sink<S: DemandSink>(
+    line: &[u8],
+    base_off: usize,
+    opts: LogfmtOptions,
+    sc: &mut LineScratch,
+    sink: &mut S,
+    regs: &mut S::Regs,
+) -> Result<Option<usize>, ParseError> {
+    if line_is_clf(line, opts.mode) {
+        parse_clf_line_into_sink(line, base_off, opts.max_nodes, &mut sc.bytes, sink, regs)
+    } else {
+        parse_logfmt_line_into_sink(line, base_off, opts, sc, sink, regs)
+    }
+}
+
+#[inline]
+pub(super) fn run_line_into_sink<S: DemandSink>(
+    line: &[u8],
+    base_off: usize,
+    opts: LogfmtOptions,
+    sc: &mut LineScratch,
+    sink: &mut S,
+) -> Result<Option<usize>, ParseError> {
+    #[allow(clippy::let_unit_value)]
+    let mut regs = sink.init_regs();
+    let res = parse_line_into_sink(line, base_off, opts, sc, sink, &mut regs);
+    sink.finish_regs(regs);
+    res
 }
 
 /// Compact 8-byte staged value descriptor packing byte length and token flags.
@@ -1877,19 +1899,9 @@ fn stream_fast_last<S: DemandSink>(
                     return Err(ParseError::new(line_start, ParseErrorKind::DepthExceeded));
                 }
                 let line_sc = sc.get_or_insert_with(LineScratch::new);
-                let stopped = if line_is_clf(line, opts.mode) {
-                    parse_clf_line_into_sink(
-                        line,
-                        line_start,
-                        opts.max_nodes,
-                        &mut line_sc.bytes,
-                        sink,
-                        regs,
-                    )?
-                } else {
-                    parse_logfmt_line_into_sink(line, line_start, opts, line_sc, sink, regs)?
-                };
-                if let Some(off) = stopped {
+                if let Some(off) =
+                    parse_line_into_sink(line, line_start, opts, line_sc, sink, regs)?
+                {
                     return Ok(Some(off));
                 }
             }
@@ -2128,12 +2140,7 @@ pub fn stream_logfmt_zero_dom_with_bom<S: DemandSink>(
     } else {
         let mut sc = LineScratch::new();
         for_each_content_line(input, opts, strip_bom, |pos, line| {
-            let stopped = if line_is_clf(line, opts.mode) {
-                parse_clf_line_into_sink(line, pos, opts.max_nodes, &mut sc.bytes, sink, &mut regs)?
-            } else {
-                parse_logfmt_line_into_sink(line, pos, opts, &mut sc, sink, &mut regs)?
-            };
-            if let Some(off) = stopped {
+            if let Some(off) = parse_line_into_sink(line, pos, opts, &mut sc, sink, &mut regs)? {
                 stopped_at = Some(off);
                 return Ok(false);
             }
@@ -2174,21 +2181,7 @@ pub fn parse_logfmt_tape(input: &[u8], opts: LogfmtOptions) -> Result<TreeTape<'
     };
     let mut sc = LineScratch::new();
     let mut sink = TapeSink::new(input);
-    let mut regs = sink.init_regs();
-    let res = if line_is_clf(line, opts.mode) {
-        parse_clf_line_into_sink(
-            line,
-            off,
-            opts.max_nodes,
-            &mut sc.bytes,
-            &mut sink,
-            &mut regs,
-        )
-    } else {
-        parse_logfmt_line_into_sink(line, off, opts, &mut sc, &mut sink, &mut regs)
-    };
-    sink.finish_regs(regs);
-    res.map_err(parse_err_to_source)?;
+    run_line_into_sink(line, off, opts, &mut sc, &mut sink).map_err(parse_err_to_source)?;
     if let Some(next_off) = second_off {
         return Err(SourceError::new(
             "logfmt",
@@ -2229,21 +2222,7 @@ pub fn for_each_logfmt_tape_with_bom<E: From<SourceError>>(
     let mut sc = LineScratch::new();
     let res = for_each_content_line::<Step<E>>(input, opts, strip_bom, |pos, line| {
         let mut sink = TapeSink::new(input);
-        let mut regs = sink.init_regs();
-        let r = if line_is_clf(line, opts.mode) {
-            parse_clf_line_into_sink(
-                line,
-                pos,
-                opts.max_nodes,
-                &mut sc.bytes,
-                &mut sink,
-                &mut regs,
-            )
-        } else {
-            parse_logfmt_line_into_sink(line, pos, opts, &mut sc, &mut sink, &mut regs)
-        };
-        sink.finish_regs(regs);
-        r.map_err(Step::Parse)?;
+        run_line_into_sink(line, pos, opts, &mut sc, &mut sink).map_err(Step::Parse)?;
         let tape = sink
             .finish((pos + line.len()) as u64)
             .map_err(Step::Parse)?;
@@ -2445,13 +2424,7 @@ pub(super) fn visit_logfmt_record_fields_with_bom(
         emitted: false,
         on_field,
     };
-    sink.init_regs();
-    let res = if line_is_clf(line, opts.mode) {
-        parse_clf_line_into_sink(line, 0, opts.max_nodes, &mut sc.bytes, &mut sink, &mut ())
-    } else {
-        parse_logfmt_line_into_sink(line, 0, opts, &mut sc, &mut sink, &mut ())
-    };
-    sink.finish_regs(());
+    let res = run_line_into_sink(line, 0, opts, &mut sc, &mut sink);
     res.map_err(|mut e| {
         e.offset = e.offset.saturating_add((base_off + bom_len) as u64);
         parse_err_to_source(e)
@@ -2534,21 +2507,49 @@ mod tests {
         let mut sink = FlagCollectSink { flags: Vec::new() };
         let mut sc = LineScratch::new();
         let opts = LogfmtOptions::default();
-        let mut pos = 0usize;
-        while pos < input.len() {
-            let nl = memchr::memchr(b'\n', &input[pos..]).map_or(input.len(), |r| pos + r);
-            let raw_line = &input[pos..nl];
-            let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-            if !is_blank_or_comment(line, opts.allow_comments) {
-                parse_logfmt_line_into_sink(line, pos, opts, &mut sc, &mut sink, &mut ()).unwrap();
-            }
-            pos = if nl < input.len() {
-                nl + 1
-            } else {
-                input.len()
-            };
-        }
+        super::for_each_content_line::<ParseError>(input, opts, false, |pos, line| {
+            parse_logfmt_line_into_sink(line, pos, opts, &mut sc, &mut sink, &mut ())?;
+            Ok(true)
+        })
+        .unwrap();
         sink.flags
+    }
+
+    fn assert_ascii_flag_parity(input: &[u8]) {
+        let mut fast_sink = FlagCollectSink { flags: Vec::new() };
+        stream_logfmt_zero_dom(input, LogfmtOptions::default(), &mut fast_sink).unwrap();
+        assert_eq!(fast_sink.flags, scalar_reference_ascii_flags(input));
+    }
+
+    fn scan_lines(input: &[u8], mut on_line: impl FnMut(&FunnelLexer128<'_>, usize)) {
+        let mut lex = FunnelLexer128::new(input, 0);
+        while !lex.is_eof() {
+            lex.begin_line();
+            let ls = lex.pos();
+            while lex.next_pair_fast().unwrap().is_some() {}
+            on_line(&lex, ls);
+            if (lex.win_nl() & 1) != 0 {
+                lex.advance(1);
+            }
+        }
+    }
+
+    fn make_straddle_doc(first_pair: &[u8], trailing_rows: usize) -> (Vec<u8>, usize, usize) {
+        let mut doc = Vec::new();
+        while doc.len() < 900 {
+            doc.extend_from_slice(b"pad=aaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
+        }
+        let straddle_start = doc.len();
+        doc.extend_from_slice(first_pair);
+        for j in 1..=12usize {
+            doc.extend_from_slice(alloc::format!(" p{j:02}=ascii_val_{j:02}").as_bytes());
+        }
+        doc.push(b'\n');
+        let after_start = doc.len();
+        for i in 0..trailing_rows {
+            doc.extend_from_slice(alloc::format!("after=row_{i:02} ok=1\n").as_bytes());
+        }
+        (doc, straddle_start, after_start)
     }
 
     #[test]
@@ -2558,102 +2559,56 @@ mod tests {
         let mut buf = Vec::new();
         buf.extend_from_slice("msg=caf\u{e9} id=0\n".as_bytes());
         for i in 1..160usize {
-            let line = alloc::format!("msg=pure_ascii_row_{i:03} id={i}\n");
-            buf.extend_from_slice(line.as_bytes());
+            buf.extend_from_slice(alloc::format!("msg=pure_ascii_row_{i:03} id={i}\n").as_bytes());
         }
         assert!(buf.len() > 2048);
 
-        let mut lex = FunnelLexer128::new(&buf, 0);
-        let mut saw_non_ascii = false;
-        let mut saw_recovered_ascii = false;
-        while !lex.is_eof() {
-            lex.begin_line();
-            let line_start = lex.pos();
-            while lex.next_pair_fast().unwrap().is_some() {}
-            if line_start == 0 {
+        let (mut saw_non_ascii, mut saw_recovered_ascii) = (false, false);
+        scan_lines(&buf, |lex, ls| {
+            if ls == 0 {
                 assert!(!lex.is_all_ascii(), "batch 0 contains UTF-8");
                 saw_non_ascii = true;
-            } else if line_start >= 1024 {
+            } else if ls >= 1024 {
                 assert!(
                     lex.is_all_ascii(),
-                    "pure-ASCII fast path must recover after 1 KiB refill (line_start={line_start})"
+                    "pure-ASCII fast path must recover after 1 KiB refill (line_start={ls})"
                 );
                 saw_recovered_ascii = true;
             }
-            if (lex.win_nl() & 1) != 0 {
-                lex.advance(1);
-            }
-        }
+        });
         assert!(saw_non_ascii && saw_recovered_ascii);
-
-        // Verify exact PURE_ASCII flag parity across the entire stream.
-        let mut fast_sink = FlagCollectSink { flags: Vec::new() };
-        stream_logfmt_zero_dom(&buf, LogfmtOptions::default(), &mut fast_sink).unwrap();
-        assert_eq!(fast_sink.flags, scalar_reference_ascii_flags(&buf));
+        assert_ascii_flag_parity(&buf);
 
         // 2. Single line straddling the 1 KiB refill boundary via fast-path pairs (< 60 B each):
         //    valid UTF-8 sits in block 14 (bytes ~910) while the remaining pairs extend past byte
         //    1024 in pure ASCII. `lex.is_all_ascii()` MUST stay `false` at EOL of the straddling
         //    line, then recover to `true` on the next pure-ASCII line!
-        let mut straddle = Vec::new();
-        while straddle.len() < 900 {
-            straddle.extend_from_slice(b"pad=aaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
-        }
-        let straddle_start = straddle.len();
-        straddle.extend_from_slice("k0=caf\u{e9}".as_bytes());
-        for j in 1..=12usize {
-            straddle.extend_from_slice(alloc::format!(" p{j:02}=ascii_val_{j:02}").as_bytes());
-        }
-        straddle.push(b'\n');
-        let after_straddle_start = straddle.len();
+        let (straddle, straddle_start, after_straddle_start) =
+            make_straddle_doc("k0=caf\u{e9}".as_bytes(), 40);
         assert!(straddle_start < 960 && after_straddle_start > 1088);
-        for i in 0..40usize {
-            straddle.extend_from_slice(alloc::format!("after=row_{i:02} ok=1\n").as_bytes());
-        }
-        let mut slex = FunnelLexer128::new(&straddle, 0);
-        let mut checked_straddle = false;
-        let mut checked_after = false;
-        while !slex.is_eof() {
-            slex.begin_line();
-            let ls = slex.pos();
-            while slex.next_pair_fast().unwrap().is_some() {}
+        let (mut checked_straddle, mut checked_after) = (false, false);
+        scan_lines(&straddle, |lex, ls| {
             if ls == straddle_start {
                 assert!(
-                    !slex.is_all_ascii(),
+                    !lex.is_all_ascii(),
                     "straddling line with UTF-8 before 1 KiB refill must NOT report all-ASCII at EOL"
                 );
                 checked_straddle = true;
             } else if ls == after_straddle_start {
                 assert!(
-                    slex.is_all_ascii(),
+                    lex.is_all_ascii(),
                     "pure-ASCII line immediately after straddling line must recover fast path"
                 );
                 checked_after = true;
             }
-            if (slex.win_nl() & 1) != 0 {
-                slex.advance(1);
-            }
-        }
+        });
         assert!(checked_straddle && checked_after);
-
-        let mut fast_s = FlagCollectSink { flags: Vec::new() };
-        stream_logfmt_zero_dom(&straddle, LogfmtOptions::default(), &mut fast_s).unwrap();
-        assert_eq!(fast_s.flags, scalar_reference_ascii_flags(&straddle));
+        assert_ascii_flag_parity(&straddle);
 
         // 3. Same fast-path straddling geometry with INVALID UTF-8 (`0xFF`) before the refill
         //    boundary: must NOT skip UTF-8 validation when subsequent refilled blocks are pure ASCII.
-        let mut bad_straddle = Vec::new();
-        while bad_straddle.len() < 900 {
-            bad_straddle.extend_from_slice(b"pad=aaaaaaaaaaaaaaaaaaaaaaaaaaaa\n");
-        }
-        bad_straddle.extend_from_slice(b"k0=");
-        let bad_val_off = bad_straddle.len();
-        bad_straddle.extend_from_slice(b"bad");
-        bad_straddle.push(0xFF);
-        for j in 1..=12usize {
-            bad_straddle.extend_from_slice(alloc::format!(" p{j:02}=ascii_val_{j:02}").as_bytes());
-        }
-        bad_straddle.push(b'\n');
+        let (bad_straddle, bad_start, _) = make_straddle_doc(b"k0=bad\xFF", 0);
+        let bad_val_off = bad_start + 3;
         let mut sink_err = ValidateSink;
         let err = stream_logfmt_zero_dom(&bad_straddle, LogfmtOptions::default(), &mut sink_err)
             .unwrap_err();
@@ -2673,9 +2628,7 @@ mod tests {
         for i in 0..80usize {
             lo_utf8.extend_from_slice(alloc::format!("clean=row_{i:02} n={i}\n").as_bytes());
         }
-        let mut fast_lo = FlagCollectSink { flags: Vec::new() };
-        stream_logfmt_zero_dom(&lo_utf8, LogfmtOptions::default(), &mut fast_lo).unwrap();
-        assert_eq!(fast_lo.flags, scalar_reference_ascii_flags(&lo_utf8));
+        assert_ascii_flag_parity(&lo_utf8);
     }
 
     #[test]
@@ -2683,19 +2636,11 @@ mod tests {
         // 1. Short `< 64`-byte CRLF input stays completely anomaly-free.
         let short_crlf = b"a=1 b=2\r\nc=3 d=\"ok\"\r\n";
         assert!(short_crlf.len() < 64);
-        let mut lex = FunnelLexer128::new(short_crlf, 0);
         assert!(
-            !lex.has_block_anomaly(),
+            !FunnelLexer128::new(short_crlf, 0).has_block_anomaly(),
             "clean CRLF tail must stay on the fast path"
         );
-        while !lex.is_eof() {
-            lex.begin_line();
-            while lex.next_pair_fast().unwrap().is_some() {}
-            assert!(!lex.has_block_anomaly());
-            if (lex.win_nl() & 1) != 0 {
-                lex.advance(1);
-            }
-        }
+        scan_lines(short_crlf, |lex, _| assert!(!lex.has_block_anomaly()));
         validate_logfmt(short_crlf).unwrap();
 
         // 2. Multi-block input with `\r\n` straddling byte 63/64 and a clean CRLF `< 64`-byte tail.
@@ -2704,16 +2649,8 @@ mod tests {
         straddle_crlf.extend_from_slice(&[b'a'; 61]);
         assert_eq!(straddle_crlf.len(), 63);
         straddle_crlf.extend_from_slice(b"\r\nnext=val\r\n");
-        let mut lex2 = FunnelLexer128::new(&straddle_crlf, 0);
-        while !lex2.is_eof() {
-            lex2.begin_line();
-            assert!(!lex2.has_block_anomaly());
-            while lex2.next_pair_fast().unwrap().is_some() {}
-            assert!(!lex2.has_block_anomaly());
-            if (lex2.win_nl() & 1) != 0 {
-                lex2.advance(1);
-            }
-        }
+        assert!(!FunnelLexer128::new(&straddle_crlf, 0).has_block_anomaly());
+        scan_lines(&straddle_crlf, |lex, _| assert!(!lex.has_block_anomaly()));
         validate_logfmt(&straddle_crlf).unwrap();
 
         // 3. Quoted string spanning block 0 -> tail (`prev_in_quote == u64::MAX` entering tail)

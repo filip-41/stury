@@ -808,19 +808,11 @@ fn write_wal_op_envelope(
 mod tests {
     use super::*;
     use crate::model::columnar::LogicalType;
-    use crate::ops::store::test_vfs::MemStoreVfs;
+    use crate::ops::store::test_vfs::{MemStoreVfs, col};
     use crate::ops::store::wire::compute_masked_crc;
-    use crate::ops::store::{ColumnSpec, IndexDef, IndexKind, SegmentKind};
+    use crate::ops::store::{IndexDef, IndexKind, SegmentKind};
     use alloc::string::String;
     use alloc::vec;
-
-    fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
-        ColumnSpec {
-            name: String::from(name),
-            logical_type,
-            nullable,
-        }
-    }
 
     fn append_rec(w: &mut BlockLogWriter, payload: &[u8], flags: u8, lz4: bool) -> u64 {
         w.append_record_with_crc(payload, flags, lz4, None).unwrap()

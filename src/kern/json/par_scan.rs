@@ -25,6 +25,7 @@ pub(crate) struct BlockMasks {
 
 /// 32-byte per-chunk Phase 1A summary consumed serially by Phase 1B.
 #[derive(Clone, Copy, Default, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 #[repr(C, align(32))]
 pub(crate) struct ChunkSummary {
     /// Exact 1-slot tape node count assuming `str_in = 0, esc_in = 0, prev_ends_scalar = 0`.

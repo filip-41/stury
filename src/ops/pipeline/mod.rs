@@ -174,6 +174,19 @@ impl PipelineTable {
     pub fn row_count(&self) -> usize {
         self.batches.iter().map(VectorBatch::len).sum()
     }
+
+    fn reconciled(
+        column_names: Vec<String>,
+        fallback: &[LogicalType],
+        batches: Vec<OwnedBatch>,
+    ) -> Self {
+        let schema = reconcile_batches_schema(fallback, &batches, column_names.len());
+        Self {
+            column_names,
+            schema,
+            batches,
+        }
+    }
 }
 
 /// Per-stage execution summary recorded in [`PipelineReport`].
@@ -289,6 +302,15 @@ impl BatchSink for CollectPipelineSink {
     }
 }
 
+fn try_reserve_batch(
+    res: &MemoryReservation,
+    batch: &OwnedBatch,
+    limit_bytes: usize,
+) -> Result<(), PipelineError> {
+    res.try_reserve(estimate_batch_untracked_bytes(batch))
+        .map_err(|_| PipelineError::MemoryLimitExceeded { limit_bytes })
+}
+
 fn reserve_batches_budget(
     budget: &BudgetPool,
     batches: &[OwnedBatch],
@@ -325,24 +347,12 @@ fn scan_source_into_table(
         if cancel.is_cancelled() {
             return Err(PipelineError::Cancelled);
         }
-        let est = estimate_batch_untracked_bytes(&b);
-        res.try_reserve(est)
-            .map_err(|_| PipelineError::MemoryLimitExceeded {
-                limit_bytes: budget.limit(),
-            })?;
+        try_reserve_batch(&res, &b, budget.limit())?;
         batches.push(b);
     }
     // Reconcile declared schema with actual emitted column types across ALL batches
     // (preventing schema drift when later batches widen Null/Int64/etc. columns).
-    let final_schema = reconcile_batches_schema(&schema, &batches, names.len());
-    Ok((
-        PipelineTable {
-            column_names: names,
-            schema: final_schema,
-            batches,
-        },
-        res,
-    ))
+    Ok((PipelineTable::reconciled(names, &schema, batches), res))
 }
 
 /// Widens column logical types across all `batches` (falling back to `fallback` if empty).
@@ -484,6 +494,17 @@ pub fn run_pipeline(
     let mut initial_rows_in: Option<usize> = None;
     let mut total_quarantined = 0usize;
     let mut stage_reports = Vec::with_capacity(spec.stages.len());
+    let take_table = |tbl: &mut Option<(PipelineTable, MemoryReservation)>,
+                      src: &mut Option<Arc<dyn TableSource>>|
+     -> Result<(PipelineTable, MemoryReservation), PipelineError> {
+        match tbl.take() {
+            Some(pair) => Ok(pair),
+            None => {
+                let s = src.take().expect("source present");
+                scan_source_into_table(&s, &budget, exec, cancel)
+            }
+        }
+    };
 
     for (stage_idx, stage) in spec.stages.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -542,17 +563,8 @@ pub fn run_pipeline(
                     PipelineLang::Sql => {
                         let plan = eng.compile_sql(&q.expr).map_err(map_qerr)?;
                         let res = eng.execute(&plan, exec, cancel, clock).map_err(map_qerr)?;
-                        let schema = reconcile_batches_schema(
-                            &res.schema,
-                            &res.batches,
-                            res.column_names.len(),
-                        );
                         (
-                            PipelineTable {
-                                column_names: res.column_names,
-                                schema,
-                                batches: res.batches,
-                            },
+                            PipelineTable::reconciled(res.column_names, &res.schema, res.batches),
                             None,
                         )
                     }
@@ -569,18 +581,12 @@ pub fn run_pipeline(
                         let sres = eng
                             .query_sq_into_sink(&q.expr, &sq_opts, &mut collect)
                             .map_err(map_qerr)?;
-                        let batches = collect.into_batches();
-                        let schema = reconcile_batches_schema(
-                            &sres.schema,
-                            &batches,
-                            sres.column_names.len(),
-                        );
                         (
-                            PipelineTable {
-                                column_names: sres.column_names,
-                                schema,
-                                batches,
-                            },
+                            PipelineTable::reconciled(
+                                sres.column_names,
+                                &sres.schema,
+                                collect.into_batches(),
+                            ),
                             None,
                         )
                     }
@@ -609,9 +615,7 @@ pub fn run_pipeline(
 
                 let rows_out = next_table.row_count();
                 let rows_in = rows_in_opt.unwrap_or(rows_out);
-                if initial_rows_in.is_none() {
-                    initial_rows_in = Some(rows_in);
-                }
+                initial_rows_in.get_or_insert(rows_in);
                 let res = match pre_res {
                     Some(r) => r,
                     None => reserve_batches_budget(&budget, &next_table.batches)?,
@@ -636,16 +640,9 @@ pub fn run_pipeline(
                 }
                 #[cfg(all(feature = "cst", feature = "fmt-json"))]
                 {
-                    let (tbl, old_res) = if let Some(pair) = current_table.take() {
-                        pair
-                    } else {
-                        let src = current_source.take().expect("source present");
-                        scan_source_into_table(&src, &budget, exec, cancel)?
-                    };
+                    let (tbl, old_res) = take_table(&mut current_table, &mut current_source)?;
                     let rows_in = tbl.row_count();
-                    if initial_rows_in.is_none() {
-                        initial_rows_in = Some(rows_in);
-                    }
+                    initial_rows_in.get_or_insert(rows_in);
 
                     let (key_bytes, mode) = if let Some(k) = resources.anon_keys.get(&stage_idx) {
                         (k.clone(), AnonMode::Pseudonymize)
@@ -725,10 +722,7 @@ pub fn run_pipeline(
                             )?;
                             // Release input batch budget incrementally so peak usage is 1x, not 2x.
                             old_res.release(in_bytes);
-                            res.try_reserve(estimate_batch_untracked_bytes(&ab))
-                                .map_err(|_| PipelineError::MemoryLimitExceeded {
-                                    limit_bytes: budget.limit(),
-                                })?;
+                            try_reserve_batch(&res, &ab, budget.limit())?;
                             if out_batches.is_empty() {
                                 out_names = ns;
                                 out_schema = sch;
@@ -770,16 +764,9 @@ pub fn run_pipeline(
                 }
                 #[cfg(feature = "schema-validate")]
                 {
-                    let (tbl, old_res) = if let Some(pair) = current_table.take() {
-                        pair
-                    } else {
-                        let src = current_source.take().expect("source present");
-                        scan_source_into_table(&src, &budget, exec, cancel)?
-                    };
+                    let (tbl, old_res) = take_table(&mut current_table, &mut current_source)?;
                     let rows_in = tbl.row_count();
-                    if initial_rows_in.is_none() {
-                        initial_rows_in = Some(rows_in);
-                    }
+                    initial_rows_in.get_or_insert(rows_in);
 
                     let doc: Arc<SchemaDoc> = if let Some(d) = resources.schemas.get(&stage_idx) {
                         Arc::clone(d)
@@ -826,10 +813,7 @@ pub fn run_pipeline(
                         }
                         drop(outcome.quarantine_res);
                         if let Some(gb) = outcome.good {
-                            res.try_reserve(estimate_batch_untracked_bytes(&gb))
-                                .map_err(|_| PipelineError::MemoryLimitExceeded {
-                                    limit_bytes: budget.limit(),
-                                })?;
+                            try_reserve_batch(&res, &gb, budget.limit())?;
                             good_batches.push(gb);
                         }
                     }
@@ -858,12 +842,7 @@ pub fn run_pipeline(
     }
 
     // Stream final batches directly into the output sink without intermediate serialization.
-    let (final_tbl, final_res) = if let Some(pair) = current_table.take() {
-        pair
-    } else {
-        let src = current_source.take().expect("source present");
-        scan_source_into_table(&src, &budget, exec, cancel)?
-    };
+    let (final_tbl, final_res) = take_table(&mut current_table, &mut current_source)?;
     let rows_out = final_tbl.row_count();
     let rows_in = initial_rows_in.unwrap_or(rows_out);
 

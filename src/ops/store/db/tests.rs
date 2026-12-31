@@ -1,22 +1,6 @@
 use super::*;
 use crate::host::WriteAt;
-use crate::ops::store::test_vfs::MemStoreVfs;
-
-fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
-    ColumnSpec {
-        name: String::from(name),
-        logical_type,
-        nullable,
-    }
-}
-
-fn s_i64(v: i64) -> ScalarValue {
-    ScalarValue::Int64(v)
-}
-
-fn s_str(v: &str) -> ScalarValue {
-    ScalarValue::Utf8(String::from(v))
-}
+use crate::ops::store::test_vfs::{MemStoreVfs, col, open_mem_db, s_i64, s_str, test_opts};
 
 fn user_cols() -> Vec<ColumnSpec> {
     vec![
@@ -30,18 +14,8 @@ fn urow(id: i64, name: &str, score: f64) -> Vec<ScalarValue> {
     vec![s_i64(id), s_str(name), ScalarValue::Float64(score)]
 }
 
-fn test_opts() -> DbOptions {
-    let mut o = DbOptions::read_write();
-    (
-        o.page_size_exp,
-        o.vlog_threshold_bytes,
-        o.auto_maintenance_mult,
-    ) = (12, 128, 0);
-    o
-}
-
 fn open_mem() -> Arc<DbEngine> {
-    DbEngine::open(Arc::new(MemStoreVfs::new()), test_opts()).unwrap()
+    open_mem_db(Some(128))
 }
 
 fn seed_user_table(
@@ -110,7 +84,7 @@ fn optimistic_tx_fcw_get_for_update_savepoints_and_disjoint_ddl() {
 #[test]
 fn enospc_clean_abort_fsyncgate_poison_and_maintenance_stepper() {
     let fvfs = Arc::new(MemStoreVfs::new());
-    let mut opts = test_opts();
+    let mut opts = test_opts(Some(128));
     (opts.memtable_flush_bytes, opts.l0_compaction_trigger) = (64, 2);
     let db = DbEngine::open(fvfs.clone(), opts.clone()).unwrap();
 
@@ -195,9 +169,9 @@ fn variant_dictionary_metadata_survives_flush_and_scan() {
 #[test]
 fn write_tx_is_owned_and_try_begin_write_returns_busy() {
     let vfs = Arc::new(MemStoreVfs::new());
-    let db = DbEngine::open(vfs.clone(), test_opts()).unwrap();
+    let db = DbEngine::open(vfs.clone(), test_opts(Some(128))).unwrap();
     assert!(matches!(
-        DbEngine::open(vfs, test_opts()),
+        DbEngine::open(vfs, test_opts(Some(128))),
         Err(DbError::Locked)
     ));
     let w1: WriteTx = db.try_begin_write().unwrap();
@@ -211,7 +185,7 @@ fn write_tx_is_owned_and_try_begin_write_returns_busy() {
 #[test]
 fn buffered_close_does_not_mark_clean_and_recovers_torn_wal_tail() {
     let vfs: Arc<dyn StoreVfs> = Arc::new(MemStoreVfs::new());
-    let mut opts = test_opts();
+    let mut opts = test_opts(Some(128));
     opts.durability = Durability::Buffered;
     let db = DbEngine::open(Arc::clone(&vfs), opts.clone()).unwrap();
     let mut w = db.begin_write().unwrap();
@@ -471,7 +445,7 @@ fn unbounded_snapshots_over_64_and_gc_horizon() {
 
 #[test]
 fn cross_handle_ro_refresh_and_deferred_gc() {
-    let (vfs, rw, ro) = setup_ro_fixture(test_opts(), "kv", [urow(1, "alpha", 1.0)]);
+    let (vfs, rw, ro) = setup_ro_fixture(test_opts(Some(128)), "kv", [urow(1, "alpha", 1.0)]);
     assert!(matches!(rw.refresh(), Err(DbError::InvalidArgument(_))));
     assert_eq!(ro.state(), EngineState::ReadOnly);
     assert!(matches!(ro.begin_write(), Err(TxError::ReadOnly)));
@@ -539,7 +513,7 @@ fn cross_handle_ro_refresh_and_deferred_gc() {
 #[test]
 fn ro_survives_many_rw_flips_without_overwriting_old_fb_or_pf_pages() {
     let init = (0..40i64).map(|i| urow(i, &format!("init_{i:04}"), i as f64));
-    let (vfs, rw, ro) = setup_ro_fixture(test_opts(), "items", init);
+    let (vfs, rw, ro) = setup_ro_fixture(test_opts(Some(128)), "items", init);
     let old_snap = ro.begin_read().unwrap();
     let old_gen = ro.status().generation;
     let old_idx_name =
@@ -579,7 +553,7 @@ fn ro_survives_many_rw_flips_without_overwriting_old_fb_or_pf_pages() {
 
 #[test]
 fn deferred_wal_and_manifest_unlinked_under_history_retention_seq() {
-    let mut opts = test_opts();
+    let mut opts = test_opts(Some(128));
     (opts.history_retention_seq, opts.manifest_rollover_bytes) = (1, 1);
     let (vfs, rw, ro) = setup_ro_fixture(opts, "t", [urow(1, "v1", 1.0)]);
 
@@ -613,7 +587,7 @@ fn deferred_wal_and_manifest_unlinked_under_history_retention_seq() {
 
 #[test]
 fn close_with_active_external_ro_reader_keeps_verify_passing() {
-    let (_vfs, rw, ro) = setup_ro_fixture(test_opts(), "u", [urow(1, "a", 1.0)]);
+    let (_vfs, rw, ro) = setup_ro_fixture(test_opts(Some(128)), "u", [urow(1, "a", 1.0)]);
     let mut w2 = rw.begin_write().unwrap();
     w2.put("u", urow(2, "b", 2.0)).unwrap();
     w2.commit().unwrap();
@@ -627,8 +601,7 @@ fn close_with_active_external_ro_reader_keeps_verify_passing() {
 #[test]
 fn intra_tx_vlog_overwrite_updates_vdead_and_live_rows_and_persists_stats() {
     let vfs = Arc::new(MemStoreVfs::new());
-    let mut opts = test_opts();
-    opts.vlog_threshold_bytes = 64;
+    let opts = test_opts(Some(64));
     let db = DbEngine::open(vfs.clone(), opts.clone()).unwrap();
     seed_user_table(
         &db,

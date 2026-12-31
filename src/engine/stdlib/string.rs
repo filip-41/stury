@@ -1248,42 +1248,56 @@ mod tests {
         view_str(col.row_view(row)?)
     }
 
-    #[test]
-    fn replace_growth_bomb_returns_oom_without_huge_alloc() {
-        let a_big = "a".repeat(100_000);
-        let b_big = "b".repeat(100_000);
-        let args = [
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::Constant {
-                    value: ScalarValue::Utf8(a_big),
-                    len: 1,
-                },
-            ),
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::Constant {
-                    value: ScalarValue::Utf8(String::from("a")),
-                    len: 1,
-                },
-            ),
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::Constant {
-                    value: ScalarValue::Utf8(b_big),
-                    len: 1,
-                },
-            ),
-        ];
-        let ctx = EvalContext {
+    fn const_str(s: impl Into<String>, len: usize) -> ColumnVector<'static> {
+        ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::Constant {
+                value: ScalarValue::Utf8(s.into()),
+                len,
+            },
+        )
+    }
+
+    fn const_i64(v: i64, len: usize) -> ColumnVector<'static> {
+        ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::Constant {
+                value: ScalarValue::Int64(v),
+                len,
+            },
+        )
+    }
+
+    fn utf8_col(vals: &[Option<&str>]) -> ColumnVector<'static> {
+        let scalars: Vec<ScalarValue> = vals
+            .iter()
+            .map(|o| match o {
+                Some(s) => ScalarValue::Utf8(String::from(*s)),
+                None => ScalarValue::Null,
+            })
+            .collect();
+        ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap()
+    }
+
+    fn sql_ctx(row_count: usize) -> EvalContext<'static> {
+        EvalContext {
             dialect: EvalDialect::Sql3vl,
-            row_count: 1,
+            row_count,
             arg_errors: &[],
             intervals: &[],
-        };
+        }
+    }
+
+    #[test]
+    fn replace_growth_bomb_returns_oom_without_huge_alloc() {
+        let args = [
+            const_str("a".repeat(100_000), 1),
+            const_str("a", 1),
+            const_str("b".repeat(100_000), 1),
+        ];
         let mut pol = ErrorPolicy::FailFast;
         assert!(matches!(
-            dispatch_builtin(BuiltinId::Replace, &args, &ctx, &mut pol),
+            dispatch_builtin(BuiltinId::Replace, &args, &sql_ctx(1), &mut pol),
             Err(EngineError::OutOfMemory)
         ));
     }
@@ -1305,37 +1319,14 @@ mod tests {
 
     #[test]
     fn string_builtins_large_i64_indices_and_repeat_cap() {
-        let mk_str = |s: &str| {
-            ColumnVector::new(
-                LogicalType::Utf8,
-                ColumnData::Constant {
-                    value: ScalarValue::Utf8(String::from(s)),
-                    len: 1,
-                },
-            )
-        };
-        let mk_i64 = |v: i64| {
-            ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::Constant {
-                    value: ScalarValue::Int64(v),
-                    len: 1,
-                },
-            )
-        };
-        let ctx = EvalContext {
-            dialect: EvalDialect::Sql3vl,
-            row_count: 1,
-            arg_errors: &[],
-            intervals: &[],
-        };
+        let ctx = sql_ctx(1);
         let mut pol = ErrorPolicy::FailFast;
 
         let big = (1i64 << 32) + 1;
         assert!(matches!(
             dispatch_builtin(
                 BuiltinId::Repeat,
-                &[mk_str("a"), mk_i64(big)],
+                &[const_str("a", 1), const_i64(big, 1)],
                 &ctx,
                 &mut pol
             ),
@@ -1344,7 +1335,7 @@ mod tests {
 
         let sub = dispatch_builtin(
             BuiltinId::Substr,
-            &[mk_str("abc"), mk_i64(big), mk_i64(2)],
+            &[const_str("abc", 1), const_i64(big, 1), const_i64(2, 1)],
             &ctx,
             &mut pol,
         )
@@ -1353,7 +1344,11 @@ mod tests {
 
         let sub_take = dispatch_builtin(
             BuiltinId::Substr,
-            &[mk_str("abc"), mk_i64(1), mk_i64(1i64 << 32)],
+            &[
+                const_str("abc", 1),
+                const_i64(1, 1),
+                const_i64(1i64 << 32, 1),
+            ],
             &ctx,
             &mut pol,
         )
@@ -1362,7 +1357,7 @@ mod tests {
 
         let sp_pos = dispatch_builtin(
             BuiltinId::SplitPart,
-            &[mk_str("a,b,c"), mk_str(","), mk_i64(big)],
+            &[const_str("a,b,c", 1), const_str(",", 1), const_i64(big, 1)],
             &ctx,
             &mut pol,
         )
@@ -1371,7 +1366,7 @@ mod tests {
 
         let sp_neg = dispatch_builtin(
             BuiltinId::SplitPart,
-            &[mk_str("a,b,c"), mk_str(","), mk_i64(-big)],
+            &[const_str("a,b,c", 1), const_str(",", 1), const_i64(-big, 1)],
             &ctx,
             &mut pol,
         )
@@ -1381,42 +1376,20 @@ mod tests {
 
     #[test]
     fn eval_search_unicode_case_fold_and_null_propagation() {
-        let docs = ColumnVector::try_from_scalars(
-            LogicalType::Utf8,
-            &[
-                ScalarValue::Utf8(String::from("Rust-2026: Über fast engine")),
-                ScalarValue::Utf8(String::from("rust only")),
-                ScalarValue::Null,
-            ],
+        let docs = utf8_col(&[Some("Rust-2026: Über fast engine"), Some("rust only"), None]);
+        let ctx = sql_ctx(3);
+        let mut pol = ErrorPolicy::FailFast;
+        let out = eval_search(
+            &[docs.clone(), const_str("RUST über 2026", 3)],
+            &ctx,
+            &mut pol,
         )
         .unwrap();
-        let query = ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::Constant {
-                value: ScalarValue::Utf8(String::from("RUST über 2026")),
-                len: 3,
-            },
-        );
-        let ctx = EvalContext {
-            dialect: EvalDialect::Sql3vl,
-            row_count: 3,
-            arg_errors: &[],
-            intervals: &[],
-        };
-        let mut pol = ErrorPolicy::FailFast;
-        let out = eval_search(&[docs.clone(), query], &ctx, &mut pol).unwrap();
         assert_eq!(out.slice_row_typed_scalar(0), ScalarValue::Bool(true));
         assert_eq!(out.slice_row_typed_scalar(1), ScalarValue::Bool(false));
         assert_eq!(out.slice_row_typed_scalar(2), ScalarValue::Null);
 
-        let empty_q = ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::Constant {
-                value: ScalarValue::Utf8(String::from("!!!")),
-                len: 3,
-            },
-        );
-        let out_empty = eval_search(&[docs, empty_q], &ctx, &mut pol).unwrap();
+        let out_empty = eval_search(&[docs, const_str("!!!", 3)], &ctx, &mut pol).unwrap();
         assert_eq!(
             out_empty.slice_row_typed_scalar(0),
             ScalarValue::Bool(false)
@@ -1432,14 +1405,7 @@ mod tests {
     fn eval_regexp_nullable_const_and_dynamic_cache_reuse() {
         use crate::model::columnar::ValidityBitmap;
 
-        let hay = ColumnVector::try_from_scalars(
-            LogicalType::Utf8,
-            &[
-                ScalarValue::Utf8(String::from("a1-b2")),
-                ScalarValue::Utf8(String::from("x,y")),
-            ],
-        )
-        .unwrap();
+        let hay = utf8_col(&[Some("a1-b2"), Some("x,y")]);
         // Constant column with all-null validity bitmap carrying an invalid regex payload
         // must NOT fail eager compilation in `const_str_arg`.
         let null_const_pat = ColumnVector::with_validity(
@@ -1450,26 +1416,14 @@ mod tests {
             },
             Some(ValidityBitmap::all_null(2)),
         );
-        let ctx = EvalContext {
-            dialect: EvalDialect::Sql3vl,
-            row_count: 2,
-            arg_errors: &[],
-            intervals: &[],
-        };
+        let ctx = sql_ctx(2);
         let mut pol = ErrorPolicy::FailFast;
         let m_null = eval_regexp_matches(&[hay.clone(), null_const_pat], &ctx, &mut pol).unwrap();
         assert_eq!(m_null.slice_row_typed_scalar(0), ScalarValue::Null);
         assert_eq!(m_null.slice_row_typed_scalar(1), ScalarValue::Null);
 
         // Dynamic patterns across rows reuse `BatchRegexCache`'s PikeVM Cache via `reset`.
-        let dyn_pat = ColumnVector::try_from_scalars(
-            LogicalType::Utf8,
-            &[
-                ScalarValue::Utf8(String::from("([a-z])([0-9])")),
-                ScalarValue::Utf8(String::from(",*")),
-            ],
-        )
-        .unwrap();
+        let dyn_pat = utf8_col(&[Some("([a-z])([0-9])"), Some(",*")]);
         let m_dyn = eval_regexp_matches(&[hay.clone(), dyn_pat.clone()], &ctx, &mut pol).unwrap();
         assert_eq!(m_dyn.slice_row_typed_scalar(0), ScalarValue::Bool(true));
         assert_eq!(m_dyn.slice_row_typed_scalar(1), ScalarValue::Bool(true));
@@ -1488,31 +1442,16 @@ mod tests {
     fn eval_regexp_honors_arg_errors_and_capture_policy() {
         use crate::engine::filter::ErrorMask;
 
-        let hay = ColumnVector::try_from_scalars(
-            LogicalType::Utf8,
-            &[
-                ScalarValue::Utf8(String::from("abc")),
-                ScalarValue::Utf8(String::from("def")),
-            ],
-        )
-        .unwrap();
-        let bad_pat = ColumnVector::new(
-            LogicalType::Utf8,
-            ColumnData::Constant {
-                value: ScalarValue::Utf8(String::from("[bad")),
-                len: 2,
-            },
-        );
+        let hay = utf8_col(&[Some("abc"), Some("def")]);
+        let bad_pat = const_str("[bad", 2);
         // Upstream error on constant pattern arg row 0 must disable eager const compilation
         // and propagate row 0's upstream error code while capturing row 1's invalid regex.
         let mut pat_err = ErrorMask::new(2);
         pat_err.set_error(0, EvalErrorCode::DivisionByZero);
         let arg_errors = [ErrorMask::new(2), pat_err];
         let ctx = EvalContext {
-            dialect: EvalDialect::Sql3vl,
-            row_count: 2,
             arg_errors: &arg_errors,
-            intervals: &[],
+            ..sql_ctx(2)
         };
         let mut out_err = ErrorMask::new(2);
         let mut pol = ErrorPolicy::Capture(&mut out_err);

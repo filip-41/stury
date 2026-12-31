@@ -479,23 +479,18 @@ fn max_dir_segment_id(dir_names: &[String]) -> SegmentId {
         .unwrap_or(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_runtime_from_recovered(
     rec: RecoveredState,
+    slot: SuperblockSlot,
+    next_file_id: SegmentId,
     lock: Option<Box<dyn StoreLock>>,
     gc_read_lock: Option<Box<dyn StoreLock>>,
     current_file: Option<Box<dyn StoreFile>>,
     wal: Option<BlockLogWriter>,
     active_vlog: Option<VLogWriter>,
     pending_maint_edits: Vec<VersionEdit>,
-) -> (
-    WriterRuntime,
-    CatalogState,
-    CowBTreeStore,
-    CowRoots,
-    u64,
-    CommitSeq,
-    TxId,
-) {
+) -> (WriterState, TxId) {
     let mut sidx_readers = rec.sidx_readers;
     sidx_readers.retain(|id, _| rec.catalog.sidx_segments.contains_key(id));
     let mut rt = WriterRuntime {
@@ -532,12 +527,17 @@ fn build_runtime_from_recovered(
         rec.redo_sec_bytes,
     );
     (
-        rt,
-        rec.catalog,
-        rec.btree,
-        rec.roots,
-        rec.live_rows,
-        rec.pub_seq,
+        WriterState {
+            index_allocated_pages: slot.index_allocated_pages,
+            current_slot: slot,
+            catalog: rec.catalog,
+            btree: rec.btree,
+            roots: rec.roots,
+            next_file_id,
+            live_rows: rec.live_rows,
+            published_seq: rec.pub_seq,
+            rt,
+        },
         rec.next_tx_id,
     )
 }
@@ -690,28 +690,18 @@ impl DbEngine {
             }
         }
 
-        let (rt, catalog, btree, roots, live_rows, pub_seq, next_tx_id) =
-            build_runtime_from_recovered(
-                rec,
-                lock,
-                gc_read_lock,
-                current_file,
-                wal_writer,
-                active_vlog,
-                pending_maint_edits,
-            );
-        let ws = WriterState {
-            index_allocated_pages: slot.index_allocated_pages,
-            current_slot: slot,
-            catalog,
-            btree,
-            roots,
+        let (ws, next_tx_id) = build_runtime_from_recovered(
+            rec,
+            slot,
             next_file_id,
-            live_rows,
-            published_seq: pub_seq,
-            rt,
-        };
-        let ro = opts.read_only;
+            lock,
+            gc_read_lock,
+            current_file,
+            wal_writer,
+            active_vlog,
+            pending_maint_edits,
+        );
+        let (pub_seq, ro) = (ws.published_seq, opts.read_only);
         let eng = Self::finish_open(
             vfs,
             opts,
@@ -729,6 +719,7 @@ impl DbEngine {
                     ws.index_allocated_pages,
                     None,
                     false,
+                    true,
                 )
             })?;
         }
@@ -788,16 +779,19 @@ impl DbEngine {
                 return Ok(false);
             }
             let gc_read_lock = ws.rt._gc_read_lock.take();
-            let (new_rt, catalog, btree, roots, live_rows, pub_seq, _) =
-                build_runtime_from_recovered(rec, None, gc_read_lock, None, None, None, Vec::new());
-            ws.current_slot = slot;
-            ws.catalog = catalog;
-            ws.btree = btree;
-            ws.roots = roots;
-            ws.index_allocated_pages = slot.index_allocated_pages;
-            ws.live_rows = live_rows;
-            ws.published_seq = pub_seq;
-            ws.rt = new_rt;
+            let (new_ws, _) = build_runtime_from_recovered(
+                rec,
+                slot,
+                ws.next_file_id,
+                None,
+                gc_read_lock,
+                None,
+                None,
+                None,
+                Vec::new(),
+            );
+            let pub_seq = new_ws.published_seq;
+            *ws = new_ws;
 
             self.advance_logical_clock(slot.logical_clock_watermark);
             self.publish_view(ws);

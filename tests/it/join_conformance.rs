@@ -272,7 +272,7 @@ fn all_ten_join_kinds_match_reference() {
     // Verify `Single` succeeds cleanly when build keys are unique (0 or 1 match per probe row).
     let unique_right = make_i64_pair_batch(&[(Some(2), 200), (Some(3), 300)]);
     let single_spec = JoinSpec::new(JoinKind::Single, vec![0], vec![0]);
-    let (single_out, _) = hash_join_batches(
+    let (single_out, _) = hj_inline(
         &[lb],
         &schema,
         &[unique_right],
@@ -280,10 +280,7 @@ fn all_ten_join_kinds_match_reference() {
         &single_spec,
         &pool,
         7,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .expect("unique Single join succeeds");
+    );
     assert_eq!(collect_rows(&single_out).len(), left_rows.len());
 }
 
@@ -307,18 +304,7 @@ fn multi_key_mark_join_3vl_with_partial_nulls_and_residual_predicate() {
     ]);
     let pool = BudgetPool::new(usize::MAX, None);
     let spec = JoinSpec::new(JoinKind::Mark, vec![0, 1], vec![0, 1]);
-    let (out, _) = hash_join_batches(
-        &[left],
-        &schema,
-        &[right],
-        &schema,
-        &spec,
-        &pool,
-        99,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let (out, _) = hj_inline(&[left], &schema, &[right], &schema, &spec, &pool, 99);
     let rows = collect_rows(&out);
     let marks: Vec<ScalarValue> = rows.iter().map(|r| r[3].clone()).collect();
     assert_eq!(
@@ -341,18 +327,7 @@ fn multi_key_mark_join_3vl_with_partial_nulls_and_residual_predicate() {
     let (rc1, rc3) = (ra.col(ColId(1)), ra.col(ColId(3)));
     let rid = ra.binary(BinaryOp::Lt, rc1, rc3);
     let res_spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_residual_arena(ra, rid);
-    let (res_out, _) = hash_join_batches(
-        &[l2],
-        &s2,
-        &[r2],
-        &s2,
-        &res_spec,
-        &pool,
-        11,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    let (res_out, _) = hj_inline(&[l2], &s2, &[r2], &s2, &res_spec, &pool, 11);
     let rrows = collect_rows(&res_out);
     assert_eq!(rrows.len(), 1);
     assert_eq!(rrows[0][1], ScalarValue::Int64(50));
@@ -402,7 +377,7 @@ fn perfect_array_vs_unchained_table_selection_and_parity() {
             .map(|i| (Some((i % 600) * 10_000), i))
             .collect::<Vec<_>>(),
     );
-    let (d_out, _) = hash_join_batches(
+    let (d_out, _) = hj_inline(
         &[dense_probe],
         &schema,
         &[dense_build],
@@ -410,11 +385,8 @@ fn perfect_array_vs_unchained_table_selection_and_parity() {
         &spec,
         &pool,
         17,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
-    let (s_out, _) = hash_join_batches(
+    );
+    let (s_out, _) = hj_inline(
         &[sparse_probe],
         &schema,
         &[sparse_build],
@@ -422,10 +394,7 @@ fn perfect_array_vs_unchained_table_selection_and_parity() {
         &spec,
         &pool,
         17,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     assert_eq!(collect_rows(&d_out).len(), collect_rows(&s_out).len());
 }
 
@@ -469,7 +438,7 @@ fn grace_probe_and_spill_95pct_skew_matches_in_memory_without_oom_or_leak() {
         JoinKind::Anti,
     ] {
         let spec = JoinSpec::new(kind, vec![0], vec![0]);
-        let (expected_batches, _) = hash_join_batches(
+        let (expected_batches, _) = hj_inline(
             std::slice::from_ref(&lb),
             &schema,
             std::slice::from_ref(&rb),
@@ -477,16 +446,13 @@ fn grace_probe_and_spill_95pct_skew_matches_in_memory_without_oom_or_leak() {
             &spec,
             &mem_pool,
             123,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        );
 
         let spill_io = Arc::new(MemSpillIo::new(64 * 1024 * 1024));
         // Tight 128 KiB budget forces Grace spill AND >= 80% skew horizontal chunk-sliced rounds!
         let tight_pool =
             BudgetPool::new(128 * 1024, Some(Arc::clone(&spill_io) as Arc<dyn SpillIo>));
-        let (spilled_batches, stats) = hash_join_batches(
+        let (spilled_batches, stats) = hj_inline(
             std::slice::from_ref(&lb),
             &schema,
             std::slice::from_ref(&rb),
@@ -494,10 +460,7 @@ fn grace_probe_and_spill_95pct_skew_matches_in_memory_without_oom_or_leak() {
             &spec,
             &tight_pool,
             123,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .expect("95% skew spill join must complete without OOM");
+        );
 
         assert!(stats.spilled_bytes > 0, "expected spill for {kind:?}");
         assert!(
@@ -704,10 +667,7 @@ fn dynamic_filter_parquet_and_csv_pushdown_and_pipeline_dag_parity() {
         DynamicFilterConfig::default(),
         None,
     );
-    let probe_col = ColumnVector::new(
-        LogicalType::Int64,
-        ColumnData::FlatI64((0..4_096).map(|i| (i % 500) * 10).collect()),
-    );
+    let probe_col = col_i64((0..4_096).map(|i| (i % 500) * 10).collect());
     let mut sel = Vec::new();
     all_hit_df.eval_column(&probe_col, None, 4_096, &mut sel, Some(&mut gate));
     assert!(gate.is_bypassed());
@@ -741,9 +701,9 @@ fn sketches_ungrouped_grouped_parallel_and_external_spill_parity() {
     ];
     let batch = VectorBatch::dense(
         vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(grp_vals)),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(int_vals)),
-            ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(flt_vals)),
+            col_i64(grp_vals),
+            col_i64(int_vals),
+            col_f64(flt_vals),
             ColumnVector::new(
                 LogicalType::Utf8,
                 ColumnData::StringView {
@@ -971,16 +931,10 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
     // row 2: k=2, v=20
     // row 3: k=2, v=30
     // row 4: k=5, v=40
-    let mut v_bm = ValidityBitmap::all_valid(5);
-    v_bm.set_null(1);
     let batch = VectorBatch::dense(
         vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 1, 2, 2, 5])),
-            ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(vec![10, 0, 20, 30, 40]),
-                Some(v_bm),
-            ),
+            col_i64(vec![1, 1, 2, 2, 5]),
+            col_i64_opt(&[Some(10), None, Some(20), Some(30), Some(40)]),
         ],
         5,
         0,
@@ -1096,7 +1050,7 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
                 LogicalType::Date32,
                 ColumnData::FlatI32(vec![19_388, 19_416, 19_417]),
             ),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 10, 100])),
+            col_i64(vec![1, 10, 100]),
         ],
         3,
         0,
@@ -1133,7 +1087,7 @@ fn window_groups_exclude_ignore_nulls_and_interval_range() {
     let ts_batch = VectorBatch::dense(
         vec![
             ColumnVector::new(ts_ty, ColumnData::FlatI64(vec![100, 105, 111, 120])),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 4, 8])),
+            col_i64(vec![1, 2, 4, 8]),
         ],
         4,
         0,
@@ -1322,22 +1276,8 @@ fn cross_type_numeric_and_temporal_hash_join_equality() {
 #[test]
 fn semi_join_exact_dynamic_filter_cross_type_and_nan_bounds() {
     let pool = BudgetPool::new(usize::MAX, None);
-    let rb_i64 = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![1, 2, 3]),
-        )],
-        3,
-        0,
-    );
-    let lb_f64 = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Float64,
-            ColumnData::FlatF64(vec![1.0, 999.0]),
-        )],
-        2,
-        0,
-    );
+    let rb_i64 = VectorBatch::dense(vec![col_i64(vec![1, 2, 3])], 3, 0);
+    let lb_f64 = VectorBatch::dense(vec![col_f64(vec![1.0, 999.0])], 2, 0);
     let spec_semi = JoinSpec::new(JoinKind::Semi, vec![0], vec![0]).with_dynamic_filter(
         DynamicFilterPushdown {
             enabled: true,
@@ -1375,14 +1315,7 @@ fn semi_join_exact_dynamic_filter_cross_type_and_nan_bounds() {
     assert!(collect_rows(&out_d).is_empty());
 
     // Build column containing NaN must not emit NaN bounds in DynamicFilter.
-    let rb_nan = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Float64,
-            ColumnData::FlatF64(vec![1.0, f64::NAN, 10.0]),
-        )],
-        3,
-        0,
-    );
+    let rb_nan = VectorBatch::dense(vec![col_f64(vec![1.0, f64::NAN, 10.0])], 3, 0);
     let spec_in = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_dynamic_filter(
         DynamicFilterPushdown {
             enabled: true,
@@ -1599,7 +1532,7 @@ fn skew_horizontal_delim_joins_and_parallel_left_delim_probe() {
 
     for kind in [JoinKind::LeftDelim, JoinKind::RightDelim] {
         let spec = JoinSpec::new(kind, vec![0], vec![0]);
-        let (exp, _) = hash_join_batches(
+        let (exp, _) = hj_inline(
             std::slice::from_ref(&lb),
             &schema,
             std::slice::from_ref(&rb),
@@ -1607,11 +1540,8 @@ fn skew_horizontal_delim_joins_and_parallel_left_delim_probe() {
             &spec,
             &mem_pool,
             51,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
-        let (got, stats) = hash_join_batches(
+        );
+        let (got, stats) = hj_inline(
             std::slice::from_ref(&lb),
             &schema,
             std::slice::from_ref(&rb),
@@ -1619,10 +1549,7 @@ fn skew_horizontal_delim_joins_and_parallel_left_delim_probe() {
             &spec,
             &tight_pool,
             51,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        );
         assert!(
             stats.horizontal_skew_rounds >= 1,
             "expected horizontal skew round for {kind:?}"
@@ -1688,7 +1615,7 @@ fn window_calendar_month_timestamp_range_clamping_and_saturation() {
                 ts_ty.clone(),
                 ColumnData::FlatI64(vec![1_709_208_000, 1_711_843_199, 1_711_843_200]),
             ),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 10, 100])),
+            col_i64(vec![1, 10, 100]),
         ],
         3,
         0,
@@ -1725,7 +1652,7 @@ fn window_calendar_month_timestamp_range_clamping_and_saturation() {
     let extreme_batch = VectorBatch::dense(
         vec![
             ColumnVector::new(ts_ty, ColumnData::FlatI64(vec![1_700_000_000])),
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![7])),
+            col_i64(vec![7]),
         ],
         1,
         0,
@@ -1783,13 +1710,7 @@ fn grouping_sets_duplicate_columns_and_bitmask_limit() {
         vec![AggOp::Grouping(0)],
         vec![wide_gb, vec![]],
     );
-    let wide_batch = VectorBatch::dense(
-        (0..64)
-            .map(|_| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])))
-            .collect(),
-        1,
-        0,
-    );
+    let wide_batch = VectorBatch::dense((0..64).map(|_| col_i64(vec![1])).collect(), 1, 0);
     let err = aggregate_batches(
         &[wide_batch],
         &wide_schema,
@@ -1824,7 +1745,7 @@ fn join_large_batch_exceeding_batch_size_preserves_all_rows() {
                 enabled: true,
                 high_penalty_pushdown: false,
             });
-        let (out, _) = hash_join_batches(
+        let (out, _) = hj_inline(
             std::slice::from_ref(&lb),
             &schema,
             std::slice::from_ref(&rb),
@@ -1832,10 +1753,7 @@ fn join_large_batch_exceeding_batch_size_preserves_all_rows() {
             &spec,
             &pool,
             61,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        );
         assert_eq!(
             collect_rows(&out).len(),
             n,
@@ -1851,7 +1769,7 @@ fn join_large_batch_exceeding_batch_size_preserves_all_rows() {
     let (rc1, rc3) = (ra.col(ColId(1)), ra.col(ColId(3)));
     let rid = ra.binary(BinaryOp::Gt, rc1, rc3);
     let spec_res = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_residual_arena(ra, rid);
-    let (out_res, _) = hash_join_batches(
+    let (out_res, _) = hj_inline(
         &[single_probe],
         &schema,
         &[rb_many],
@@ -1859,10 +1777,7 @@ fn join_large_batch_exceeding_batch_size_preserves_all_rows() {
         &spec_res,
         &pool,
         67,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     assert_eq!(collect_rows(&out_res).len(), n);
 }
 
@@ -2031,12 +1946,9 @@ fn decimal_zero_extreme_scale_and_repeated_nan_dedup_edge_cases() {
             dec_ty.clone(),
             ColumnData::FlatI128(vec![0, 1]),
         ));
-        let right_batch = one_col(ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![0, 5]),
-        ));
+        let right_batch = one_col(col_i64(vec![0, 5]));
         let spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]);
-        let (out, _) = hash_join_batches(
+        let (out, _) = hj_inline(
             &[left_batch],
             &[dec_ty],
             &[right_batch],
@@ -2044,10 +1956,7 @@ fn decimal_zero_extreme_scale_and_repeated_nan_dedup_edge_cases() {
             &spec,
             &pool,
             13,
-            &InlineExecutor,
-            &NeverCancel,
-        )
-        .unwrap();
+        );
         let rows = collect_rows(&out);
         assert_eq!(
             rows.len(),
@@ -2058,10 +1967,7 @@ fn decimal_zero_extreme_scale_and_repeated_nan_dedup_edge_cases() {
     }
 
     // 2. Repeated Float64(NaN) build keys must deduplicate in Tier 1 exact list (not bloat to Tier 2).
-    let nans = one_col(ColumnVector::new(
-        LogicalType::Float64,
-        ColumnData::FlatF64(vec![f64::NAN; 200]),
-    ));
+    let nans = one_col(col_f64(vec![f64::NAN; 200]));
     let spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_dynamic_filter(
         DynamicFilterPushdown {
             enabled: true,
@@ -2096,7 +2002,7 @@ fn decimal_zero_extreme_scale_and_repeated_nan_dedup_edge_cases() {
             high_penalty_pushdown: false,
         },
     );
-    let (semi_out, _) = hash_join_batches(
+    let (semi_out, _) = hj_inline(
         &[l_dates],
         &[LogicalType::Date32],
         &[r_dates],
@@ -2104,10 +2010,7 @@ fn decimal_zero_extreme_scale_and_repeated_nan_dedup_edge_cases() {
         &spec_semi,
         &pool,
         19,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     assert_eq!(
         collect_rows(&semi_out),
         vec![vec![ScalarValue::Date32(5000)]]
@@ -2522,10 +2425,7 @@ fn decimal_flat_i128_parallel_row_store_and_inline_hash_join_parity() {
     let n = 8_200usize;
     let build_dense = VectorBatch::dense(
         vec![
-            ColumnVector::new(
-                LogicalType::Int64,
-                ColumnData::FlatI64((0..n as i64).collect()),
-            ),
+            col_i64((0..n as i64).collect()),
             ColumnVector::new(
                 dec10_2.clone(),
                 ColumnData::FlatI128((0..n as i128).map(|i| i * 100 + 25).collect()),
@@ -2534,14 +2434,7 @@ fn decimal_flat_i128_parallel_row_store_and_inline_hash_join_parity() {
         n,
         0,
     );
-    let probe_dense = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![0, 4096, 8199]),
-        )],
-        3,
-        0,
-    );
+    let probe_dense = VectorBatch::dense(vec![col_i64(vec![0, 4096, 8199])], 3, 0);
     let pool = BudgetPool::new(usize::MAX, None);
     let exec = ThreadPoolExecutor::new(2);
     let spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]);
@@ -2570,21 +2463,14 @@ fn decimal_flat_i128_parallel_row_store_and_inline_hash_join_parity() {
     // 2. Sparse Int64 keys with Decimal(10, 2) in FlatI128 must not hit inline-layout mismatch.
     let build_sparse = VectorBatch::dense(
         vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0, 2_000_000])),
+            col_i64(vec![0, 2_000_000]),
             ColumnVector::new(dec10_2, ColumnData::FlatI128(vec![1234, 5678])),
         ],
         2,
         0,
     );
-    let probe_sparse = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![0, 2_000_000]),
-        )],
-        2,
-        0,
-    );
-    let (sparse_out, _) = hash_join_batches(
+    let probe_sparse = VectorBatch::dense(vec![col_i64(vec![0, 2_000_000])], 2, 0);
+    let (sparse_out, _) = hj_inline(
         &[probe_sparse],
         &probe_schema,
         &[build_sparse],
@@ -2592,10 +2478,7 @@ fn decimal_flat_i128_parallel_row_store_and_inline_hash_join_parity() {
         &spec,
         &pool,
         19,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     let mut srows = collect_rows(&sparse_out);
     srows.sort_by_key(|r| match r[0] {
         ScalarValue::Int64(k) => k,
@@ -2611,28 +2494,11 @@ fn grace_spill_mark_join_preserves_null_marks_with_build_null() {
     // Single-key non-residual Mark join under Grace spill must mark every unmatched
     // non-NULL probe row as NULL (UNKNOWN) whenever ANY build partition contains a NULL key.
     let probe_keys: Vec<i64> = (0..500).map(|i| i * 2).collect();
-    let probe_batch = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(probe_keys),
-        )],
-        500,
-        0,
-    );
+    let probe_batch = VectorBatch::dense(vec![col_i64(probe_keys)], 500, 0);
 
-    let mut build_keys: Vec<i64> = (0..1200).map(|i| i * 2 + 1).collect();
-    build_keys.push(0);
-    let mut build_bm = ValidityBitmap::all_valid(1201);
-    build_bm.set_null(1200);
-    let build_batch = VectorBatch::dense(
-        vec![ColumnVector::with_validity(
-            LogicalType::Int64,
-            ColumnData::FlatI64(build_keys),
-            Some(build_bm),
-        )],
-        1201,
-        0,
-    );
+    let mut build_keys: Vec<Option<i64>> = (0..1200).map(|i| Some(i * 2 + 1)).collect();
+    build_keys.push(None);
+    let build_batch = VectorBatch::dense(vec![col_i64_opt(&build_keys)], 1201, 0);
 
     let schema = [LogicalType::Int64];
     let spec = JoinSpec::new(JoinKind::Mark, vec![0], vec![0]);
@@ -2651,7 +2517,7 @@ fn grace_spill_mark_join_preserves_null_marks_with_build_null() {
     };
 
     let mem_pool = BudgetPool::new(16 * 1024 * 1024, None);
-    let (mem_out, _) = hash_join_batches(
+    let (mem_out, _) = hj_inline(
         std::slice::from_ref(&probe_batch),
         &schema,
         std::slice::from_ref(&build_batch),
@@ -2659,15 +2525,12 @@ fn grace_spill_mark_join_preserves_null_marks_with_build_null() {
         &spec,
         &mem_pool,
         42,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     assert_eq!(count_marks(&mem_out), (0, 0, 500));
 
     let spill_io: Arc<dyn SpillIo> = Arc::new(MemSpillIo::new(16 * 1024 * 1024));
     let spill_pool = BudgetPool::new(48 * 1024, Some(spill_io));
-    let (spill_out, stats) = hash_join_batches(
+    let (spill_out, stats) = hj_inline(
         std::slice::from_ref(&probe_batch),
         &schema,
         std::slice::from_ref(&build_batch),
@@ -2675,10 +2538,7 @@ fn grace_spill_mark_join_preserves_null_marks_with_build_null() {
         &spec,
         &spill_pool,
         42,
-        &InlineExecutor,
-        &NeverCancel,
-    )
-    .unwrap();
+    );
     assert!(
         stats.spilled_bytes > 0,
         "expected Grace spill to engage, got stats={stats:?}"

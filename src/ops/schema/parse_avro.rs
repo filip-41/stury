@@ -21,7 +21,7 @@ use crate::model::{NodeKind as TapeKind, TreeTape};
 use super::ir::{
     ArraySpec, BinSpec, BinaryEncoding, Decimal128, NodeKind, ObjectSpec, PropEntry, SchemaDoc,
     SchemaLiteral, SchemaNodeId, SchemaType, StringFormat, WhiteSpaceMode, tape_children,
-    tape_obj_entries, tape_to_literal,
+    tape_obj_entries, tape_to_schema_lit,
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions};
 
@@ -111,13 +111,15 @@ impl<'a> AvroLowerer<'a> {
     }
 
     fn tape_to_literal(&mut self, idx: usize, depth: usize) -> Option<SchemaLiteral> {
-        tape_to_literal(
+        tape_to_schema_lit(
             self.tape,
             idx,
             depth,
             self.opts.max_depth,
             &mut self.scratch,
+            true,
         )
+        .ok()
     }
 
     fn push_str_format(&mut self, fmt: StringFormat) -> Result<SchemaNodeId, SchemaError> {

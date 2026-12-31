@@ -26,7 +26,7 @@ mod x86;
 
 use core::mem::MaybeUninit;
 
-use crate::kern::IsaTier;
+use crate::kern::{IsaTier, odd_backslash_escape};
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) use neon::Arm64Neon;
@@ -347,18 +347,9 @@ pub(super) unsafe fn eq_bytes_up_to_16_gpr(a: *const u8, b: *const u8, n: usize)
 /// Branchless odd-backslash escape mask over 64 bytes (`prev_odd` carries 0 or 1 across blocks).
 #[inline(always)]
 #[must_use]
-pub(crate) const fn escaped_mask(mut slash: u64, prev_odd: &mut u64) -> u64 {
-    let odd = *prev_odd;
-    slash &= !odd;
-    const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
-    const ODD_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA;
-    let starts = slash & !(slash << 1);
-    let even_starts = starts & EVEN_BITS;
-    let odd_starts = starts & ODD_BITS;
-    let even_runs = (even_starts.wrapping_add(slash) ^ slash) & ODD_BITS;
-    let odd_runs = (odd_starts.wrapping_add(slash) ^ slash) & EVEN_BITS;
-    let escaped = even_runs | odd_runs | odd;
-    *prev_odd = (slash & !escaped) >> 63;
+pub(crate) const fn escaped_mask(slash: u64, prev_odd: &mut u64) -> u64 {
+    let (escaped, next_odd) = odd_backslash_escape(slash, *prev_odd);
+    *prev_odd = next_odd;
     escaped
 }
 
@@ -663,13 +654,6 @@ macro_rules! call_tier_kernel {
     }};
 }
 
-/// Finds the first occurrence of `delim` in `src` using `memchr` (`tier` retained for API parity).
-#[inline(always)]
-#[must_use]
-pub(crate) fn memchr_delim_with_tier(src: &[u8], delim: u8, _tier: IsaTier) -> Option<usize> {
-    memchr::memchr(delim, src)
-}
-
 /// Runs Phase 1A structural chunk classification using an explicit [`IsaTier`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn scan_parallel_chunk_with_tier<const BUILD: bool>(
@@ -800,15 +784,7 @@ mod tests {
                 )
             };
             assert_eq!(m_got, m_want, "{tier:?} scan_number_block_masks mismatch");
-
-            let hay = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nbbbb";
-            assert_eq!(memchr_delim_with_tier(hay, b'\n', tier), Some(64));
-            assert_eq!(memchr_delim_with_tier(hay, 0x1E, tier), None);
         }
-        assert_eq!(
-            memchr_delim_with_tier(b"", b'\n', crate::kern::detect_tier()),
-            None
-        );
     }
 
     #[test]

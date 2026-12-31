@@ -25,12 +25,12 @@ use super::super::pipeline::{BatchSink, LockedSeqSink, SharedSeqSink};
 use super::super::sort::{copy_non_null_row_budgeted, flush_col_arena, push_default_slot};
 use super::super::unwrap_dict_type;
 use super::asof_keys::{
-    ArenaGatherCache, AsOfEntry24, EqKeyTier, HasHashKey, OrderKeyCategory, PackedRowRef,
-    PhysicalKeyDomain, PinnedBatchArena, build_qualified_mask, classify_eq_key_tier,
-    cmp_eq_rows_across, cmp_eq_rows_exact, cmp_order_scalars_strict, col_row_null_absent,
-    encode_eq32, encode_eq64, encode_order_key_u64, eq_rows_exact, for_each_mask_row,
-    for_each_matched_hash_group, gallop_advance_ge, gather_packed_column, gather_packed_pairs,
-    gather_packed_single, hash_eq_keys, mask_is_all_zero, resolve_hash_collisions,
+    ArenaGatherCache, AsOfEntry24, EqKeyTier, OrderKeyCategory, PackedRowRef, PhysicalKeyDomain,
+    PinnedBatchArena, build_qualified_mask, classify_eq_key_tier, cmp_eq_rows_across,
+    cmp_eq_rows_exact, cmp_order_scalars_strict, col_row_null_absent, encode_eq32, encode_eq64,
+    encode_order_key_u64, eq_rows_exact, for_each_mask_row, for_each_matched_hash_group,
+    gallop_advance_ge, gather_packed_column, gather_packed_pairs, gather_packed_single,
+    hash_eq_keys, impl_has_hash_key, mask_is_all_zero, resolve_hash_collisions,
     resolve_range_key_domain, try_for_each_mask_row, validate_generic_order_cols,
     validate_generic_order_scalar,
 };
@@ -662,24 +662,27 @@ const _: () = {
     assert!(core::mem::size_of::<RightInterval32>() == 32);
 };
 
-impl HasHashKey for RightInterval32 {
-    #[inline(always)]
-    fn hash_key(&self) -> u64 {
-        self.eq_key
-    }
-    #[inline(always)]
-    fn aux_tag(&self) -> u32 {
-        self.aux_tag
-    }
-    #[inline(always)]
-    fn row_ref(&self) -> PackedRowRef {
-        self.row_ref
-    }
-    #[inline(always)]
-    fn cmp_tie(&self, other: &Self) -> Ordering {
-        self.lo_key
-            .cmp(&other.lo_key)
-            .then_with(|| self.row_ref.0.cmp(&other.row_ref.0))
+impl_has_hash_key!(RightInterval32, eq_key, lo_key);
+
+#[derive(Clone, Copy)]
+struct RangeCtx<'a> {
+    l_arena: &'a PinnedBatchArena<'a>,
+    r_arena: &'a PinnedBatchArena<'a>,
+    spec: &'a JoinSpec,
+    l_col: usize,
+    r_lo_col: usize,
+    r_hi_col: Option<usize>,
+    r_ord: [usize; 2],
+    lo_inc: bool,
+    hi_inc: bool,
+    ineq_cmp: Option<AsofCmp>,
+    cancel: &'a dyn CancelToken,
+}
+
+impl RangeCtx<'_> {
+    #[inline]
+    fn r_ord_cols(&self) -> &[usize] {
+        &self.r_ord[..1 + usize::from(self.r_hi_col.is_some())]
     }
 }
 
@@ -873,46 +876,10 @@ fn sweep_range_group<L, R>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sweep_range_u64_group(
-    l_grp: &[AsOfEntry24],
-    r_grp: &[RightInterval32],
-    lo_inc: bool,
-    hi_inc: bool,
-    ineq_cmp: Option<AsofCmp>,
-    l_refs_buf: &mut Vec<PackedRowRef>,
-    r_refs_buf: &mut Vec<PackedRowRef>,
-    cancel: &dyn CancelToken,
-    emit: &mut RangeOutputEmitter<'_>,
-    sink: &mut dyn BatchSink,
-) -> Result<(), EngineError> {
-    sweep_range_group(
-        l_grp,
-        r_grp,
-        lo_inc,
-        hi_inc,
-        ineq_cmp,
-        l_refs_buf,
-        r_refs_buf,
-        cancel,
-        emit,
-        sink,
-        |l| l.row_ref,
-        |r| r.row_ref,
-        |l, r| l.order_key.cmp(&r.lo_key),
-        |l, r| l.order_key.cmp(&r.hi_key),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 fn sweep_range_partition_u64(
+    ctx: RangeCtx<'_>,
     mut lp: Vec<AsOfEntry24>,
     mut rp: Vec<RightInterval32>,
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    spec: &JoinSpec,
-    lo_inc: bool,
-    hi_inc: bool,
-    ineq_cmp: Option<AsofCmp>,
     is_hashed: bool,
     l_scratch: &mut Vec<AsOfEntry24>,
     scratch_cap_limit: usize,
@@ -920,10 +887,19 @@ fn sweep_range_partition_u64(
     release_l_scratch: usize,
     l_refs_buf: &mut Vec<PackedRowRef>,
     r_refs_buf: &mut Vec<PackedRowRef>,
-    cancel: &dyn CancelToken,
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
+    let RangeCtx {
+        l_arena,
+        r_arena,
+        spec,
+        lo_inc,
+        hi_inc,
+        ineq_cmp,
+        cancel,
+        ..
+    } = ctx;
     let part_bytes = lp
         .len()
         .saturating_mul(core::mem::size_of::<AsOfEntry24>())
@@ -975,9 +951,21 @@ fn sweep_range_partition_u64(
                     return Err(EngineError::Cancelled);
                 }
                 if let Some(r_grp) = r_grp {
-                    sweep_range_u64_group(
-                        l_grp, r_grp, lo_inc, hi_inc, ineq_cmp, l_refs_buf, r_refs_buf, cancel,
-                        emit, sink,
+                    sweep_range_group(
+                        l_grp,
+                        r_grp,
+                        lo_inc,
+                        hi_inc,
+                        ineq_cmp,
+                        l_refs_buf,
+                        r_refs_buf,
+                        cancel,
+                        emit,
+                        sink,
+                        |l| l.row_ref,
+                        |r| r.row_ref,
+                        |l, r| l.order_key.cmp(&r.lo_key),
+                        |l, r| l.order_key.cmp(&r.hi_key),
                     )?;
                 }
                 Ok(())
@@ -998,26 +986,29 @@ fn sweep_range_partition_u64(
 
 #[allow(clippy::too_many_arguments)]
 fn execute_range_primitive_u64(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
+    ctx: RangeCtx<'_>,
     flat_left: &[LogicalType],
     flat_right: &[LogicalType],
-    spec: &JoinSpec,
-    l_col: usize,
-    r_lo_col: usize,
-    r_hi_col: Option<usize>,
-    lo_inc: bool,
-    hi_inc: bool,
-    ineq_cmp: Option<AsofCmp>,
     domain: PhysicalKeyDomain,
     eq_tier: EqKeyTier,
     seed: u64,
     sweep_res: &mut MemoryReservation,
     exec: &dyn Executor,
-    cancel: &dyn CancelToken,
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
+    let RangeCtx {
+        l_arena,
+        r_arena,
+        spec,
+        l_col,
+        r_lo_col,
+        r_hi_col,
+        lo_inc,
+        hi_inc,
+        cancel,
+        ..
+    } = ctx;
     let has_eq = eq_tier != EqKeyTier::None;
     let is_hashed = eq_tier == EqKeyTier::Hashed;
     let total = l_arena.total_rows().max(r_arena.total_rows());
@@ -1068,10 +1059,7 @@ fn execute_range_primitive_u64(
         aux_tag: 0,
     };
     let mut r_sb = ScatterBufs::new(num_parts, zero_r, r_arena.total_rows());
-    let ord_cols_r: &[usize] = match r_hi_col {
-        Some(hc) => &[r_lo_col, hc],
-        None => &[r_lo_col],
-    };
+    let ord_cols_r = ctx.r_ord_cols();
     for (bi, b) in r_arena.batches().iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
@@ -1161,10 +1149,7 @@ fn execute_range_primitive_u64(
             drop(l_parts);
             drop(r_parts);
             sweep_res.release_all();
-            return execute_range_bnl_zoned_u64(
-                l_arena, r_arena, spec, l_col, r_lo_col, r_hi_col, lo_inc, hi_inc, ineq_cmp,
-                domain, cancel, emit, sink,
-            );
+            return execute_range_bnl_zoned_u64(ctx, domain, emit, sink);
         }
         l_scratch_bytes = actual_scratch_bytes;
     } else if actual_scratch_bytes < l_scratch_bytes {
@@ -1180,14 +1165,9 @@ fn execute_range_primitive_u64(
                 return Err(EngineError::Cancelled);
             }
             sweep_range_partition_u64(
+                ctx,
                 core::mem::take(&mut l_parts[p]),
                 core::mem::take(&mut r_parts[p]),
-                l_arena,
-                r_arena,
-                spec,
-                lo_inc,
-                hi_inc,
-                ineq_cmp,
                 is_hashed,
                 &mut l_scratch,
                 scratch_cap_limit,
@@ -1199,7 +1179,6 @@ fn execute_range_primitive_u64(
                 },
                 &mut l_refs_buf,
                 &mut r_refs_buf,
-                cancel,
                 emit,
                 sink,
             )?;
@@ -1271,14 +1250,9 @@ fn execute_range_primitive_u64(
             let (lp, rp) = parts_lock
                 .with(|(lps, rps)| (core::mem::take(&mut lps[p]), core::mem::take(&mut rps[p])));
             sweep_range_partition_u64(
+                ctx,
                 lp,
                 rp,
-                l_arena,
-                r_arena,
-                spec,
-                lo_inc,
-                hi_inc,
-                ineq_cmp,
                 is_hashed,
                 &mut st.l_scratch,
                 scratch_cap_limit,
@@ -1286,7 +1260,6 @@ fn execute_range_primitive_u64(
                 0,
                 &mut st.l_refs_buf,
                 &mut st.r_refs_buf,
-                cancel,
                 &mut st.emit,
                 &mut st.sink,
             )
@@ -1316,12 +1289,7 @@ fn execute_range_primitive_u64(
 
 #[allow(clippy::too_many_arguments)]
 fn run_range_bnl<LState, LKey>(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    spec: &JoinSpec,
-    l_col: usize,
-    r_ord_cols: &[usize],
-    cancel: &dyn CancelToken,
+    ctx: RangeCtx<'_>,
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
     mut l_batch_state: impl FnMut(&OwnedBatch, &[u64; 32]) -> Option<LState>,
@@ -1329,6 +1297,15 @@ fn run_range_bnl<LState, LKey>(
     mut extract_l: impl FnMut(&OwnedBatch, usize) -> Option<LKey>,
     mut match_r: impl FnMut(&LKey, &OwnedBatch, usize) -> bool,
 ) -> Result<(), EngineError> {
+    let RangeCtx {
+        l_arena,
+        r_arena,
+        spec,
+        l_col,
+        cancel,
+        ..
+    } = ctx;
+    let r_ord_cols = ctx.r_ord_cols();
     let has_eq = !spec.left_keys.is_empty();
     let cmp_mode = spec.dialect.cmp_mode();
     for (lbi, lb) in l_arena.batches().iter().enumerate() {
@@ -1385,26 +1362,25 @@ fn run_range_bnl<LState, LKey>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_range_bnl_zoned_u64(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    spec: &JoinSpec,
-    l_col: usize,
-    r_lo_col: usize,
-    r_hi_col: Option<usize>,
-    lo_inc: bool,
-    hi_inc: bool,
-    ineq_cmp: Option<AsofCmp>,
+    ctx: RangeCtx<'_>,
     domain: PhysicalKeyDomain,
-    cancel: &dyn CancelToken,
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
-    let ord_cols: &[usize] = match r_hi_col {
-        Some(hc) => &[r_lo_col, hc],
-        None => &[r_lo_col],
-    };
+    let RangeCtx {
+        r_arena,
+        spec,
+        l_col,
+        r_lo_col,
+        r_hi_col,
+        lo_inc,
+        hi_inc,
+        ineq_cmp,
+        cancel,
+        ..
+    } = ctx;
+    let ord_cols = ctx.r_ord_cols();
     let mut r_zones: Vec<ZoneMap32> = Vec::with_capacity(r_arena.batches().len());
     for rb in r_arena.batches() {
         if cancel.is_cancelled() {
@@ -1440,12 +1416,7 @@ fn execute_range_bnl_zoned_u64(
     }
 
     run_range_bnl(
-        l_arena,
-        r_arena,
-        spec,
-        l_col,
-        ord_cols,
-        cancel,
+        ctx,
         emit,
         sink,
         |lb, l_mask| {
@@ -1495,41 +1466,30 @@ fn execute_range_bnl_zoned_u64(
 // Generic fallback (Utf8 / Variant / Decimal128 / mixed Int+Float / tz check)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
 fn validate_generic_range_keys(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    spec: &JoinSpec,
-    l_col: usize,
-    r_lo_col: usize,
-    r_hi_col: Option<usize>,
+    ctx: RangeCtx<'_>,
     mut runtime_cat: Option<OrderKeyCategory>,
     mut runtime_tz: Option<u16>,
-    cancel: &dyn CancelToken,
 ) -> Result<(), EngineError> {
-    let ord_cols_r: &[usize] = match r_hi_col {
-        Some(hc) => &[r_lo_col, hc],
-        None => &[r_lo_col],
-    };
     validate_generic_order_cols(
-        l_arena,
-        &spec.left_keys,
-        &spec.null_eq,
-        &[l_col],
+        ctx.l_arena,
+        &ctx.spec.left_keys,
+        &ctx.spec.null_eq,
+        &[ctx.l_col],
         &mut runtime_cat,
         &mut runtime_tz,
         None,
-        cancel,
+        ctx.cancel,
     )?;
     validate_generic_order_cols(
-        r_arena,
-        &spec.right_keys,
-        &spec.null_eq,
-        ord_cols_r,
+        ctx.r_arena,
+        &ctx.spec.right_keys,
+        &ctx.spec.null_eq,
+        ctx.r_ord_cols(),
         &mut runtime_cat,
         &mut runtime_tz,
         None,
-        cancel,
+        ctx.cancel,
     )
 }
 
@@ -1539,47 +1499,27 @@ fn is_valid_order_scalar(s: &ScalarValue) -> bool {
         && !matches!(s, ScalarValue::Float64(f) if f.is_nan())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn execute_range_generic_bnl(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    spec: &JoinSpec,
-    l_col: usize,
-    r_lo_col: usize,
-    r_hi_col: Option<usize>,
-    lo_inc: bool,
-    hi_inc: bool,
-    ineq_cmp: Option<AsofCmp>,
+    ctx: RangeCtx<'_>,
     runtime_cat: Option<OrderKeyCategory>,
     runtime_tz: Option<u16>,
     date_as_nanos: bool,
-    cancel: &dyn CancelToken,
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
-    let ord_cols_r: &[usize] = match r_hi_col {
-        Some(hc) => &[r_lo_col, hc],
-        None => &[r_lo_col],
-    };
-    validate_generic_range_keys(
-        l_arena,
-        r_arena,
-        spec,
+    let RangeCtx {
         l_col,
         r_lo_col,
         r_hi_col,
-        runtime_cat,
-        runtime_tz,
-        cancel,
-    )?;
+        lo_inc,
+        hi_inc,
+        ineq_cmp,
+        ..
+    } = ctx;
+    validate_generic_range_keys(ctx, runtime_cat, runtime_tz)?;
 
     run_range_bnl(
-        l_arena,
-        r_arena,
-        spec,
-        l_col,
-        ord_cols_r,
-        cancel,
+        ctx,
         emit,
         sink,
         |_, _| Some(()),
@@ -1637,43 +1577,31 @@ fn next_eq_group<T>(
 
 #[allow(clippy::too_many_arguments)]
 fn execute_range_generic(
-    l_arena: &PinnedBatchArena<'_>,
-    r_arena: &PinnedBatchArena<'_>,
-    spec: &JoinSpec,
-    l_col: usize,
-    r_lo_col: usize,
-    r_hi_col: Option<usize>,
-    lo_inc: bool,
-    hi_inc: bool,
-    ineq_cmp: Option<AsofCmp>,
+    ctx: RangeCtx<'_>,
     mut runtime_cat: Option<OrderKeyCategory>,
     mut runtime_tz: Option<u16>,
     date_as_nanos: bool,
     force_bnl: bool,
     sweep_res: &mut MemoryReservation,
-    cancel: &dyn CancelToken,
     emit: &mut RangeOutputEmitter<'_>,
     sink: &mut dyn BatchSink,
 ) -> Result<(), EngineError> {
+    let RangeCtx {
+        l_arena,
+        r_arena,
+        spec,
+        l_col,
+        r_lo_col,
+        r_hi_col,
+        lo_inc,
+        hi_inc,
+        ineq_cmp,
+        cancel,
+        ..
+    } = ctx;
     let (init_cat, init_tz) = (runtime_cat, runtime_tz);
     let mut fallback_bnl = |emit: &mut RangeOutputEmitter<'_>| {
-        execute_range_generic_bnl(
-            l_arena,
-            r_arena,
-            spec,
-            l_col,
-            r_lo_col,
-            r_hi_col,
-            lo_inc,
-            hi_inc,
-            ineq_cmp,
-            init_cat,
-            init_tz,
-            date_as_nanos,
-            cancel,
-            emit,
-            sink,
-        )
+        execute_range_generic_bnl(ctx, init_cat, init_tz, date_as_nanos, emit, sink)
     };
     if force_bnl {
         return fallback_bnl(emit);
@@ -1715,10 +1643,7 @@ fn execute_range_generic(
         }
 
         let mut r_items: Vec<(PackedRowRef, ScalarValue, Option<ScalarValue>)> = Vec::new();
-        let ord_cols_r: &[usize] = match r_hi_col {
-            Some(hc) => &[r_lo_col, hc],
-            None => &[r_lo_col],
-        };
+        let ord_cols_r = ctx.r_ord_cols();
         for (bi, b) in r_arena.batches().iter().enumerate() {
             if cancel.is_cancelled() {
                 return Err(Some(EngineError::Cancelled));
@@ -1984,6 +1909,19 @@ pub(crate) fn execute_range_merge_join(
     let flat_right: Vec<LogicalType> = right_schema.iter().map(unwrap_dict_type).collect();
     let l_arena = PinnedBatchArena::from_batches(left_batches)?;
     let r_arena = PinnedBatchArena::from_batches(right_batches)?;
+    let ctx = RangeCtx {
+        l_arena: &l_arena,
+        r_arena: &r_arena,
+        spec,
+        l_col,
+        r_lo_col,
+        r_hi_col,
+        r_ord: [r_lo_col, r_hi_col.unwrap_or(0)],
+        lo_inc,
+        hi_inc,
+        ineq_cmp,
+        cancel,
+    };
     let l_cache = ArenaGatherCache::new(&l_arena, &flat_left);
     let r_cache = ArenaGatherCache::new(&r_arena, &flat_right);
     let acct: Option<Arc<dyn BudgetAccount>> =
@@ -2012,17 +1950,7 @@ pub(crate) fn execute_range_merge_join(
                 && (flat_right[r_lo_col] == LogicalType::Variant
                     || r_hi_col.is_some_and(|hc| flat_right[hc] == LogicalType::Variant)));
         if domain == PhysicalKeyDomain::Generic && needs_variant_validation {
-            validate_generic_range_keys(
-                &l_arena,
-                &r_arena,
-                spec,
-                l_col,
-                r_lo_col,
-                r_hi_col,
-                runtime_cat,
-                runtime_tz,
-                cancel,
-            )?;
+            validate_generic_range_keys(ctx, runtime_cat, runtime_tz)?;
         }
         return emit.finish_outer(cancel, sink);
     }
@@ -2083,30 +2011,18 @@ pub(crate) fn execute_range_merge_join(
 
     if use_fast_u64 {
         if force_bnl {
-            execute_range_bnl_zoned_u64(
-                &l_arena, &r_arena, spec, l_col, r_lo_col, r_hi_col, lo_inc, hi_inc, ineq_cmp,
-                domain, cancel, &mut emit, sink,
-            )?;
+            execute_range_bnl_zoned_u64(ctx, domain, &mut emit, sink)?;
         } else {
             sweep_res.shrink_to_fit();
             execute_range_primitive_u64(
-                &l_arena,
-                &r_arena,
+                ctx,
                 &flat_left,
                 &flat_right,
-                spec,
-                l_col,
-                r_lo_col,
-                r_hi_col,
-                lo_inc,
-                hi_inc,
-                ineq_cmp,
                 domain,
                 eq_tier,
                 hash_seed,
                 &mut sweep_res,
                 exec,
-                cancel,
                 &mut emit,
                 sink,
             )?;
@@ -2125,21 +2041,12 @@ pub(crate) fn execute_range_merge_join(
             )
         });
         execute_range_generic(
-            &l_arena,
-            &r_arena,
-            spec,
-            l_col,
-            r_lo_col,
-            r_hi_col,
-            lo_inc,
-            hi_inc,
-            ineq_cmp,
+            ctx,
             runtime_cat,
             runtime_tz,
             date_as_nanos,
             force_bnl,
             &mut sweep_res,
-            cancel,
             &mut emit,
             sink,
         )?;

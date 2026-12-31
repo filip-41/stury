@@ -84,6 +84,19 @@ fn parse_nonneg<T: core::str::FromStr>(p: &mut lexopt::Parser, flag: &str) -> Re
     })
 }
 
+fn parse_duration_flag(p: &mut lexopt::Parser, flag: &str) -> Result<u64, CliError> {
+    let raw = next_val(p, flag)?;
+    #[cfg(not(target_family = "wasm"))]
+    {
+        crate::cli::follow_window::parse_duration_ns(&raw).map_err(|m| uerr(format!("{flag}: {m}")))
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = raw;
+        Err(crate::cli::wasm_unsupported(flag))
+    }
+}
+
 fn parse_csv_cols(
     p: &mut lexopt::Parser,
     flag: &str,
@@ -906,36 +919,8 @@ fn parse_args_from_raw(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
             Long("follow-poll-ms") => set_pos!(follow_poll_ms, "--follow-poll-ms"),
             Long("from-start") => o.from_start = true,
             Long("follow-max-events") => set_pos!(follow_max_events, "--follow-max-events"),
-            Long("every") => {
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    let raw = next_val(&mut p, "--every")?;
-                    o.every_ns = Some(
-                        crate::cli::follow_window::parse_duration_ns(&raw)
-                            .map_err(|m| uerr(format!("--every: {m}")))?,
-                    );
-                }
-                #[cfg(target_family = "wasm")]
-                {
-                    let _ = next_val(&mut p, "--every")?;
-                    return Err(crate::cli::wasm_unsupported("--every"));
-                }
-            }
-            Long("window") => {
-                #[cfg(not(target_family = "wasm"))]
-                {
-                    let raw = next_val(&mut p, "--window")?;
-                    o.window_ns = Some(
-                        crate::cli::follow_window::parse_duration_ns(&raw)
-                            .map_err(|m| uerr(format!("--window: {m}")))?,
-                    );
-                }
-                #[cfg(target_family = "wasm")]
-                {
-                    let _ = next_val(&mut p, "--window")?;
-                    return Err(crate::cli::wasm_unsupported("--window"));
-                }
-            }
+            Long("every") => o.every_ns = Some(parse_duration_flag(&mut p, "--every")?),
+            Long("window") => o.window_ns = Some(parse_duration_flag(&mut p, "--window")?),
             Long("emit-empty") => o.emit_empty = true,
             Long("no-window-meta") => o.no_window_meta = true,
             Long("stdio") => o.serve_stdio = true,

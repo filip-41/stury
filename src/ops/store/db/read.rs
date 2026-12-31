@@ -1184,7 +1184,7 @@ impl ReadTx {
     }
 
     #[cfg(feature = "query-core")]
-    fn lookup_keys_batch(
+    pub(crate) fn lookup_keys_batch(
         &self,
         table: &str,
         index_name: Option<&str>,
@@ -1228,29 +1228,6 @@ impl ReadTx {
             }
         }
         self.materialize_batches(def, surviving, proj, cancel)
-    }
-
-    #[cfg(feature = "query-core")]
-    pub(crate) fn lookup_pk_batch(
-        &self,
-        table: &str,
-        keys: &[Vec<ScalarValue>],
-        proj: &[usize],
-        cancel: &dyn CancelToken,
-    ) -> Result<Vec<OwnedBatch>, DbError> {
-        self.lookup_keys_batch(table, None, keys, proj, cancel)
-    }
-
-    #[cfg(feature = "query-core")]
-    pub(crate) fn lookup_index_batch(
-        &self,
-        table: &str,
-        index_name: &str,
-        keys: &[Vec<ScalarValue>],
-        proj: &[usize],
-        cancel: &dyn CancelToken,
-    ) -> Result<Vec<OwnedBatch>, DbError> {
-        self.lookup_keys_batch(table, Some(index_name), keys, proj, cancel)
     }
 
     /// Scans all visible rows of `table` in primary-key order as a [`RowIter`].
@@ -1846,27 +1823,16 @@ impl crate::model::columnar::DynMorselCursor<'static> for MvccStreamCursor<'_> {
             if chunk.is_empty() {
                 return Ok(false);
             }
-            let mut batch = if self.src.proj.is_empty() {
-                VectorBatch::dense(Vec::new(), chunk.len(), seq)
-            } else {
-                let rows: Vec<_> = self
-                    .src
-                    .tx
-                    .view
-                    .ctx(self.src.tx.engine.vfs.as_ref())
-                    .materialize_sources(&self.src.def, chunk, &self.src.proj, cancel)
-                    .map_err(db_err_to_source)?
-                    .into_iter()
-                    .map(|(_, r)| r)
-                    .collect();
-                if rows.is_empty() {
-                    continue;
-                }
-                let mut b =
-                    rows_to_owned_batch(&rows, &self.src.schema).map_err(db_err_to_source)?;
-                b.batch_seq = seq;
-                b
+            let Some(mut batch) = self
+                .src
+                .tx
+                .materialize_batches(&self.src.def, chunk, &self.src.proj, cancel)
+                .map_err(db_err_to_source)?
+                .pop()
+            else {
+                continue;
             };
+            batch.batch_seq = seq;
             if self.apply_post_filters_and_limit(&mut batch) {
                 *out = batch;
                 return Ok(true);

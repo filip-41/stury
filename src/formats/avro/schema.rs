@@ -325,6 +325,25 @@ pub enum AvroLogicalType {
     Uuid,
 }
 
+impl AvroLogicalType {
+    /// Returns the canonical Avro logical-type name for parameterless logical types,
+    /// or `None` for parameterized [`Self::Decimal`].
+    #[must_use]
+    pub(crate) const fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Date => Some("date"),
+            Self::TimestampMillis => Some("timestamp-millis"),
+            Self::TimestampMicros => Some("timestamp-micros"),
+            Self::LocalTimestampMillis => Some("local-timestamp-millis"),
+            Self::LocalTimestampMicros => Some("local-timestamp-micros"),
+            Self::TimeMillis => Some("time-millis"),
+            Self::TimeMicros => Some("time-micros"),
+            Self::Uuid => Some("uuid"),
+            Self::Decimal { .. } => None,
+        }
+    }
+}
+
 /// Field definition inside an [`AvroRecord`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct AvroField {
@@ -461,27 +480,17 @@ impl AvroType {
         match self {
             Self::Null => String::from("null"),
             Self::Boolean => String::from("boolean"),
-            Self::Int(Some(AvroLogicalType::Date)) => String::from("date"),
-            Self::Int(Some(AvroLogicalType::TimeMillis)) => String::from("time-millis"),
-            Self::Int(_) => String::from("int"),
-            Self::Long(Some(AvroLogicalType::TimestampMillis)) => String::from("timestamp-millis"),
-            Self::Long(Some(AvroLogicalType::TimestampMicros)) => String::from("timestamp-micros"),
-            Self::Long(Some(AvroLogicalType::LocalTimestampMillis)) => {
-                String::from("local-timestamp-millis")
-            }
-            Self::Long(Some(AvroLogicalType::LocalTimestampMicros)) => {
-                String::from("local-timestamp-micros")
-            }
-            Self::Long(Some(AvroLogicalType::TimeMicros)) => String::from("time-micros"),
-            Self::Long(_) => String::from("long"),
+            Self::Int(lt) => String::from(lt.and_then(AvroLogicalType::as_str).unwrap_or("int")),
+            Self::Long(lt) => String::from(lt.and_then(AvroLogicalType::as_str).unwrap_or("long")),
             Self::Float => String::from("float"),
             Self::Double => String::from("double"),
             Self::Bytes(Some(AvroLogicalType::Decimal { precision, scale })) => {
                 format!("decimal({precision},{scale})")
             }
             Self::Bytes(_) => String::from("bytes"),
-            Self::String(Some(AvroLogicalType::Uuid)) => String::from("uuid"),
-            Self::String(_) => String::from("string"),
+            Self::String(lt) => {
+                String::from(lt.and_then(AvroLogicalType::as_str).unwrap_or("string"))
+            }
             Self::Record(r) => format!("record<{}>", r.fullname),
             Self::Enum(e) => format!("enum<{}>", e.fullname),
             Self::Array(t) => format!("array<{}>", t.display_name()),
@@ -756,18 +765,9 @@ pub(crate) fn check_decimal_params(
         }
         if sz <= 16 {
             let max_unscaled = (1u128 << (8 * sz - 1)) - 1;
-            let mut need = 1u128;
-            let mut ok = true;
-            for _ in 0..prec_raw {
-                match need.checked_mul(10) {
-                    Some(n) => need = n,
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if !ok || need - 1 > max_unscaled {
+            let fits = crate::model::decimal::pow10_i128(prec_raw as u32)
+                .is_some_and(|need| (need as u128) - 1 <= max_unscaled);
+            if !fits {
                 return Err(AvroError::Schema(format!(
                     "decimal precision {prec_raw} exceeds capacity of fixed({sz})"
                 )));
@@ -1097,22 +1097,36 @@ impl SchemaResolver {
         }
     }
 
+    fn qualify_new_named_type(
+        &self,
+        obj: &[(String, JsonVal)],
+        enclosing_ns: Option<&str>,
+        kind: &str,
+        check_visiting_dup: bool,
+    ) -> Result<(String, Option<String>, String), AvroError> {
+        let raw_name = JsonVal::obj_get(obj, "name")
+            .and_then(JsonVal::as_str)
+            .ok_or_else(|| AvroError::Schema(format!("{kind} schema missing 'name'")))?;
+        let explicit_ns = JsonVal::obj_get(obj, "namespace").and_then(JsonVal::as_str);
+        let (name, namespace, fullname) = qualify_name(raw_name, explicit_ns, enclosing_ns)?;
+        if self.named.contains_key(&fullname)
+            || (check_visiting_dup && self.visiting.contains(&fullname))
+        {
+            return Err(AvroError::Schema(format!(
+                "duplicate Avro named type '{fullname}'"
+            )));
+        }
+        Ok((name, namespace, fullname))
+    }
+
     fn resolve_record(
         &mut self,
         obj: &[(String, JsonVal)],
         enclosing_ns: Option<&str>,
         depth: usize,
     ) -> Result<AvroType, AvroError> {
-        let raw_name = JsonVal::obj_get(obj, "name")
-            .and_then(JsonVal::as_str)
-            .ok_or_else(|| AvroError::Schema(String::from("record schema missing 'name'")))?;
-        let explicit_ns = JsonVal::obj_get(obj, "namespace").and_then(JsonVal::as_str);
-        let (name, namespace, fullname) = qualify_name(raw_name, explicit_ns, enclosing_ns)?;
-        if self.named.contains_key(&fullname) {
-            return Err(AvroError::Schema(format!(
-                "duplicate Avro named type '{fullname}'"
-            )));
-        }
+        let (name, namespace, fullname) =
+            self.qualify_new_named_type(obj, enclosing_ns, "record", false)?;
         if !self.visiting.insert(fullname.clone()) {
             return Err(AvroError::Unsupported(
                 "recursive Avro record types are not supported",
@@ -1175,16 +1189,7 @@ impl SchemaResolver {
         obj: &[(String, JsonVal)],
         enclosing_ns: Option<&str>,
     ) -> Result<AvroType, AvroError> {
-        let raw_name = JsonVal::obj_get(obj, "name")
-            .and_then(JsonVal::as_str)
-            .ok_or_else(|| AvroError::Schema(String::from("enum schema missing 'name'")))?;
-        let explicit_ns = JsonVal::obj_get(obj, "namespace").and_then(JsonVal::as_str);
-        let (name, _ns, fullname) = qualify_name(raw_name, explicit_ns, enclosing_ns)?;
-        if self.named.contains_key(&fullname) || self.visiting.contains(&fullname) {
-            return Err(AvroError::Schema(format!(
-                "duplicate Avro named type '{fullname}'"
-            )));
-        }
+        let (name, _ns, fullname) = self.qualify_new_named_type(obj, enclosing_ns, "enum", true)?;
         let aliases = parse_aliases(obj)?;
         let raw_syms = JsonVal::obj_get(obj, "symbols")
             .and_then(JsonVal::as_arr)
@@ -1243,16 +1248,8 @@ impl SchemaResolver {
         enclosing_ns: Option<&str>,
         logical_str: Option<&str>,
     ) -> Result<AvroType, AvroError> {
-        let raw_name = JsonVal::obj_get(obj, "name")
-            .and_then(JsonVal::as_str)
-            .ok_or_else(|| AvroError::Schema(String::from("fixed schema missing 'name'")))?;
-        let explicit_ns = JsonVal::obj_get(obj, "namespace").and_then(JsonVal::as_str);
-        let (name, _ns, fullname) = qualify_name(raw_name, explicit_ns, enclosing_ns)?;
-        if self.named.contains_key(&fullname) || self.visiting.contains(&fullname) {
-            return Err(AvroError::Schema(format!(
-                "duplicate Avro named type '{fullname}'"
-            )));
-        }
+        let (name, _ns, fullname) =
+            self.qualify_new_named_type(obj, enclosing_ns, "fixed", true)?;
         let size_raw = JsonVal::obj_get(obj, "size")
             .and_then(JsonVal::as_i64)
             .ok_or_else(|| {
@@ -1284,41 +1281,31 @@ impl SchemaResolver {
 /// Escapes and appends a JSON string literal into `out`, reusing the shared writer helper.
 pub(crate) fn push_json_string(out: &mut String, s: &str) {
     let mut bytes = Vec::with_capacity(s.len() + 2);
-    crate::model::write::write_quoted_escaped_str(s.as_bytes(), b'"', false, &mut bytes);
+    crate::model::write::write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, &mut bytes);
     // `s` is valid UTF-8 and JSON escapes are pure ASCII.
     out.push_str(core::str::from_utf8(&bytes).unwrap_or("\"\""));
 }
 
 /// Serializes an [`AvroType`] to canonical Avro JSON schema syntax.
 pub(crate) fn write_avro_type_json(ty: &AvroType, out: &mut String) {
+    let write_prim = |out: &mut String, prim: &str, lt: Option<AvroLogicalType>| {
+        if let Some(name) = lt.and_then(AvroLogicalType::as_str) {
+            out.push_str("{\"type\":\"");
+            out.push_str(prim);
+            out.push_str("\",\"logicalType\":\"");
+            out.push_str(name);
+            out.push_str("\"}");
+        } else {
+            out.push('"');
+            out.push_str(prim);
+            out.push('"');
+        }
+    };
     match ty {
         AvroType::Null => out.push_str("\"null\""),
         AvroType::Boolean => out.push_str("\"boolean\""),
-        AvroType::Int(None) => out.push_str("\"int\""),
-        AvroType::Int(Some(AvroLogicalType::Date)) => {
-            out.push_str("{\"type\":\"int\",\"logicalType\":\"date\"}");
-        }
-        AvroType::Int(Some(AvroLogicalType::TimeMillis)) => {
-            out.push_str("{\"type\":\"int\",\"logicalType\":\"time-millis\"}");
-        }
-        AvroType::Int(Some(_)) => out.push_str("\"int\""),
-        AvroType::Long(None) => out.push_str("\"long\""),
-        AvroType::Long(Some(lt)) => {
-            let name = match lt {
-                AvroLogicalType::TimestampMillis => "timestamp-millis",
-                AvroLogicalType::TimestampMicros => "timestamp-micros",
-                AvroLogicalType::LocalTimestampMillis => "local-timestamp-millis",
-                AvroLogicalType::LocalTimestampMicros => "local-timestamp-micros",
-                AvroLogicalType::TimeMicros => "time-micros",
-                _ => {
-                    out.push_str("\"long\"");
-                    return;
-                }
-            };
-            out.push_str("{\"type\":\"long\",\"logicalType\":\"");
-            out.push_str(name);
-            out.push_str("\"}");
-        }
+        AvroType::Int(lt) => write_prim(out, "int", *lt),
+        AvroType::Long(lt) => write_prim(out, "long", *lt),
         AvroType::Float => out.push_str("\"float\""),
         AvroType::Double => out.push_str("\"double\""),
         AvroType::Bytes(Some(AvroLogicalType::Decimal { precision, scale })) => {
@@ -1327,10 +1314,7 @@ pub(crate) fn write_avro_type_json(ty: &AvroType, out: &mut String) {
             ));
         }
         AvroType::Bytes(_) => out.push_str("\"bytes\""),
-        AvroType::String(Some(AvroLogicalType::Uuid)) => {
-            out.push_str("{\"type\":\"string\",\"logicalType\":\"uuid\"}");
-        }
-        AvroType::String(_) => out.push_str("\"string\""),
+        AvroType::String(lt) => write_prim(out, "string", *lt),
         AvroType::Array(elem) => {
             out.push_str("{\"type\":\"array\",\"items\":");
             write_avro_type_json(elem, out);

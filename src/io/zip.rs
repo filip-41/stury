@@ -1598,20 +1598,23 @@ mod tests {
                 matches!(res, Err(ZipError::Invalid(_)))
             });
         }
-        for off in [18usize, 22] {
-            let mut m = base_zip.clone();
-            m[off..off + 4].copy_from_slice(&5u32.to_le_bytes());
-            assert_eq!(
-                ZipArchive::open(&m, ZipLimits::default()).err(),
-                Some(ZipError::Invalid("LFH/CD metadata mismatch"))
-            );
-        }
-
-        // 5. Trailing garbage after DEFLATE StreamEnd rejected.
         let mut dw = ZipWriter::new();
         dw.add_deflated("d.txt", b"hello deflate world repeated repeated repeated!")
             .unwrap();
         let dzip = dw.finish().unwrap();
+        for z in [&base_zip, &dzip] {
+            for off in [18usize, 22] {
+                let mut m = z.clone();
+                let v = u32::from_le_bytes(m[off..off + 4].try_into().unwrap());
+                m[off..off + 4].copy_from_slice(&(v ^ 1).to_le_bytes());
+                assert_eq!(
+                    ZipArchive::open(&m, ZipLimits::default()).err(),
+                    Some(ZipError::Invalid("LFH/CD metadata mismatch"))
+                );
+            }
+        }
+
+        // 5. Trailing garbage after DEFLATE StreamEnd rejected.
         let darc = ZipArchive::open(&dzip, ZipLimits::default()).unwrap();
         let de = darc.find_entry("d.txt").unwrap();
         let mut raw_plus = darc.raw_entry_bytes(de).to_vec();
@@ -2019,27 +2022,6 @@ mod tests {
             arc.read_entry_by_name("empty_chunk.txt").unwrap().unwrap(),
             b"ok"
         );
-    }
-
-    #[test]
-    fn zip_open_rejects_non_zip64_lfh_cd_size_mismatch() {
-        let mut w = ZipWriter::new();
-        w.add_deflated(
-            "payload.txt",
-            b"hello non-zip64 lfh vs cd size mismatch test payload repeated repeated!",
-        )
-        .unwrap();
-        let valid = w.finish().unwrap();
-        assert!(ZipArchive::open(&valid, ZipLimits::default()).is_ok());
-        for off in [18usize, 22] {
-            let mut bad = valid.clone();
-            let v = u32::from_le_bytes(bad[off..off + 4].try_into().unwrap());
-            bad[off..off + 4].copy_from_slice(&(v ^ 1).to_le_bytes());
-            assert_eq!(
-                ZipArchive::open(&bad, ZipLimits::default()).err(),
-                Some(ZipError::Invalid("LFH/CD metadata mismatch"))
-            );
-        }
     }
 
     fn make_empty_stored_blocks(non_final_blocks: usize, final_empty_block: bool) -> Vec<u8> {

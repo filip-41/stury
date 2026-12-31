@@ -14,7 +14,7 @@ use crate::model::columnar::{ColumnData, ColumnVector, DictKeys, LogicalType, Va
 
 use super::super::EngineError;
 use super::super::stdlib::{mark_absent, mark_null};
-use super::{ErrorMask, ErrorPolicy, const_col_for_scalar, materialize_flat_if_needed};
+use super::{ErrorMask, ErrorPolicy, EvalEnv, const_col_for_scalar, materialize_flat_if_needed};
 
 #[inline]
 pub(super) fn peelable_dict<'a, 'src>(
@@ -212,33 +212,35 @@ pub(super) fn finish_peeled_dict<'src>(
     ))
 }
 
-#[inline(never)]
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
-pub(super) fn try_peel<'src>(
-    len: usize,
-    col: &ColumnVector<'src>,
-    err: &ErrorMask,
-    valid_ok: bool,
-    preserve_absent: bool,
-    policy: &mut ErrorPolicy<'_>,
-    eval_dict: &mut dyn FnMut(
-        &ColumnVector<'src>,
-        usize,
-        &ErrorMask,
-        &mut ErrorMask,
-    ) -> Result<ColumnVector<'src>, EngineError>,
-) -> Result<Option<ColumnVector<'src>>, EngineError> {
-    let Some((keys, values)) = peelable_dict(col, err, len) else {
-        return Ok(None);
-    };
-    if !valid_ok {
-        return Ok(None);
+impl<'src> EvalEnv<'_, 'src> {
+    #[inline(never)]
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    pub(super) fn try_peel(
+        &self,
+        col: &ColumnVector<'src>,
+        err: &ErrorMask,
+        valid_ok: bool,
+        preserve_absent: bool,
+        policy: &mut ErrorPolicy<'_>,
+        eval_dict: &mut dyn FnMut(
+            &ColumnVector<'src>,
+            usize,
+            &ErrorMask,
+            &mut ErrorMask,
+        ) -> Result<ColumnVector<'src>, EngineError>,
+    ) -> Result<Option<ColumnVector<'src>>, EngineError> {
+        let Some((keys, values)) = peelable_dict(col, err, self.len) else {
+            return Ok(None);
+        };
+        if !valid_ok {
+            return Ok(None);
+        }
+        let dlen = values.len();
+        let empty = ErrorMask::new(dlen);
+        let mut de = ErrorMask::new(dlen);
+        let Ok(dict_out) = eval_dict(values, dlen, &empty, &mut de) else {
+            return Ok(None);
+        };
+        finish_peeled_dict(col, keys, dict_out, &de, self.len, preserve_absent, policy).map(Some)
     }
-    let dlen = values.len();
-    let empty = ErrorMask::new(dlen);
-    let mut de = ErrorMask::new(dlen);
-    let Ok(dict_out) = eval_dict(values, dlen, &empty, &mut de) else {
-        return Ok(None);
-    };
-    finish_peeled_dict(col, keys, dict_out, &de, len, preserve_absent, policy).map(Some)
 }

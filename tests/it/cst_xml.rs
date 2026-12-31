@@ -4,15 +4,15 @@
 
 use crate::common::cst::{
     SessionExt, assert_contains_all, assert_noop_roundtrip, assert_not_contains_any, edit_str, idx,
-    k, member, open, p, verify_opts, vraw, vstr,
+    k, make_xml_doctype_tree, member, open, p, verify_opts, vraw, vstr,
 };
 use stury::formats::xml::cst::{
     MAX_XML_DEPTH, convert_xml_to_json, parse_xml_cst, parse_xml_cst_with_depth, project_xml_tape,
     xml_tape_to_json_bytes,
 };
 use stury::model::cst::{
-    CstBuilder, CstLimitError, CstTree, FormatId, SourceBuf, SourceEncoding, SpanRef, SyntaxKind,
-    TapeProvenance, TokenKind, apply_edits,
+    CstLimitError, CstTree, FormatId, SourceBuf, SourceEncoding, TapeProvenance, TokenKind,
+    apply_edits,
 };
 use stury::model::facts::{FactKind, FactMask};
 use stury::model::{NodeKind, NodeRole, TreeTape, node_flags as tape_flags};
@@ -1295,49 +1295,7 @@ fn document_wrapper_prolog_epilog_order_stripped_comments_and_doctype_fact() {
 
     // Verify `XML_DOCTYPE` under `XML_DOCUMENT` records `FactKind::XmlDoctype` on node 0.
     let raw_dt = b"<!DOCTYPE html><html/>";
-    let src = SourceBuf::from_utf8(raw_dt.to_vec()).unwrap();
-    let mut b = CstBuilder::new(FormatId::Xml, src);
-    b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
-    b.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
-    b.push_token(
-        TokenKind::DIRECTIVE,
-        0,
-        SpanRef::source(0, 15).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.finish_node().unwrap();
-    b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-    b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-    b.push_token(
-        TokenKind::PUNCT,
-        0,
-        SpanRef::source(15, 1).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.push_token(
-        TokenKind::IDENT,
-        0,
-        SpanRef::source(16, 4).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.push_token(
-        TokenKind::PUNCT,
-        0,
-        SpanRef::source(20, 2).unwrap(),
-        &[],
-        &[],
-    )
-    .unwrap();
-    b.finish_node().unwrap();
-    b.finish_node().unwrap();
-    b.finish_node().unwrap();
-    let dt_tree = b.finish().unwrap();
+    let dt_tree = make_xml_doctype_tree(b"<!DOCTYPE html>", b"html", false);
     let (dt_tape, dt_facts, _) = project_xml_tape(&dt_tree).unwrap();
     assert_eq!(dt_tape.nodes()[0].kind(), Some(NodeKind::Document));
     assert_eq!(dt_tape.nodes()[1].kind(), Some(NodeKind::Doctype));

@@ -24,6 +24,14 @@ pub(super) enum Stmt {
     Explain(bool, Box<Stmt>),
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(super) struct OrderLimit {
+    pub order_by: Vec<OrderByItem>,
+    pub order_by_all: Option<(bool, Option<bool>)>,
+    pub limit: Option<usize>,
+    pub offset: usize,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct SetOpStmt {
     pub kind: SetOpKind,
@@ -31,10 +39,7 @@ pub(super) struct SetOpStmt {
     pub by_name: bool,
     pub left: Stmt,
     pub right: Stmt,
-    pub order_by: Vec<OrderByItem>,
-    pub order_by_all: Option<(bool, Option<bool>)>,
-    pub limit: Option<usize>,
-    pub offset: usize,
+    pub order_limit: OrderLimit,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -63,10 +68,7 @@ pub(super) struct SelectStmt {
     pub having: Option<SqlExpr>,
     pub windows: Vec<NamedWindow>,
     pub qualify: Option<SqlExpr>,
-    pub order_by: Vec<OrderByItem>,
-    pub order_by_all: Option<(bool, Option<bool>)>,
-    pub limit: Option<usize>,
-    pub offset: usize,
+    pub order_limit: OrderLimit,
 }
 
 #[derive(Debug, Clone, PartialEq)]

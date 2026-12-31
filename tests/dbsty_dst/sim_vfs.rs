@@ -515,6 +515,27 @@ impl SimVfsInner {
             .unwrap_or_default()
     }
 
+    fn maybe_crash(
+        &mut self,
+        op: OpKind,
+        before_crash: impl FnOnce(&mut Self),
+    ) -> Result<(), IoError> {
+        if self.check_crash_trigger(op) {
+            let (cseed, policy) = (self.rng.next_u64(), self.config.crash_policy);
+            before_crash(self);
+            self.simulate_power_loss_locked(cseed, policy);
+            return Err(IoError::Detached);
+        }
+        Ok(())
+    }
+
+    fn cap_short_io(&mut self, op: OpKind, name: &str, len: usize) -> usize {
+        match self.evaluate_fault_rule(op, name) {
+            Some(InjectedFault::ShortIo { max_bytes }) if len > 1 => max_bytes.max(1).min(len - 1),
+            _ => len,
+        }
+    }
+
     fn read_inode_at(
         &mut self,
         inode_id: u64,
@@ -527,13 +548,7 @@ impl SimVfsInner {
         }
         let name = self.file_name_for_inode(inode_id);
         self.record_op(OpKind::Read, &name);
-        let mut max_read = buf.len();
-        if let Some(InjectedFault::ShortIo { max_bytes }) =
-            self.evaluate_fault_rule(OpKind::Read, &name)
-            && buf.len() > 1
-        {
-            max_read = max_bytes.max(1).min(buf.len() - 1);
-        }
+        let max_read = self.cap_short_io(OpKind::Read, &name, buf.len());
         let Some(inode) = self.inodes.get(&inode_id) else {
             return Err(IoError::Detached);
         };
@@ -820,11 +835,7 @@ impl StoreVfs for SimVfs {
     fn sync_dir(&self) -> Result<(), IoError> {
         let mut g = self.lock_inner();
         g.record_op(OpKind::SyncDir, "");
-        if g.check_crash_trigger(OpKind::SyncDir) {
-            let (cseed, policy) = (g.rng.next_u64(), g.config.crash_policy);
-            g.simulate_power_loss_locked(cseed, policy);
-            return Err(IoError::Detached);
-        }
+        g.maybe_crash(OpKind::SyncDir, |_| {})?;
         if matches!(
             g.evaluate_fault_rule(OpKind::SyncDir, ""),
             Some(InjectedFault::FsyncGate)
@@ -872,11 +883,7 @@ impl SimFile {
         }
         let name = g.file_name_for_inode(self.inode_id);
         g.record_op(op, &name);
-        if g.check_crash_trigger(op) {
-            let (cseed, policy) = (g.rng.next_u64(), g.config.crash_policy);
-            g.simulate_power_loss_locked(cseed, policy);
-            return Err(IoError::Detached);
-        }
+        g.maybe_crash(op, |_| {})?;
         if matches!(
             g.evaluate_fault_rule(op, &name),
             Some(InjectedFault::FsyncGate)
@@ -969,22 +976,13 @@ impl WriteAt for SimFile {
             .ok_or(IoError::InvalidInput)?;
         let _ = usize::try_from(req_end).map_err(|_| IoError::OutOfMemory)?;
 
-        if g.check_crash_trigger(OpKind::Write) {
-            let (cseed, policy) = (g.rng.next_u64(), g.config.crash_policy);
+        g.maybe_crash(OpKind::Write, |g| {
             if let Some(inode) = g.inodes.get_mut(&self.inode_id) {
                 inode.record_sector_writes(offset, buf, sector_size);
             }
-            g.simulate_power_loss_locked(cseed, policy);
-            return Err(IoError::Detached);
-        }
+        })?;
 
-        let mut write_len = buf.len();
-        if let Some(InjectedFault::ShortIo { max_bytes }) =
-            g.evaluate_fault_rule(OpKind::Write, &name)
-            && buf.len() > 1
-        {
-            write_len = max_bytes.max(1).min(buf.len() - 1);
-        }
+        let write_len = g.cap_short_io(OpKind::Write, &name, buf.len());
         let slice = &buf[..write_len];
         let new_end = offset
             .checked_add(slice.len() as u64)
@@ -1018,14 +1016,11 @@ impl StoreFile for SimFile {
         let target = usize::try_from(new_len).map_err(|_| IoError::OutOfMemory)?;
         let name = g.file_name_for_inode(self.inode_id);
         g.record_op(OpKind::SetLen, &name);
-        if g.check_crash_trigger(OpKind::SetLen) {
-            let (cseed, policy) = (g.rng.next_u64(), g.config.crash_policy);
+        g.maybe_crash(OpKind::SetLen, |g| {
             if let Some(inode) = g.inodes.get_mut(&self.inode_id) {
                 inode.pending_writes.push(PendingOp::SetLen { new_len });
             }
-            g.simulate_power_loss_locked(cseed, policy);
-            return Err(IoError::Detached);
-        }
+        })?;
         g.check_quota(self.inode_id, new_len)?;
         let inode = g.inodes.get_mut(&self.inode_id).ok_or(IoError::Detached)?;
         inode.volatile.resize(target, 0);

@@ -220,16 +220,32 @@ mod tests {
     }
 
     #[cfg(feature = "cst")]
+    fn cst(src: &[u8]) -> crate::model::cst::tree::CstTree {
+        parse_toml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap()).unwrap()
+    }
+
+    fn wide_toml() -> alloc::string::String {
+        use core::fmt::Write;
+        // Cross the 16-key `INDEXED_AFTER` hash threshold (24 keys + dotted table lookup hit).
+        let mut wide = alloc::string::String::new();
+        for i in 0..24 {
+            writeln!(wide, "k{i:02} = {i}").unwrap();
+        }
+        wide.push_str("sub.x = 1\nsub.y = 2\n");
+        wide
+    }
+
+    #[cfg(feature = "cst")]
     #[test]
     fn toml_writer_raw_replace_depth_comments_and_aot_self_rename() {
         use crate::model::NodeKind;
         use crate::model::cst::driver::{CstEditDriver, EditStep, InsertSpec, Position, ValueSpec};
+        use crate::model::cst::tree::{ChildId, CstTree};
         use crate::model::write::WriteOptions;
         use alloc::vec::Vec;
 
         // 1. Writer does not misuse Node::n() on scalars (would emit bogus comments / panic).
-        let src = b"a = \"hello world!\"\n# b comment\nb = 2\n";
-        let tree = parse_toml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap()).unwrap();
+        let tree = cst(b"a = \"hello world!\"\n# b comment\nb = 2\n");
         let (tape, facts, _) = project_toml_tape(&tree).unwrap();
         let mut out = Vec::new();
         write_toml(&tape, facts.as_ref(), WriteOptions::default(), &mut out).unwrap();
@@ -240,103 +256,82 @@ mod tests {
 
         // 2. replace_raw & ValueSpec::Raw clone validated subtree (preserving SK::ARRAY / TK::NUMBER).
         let ad = TomlCstAdapter::new(TomlSpec::V1_1);
-        let mut t2 =
-            parse_toml_cst(SourceBuf::from_utf8(b"a = 1 # keep\n".to_vec()).unwrap()).unwrap();
-        let target = ad.resolve_path(&t2, &[EditStep::Key("a")]).unwrap();
-        ad.set(
-            &mut t2,
-            crate::model::cst::tree::ChildId::node(target).unwrap(),
-            ValueSpec::Raw("42".into()),
-        )
-        .unwrap();
-        let (tp2, _, _) = project_toml_tape(&t2).unwrap();
-        assert_eq!(tp2.nodes()[2].kind(), Some(NodeKind::Int));
-        assert_eq!(tp2.nodes()[2].lo(), 42);
-        let rendered2 = t2.render();
-        assert_eq!(core::str::from_utf8(&rendered2).unwrap(), "a = 42 # keep\n");
+        let mut t2 = cst(b"a = 1 # keep\n");
+        let key_a = |t: &CstTree| {
+            ChildId::node(ad.resolve_path(t, &[EditStep::Key("a")]).unwrap()).unwrap()
+        };
+        for (use_set, raw, kind, expect_lo, expect_len, rendered) in [
+            (true, "42", NodeKind::Int, Some(42), None, "a = 42 # keep\n"),
+            (
+                false,
+                "[1, 2]",
+                NodeKind::Array,
+                None,
+                Some(2),
+                "a = [1, 2] # keep\n",
+            ),
+            (
+                false,
+                "{ x = 1 }",
+                NodeKind::Object,
+                None,
+                Some(1),
+                "a = { x = 1 } # keep\n",
+            ),
+        ] {
+            let target = key_a(&t2);
+            if use_set {
+                ad.set(&mut t2, target, ValueSpec::Raw(raw.into())).unwrap();
+            } else {
+                ad.replace_raw(&mut t2, target, raw).unwrap();
+            }
+            let (tp, _, _) = project_toml_tape(&t2).unwrap();
+            assert_eq!(tp.nodes()[2].kind(), Some(kind));
+            if let Some(lo) = expect_lo {
+                assert_eq!(tp.nodes()[2].lo(), lo);
+            }
+            if let Some(len) = expect_len {
+                assert_eq!(tp.container_len(2), Some(len));
+            }
+            assert_eq!(core::str::from_utf8(&t2.render()).unwrap(), rendered);
+        }
 
-        let target2 = ad.resolve_path(&t2, &[EditStep::Key("a")]).unwrap();
-        ad.replace_raw(
-            &mut t2,
-            crate::model::cst::tree::ChildId::node(target2).unwrap(),
-            "[1, 2]",
-        )
-        .unwrap();
-        let (tp3, _, _) = project_toml_tape(&t2).unwrap();
-        assert_eq!(tp3.nodes()[2].kind(), Some(NodeKind::Array));
-        assert_eq!(tp3.container_len(2), Some(2));
-        let rendered3 = t2.render();
-        assert_eq!(
-            core::str::from_utf8(&rendered3).unwrap(),
-            "a = [1, 2] # keep\n"
-        );
-
-        let target3 = ad.resolve_path(&t2, &[EditStep::Key("a")]).unwrap();
-        ad.replace_raw(
-            &mut t2,
-            crate::model::cst::tree::ChildId::node(target3).unwrap(),
-            "{ x = 1 }",
-        )
-        .unwrap();
-        let (tp4, _, _) = project_toml_tape(&t2).unwrap();
-        assert_eq!(tp4.nodes()[2].kind(), Some(NodeKind::Object));
-        assert_eq!(tp4.container_len(2), Some(1));
-        assert_eq!(
-            core::str::from_utf8(&t2.render()).unwrap(),
-            "a = { x = 1 } # keep\n"
-        );
-        let root2 = crate::model::cst::tree::ChildId::node(t2.root()).unwrap();
-        ad.insert(
-            &mut t2,
-            root2,
-            Position::Last,
-            InsertSpec::Member {
-                key: "arr".into(),
-                value: ValueSpec::Raw("[1, 2]".into()),
-            },
-        )
-        .unwrap();
-        ad.insert(
-            &mut t2,
-            root2,
-            Position::Last,
-            InsertSpec::Member {
-                key: "obj".into(),
-                value: ValueSpec::Raw("{ x = 1 }".into()),
-            },
-        )
-        .unwrap();
+        let root2 = ChildId::node(t2.root()).unwrap();
+        for (key, raw) in [("arr", "[1, 2]"), ("obj", "{ x = 1 }")] {
+            ad.insert(
+                &mut t2,
+                root2,
+                Position::Last,
+                InsertSpec::Member {
+                    key: key.into(),
+                    value: ValueSpec::Raw(raw.into()),
+                },
+            )
+            .unwrap();
+        }
         let (tp_ins, _, _) = project_toml_tape(&t2).unwrap();
         assert_eq!(tp_ins.container_len(0), Some(3));
-        let arr_val = tp_ins
-            .nodes()
-            .iter()
-            .enumerate()
-            .find_map(|(i, &n)| (tp_ins.raw_bytes(n) == Some(b"arr")).then_some(i + 1))
-            .expect("inserted arr key");
-        assert_eq!(tp_ins.nodes()[arr_val].kind(), Some(NodeKind::Array));
-        assert_eq!(tp_ins.container_len(arr_val as u32), Some(2));
-        let obj_val = tp_ins
-            .nodes()
-            .iter()
-            .enumerate()
-            .find_map(|(i, &n)| (tp_ins.raw_bytes(n) == Some(b"obj")).then_some(i + 1))
-            .expect("inserted obj key");
-        assert_eq!(tp_ins.nodes()[obj_val].kind(), Some(NodeKind::Object));
-        assert_eq!(tp_ins.container_len(obj_val as u32), Some(1));
+        for (key, kind, len) in [
+            (b"arr".as_slice(), NodeKind::Array, 2),
+            (b"obj".as_slice(), NodeKind::Object, 1),
+        ] {
+            let vi = tp_ins
+                .nodes()
+                .iter()
+                .enumerate()
+                .find_map(|(i, &n)| (tp_ins.raw_bytes(n) == Some(key)).then_some(i + 1))
+                .expect("inserted key");
+            assert_eq!(tp_ins.nodes()[vi].kind(), Some(kind));
+            assert_eq!(tp_ins.container_len(vi as u32), Some(len));
+        }
         assert_eq!(
             core::str::from_utf8(&t2.render()).unwrap(),
             "a = { x = 1 } # keep\narr = [1, 2]\nobj = { x = 1 }\n"
         );
         for bad in ["42 # bad", "42\n", "1\nb = 2"] {
-            let target_bad = ad.resolve_path(&t2, &[EditStep::Key("a")]).unwrap();
+            let target_bad = key_a(&t2);
             assert!(
-                ad.replace_raw(
-                    &mut t2,
-                    crate::model::cst::tree::ChildId::node(target_bad).unwrap(),
-                    bad,
-                )
-                .is_err(),
+                ad.replace_raw(&mut t2, target_bad, bad).is_err(),
                 "V1_1 must reject invalid raw payload {bad:?}"
             );
         }
@@ -351,8 +346,8 @@ mod tests {
             ad_v10
                 .replace_raw(
                     &mut t_v10,
-                    crate::model::cst::tree::ChildId::node(target_v10).unwrap(),
-                    "{ \n x = 1 \n }",
+                    ChildId::node(target_v10).unwrap(),
+                    "{ \n x = 1 \n }"
                 )
                 .is_err(),
             "V1_0 must reject multiline inline table raw payload"
@@ -374,7 +369,7 @@ mod tests {
             b"[sec] # header note\nk = 1\n".as_slice(),
             b"[[aot]] # header note\nk = 1\n".as_slice(),
         ] {
-            let stree = parse_toml_cst(SourceBuf::from_utf8(sec_src.to_vec()).unwrap()).unwrap();
+            let stree = cst(sec_src);
             let (stape, sfacts, _) = project_toml_tape(&stree).unwrap();
             let mut sout = Vec::new();
             write_toml(&stape, sfacts.as_ref(), WriteOptions::default(), &mut sout).unwrap();
@@ -387,35 +382,20 @@ mod tests {
         }
 
         // 5. No-op AOT self-rename allowed.
-        let mut aot_tree = parse_toml_cst(
-            SourceBuf::from_utf8(b"[[items]]\nx = 1\n[[items]]\nx = 2\n".to_vec()).unwrap(),
-        )
-        .unwrap();
+        let mut aot_tree = cst(b"[[items]]\nx = 1\n[[items]]\nx = 2\n");
         let first_aot = ad
             .resolve_path(&aot_tree, &[EditStep::Key("items"), EditStep::Index(0)])
             .unwrap();
         assert!(
-            ad.rename(
-                &mut aot_tree,
-                crate::model::cst::tree::ChildId::node(first_aot).unwrap(),
-                "items"
-            )
-            .is_ok()
+            ad.rename(&mut aot_tree, ChildId::node(first_aot).unwrap(), "items")
+                .is_ok()
         );
     }
 
     #[test]
     fn toml_explicit_seed_entry_points() {
-        use alloc::string::String;
-        use core::fmt::Write;
-
         let opts = TomlParseOptions::default();
-        // Cross the 16-key `INDEXED_AFTER` hash threshold (24 keys + dotted table lookup hit).
-        let mut wide = String::new();
-        for i in 0..24 {
-            writeln!(wide, "k{i:02} = {i}").unwrap();
-        }
-        wide.push_str("sub.x = 1\nsub.y = 2\n");
+        let wide = wide_toml();
         let src = wide.as_bytes();
 
         let tape_a = parse_toml_tape_with_options_and_seed(src, &opts, 0x1234_5678_9ABC_DEF0)
@@ -443,18 +423,11 @@ mod tests {
     #[test]
     fn toml_cst_reseed_index_projects_wide_table() {
         use crate::host::SplitMix64;
-        use alloc::string::String;
-        use core::fmt::Write;
 
-        let mut wide = String::new();
-        for i in 0..24 {
-            writeln!(wide, "k{i:02} = {i}").unwrap();
-        }
-        wide.push_str("sub.x = 1\nsub.y = 2\n");
+        let wide = wide_toml();
         let src = wide.as_bytes();
 
-        let mut tree = parse_toml_cst(SourceBuf::from_utf8(src.to_vec()).unwrap())
-            .expect("wide TOML CST parse");
+        let mut tree = cst(src);
         let orig_seed = tree.index_seed();
 
         let mut rng_a = SplitMix64::new(0x1234_5678_9ABC_DEF0);
@@ -492,28 +465,12 @@ mod tests {
         // Build > 64 distinct keys that hash to the same slot mod 256 for `seed` so `DomArena`
         // hits `MAX_PROBE = 64` and promotes to its `BTreeMap` fallback.
         let seed: u64 = 0xCAFE_BABE_1234_5678;
-        let hash_for = |bytes: &[u8]| -> u64 {
-            const K: u64 = 0x517c_c1b7_2722_0a95;
-            let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ seed ^ (bytes.len() as u64);
-            let (chunks, rem) = bytes.as_chunks::<8>();
-            for c in chunks {
-                h = (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(K);
-            }
-            for &b in rem {
-                h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-            }
-            h ^= h >> 33;
-            h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-            let kh = h ^ (h >> 33);
-            (kh ^ (kh >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        };
-
         let mut keys: Vec<String> = Vec::new();
         let mut target: Option<usize> = None;
         let mut n = 0usize;
         while keys.len() < 80 {
             let k = format!("k{n}");
-            let b = (hash_for(k.as_bytes()) as usize) & 255;
+            let b = (tape::slot_hash(0, tape::hash_key(k.as_bytes(), seed)) as usize) & 255;
             match target {
                 None => {
                     target = Some(b);

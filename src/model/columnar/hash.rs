@@ -370,26 +370,7 @@ mod columnar {
         hash_bytes_long(sv.as_bytes(buffers), seed)
     }
 
-    /// Maps an `f64` into an order-preserving `u64` key for radix sort, total ordering, and hashing.
-    #[inline]
-    #[must_use]
-    pub const fn f64_to_sortable_u64(v: f64) -> u64 {
-        let raw = v.to_bits();
-        let abs = raw & 0x7fff_ffff_ffff_ffff;
-        if abs > 0x7ff0_0000_0000_0000 {
-            return 0;
-        }
-        if abs == 0 {
-            return 1u64 << 63;
-        }
-        if (raw & (1u64 << 63)) != 0 {
-            !raw
-        } else {
-            raw ^ (1u64 << 63)
-        }
-    }
-
-    /// Inverse of [`f64_to_sortable_u64`].
+    /// Inverse of [`super::f64_to_sortable_u64`].
     #[allow(dead_code)] // Used under query-core feature slice.
     #[inline]
     #[must_use]
@@ -402,14 +383,6 @@ mod columnar {
         } else {
             f64::from_bits(!u)
         }
-    }
-
-    /// Maps a signed `i64` to an unsigned order-preserving `u64` key.
-    #[allow(dead_code)] // Used under query-core feature slice.
-    #[inline]
-    #[must_use]
-    pub(crate) const fn i64_to_sortable_u64(v: i64) -> u64 {
-        (v as u64) ^ (1u64 << 63)
     }
 
     /// Maps a signed `i32` to an unsigned order-preserving `u32` key.
@@ -432,18 +405,6 @@ mod columnar {
     #[must_use]
     pub(crate) const fn hash_null_key(seed: u64) -> u64 {
         mix64(seed ^ 0x9e37_79b9_7f4a_7c15)
-    }
-
-    /// Maps an `f64` to an order-preserving `u64` key for `MIN`/`MAX` aggregation matching DuckDB
-    /// (`-inf < finite < +inf < NaN`, with `-0.0 == +0.0`).
-    #[inline(always)]
-    #[must_use]
-    pub(crate) const fn f64_to_minmax_u64(v: f64) -> u64 {
-        if v.is_nan() {
-            u64::MAX
-        } else {
-            f64_to_sortable_u64(v)
-        }
     }
 
     fn hash_value_view_depth(
@@ -598,6 +559,11 @@ mod columnar {
     }
 }
 
+#[cfg(feature = "__columnar")]
+pub use crate::model::num::f64_to_sortable_u64;
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use crate::model::num::{f64_to_minmax_u64, i64_to_sortable_u64};
 #[cfg(feature = "__columnar")]
 pub use columnar::*;
 #[cfg(feature = "__columnar")]

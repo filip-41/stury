@@ -327,50 +327,35 @@ pub(super) fn extract_schema_ref_string(head: &str, fmt: F) -> Option<String> {
             let end = rest.find('"')?;
             Some(rest[..end].to_owned())
         }
-        F::Yaml => {
+        F::Yaml | F::Toml => {
             for line in head.lines().take(24) {
                 let t = line.trim_start();
-                if let Some(rest) = t
-                    .strip_prefix("$schema:")
-                    .or_else(|| t.strip_prefix("\"$schema\":"))
-                    .or_else(|| t.strip_prefix("'$schema':"))
-                {
-                    let val = rest
-                        .split('#')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\'');
-                    if !val.is_empty() {
-                        return Some(val.to_owned());
-                    }
-                }
-            }
-            None
-        }
-        F::Toml => {
-            for line in head.lines().take(24) {
-                let t = line.trim_start();
-                if let Some(rest) = t
-                    .strip_prefix("\"$schema\"")
-                    .or_else(|| t.strip_prefix("'$schema'"))
-                {
-                    let eq = rest.trim_start().strip_prefix('=')?;
-                    let val = eq
-                        .split('#')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .trim_matches('"')
-                        .trim_matches('\'');
-                    if !val.is_empty() {
-                        return Some(val.to_owned());
-                    }
+                let rest = if fmt == F::Yaml {
+                    t.strip_prefix("$schema:")
+                        .or_else(|| t.strip_prefix("\"$schema\":"))
+                        .or_else(|| t.strip_prefix("'$schema':"))
+                } else {
+                    t.strip_prefix("\"$schema\"")
+                        .or_else(|| t.strip_prefix("'$schema'"))
+                        .and_then(|r| r.trim_start().strip_prefix('='))
+                };
+                if let Some(val) = rest.and_then(strip_header_schema_val) {
+                    return Some(val.to_owned());
                 }
             }
             None
         }
         _ => None,
     }
+}
+
+fn strip_header_schema_val(rest: &str) -> Option<&str> {
+    let val = rest
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'');
+    (!val.is_empty()).then_some(val)
 }

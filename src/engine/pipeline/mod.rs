@@ -30,7 +30,7 @@ mod tests {
     use super::*;
     use crate::engine::budget::estimate_batch_untracked_bytes;
     use crate::engine::test_util::{
-        col_f64, col_i64, i64_batch_seq as i64_batch, make_outline_utf8_col, total_rows,
+        col_f64, col_i64, col_i64s, i64_batch_seq as i64_batch, make_outline_utf8_col, total_rows,
         wide_i64_batch,
     };
     use crate::engine::{BudgetPool, EngineConfig, EngineError, StageCancel};
@@ -114,13 +114,6 @@ mod tests {
             }
         }
         out
-    }
-
-    fn i64_col_vals(batches: &[OwnedBatch], col: usize) -> Vec<i64> {
-        flat_rows(batches, |b, r| match b.columns[col].slice_row_scalar(r) {
-            ScalarValue::Int64(v) => v,
-            other => panic!("expected i64, got {other:?}"),
-        })
     }
 
     fn i64_pair_vals(batches: &[OwnedBatch]) -> Vec<(i64, i64)> {
@@ -299,7 +292,7 @@ mod tests {
             .unwrap();
         assert_ne!(cutoff.load(Ordering::Acquire), u64::MAX);
         assert_eq!(prof.ops.len(), 4);
-        assert_eq!(i64_col_vals(&out, 2), vec![2, 2, 3, 3, 4]);
+        assert_eq!(col_i64s(&out, 2), vec![2, 2, 3, 3, 4]);
     }
 
     #[test]
@@ -468,7 +461,7 @@ mod tests {
         let (out, _artifacts, _prof) = g
             .execute_dag(&[&src0, &src1], &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
-        assert_eq!(i64_col_vals(&out, 0), vec![10, 15, 20, 25]);
+        assert_eq!(col_i64s(&out, 0), vec![10, 15, 20, 25]);
     }
 
     #[cfg(feature = "std")]
@@ -509,7 +502,7 @@ mod tests {
                 &NoopClock,
             )
             .unwrap();
-        assert_eq!(i64_col_vals(&par_out, 0), i64_col_vals(&seq_out, 0));
+        assert_eq!(col_i64s(&par_out, 0), col_i64s(&seq_out, 0));
         for w in par_out.windows(2) {
             assert!(w[0].seq() < w[1].seq());
         }
@@ -626,7 +619,7 @@ mod tests {
         // Custom artifact of consumed upstream stage is released once its last consumer completes.
         assert!(artifacts.custom::<u64>(s_build).is_none());
         assert_eq!(dyn_slot.generation(), 1);
-        assert_eq!(i64_col_vals(&out, 0), vec![10, 15, 20]);
+        assert_eq!(col_i64s(&out, 0), vec![10, 15, 20]);
     }
 
     #[cfg(feature = "std")]
@@ -672,7 +665,7 @@ mod tests {
             let (out, _) = graph
                 .execute(&src, &exec, &NeverCancel, &NoopClock)
                 .unwrap();
-            assert_eq!(i64_col_vals(&out, 0), vec![0, 1, 2, 3, 4]);
+            assert_eq!(col_i64s(&out, 0), vec![0, 1, 2, 3, 4]);
         }
     }
 
@@ -766,7 +759,7 @@ mod tests {
         let (out, _, prof) = g
             .execute_dag(&[&src], &InlineExecutor, &NeverCancel, &NoopClock)
             .unwrap();
-        assert_eq!(i64_col_vals(&out, 0), (0..640i64).collect::<Vec<_>>());
+        assert_eq!(col_i64s(&out, 0), (0..640i64).collect::<Vec<_>>());
         assert!(prof.ops.iter().any(|op| op.spilled_bytes > 0));
         assert_eq!(pool.used(), 0);
 
@@ -947,7 +940,7 @@ mod tests {
             Some(120 * 1024),
         );
         assert_eq!(
-            i64_col_vals(&out1, 0),
+            col_i64s(&out1, 0),
             (0..170).chain(1000..1236).collect::<Vec<_>>()
         );
 
@@ -960,7 +953,7 @@ mod tests {
             Some(140 * 1024),
         );
         assert_eq!(
-            i64_col_vals(&out2, 0),
+            col_i64s(&out2, 0),
             (0..80)
                 .chain(1000..1156)
                 .chain(2000..2236)
@@ -990,7 +983,7 @@ mod tests {
                 .with_sink(Sink::Collect)
                 .execute(&src, &pool, &NeverCancel, &NoopClock)
                 .unwrap();
-            assert_eq!(i64_col_vals(&out, 0), (0i64..40).collect::<Vec<_>>());
+            assert_eq!(col_i64s(&out, 0), (0i64..40).collect::<Vec<_>>());
             ok2.store(true, Ordering::Release);
         });
         assert!(ok.load(Ordering::Acquire));

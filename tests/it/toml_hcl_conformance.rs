@@ -1,6 +1,7 @@
 //! Conformance, lossless CST round-trip, surgical editing, writer round-trip, and external
 //! differential test suite for TOML 1.0/1.1 and HCL2 (`fmt-config`).
 
+use crate::common::assert_contains_all;
 use crate::common::cst::{idx, item, k, member, vraw, vstr};
 use crate::common::mocks::run_ref_stury_json as run_ref_stury;
 
@@ -773,8 +774,10 @@ ingress {
     assert_eq!(report.dropped_facts, FactMask::NONE);
 
     let emitted = String::from_utf8(out).expect("utf8");
-    assert!(emitted.contains("resource \"aws_instance\" \"web\" {"));
-    assert!(emitted.contains("ingress {"));
+    assert_contains_all(
+        &emitted,
+        &["resource \"aws_instance\" \"web\" {", "ingress {"],
+    );
 
     let tree2 = parse_hcl_str(&emitted).expect("reparse emitted hcl");
     let (tape2, _, _) = project_hcl_tape(&tree2).expect("reproject emitted hcl");
@@ -2323,13 +2326,12 @@ fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
     let mut out = Vec::new();
     write_hcl(&t1, f1.as_ref(), WriteOptions::default(), &mut out).unwrap();
     let emitted = String::from_utf8(out).unwrap();
-    assert!(
-        emitted.contains("hi ${var.x} and $${not_live} and %%{not_dir}"),
-        "escaped template sequence became live:\n{emitted}"
-    );
-    assert!(
-        emitted.contains("hi ${var.x}\\n$${not_live}\\n%%{not_dir}\\n"),
-        "heredoc escaped template sequence became live:\n{emitted}"
+    assert_contains_all(
+        &emitted,
+        &[
+            "hi ${var.x} and $${not_live} and %%{not_dir}",
+            "hi ${var.x}\\n$${not_live}\\n%%{not_dir}\\n",
+        ],
     );
     let h2 = parse_hcl_str(&emitted).unwrap();
     let (t2, _, _) = project_hcl_tape(&h2).unwrap();
@@ -2419,33 +2421,17 @@ fn hcl_unicode_escapes_in_template_strings_stay_literal_and_linear() {
     let mut out = Vec::new();
     write_hcl(&tape, facts.as_ref(), WriteOptions::default(), &mut out).expect("write hcl");
     let emitted = String::from_utf8(out).expect("utf8");
-    assert!(
-        emitted.contains("a = \"${x}$${evil}\""),
-        "\\u0024{{ became live template:\n{emitted}"
-    );
-    assert!(
-        emitted.contains("b = \"${x}%%{evil}\""),
-        "\\u0025{{ became live template:\n{emitted}"
-    );
-    assert!(
-        emitted.contains("c = \"${x}$${evil}\""),
-        "$\\u007b became live template:\n{emitted}"
-    );
-    assert!(
-        emitted.contains("d = \"${x}%%{evil}\""),
-        "%\\u007b became live template:\n{emitted}"
-    );
-    assert!(
-        emitted.contains("e = \"${x}$${evil}\""),
-        "\\u0024\\u007b became live template:\n{emitted}"
-    );
-    assert!(
-        emitted.contains("f = \"${x}$$${evil}\""),
-        "$$\\u007b lost literal dollar:\n{emitted}"
-    );
-    assert!(
-        emitted.contains("g = \"${x}$${evil}\""),
-        "\\U00000024{{ became live template:\n{emitted}"
+    assert_contains_all(
+        &emitted,
+        &[
+            "a = \"${x}$${evil}\"",
+            "b = \"${x}%%{evil}\"",
+            "c = \"${x}$${evil}\"",
+            "d = \"${x}%%{evil}\"",
+            "e = \"${x}$${evil}\"",
+            "f = \"${x}$$${evil}\"",
+            "g = \"${x}$${evil}\"",
+        ],
     );
     let tree2 = parse_hcl_str(&emitted).expect("reparse emitted hcl");
     let (tape2, _, _) = project_hcl_tape(&tree2).expect("reproject emitted hcl");
@@ -2486,19 +2472,13 @@ fn toml_and_hcl_writers_preserve_root_node_comments() {
         let toml_bytes =
             stury::convert(src, from, FormatId::Toml, &strict).expect("strict convert to toml");
         let toml_s = String::from_utf8(toml_bytes).expect("utf8");
-        assert!(
-            toml_s.contains(expected_frag) && toml_s.contains("a = 1"),
-            "TOML dropped root comment:\n{toml_s}"
-        );
+        assert_contains_all(&toml_s, &[expected_frag, "a = 1"]);
         toml::validate(toml_s.as_bytes()).expect("valid TOML with root comment");
 
         let hcl_bytes =
             stury::convert(src, from, FormatId::Hcl, &strict).expect("strict convert to hcl");
         let hcl_s = String::from_utf8(hcl_bytes).expect("utf8");
-        assert!(
-            hcl_s.contains(expected_frag) && hcl_s.contains("a = 1"),
-            "HCL dropped root comment:\n{hcl_s}"
-        );
+        assert_contains_all(&hcl_s, &[expected_frag, "a = 1"]);
         hcl::validate(hcl_s.as_bytes()).expect("valid HCL with root comment");
     }
 }

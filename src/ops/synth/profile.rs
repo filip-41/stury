@@ -106,71 +106,37 @@ impl SynthProfile {
             for &tc in &p.type_counts {
                 out.extend_from_slice(&tc.to_le_bytes());
             }
-            match p.int_bounds {
-                Some((lo, hi)) => {
-                    out.push(1);
-                    out.extend_from_slice(&lo.to_le_bytes());
-                    out.extend_from_slice(&hi.to_le_bytes());
-                }
-                None => out.push(0),
-            }
-            match p.num_bounds {
-                Some((lo, hi)) => {
-                    out.push(1);
-                    out.extend_from_slice(&lo.to_bits().to_le_bytes());
-                    out.extend_from_slice(&hi.to_bits().to_le_bytes());
-                }
-                None => out.push(0),
-            }
-            match p.str_len_bounds {
-                Some((lo, hi)) => {
-                    out.push(1);
-                    out.extend_from_slice(&lo.to_le_bytes());
-                    out.extend_from_slice(&hi.to_le_bytes());
-                }
-                None => out.push(0),
-            }
+            write_opt(&mut out, p.int_bounds.as_ref(), |o, &(lo, hi)| {
+                o.extend_from_slice(&lo.to_le_bytes());
+                o.extend_from_slice(&hi.to_le_bytes());
+            });
+            write_opt(&mut out, p.num_bounds.as_ref(), |o, &(lo, hi)| {
+                o.extend_from_slice(&lo.to_bits().to_le_bytes());
+                o.extend_from_slice(&hi.to_bits().to_le_bytes());
+            });
+            write_opt(&mut out, p.str_len_bounds.as_ref(), |o, &(lo, hi)| {
+                o.extend_from_slice(&lo.to_le_bytes());
+                o.extend_from_slice(&hi.to_le_bytes());
+            });
             write_bytes(&mut out, &p.str_ull_bytes);
-            match &p.dd_sketch_bytes {
-                Some(b) => {
-                    out.push(1);
-                    write_bytes(&mut out, b);
-                }
-                None => out.push(0),
-            }
-            match &p.kll_samples {
-                Some(levels) => {
-                    out.push(1);
-                    out.extend_from_slice(&(levels.len() as u32).to_le_bytes());
-                    for lvl in levels {
-                        out.extend_from_slice(&(lvl.len() as u32).to_le_bytes());
-                        for &v in lvl {
-                            out.extend_from_slice(&v.to_bits().to_le_bytes());
-                        }
+            write_opt(&mut out, p.dd_sketch_bytes.as_ref(), |o, b| {
+                write_bytes(o, b);
+            });
+            write_opt(&mut out, p.kll_samples.as_ref(), |o, levels| {
+                o.extend_from_slice(&(levels.len() as u32).to_le_bytes());
+                for lvl in levels {
+                    o.extend_from_slice(&(lvl.len() as u32).to_le_bytes());
+                    for &v in lvl {
+                        o.extend_from_slice(&v.to_bits().to_le_bytes());
                     }
                 }
-                None => out.push(0),
-            }
-            match &p.categories {
-                Some(cats) => {
-                    out.push(1);
-                    out.extend_from_slice(&(cats.len() as u32).to_le_bytes());
-                    for (k, &v) in cats {
-                        write_str(&mut out, k);
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                None => out.push(0),
-            }
+            });
+            write_opt(&mut out, p.categories.as_ref(), write_str_u64_map);
             out.extend_from_slice(&(p.detected_formats.len() as u16).to_le_bytes());
             for &fmt in &p.detected_formats {
                 out.extend_from_slice(&(fmt as u16).to_le_bytes());
             }
-            out.extend_from_slice(&(p.prop_presence.len() as u32).to_le_bytes());
-            for (k, &v) in &p.prop_presence {
-                write_str(&mut out, k);
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            write_str_u64_map(&mut out, &p.prop_presence);
         }
         out
     }
@@ -206,113 +172,76 @@ impl SynthProfile {
             for slot in &mut type_counts {
                 *slot = r.u64(TRUNC)?;
             }
-            let int_bounds = match r.u8(TRUNC)? {
-                0 => None,
-                1 => {
-                    let lo = r.i128(TRUNC)?;
-                    let hi = r.i128(TRUNC)?;
-                    if lo > hi {
-                        return Err(String::from("invalid int_bounds ordering in sketch"));
-                    }
-                    Some((lo, hi))
+            let int_bounds = read_opt(&mut r, "invalid int_bounds tag", |r| {
+                let (lo, hi) = (r.i128(TRUNC)?, r.i128(TRUNC)?);
+                if lo > hi {
+                    return Err(String::from("invalid int_bounds ordering in sketch"));
                 }
-                _ => return Err(String::from("invalid int_bounds tag")),
-            };
-            let num_bounds = match r.u8(TRUNC)? {
-                0 => None,
-                1 => {
-                    let lo = f64::from_bits(r.u64(TRUNC)?);
-                    let hi = f64::from_bits(r.u64(TRUNC)?);
-                    if !lo.is_finite() || !hi.is_finite() || lo > hi {
-                        return Err(String::from("invalid num_bounds in sketch"));
-                    }
-                    Some((lo, hi))
+                Ok((lo, hi))
+            })?;
+            let num_bounds = read_opt(&mut r, "invalid num_bounds tag", |r| {
+                let (lo, hi) = (f64::from_bits(r.u64(TRUNC)?), f64::from_bits(r.u64(TRUNC)?));
+                if !lo.is_finite() || !hi.is_finite() || lo > hi {
+                    return Err(String::from("invalid num_bounds in sketch"));
                 }
-                _ => return Err(String::from("invalid num_bounds tag")),
-            };
-            let str_len_bounds = match r.u8(TRUNC)? {
-                0 => None,
-                1 => {
-                    let lo = r.u32(TRUNC)?;
-                    let hi = r.u32(TRUNC)?;
-                    if lo > hi {
-                        return Err(String::from("invalid str_len_bounds in sketch"));
-                    }
-                    Some((lo, hi))
+                Ok((lo, hi))
+            })?;
+            let str_len_bounds = read_opt(&mut r, "invalid str_len_bounds tag", |r| {
+                let (lo, hi) = (r.u32(TRUNC)?, r.u32(TRUNC)?);
+                if lo > hi {
+                    return Err(String::from("invalid str_len_bounds in sketch"));
                 }
-                _ => return Err(String::from("invalid str_len_bounds tag")),
-            };
+                Ok((lo, hi))
+            })?;
             let str_ull_bytes = read_bytes(&mut r, MAX_SKETCH_BYTES)?;
             if !str_ull_bytes.is_empty() && UltraLogLog::decode(&str_ull_bytes).is_none() {
                 return Err(String::from("corrupt UltraLogLog bytes in sketch profile"));
             }
-            let dd_sketch_bytes = match r.u8(TRUNC)? {
-                0 => None,
-                1 => {
-                    let b = read_bytes(&mut r, MAX_SKETCH_BYTES)?;
-                    if DdSketch::decode(&b).is_none() {
-                        return Err(String::from(
-                            "corrupt or invalid DdSketch in sketch profile",
-                        ));
-                    }
-                    Some(b)
+            let dd_sketch_bytes = read_opt(&mut r, "invalid dd_sketch tag", |r| {
+                let b = read_bytes(r, MAX_SKETCH_BYTES)?;
+                if DdSketch::decode(&b).is_none() {
+                    return Err(String::from(
+                        "corrupt or invalid DdSketch in sketch profile",
+                    ));
                 }
-                _ => return Err(String::from("invalid dd_sketch tag")),
-            };
-            let kll_samples = match r.u8(TRUNC)? {
-                0 => None,
-                1 => {
-                    if !includes_kll {
-                        return Err(String::from(
-                            "sketch profile contains kll_samples without includes_kll flag",
-                        ));
+                Ok(b)
+            })?;
+            let kll_samples = read_opt(&mut r, "invalid kll_samples tag", |r| {
+                if !includes_kll {
+                    return Err(String::from(
+                        "sketch profile contains kll_samples without includes_kll flag",
+                    ));
+                }
+                let n_lvls = r.u32(TRUNC)? as usize;
+                if n_lvls > MAX_KLL_LEVELS {
+                    return Err(String::from("KLL level count exceeds cap"));
+                }
+                let mut levels = Vec::with_capacity(n_lvls);
+                for _ in 0..n_lvls {
+                    let n_items = r.u32(TRUNC)? as usize;
+                    if n_items > MAX_KLL_SAMPLES_PER_LEVEL {
+                        return Err(String::from("KLL sample count exceeds cap"));
                     }
-                    let n_lvls = r.u32(TRUNC)? as usize;
-                    if n_lvls > MAX_KLL_LEVELS {
-                        return Err(String::from("KLL level count exceeds cap"));
-                    }
-                    let mut levels = Vec::with_capacity(n_lvls);
-                    for _ in 0..n_lvls {
-                        let n_items = r.u32(TRUNC)? as usize;
-                        if n_items > MAX_KLL_SAMPLES_PER_LEVEL {
-                            return Err(String::from("KLL sample count exceeds cap"));
+                    let mut lvl = Vec::with_capacity(n_items.min(256));
+                    for _ in 0..n_items {
+                        let v = f64::from_bits(r.u64(TRUNC)?);
+                        if !v.is_finite() {
+                            return Err(String::from("non-finite KLL sample in sketch"));
                         }
-                        let mut lvl = Vec::with_capacity(n_items.min(256));
-                        for _ in 0..n_items {
-                            let v = f64::from_bits(r.u64(TRUNC)?);
-                            if !v.is_finite() {
-                                return Err(String::from("non-finite KLL sample in sketch"));
-                            }
-                            lvl.push(v);
-                        }
-                        levels.push(lvl);
+                        lvl.push(v);
                     }
-                    Some(levels)
+                    levels.push(lvl);
                 }
-                _ => return Err(String::from("invalid kll_samples tag")),
-            };
-            let categories = match r.u8(TRUNC)? {
-                0 => None,
-                1 => {
-                    if !includes_categories {
-                        return Err(String::from(
-                            "sketch profile contains categories without includes_categories flag",
-                        ));
-                    }
-                    let n_cats = r.u32(TRUNC)? as usize;
-                    if n_cats > MAX_CATEGORIES {
-                        return Err(String::from("category count exceeds cap"));
-                    }
-                    let mut map = BTreeMap::new();
-                    for _ in 0..n_cats {
-                        let k = read_str(&mut r, MAX_PATH_BYTES)?;
-                        let v = r.u64(TRUNC)?;
-                        map.insert(k, v);
-                    }
-                    Some(map)
+                Ok(levels)
+            })?;
+            let categories = read_opt(&mut r, "invalid categories tag", |r| {
+                if !includes_categories {
+                    return Err(String::from(
+                        "sketch profile contains categories without includes_categories flag",
+                    ));
                 }
-                _ => return Err(String::from("invalid categories tag")),
-            };
+                read_str_u64_map(r, MAX_CATEGORIES, "category count exceeds cap")
+            })?;
             let n_fmts = r.u16(TRUNC)? as usize;
             if n_fmts > 32 {
                 return Err(String::from("detected_formats count exceeds cap"));
@@ -324,16 +253,8 @@ impl SynthProfile {
                     detected_formats.push(fmt);
                 }
             }
-            let n_props = r.u32(TRUNC)? as usize;
-            if n_props > MAX_PROPS {
-                return Err(String::from("prop_presence count exceeds cap"));
-            }
-            let mut prop_presence = BTreeMap::new();
-            for _ in 0..n_props {
-                let k = read_str(&mut r, MAX_PATH_BYTES)?;
-                let v = r.u64(TRUNC)?;
-                prop_presence.insert(k, v);
-            }
+            let prop_presence =
+                read_str_u64_map(&mut r, MAX_PROPS, "prop_presence count exceeds cap")?;
             paths.push(PathProfile {
                 path,
                 total_count,
@@ -375,6 +296,54 @@ fn path_profile_from_snapshot(path: String, s: PathStatsSnapshot) -> PathProfile
         detected_formats: s.detected_formats,
         prop_presence: s.prop_presence,
     }
+}
+
+fn write_opt<T>(out: &mut Vec<u8>, opt: Option<&T>, f: impl FnOnce(&mut Vec<u8>, &T)) {
+    match opt {
+        Some(v) => {
+            out.push(1);
+            f(out, v);
+        }
+        None => out.push(0),
+    }
+}
+
+fn write_str_u64_map(out: &mut Vec<u8>, map: &BTreeMap<String, u64>) {
+    out.extend_from_slice(&(map.len() as u32).to_le_bytes());
+    for (k, &v) in map {
+        write_str(out, k);
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+fn read_opt<T>(
+    r: &mut crate::model::wire::LeCursor<'_, String>,
+    tag_err: &str,
+    f: impl FnOnce(&mut crate::model::wire::LeCursor<'_, String>) -> Result<T, String>,
+) -> Result<Option<T>, String> {
+    match r.u8("truncated sketch profile")? {
+        0 => Ok(None),
+        1 => Ok(Some(f(r)?)),
+        _ => Err(String::from(tag_err)),
+    }
+}
+
+fn read_str_u64_map(
+    r: &mut crate::model::wire::LeCursor<'_, String>,
+    cap: usize,
+    cap_err: &str,
+) -> Result<BTreeMap<String, u64>, String> {
+    let n = r.u32("truncated sketch profile")? as usize;
+    if n > cap {
+        return Err(String::from(cap_err));
+    }
+    let mut map = BTreeMap::new();
+    for _ in 0..n {
+        let k = read_str(r, MAX_PATH_BYTES)?;
+        let v = r.u64("truncated sketch profile")?;
+        map.insert(k, v);
+    }
+    Ok(map)
 }
 
 fn write_bytes(out: &mut Vec<u8>, data: &[u8]) {

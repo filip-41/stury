@@ -12,9 +12,6 @@ pub(crate) mod markdown;
 pub mod utf8;
 pub(crate) mod write;
 
-#[cfg(feature = "fmt-json")]
-pub(crate) use json::memchr_delim_with_tier;
-
 /// Portable 6-shift SWAR prefix-XOR (`CLMUL(x, !0)` equivalent).
 ///
 /// Maps a bitmask of delimiter/quote positions to an inside-region mask where each match toggles
@@ -33,6 +30,28 @@ pub(crate) const fn prefix_xor_u64(mut x: u64) -> u64 {
     x ^= x << 16;
     x ^= x << 32;
     x
+}
+
+/// Branchless 8-instruction odd-length backslash run resolver.
+///
+/// Returns `(escaped_bits, next_prev_odd_bs)` where `prev_odd` carries `0` or `1` across blocks.
+#[cfg_attr(
+    not(any(feature = "fmt-json", feature = "fmt-logfmt")),
+    allow(dead_code)
+)]
+#[inline(always)]
+#[must_use]
+pub(crate) const fn odd_backslash_escape(bs: u64, prev_odd: u64) -> (u64, u64) {
+    const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
+    const ODD_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA;
+    let bs_active = bs & !prev_odd;
+    let starts = bs_active & !(bs_active << 1);
+    let odd_starts = starts & ODD_BITS;
+    let in_odd_run = bs_active.wrapping_add(odd_starts) ^ bs_active;
+    let escaping_bs = bs_active & (in_odd_run ^ EVEN_BITS);
+    let escaped = (escaping_bs << 1) | prev_odd;
+    let next_odd = escaping_bs >> 63;
+    (escaped, next_odd)
 }
 
 /// An [`IsaTier`] already clamped to the current CPU's supported capabilities.

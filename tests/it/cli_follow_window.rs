@@ -3,146 +3,97 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use stury::formats::json as fjson;
 use stury::model::columnar::ScalarValue;
 
-use crate::common::cli::stury_bin as bin;
+use crate::common::cli::{
+    cli_exit_cases, cli_ok, code_of, json_field, parse_json_scalar, stderr_str, stdout_str,
+    stury_bin as bin,
+};
 use crate::common::mocks::TempDir;
 
-fn parse_json_line(line: &str) -> ScalarValue {
-    let tape = fjson::build(line.as_bytes()).expect("valid JSON line");
-    tape.to_scalar(0)
+fn spawn_follow(args: &[&str]) -> Child {
+    Command::new(bin())
+        .args(args)
+        .env_remove("STURY_CONFIG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("spawn stury {args:?}: {e}"))
 }
 
 #[test]
 fn every_piped_stdin_eof_flush_and_meta() {
     // Trailing record deliberately lacks newline to verify EOF flush.
-    let mut child = Command::new(bin())
-        .args(["--every", "10s", "{sum: (map(.v) | add), n: length}"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn stury");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"{\"v\":2}\n{\"v\":3}\n{\"v\":5}")
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let stdout = cli_ok(
+        &["--every", "10s", "{sum: (map(.v) | add), n: length}"],
+        Some(b"{\"v\":2}\n{\"v\":3}\n{\"v\":5}"),
     );
-    let stdout = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 1, "stdout: {stdout}");
-    let val = parse_json_line(lines[0]);
-    let ScalarValue::Struct(fields) = val else {
-        panic!("expected object, got {val:?}");
-    };
-    let get = |k: &str| {
-        fields
-            .iter()
-            .find(|(fk, _)| fk.as_ref() == k)
-            .map(|(_, v)| v.clone())
-    };
-    assert_eq!(get("sum"), Some(ScalarValue::Int64(10)));
-    assert_eq!(get("n"), Some(ScalarValue::Int64(3)));
-    assert_eq!(get("_window_count"), Some(ScalarValue::Int64(3)));
-    assert!(matches!(get("_window_start"), Some(ScalarValue::Utf8(_))));
-    assert!(matches!(get("_window_end"), Some(ScalarValue::Utf8(_))));
+    let val = parse_json_scalar(lines[0]);
+    assert_eq!(json_field(&val, "sum"), &ScalarValue::Int64(10));
+    assert_eq!(json_field(&val, "n"), &ScalarValue::Int64(3));
+    assert_eq!(json_field(&val, "_window_count"), &ScalarValue::Int64(3));
+    assert!(matches!(
+        json_field(&val, "_window_start"),
+        ScalarValue::Utf8(_)
+    ));
+    assert!(matches!(
+        json_field(&val, "_window_end"),
+        ScalarValue::Utf8(_)
+    ));
 }
 
 #[test]
 fn every_no_window_meta_and_follow_max_events_without_follow() {
-    let mut child = Command::new(bin())
-        .args([
+    let stdout = cli_ok(
+        &[
             "--every",
             "10s",
             "--no-window-meta",
             "--follow-max-events",
             "1",
             "length",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"{\"a\":1}\n{\"a\":2}\n")
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        ],
+        Some(b"{\"a\":1}\n{\"a\":2}\n"),
     );
-    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "2");
+    assert_eq!(stdout.trim(), "2");
 }
 
 #[test]
 fn every_validation_rejects_bad_combos_and_durations() {
-    let cases: &[&[&str]] = &[
-        &["--every", "0s", "."],
-        &["--every", "-5s", "."],
-        &["--every", "500us", "."],
-        &["--every", "5", "."],
-        &["--every", "5s", "--null-input", "."],
-        &["--every", "5s", "--diff", "."],
-        &["--every", "5s", "--slurp", "."],
-        &["--every", "5s", "--stream", "."],
-        &["--every", "5s", "--in-place", "."],
-        &["--every", "5s", "--check", "."],
-        &["--every", "5s", "--to", "parquet", "."],
-        &["--every", "5s", "--window", "4s", "."],
-        &["--every", "5s", "--window", "12s", "."],
-        &["--every", "1s", "--window", "361s", "."],
-        &["--window", "10s", "."],
-        &["--emit-empty", "."],
-        &["--no-window-meta", "."],
-    ];
-    for args in cases {
-        let out = Command::new(bin()).args(*args).output().unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "expected exit 2 for {args:?}, got {:?} stderr={}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    cli_exit_cases(&[
+        (&["--every", "0s", "."], None, 2),
+        (&["--every", "-5s", "."], None, 2),
+        (&["--every", "500us", "."], None, 2),
+        (&["--every", "5", "."], None, 2),
+        (&["--every", "5s", "--null-input", "."], None, 2),
+        (&["--every", "5s", "--diff", "."], None, 2),
+        (&["--every", "5s", "--slurp", "."], None, 2),
+        (&["--every", "5s", "--stream", "."], None, 2),
+        (&["--every", "5s", "--in-place", "."], None, 2),
+        (&["--every", "5s", "--check", "."], None, 2),
+        (&["--every", "5s", "--to", "parquet", "."], None, 2),
+        (&["--every", "5s", "--window", "4s", "."], None, 2),
+        (&["--every", "5s", "--window", "12s", "."], None, 2),
+        (&["--every", "1s", "--window", "361s", "."], None, 2),
+        (&["--window", "10s", "."], None, 2),
+        (&["--emit-empty", "."], None, 2),
+        (&["--no-window-meta", "."], None, 2),
+    ]);
 }
 
 #[test]
 fn every_unicode_microsecond_duration_accepted() {
-    let mut child = Command::new(bin())
-        .args(["--every", "5000\u{00B5}s", "--no-window-meta", "length"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(b"1\n").unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+    let stdout = cli_ok(
+        &["--every", "5000\u{00B5}s", "--no-window-meta", "length"],
+        Some(b"1\n"),
     );
-    assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), "1");
+    assert_eq!(stdout.trim(), "1");
 }
 
 #[test]
@@ -151,24 +102,19 @@ fn every_follow_partial_line_and_emit_empty_and_csv_dynamic_col() {
     let log = dir.write("events.ndjson", b"");
 
     // 1. Partial line preserved across idle tick, then flushed on completion.
-    let child = Command::new(bin())
-        .args([
-            "--follow",
-            "--from-start",
-            "--follow-poll-ms",
-            "10",
-            "--every",
-            "40ms",
-            "--follow-max-events",
-            "1",
-            "--no-window-meta",
-            "{sum: (map(.v) | add)}",
-            log.to_str().unwrap(),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = spawn_follow(&[
+        "--follow",
+        "--from-start",
+        "--follow-poll-ms",
+        "10",
+        "--every",
+        "40ms",
+        "--follow-max-events",
+        "1",
+        "--no-window-meta",
+        "{sum: (map(.v) | add)}",
+        log.to_str().unwrap(),
+    ]);
 
     // Write half a JSON line; wait past one tick; then complete it.
     {
@@ -183,19 +129,13 @@ fn every_follow_partial_line_and_emit_empty_and_csv_dynamic_col() {
         f.flush().unwrap();
     }
     let out = child.wait_with_output().unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert_eq!(stdout.trim(), "{\"sum\":7}");
+    assert_eq!(code_of(&out), 0, "stderr: {}", stderr_str(&out));
+    assert_eq!(stdout_str(&out).trim(), "{\"sum\":7}");
 
     // 2. --emit-empty emits idle window even with zero records.
     let empty_log = dir.write("empty.ndjson", b"");
-    let out = Command::new(bin())
-        .args([
+    let stdout = cli_ok(
+        &[
             "--follow",
             "--from-start",
             "--follow-poll-ms",
@@ -208,38 +148,27 @@ fn every_follow_partial_line_and_emit_empty_and_csv_dynamic_col() {
             "--no-window-meta",
             "length",
             empty_log.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        ],
+        None,
     );
-    let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines, vec!["0", "0"]);
 
     // 3. CSV dynamic column drift after header lock returns EXIT_RUNTIME (5).
     let csv_log = dir.write("drift.ndjson", b"{\"a\":1}\n");
-    let child = Command::new(bin())
-        .args([
-            "--follow",
-            "--from-start",
-            "--follow-poll-ms",
-            "10",
-            "--every",
-            "40ms",
-            "--to",
-            "csv",
-            "--no-window-meta",
-            ".[]",
-            csv_log.to_str().unwrap(),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = spawn_follow(&[
+        "--follow",
+        "--from-start",
+        "--follow-poll-ms",
+        "10",
+        "--every",
+        "40ms",
+        "--to",
+        "csv",
+        "--no-window-meta",
+        ".[]",
+        csv_log.to_str().unwrap(),
+    ]);
     std::thread::sleep(Duration::from_millis(90));
     {
         let mut f = OpenOptions::new().append(true).open(&csv_log).unwrap();
@@ -247,12 +176,7 @@ fn every_follow_partial_line_and_emit_empty_and_csv_dynamic_col() {
         f.flush().unwrap();
     }
     let out = child.wait_with_output().unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(5),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    assert_eq!(code_of(&out), 5, "stderr: {}", stderr_str(&out));
 }
 
 #[cfg(unix)]
@@ -262,23 +186,18 @@ fn sigterm_flushes_follow_window_and_exits_143() {
 
     let dir = TempDir::new("sigterm");
     let log = dir.write("events.ndjson", b"");
-    let mut child = Command::new(bin())
-        .args([
-            "--follow",
-            "--from-start",
-            "--follow-poll-ms",
-            "5",
-            "--every",
-            "600ms",
-            "--emit-empty",
-            "--no-window-meta",
-            "length",
-            log.to_str().unwrap(),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = spawn_follow(&[
+        "--follow",
+        "--from-start",
+        "--follow-poll-ms",
+        "5",
+        "--every",
+        "600ms",
+        "--emit-empty",
+        "--no-window-meta",
+        "length",
+        log.to_str().unwrap(),
+    ]);
     // Wait until the first empty tick prints `0` so we know signal handlers are installed.
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut first_line = String::new();

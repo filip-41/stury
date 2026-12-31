@@ -17,6 +17,22 @@ where
     BatchTableSource::from_rows(TableSchema::from_pairs(cols), rows).unwrap()
 }
 
+pub fn engine_one<I, S>(name: &str, cols: I, rows: &[Vec<ScalarValue>]) -> QueryEngine
+where
+    I: IntoIterator<Item = (S, LogicalType)>,
+    S: Into<String>,
+{
+    QueryEngine::new().with_table(name, Arc::new(mk_table(cols, rows)))
+}
+
+pub fn engine_primary<I, S>(cols: I, rows: &[Vec<ScalarValue>]) -> QueryEngine
+where
+    I: IntoIterator<Item = (S, LogicalType)>,
+    S: Into<String>,
+{
+    QueryEngine::new().with_primary(Arc::new(mk_table(cols, rows)))
+}
+
 pub fn engine_with(tables: Vec<(&str, TableSchema, Vec<Vec<ScalarValue>>)>) -> QueryEngine {
     let mut eng = QueryEngine::new();
     for (name, schema, rows) in tables {

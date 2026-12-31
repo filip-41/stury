@@ -456,13 +456,6 @@ fn schema_to_names_types_tz_into(
 }
 
 impl ArrowStreamTableSource {
-    pub(crate) fn from_stream(
-        py: Python<'_>,
-        stream: OwnedArrow<ArrowArrayStream>,
-    ) -> PyResult<Self> {
-        Self::from_stream_with_tz(py, stream, TimezoneTable::new())
-    }
-
     pub(crate) fn from_stream_with_tz(
         py: Python<'_>,
         stream: OwnedArrow<ArrowArrayStream>,
@@ -516,6 +509,29 @@ struct ArrowStreamMorselSource {
     dynamic_filter: Option<Arc<DynamicFilterSlot>>,
     budget: Option<Arc<dyn BudgetAccount>>,
     base_tz: TimezoneTable,
+}
+
+#[inline]
+fn apply_scan_predicates(
+    preds: &[ScanPredicate],
+    batch: &mut VectorBatch<'_>,
+    sel_scratch: &mut Vec<u32>,
+) {
+    for pred in preds {
+        if let Some(col) = batch.columns.get(pred.col) {
+            eval_column_predicate(
+                col,
+                &pred.op,
+                batch.sel.as_deref(),
+                batch.raw_len,
+                sel_scratch,
+            );
+            batch.apply_selection(sel_scratch.clone());
+            if batch.is_empty() {
+                break;
+            }
+        }
+    }
 }
 
 impl MorselSource<'static> for ArrowStreamMorselSource {
@@ -633,21 +649,7 @@ impl MorselSource<'static> for ArrowStreamMorselSource {
             }
 
             // Step 2: Evaluate pushed ScanPredicates on the projected batch.
-            for pred in &self.predicates {
-                if let Some(col) = batch.columns.get(pred.col) {
-                    eval_column_predicate(
-                        col,
-                        &pred.op,
-                        batch.sel.as_deref(),
-                        batch.raw_len,
-                        &mut morsel.sel_scratch,
-                    );
-                    batch.apply_selection(morsel.sel_scratch.clone());
-                    if batch.is_empty() {
-                        break;
-                    }
-                }
-            }
+            apply_scan_predicates(&self.predicates, &mut batch, &mut morsel.sel_scratch);
             if batch.is_empty() {
                 continue;
             }
@@ -673,21 +675,11 @@ impl MorselSource<'static> for ArrowStreamMorselSource {
                             &mut morsel.dyn_gates,
                         );
                     } else if let Some(pred) = &morsel.dyn_pred {
-                        for p in pred.predicates() {
-                            if let Some(col) = batch.columns.get(p.col) {
-                                eval_column_predicate(
-                                    col,
-                                    &p.op,
-                                    batch.sel.as_deref(),
-                                    batch.raw_len,
-                                    &mut morsel.sel_scratch,
-                                );
-                                batch.apply_selection(morsel.sel_scratch.clone());
-                                if batch.is_empty() {
-                                    break;
-                                }
-                            }
-                        }
+                        apply_scan_predicates(
+                            pred.predicates(),
+                            &mut batch,
+                            &mut morsel.sel_scratch,
+                        );
                     }
                 }
             }

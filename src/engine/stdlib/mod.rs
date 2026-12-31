@@ -968,7 +968,7 @@ pub(super) fn push_view_str(out: &mut String, v: ValueView<'_>) {
             out.push_str(&format_decimal128_str(value.get(), scale))
         }
         V::BigInt { .. } => push_view_str(out, v.to_owned_scalar().as_view()),
-        V::Date32(d) => crate::model::write::format_date32(d, out),
+        V::Date32(d) => crate::model::write::write_date32_bytes(d, out),
         V::Timestamp64 { ticks, unit, .. } => {
             out.push_str(&datetime::format_iso_timestamp_us(datetime::ticks_to_us(
                 ticks, unit,

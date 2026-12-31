@@ -558,6 +558,21 @@ struct CrlfBatchWriter {
     last_cr: bool,
 }
 
+impl CrlfBatchWriter {
+    fn with_adapter<R>(
+        &mut self,
+        out: &mut dyn ByteWrite,
+        f: impl FnOnce(&mut dyn FormatBatchWriter, &mut dyn ByteWrite) -> R,
+    ) -> R {
+        let mut ad = CsvCrlfAdapter {
+            inner: out,
+            in_quotes: &mut self.in_quotes,
+            last_cr: &mut self.last_cr,
+        };
+        f(self.inner.as_mut(), &mut ad)
+    }
+}
+
 impl FormatBatchWriter for CrlfBatchWriter {
     fn format(&self) -> FormatId {
         self.inner.format()
@@ -568,32 +583,17 @@ impl FormatBatchWriter for CrlfBatchWriter {
         schema: &[LogicalType],
         out: &mut dyn ByteWrite,
     ) -> Result<(), WriteError> {
-        let mut ad = CsvCrlfAdapter {
-            inner: out,
-            in_quotes: &mut self.in_quotes,
-            last_cr: &mut self.last_cr,
-        };
-        self.inner.begin(column_names, schema, &mut ad)
+        self.with_adapter(out, |w, ad| w.begin(column_names, schema, ad))
     }
     fn write_batch(
         &mut self,
         batch: &VectorBatch<'_>,
         out: &mut dyn ByteWrite,
     ) -> Result<(), WriteError> {
-        let mut ad = CsvCrlfAdapter {
-            inner: out,
-            in_quotes: &mut self.in_quotes,
-            last_cr: &mut self.last_cr,
-        };
-        self.inner.write_batch(batch, &mut ad)
+        self.with_adapter(out, |w, ad| w.write_batch(batch, ad))
     }
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {
-        let mut ad = CsvCrlfAdapter {
-            inner: out,
-            in_quotes: &mut self.in_quotes,
-            last_cr: &mut self.last_cr,
-        };
-        self.inner.finish(&mut ad)
+        self.with_adapter(out, |w, ad| w.finish(ad))
     }
 }
 

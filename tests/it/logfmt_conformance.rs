@@ -281,10 +281,9 @@ fn explicit_clf_mode_rejects_logfmt() {
 #[test]
 fn cli_logfmt_and_clf_end_to_end() {
     use crate::common::cli::{cli_err, cli_ok, cli_ok_contains};
+    use crate::common::mocks::TempDir;
 
-    let dir = std::env::temp_dir().join(format!("stury_logfmt_e2e_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = TempDir::new("logfmt-e2e");
 
     // Heterogeneous >64-line log: new key `extra` appears at row 70 and `val` drifts from int to string.
     let mut log_buf = String::new();
@@ -292,38 +291,33 @@ fn cli_logfmt_and_clf_end_to_end() {
         log_buf.push_str(&format!("id={i} val={i} level=info\n"));
     }
     log_buf.push_str("id=70 val=oops level=warn extra=hello\n");
-    let log_path = dir.join("het.log");
-    std::fs::write(&log_path, &log_buf).unwrap();
-    let log_s = log_path.to_str().unwrap();
+    let log_s = dir.write_s("het.log", &log_buf);
 
     cli_ok_contains(
         &[
             "--from",
             "logfmt",
             "select(.id == 70) | {val, extra}",
-            log_s,
+            &log_s,
         ],
         None,
         &["\"oops\"", "\"hello\""],
     );
-    cli_ok(&["validate", "--from", "logfmt", log_s], None);
+    cli_ok(&["validate", "--from", "logfmt", &log_s], None);
     cli_ok_contains(
-        &["inspect", "--from", "logfmt", log_s],
+        &["inspect", "--from", "logfmt", &log_s],
         None,
         &["\"dialect\": \"logfmt\"", "\"records\": 71"],
     );
 
     // Explicit --from clf / combined-log / access-log / logfmt:clf
-    let clf_path = dir.join("access.log");
-    std::fs::write(
-        &clf_path,
+    let clf_s = dir.write_s(
+        "access.log",
         concat!(
             "127.0.0.1 - frank [10/Oct/2000:13:55:36 -0700] \"GET /a HTTP/1.1\" 200 100\n",
             "10.0.0.2 - - [10/Oct/2000:13:55:37 -0700] \"POST /b HTTP/1.1\" 404 50 \"https://ex.com\" \"curl/8\"\n",
         ),
-    )
-    .unwrap();
-    let clf_s = clf_path.to_str().unwrap();
+    );
     for flag in ["clf", "combined-log", "access-log", "logfmt:clf"] {
         cli_ok_contains(
             &[
@@ -331,22 +325,20 @@ fn cli_logfmt_and_clf_end_to_end() {
                 flag,
                 "--sql",
                 "SELECT method, status FROM input WHERE status >= 400",
-                clf_s,
+                &clf_s,
             ],
             None,
             &["POST", "404"],
         );
     }
 
-    cli_err(&["validate", "--from", "clf", log_s], None);
-    cli_ok(&["fmt", "--from", "logfmt", "--to", "json", log_s], None);
+    cli_err(&["validate", "--from", "clf", &log_s], None);
+    cli_ok(&["fmt", "--from", "logfmt", "--to", "json", &log_s], None);
     cli_ok_contains(
-        &["inspect", "--from", "clf", clf_s],
+        &["inspect", "--from", "clf", &clf_s],
         None,
         &["\"dialect\": \"clf\"", "\"clf_records\": 2"],
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

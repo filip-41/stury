@@ -758,7 +758,7 @@ impl InlineScratch {
             return None;
         }
         let mut p = after;
-        while let Some(rel) = kern_md::memchr_byte(b'`', &bytes[p..]) {
+        while let Some(rel) = memchr::memchr(b'`', &bytes[p..]) {
             let st = p + rel;
             let len = kern_md::count_byte_run(&bytes[st..], b'`');
             if len == run {
@@ -975,7 +975,7 @@ impl InlineScratch {
                     title_src: title_span,
                     tail_end,
                 });
-            } else if failed_rparen && kern_md::memchr_byte(b')', &bytes[close_pos..]).is_none() {
+            } else if failed_rparen && memchr::memchr(b')', &bytes[close_pos..]).is_none() {
                 self.no_rparen_after = close_pos as u32;
             }
         }
@@ -2241,7 +2241,7 @@ fn scan_gfm_path_and_trim(bytes: &[u8], start: usize, dom_end: usize) -> usize {
 pub(super) fn try_angle_autolink(bytes: &[u8], start: usize) -> Option<(usize, bool)> {
     let full_rest = &bytes[start + 1..];
     let rest = &full_rest[..full_rest.len().min(2050)];
-    let close_rel = kern_md::memchr2_byte(b'>', b'<', rest)?;
+    let close_rel = memchr::memchr2(b'>', b'<', rest)?;
     if rest[close_rel] != b'>' {
         return None;
     }
@@ -2252,7 +2252,7 @@ pub(super) fn try_angle_autolink(bytes: &[u8], start: usize) -> Option<(usize, b
     if bb.iter().any(|&c| c <= 0x20 || c == 0x7F) {
         return None;
     }
-    if let Some(colon) = kern_md::memchr_byte(b':', bb)
+    if let Some(colon) = memchr::memchr(b':', bb)
         && (2..=32).contains(&colon)
         && bb[0].is_ascii_alphabetic()
         && bb[1..colon]
@@ -2261,7 +2261,7 @@ pub(super) fn try_angle_autolink(bytes: &[u8], start: usize) -> Option<(usize, b
     {
         return Some((start + 1 + close_rel + 1, false));
     }
-    if let Some(at) = kern_md::memchr_byte(b'@', bb)
+    if let Some(at) = memchr::memchr(b'@', bb)
         && at > 0
         && at + 1 < bb.len()
         && !bb[at + 1..].contains(&b'@')
@@ -2313,7 +2313,7 @@ fn try_raw_html_tag(bytes: &[u8], start: usize, guard: &mut HtmlScanGuard) -> Op
             if (start as u32) >= guard.no_decl_after || !bytes[start + 2].is_ascii_alphabetic() {
                 return None;
             }
-            if let Some(rel) = kern_md::memchr_byte(b'>', &bytes[start + 3..]) {
+            if let Some(rel) = memchr::memchr(b'>', &bytes[start + 3..]) {
                 return Some(start + 3 + rel + 1);
             }
             guard.no_decl_after = guard.no_decl_after.min(start as u32);
@@ -2391,7 +2391,7 @@ fn try_raw_html_tag(bytes: &[u8], start: usize, guard: &mut HtmlScanGuard) -> Op
                             if (i as u32) >= guard.no_dquote_after {
                                 return None;
                             }
-                            if let Some(rel) = kern_md::memchr_byte(b'"', &bytes[i + 1..]) {
+                            if let Some(rel) = memchr::memchr(b'"', &bytes[i + 1..]) {
                                 i = i + 1 + rel + 1;
                             } else {
                                 guard.no_dquote_after = guard.no_dquote_after.min(i as u32);
@@ -2402,7 +2402,7 @@ fn try_raw_html_tag(bytes: &[u8], start: usize, guard: &mut HtmlScanGuard) -> Op
                             if (i as u32) >= guard.no_squote_after {
                                 return None;
                             }
-                            if let Some(rel) = kern_md::memchr_byte(b'\'', &bytes[i + 1..]) {
+                            if let Some(rel) = memchr::memchr(b'\'', &bytes[i + 1..]) {
                                 i = i + 1 + rel + 1;
                             } else {
                                 guard.no_squote_after = guard.no_squote_after.min(i as u32);

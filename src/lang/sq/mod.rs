@@ -393,29 +393,26 @@ mod tests {
 
     #[test]
     fn sq_error_display_uses_lowercase_kind_and_did_you_mean() {
-        let err = SqError::at("bad", "<inline>", 0, SqErrorKind::Semantic, "oops");
-        assert_eq!(format!("{err}"), "<inline>:1:1: semantic error: oops");
-        let syn = SqError::at("bad", "<inline>", 0, SqErrorKind::Syntax, "oops");
-        assert_eq!(format!("{syn}"), "<inline>:1:1: syntax error: oops");
-
-        let e_fn = compile_sq("lowre(input)").unwrap_err();
-        assert!(
-            e_fn.message.contains("did you mean 'lower'?"),
-            "got: {}",
-            e_fn.message
-        );
-        let e_id = compile_sq("let user = 1; usre").unwrap_err();
-        assert!(
-            e_id.message.contains("did you mean 'user'?"),
-            "got: {}",
-            e_id.message
-        );
-        let e_std = compile_sq(r#"import "std/crypto" as c; c.sha25(input)"#).unwrap_err();
-        assert!(
-            e_std.message.contains("did you mean 'sha256'?"),
-            "got: {}",
-            e_std.message
-        );
+        for (kind, lbl) in [
+            (SqErrorKind::Semantic, "semantic"),
+            (SqErrorKind::Syntax, "syntax"),
+        ] {
+            assert_eq!(
+                format!("{}", SqError::at("bad", "<inline>", 0, kind, "oops")),
+                format!("<inline>:1:1: {lbl} error: oops")
+            );
+        }
+        for (q, want) in [
+            ("lowre(input)", "did you mean 'lower'?"),
+            ("let user = 1; usre", "did you mean 'user'?"),
+            (
+                r#"import "std/crypto" as c; c.sha25(input)"#,
+                "did you mean 'sha256'?",
+            ),
+        ] {
+            let e = compile_sq(q).unwrap_err();
+            assert!(e.message.contains(want), "{q}: got {}", e.message);
+        }
     }
 
     #[test]
@@ -471,6 +468,13 @@ mod tests {
         plan.nodes().iter().any(|n| pred(&n.op))
     }
 
+    fn plan_of(q: &str, opts: &SqCompileOptions<'_>) -> PlanArena {
+        compile_sq_with_options(q, opts)
+            .unwrap()
+            .plan
+            .unwrap_or_else(|| panic!("expected columnar plan for: {q}"))
+    }
+
     #[test]
     fn sq_relational_lowering_closes_cliffs() {
         let opts = opts_with_schemas(&[
@@ -494,7 +498,7 @@ mod tests {
         ]);
 
         // 1. Pure top-level let constants + `in` + `matches(~r/.../)` + `limit/offset` -> TopK+Limit.
-        let c1 = compile_sq_with_options(
+        let p1 = plan_of(
             r#"
             let min_v = 10
             let allowed = ["us", "eu"]
@@ -508,11 +512,12 @@ mod tests {
             }
             "#,
             &opts,
-        )
-        .unwrap();
-        let p1 = c1.plan.as_ref().expect("expected columnar plan");
-        assert!(has_op(p1, |op| matches!(op, PlanOp::TopK { limit: 7, .. })));
-        assert!(has_op(p1, |op| matches!(
+        );
+        assert!(has_op(&p1, |op| matches!(
+            op,
+            PlanOp::TopK { limit: 7, .. }
+        )));
+        assert!(has_op(&p1, |op| matches!(
             op,
             PlanOp::Limit {
                 limit: Some(5),
@@ -526,40 +531,31 @@ mod tests {
             "for a in inputs { join b in sources.other on a.id == b.id; group by a.k into rows { yield { k: k, t: sum(rows.amount) } } }",
             "for a in inputs { join b in sources.other on a.id == b.id; group by a.k into rows { yield { k: k, t: sum(rows.b.amount) } } }",
         ] {
-            let c2 = compile_sq_with_options(q, &opts).unwrap();
-            let p2 = c2.plan.as_ref().expect("joined group must stay vectorized");
-            assert!(has_op(p2, |op| matches!(op, PlanOp::HashJoin { .. })));
-            assert!(has_op(p2, |op| matches!(op, PlanOp::HashAggregate { .. })));
+            let p2 = plan_of(q, &opts);
+            assert!(has_op(&p2, |op| matches!(op, PlanOp::HashJoin { .. })));
+            assert!(has_op(&p2, |op| matches!(op, PlanOp::HashAggregate { .. })));
         }
 
         // 3. Post-window `where` stays vectorized.
-        let c3 = compile_sq_with_options(
+        let p3 = plan_of(
             "for r in inputs { let rn = row_number() over (partition by r.k order by r.v desc); where rn <= 3; yield { k: r.k, rn: rn } }",
             &opts,
-        )
-        .unwrap();
-        let p3 = c3.plan.as_ref().expect("post-window where must lower");
-        assert!(has_op(p3, |op| matches!(op, PlanOp::Window { .. })));
-        assert!(has_op(p3, |op| matches!(op, PlanOp::Filter { .. })));
+        );
+        assert!(has_op(&p3, |op| matches!(op, PlanOp::Window { .. })));
+        assert!(has_op(&p3, |op| matches!(op, PlanOp::Filter { .. })));
 
         // 4. List `ForTerminal::For` lowers to `PlanOp::Unnest`.
-        let c4 = compile_sq_with_options(
+        let p4 = plan_of(
             r#"for r in inputs { for t in r.tags { where t == "urgent"; yield { id: r.id, tag: t } } }"#,
             &opts,
-        )
-        .unwrap();
-        let p4 = c4
-            .plan
-            .as_ref()
-            .expect("nested list for must lower to Unnest");
-        assert!(has_op(p4, |op| matches!(op, PlanOp::Unnest { .. })));
+        );
+        assert!(has_op(&p4, |op| matches!(op, PlanOp::Unnest { .. })));
     }
 
     #[test]
     fn sq_audit_regressions_plan_builtins_order_group_modules_parser_and_update() {
-        use crate::ir::{BuiltinId, ExprNode, PlanOp};
+        use crate::ir::{BuiltinId, ExprNode, Instr, Op, SqStructPat};
         use crate::lang::MapModuleLoader;
-        use crate::model::columnar::LogicalType;
 
         let opts = opts_with_schemas(&[(
             "inputs",
@@ -571,8 +567,7 @@ mod tests {
         )]);
 
         // 1. `log(x)` lowers to `BuiltinId::Ln` (NOT `Log10`), `reverse` & 4-arg `replace` decline.
-        let c_log = compile_sq_with_options("for r in inputs { yield log(r.v) }", &opts).unwrap();
-        let p_log = c_log.plan.as_ref().expect("log(r.v) should lower");
+        let p_log = plan_of("for r in inputs { yield log(r.v) }", &opts);
         assert!(
             p_log
                 .exprs()
@@ -581,37 +576,31 @@ mod tests {
                 .any(|n| matches!(n, ExprNode::Call(BuiltinId::Ln, _, _))),
             "sq log(x) must lower to BuiltinId::Ln"
         );
-        for q in [
-            "for r in inputs { yield reverse(r.s) }",
-            r#"for r in inputs { yield replace(r.s, "a", "b", 1) }"#,
+        for (q, want_plan) in [
+            ("for r in inputs { yield reverse(r.s) }", false),
+            (
+                r#"for r in inputs { yield replace(r.s, "a", "b", 1) }"#,
+                false,
+            ),
+            (r#"for r in inputs { yield replace(r.s, "a", "b") }"#, true),
         ] {
-            assert!(
-                compile_sq_with_options(q, &opts).unwrap().plan.is_none(),
+            assert_eq!(
+                compile_sq_with_options(q, &opts).unwrap().plan.is_some(),
+                want_plan,
                 "{q}"
             );
         }
-        assert!(
-            compile_sq_with_options(r#"for r in inputs { yield replace(r.s, "a", "b") }"#, &opts)
-                .unwrap()
-                .plan
-                .is_some()
-        );
 
         // 2. `for ... order by ... limit 2 { group ... }` applies Limit before HashAggregate.
-        let c_og = compile_sq_with_options(
+        let p_og = plan_of(
             "for r in inputs { order by r.v desc; limit 2; group by r.k into g { where sum(g.v) > 10; yield { k: k, s: if count(g) > 0 then sum(g.v) else 0 } } }",
             &opts,
-        )
-        .unwrap();
-        let p_og = c_og
-            .plan
-            .as_ref()
-            .expect("ordered group + compound HAVING/If should lower");
-        assert!(has_op(p_og, |op| matches!(
+        );
+        assert!(has_op(&p_og, |op| matches!(
             op,
             PlanOp::TopK { limit: 2, .. } | PlanOp::Limit { .. }
         )));
-        assert!(has_op(p_og, |op| matches!(
+        assert!(has_op(&p_og, |op| matches!(
             op,
             PlanOp::HashAggregate { .. }
         )));
@@ -622,40 +611,33 @@ mod tests {
             .bytecode
             .as_ref()
             .unwrap()
-            .sq_specs
-            .as_ref()
+            .sq_specs()
             .unwrap()
             .struct_pats;
+        assert!(spats.iter().any(|p| matches!(p, SqStructPat::Array { .. })));
+        assert!(spats.iter().any(|p| matches!(p, SqStructPat::Or(_))));
         assert!(
             spats
                 .iter()
-                .any(|p| matches!(p, crate::ir::SqStructPat::Array { .. }))
-        );
-        assert!(
-            spats
-                .iter()
-                .any(|p| matches!(p, crate::ir::SqStructPat::Or(_)))
-        );
-        assert!(
-            spats
-                .iter()
-                .any(|p| matches!(p, crate::ir::SqStructPat::LitJson(s) if s == r#""a\"b\nc""#))
+                .any(|p| matches!(p, SqStructPat::LitJson(s) if s == r#""a\"b\nc""#))
         );
 
-        // 4. Unary prefix depth limit enforced iteratively, empty `~jq(){.}`, `[^]/]` regex,
-        //    and `-9223372036854775808` pattern literal.
-        assert_eq!(
-            compile_sq(&format!("{}true", "not ".repeat(300)))
-                .unwrap_err()
-                .kind,
-            SqErrorKind::Depth
-        );
-        assert_eq!(
-            compile_sq("~jq(){.}").unwrap_err().kind,
-            SqErrorKind::Syntax
-        );
-        assert!(compile_sq(r#"matches(input, ~r/[^]/]+/)"#).is_ok());
-        assert!(compile_sq("match input { -9223372036854775808 -> 1, _ -> 0 }").is_ok());
+        // 4 & 7. Depth/syntax rejections + regex/i64-min/shadowing/or-rest acceptances.
+        let deep_not = format!("{}true", "not ".repeat(300));
+        for (q, kind) in [
+            (deep_not.as_str(), SqErrorKind::Depth),
+            ("~jq(){.}", SqErrorKind::Syntax),
+        ] {
+            assert_eq!(compile_sq(q).unwrap_err().kind, kind, "{q}");
+        }
+        for q in [
+            r#"matches(input, ~r/[^]/]+/)"#,
+            "match input { -9223372036854775808 -> 1, _ -> 0 }",
+            "let xs = [1, 2][*]\nfor y in [10] { let xs = 42; yield xs + y }",
+            "match input { [9, ...r] or [1, ...r] -> r, _ -> [] }",
+        ] {
+            assert!(compile_sq(q).is_ok(), "{q}");
+        }
 
         // 5. Module-local import aliases + scoped `std_aliases` + destructuring `let` + forward `def` `returns_seq`.
         let loader = MapModuleLoader::from_pairs([
@@ -690,37 +672,24 @@ mod tests {
         let code = &c_win.bytecode.as_ref().unwrap().code;
         let last_win_pc = code
             .iter()
-            .rposition(|i| {
-                *i == crate::ir::Instr::call_builtin_id(5, crate::ir::Op::SQ_BI_EVAL_WINDOW)
-            })
+            .rposition(|i| *i == Instr::call_builtin_id(5, Op::SQ_BI_EVAL_WINDOW))
             .expect("expected __sq_eval_window");
         let sort_pc = code
             .iter()
-            .position(|i| {
-                *i == crate::ir::Instr::call_builtin_id(3, crate::ir::Op::SQ_BI_SORT_BY_KEYS)
-            })
+            .position(|i| *i == Instr::call_builtin_id(3, Op::SQ_BI_SORT_BY_KEYS))
             .expect("expected __sq_sort_by_keys");
         assert!(
             last_win_pc < sort_pc,
             "order_by/yield window columns must evaluate before sort/limit"
         );
 
-        // 7. Scalar shadowing a `seq` local and `...rest` inside `or` patterns compile cleanly.
-        assert!(
-            compile_sq("let xs = [1, 2][*]\nfor y in [10] { let xs = 42; yield xs + y }").is_ok()
-        );
-        assert!(compile_sq("match input { [9, ...r] or [1, ...r] -> r, _ -> [] }").is_ok());
-
         // 8. Diamond module import DoS hits cumulative `MAX_TOTAL_MODULE_LOADS` (512).
         let dloader = MapModuleLoader::from_pairs((0..=12usize).map(|n| {
             let body = if n >= 12 {
                 String::from("def f() = 1")
             } else {
-                format!(
-                    "import \"m{}\" as a\nimport \"m{}\" as b\ndef f() = a.f() + b.f()",
-                    n + 1,
-                    n + 1
-                )
+                let m = n + 1;
+                format!("import \"m{m}\" as a\nimport \"m{m}\" as b\ndef f() = a.f() + b.f()")
             };
             (format!("m{n}.sq"), body)
         }));

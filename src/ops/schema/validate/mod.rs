@@ -299,6 +299,15 @@ impl Diag {
         }
         so
     }
+    #[inline(always)]
+    fn check_cancel(&mut self, cancel: Option<&dyn CancelToken>) -> bool {
+        if self.cancelled || cancel.is_some_and(CancelToken::is_cancelled) {
+            self.cancelled = true;
+            self.truncated = true;
+            return true;
+        }
+        false
+    }
     fn at_limit(&self) -> bool {
         if self.cancelled || self.truncated {
             return true;
@@ -919,9 +928,7 @@ impl T1Sink<'_> {
     }
     #[inline]
     fn step(&mut self) -> bool {
-        if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
-            self.diag.cancelled = true;
-            self.diag.truncated = true;
+        if self.diag.check_cancel(self.cancel) {
             return false;
         }
         self.stats.steps += 1;
@@ -943,9 +950,7 @@ impl T1Sink<'_> {
     #[cold]
     #[inline(never)]
     fn node_limit_overflow(&mut self, off: usize) -> bool {
-        if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
-            self.diag.cancelled = true;
-            self.diag.truncated = true;
+        if self.diag.check_cancel(self.cancel) {
             return false;
         }
         let prev = self.diag.details.len();
@@ -994,9 +999,7 @@ impl T1Sink<'_> {
     }
     #[cold]
     fn spool(&mut self, s0: usize, s1: usize, sid: SchemaNodeId) {
-        if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
-            self.diag.cancelled = true;
-            self.diag.truncated = true;
+        if self.diag.check_cancel(self.cancel) {
             return;
         }
         self.stats.spooled_subtrees += 1;
@@ -1140,9 +1143,7 @@ impl T1Sink<'_> {
         uq: UniqueArrState,
         close_off: usize,
     ) {
-        if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
-            self.diag.cancelled = true;
-            self.diag.truncated = true;
+        if self.diag.check_cancel(self.cancel) {
             self.scratch.unique_elems.truncate(uq.base);
             return;
         }
@@ -1414,9 +1415,7 @@ impl DemandSink for T1Sink<'_> {
             Some(StreamFrame::CountOnly(_) | StreamFrame::Spool(..))
         ) || is_skipped_obj_val
         {
-            if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
-                self.diag.cancelled = true;
-                self.diag.truncated = true;
+            if self.diag.check_cancel(self.cancel) {
                 return ((), SinkAction::Abort);
             }
             return ((), SinkAction::Continue);
@@ -1495,9 +1494,7 @@ impl DemandSink for T1Sink<'_> {
         }
         let frames_len = self.frames.len();
         if let Some(StreamFrame::CountOnly(depth)) = self.frames.last_mut() {
-            if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
-                self.diag.cancelled = true;
-                self.diag.truncated = true;
+            if self.diag.check_cancel(self.cancel) {
                 return ((), SinkAction::Abort);
             }
             if frames_len - 1 + *depth < self.opts.max_depth {
@@ -1509,9 +1506,7 @@ impl DemandSink for T1Sink<'_> {
             return ((), SinkAction::Abort);
         }
         if let Some(StreamFrame::Spool(_, depth, _)) = self.frames.last_mut() {
-            if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
-                self.diag.cancelled = true;
-                self.diag.truncated = true;
+            if self.diag.check_cancel(self.cancel) {
                 return ((), SinkAction::Abort);
             }
             *depth += 1;
@@ -1523,9 +1518,7 @@ impl DemandSink for T1Sink<'_> {
                 Some(StreamFrame::Obj(_, _, _, _, None, None))
             )
         {
-            if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
-                self.diag.cancelled = true;
-                self.diag.truncated = true;
+            if self.diag.check_cancel(self.cancel) {
                 return ((), SinkAction::Abort);
             }
             if frames_len >= self.opts.max_depth {
@@ -2958,12 +2951,7 @@ fn validate_tape_node(
 
 impl TapeVal<'_, '_> {
     fn enter(&mut self, sid: Id, sp: Span, d: usize) -> bool {
-        if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
-            self.diag.cancelled = true;
-            self.diag.truncated = true;
-            return false;
-        }
-        if self.diag.truncated {
+        if self.diag.check_cancel(self.cancel) || self.diag.truncated {
             return false;
         }
         if d > self.opts.max_depth {
@@ -2975,12 +2963,7 @@ impl TapeVal<'_, '_> {
     }
     #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
     fn step(&mut self) -> bool {
-        if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
-            self.diag.cancelled = true;
-            self.diag.truncated = true;
-            return false;
-        }
-        if self.diag.truncated {
+        if self.diag.check_cancel(self.cancel) || self.diag.truncated {
             return false;
         }
         self.charge_step()
@@ -4458,12 +4441,7 @@ struct ColCheck<'a> {
 impl BatchCtx<'_> {
     #[inline]
     fn check_cancel(&mut self) -> bool {
-        if self.diag.cancelled || self.cancel.is_some_and(CancelToken::is_cancelled) {
-            self.diag.cancelled = true;
-            self.diag.truncated = true;
-            return true;
-        }
-        false
+        self.diag.check_cancel(self.cancel)
     }
     fn emit_max_steps(&mut self, row: usize, col: Option<&str>) {
         self.diag.truncated = true;

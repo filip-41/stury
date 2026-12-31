@@ -21,24 +21,43 @@ use super::input::{Res, emit_bytes, input_files, into_ra, read_opts_from_cli};
 use super::io::open_input_cli;
 use super::out::OutWriter;
 
-/// Builds [`OutlineOptions`] from CLI flags or MCP arguments.
-pub(crate) fn outline_options_from_cli(o: &CliOptions) -> OutlineOptions {
-    let want_json = o.outline_json || matches!(o.to, Some(OutputFormat::Format(F::Json)));
-    let budget_bytes = match (o.budget_bytes, o.budget_tokens) {
+/// Builds [`OutlineOptions`] from resolved budget, depth, sampling, path style, and output format.
+pub(crate) fn build_outline_options(
+    budget_bytes: Option<usize>,
+    budget_tokens: Option<usize>,
+    max_depth: Option<usize>,
+    sample_values: Option<usize>,
+    path_style: Option<PathStyle>,
+    json: bool,
+) -> OutlineOptions {
+    let budget_bytes = match (budget_bytes, budget_tokens) {
         (Some(b), _) => b,
         (None, Some(t)) => t.saturating_mul(BYTES_PER_TOKEN),
         (None, None) => DEFAULT_BUDGET_BYTES,
     };
     OutlineOptions {
         budget_bytes,
-        budget_tokens: o.budget_tokens,
-        max_depth: o.max_depth,
-        sample_values: 3,
+        budget_tokens,
+        max_depth,
+        sample_values: sample_values.unwrap_or(3),
         max_sample_rows: DEFAULT_MAX_SAMPLE_ROWS,
         max_preview_bytes: 48,
-        path_style: o.outline_path_style.unwrap_or(PathStyle::Jq),
-        json: want_json,
+        path_style: path_style.unwrap_or(PathStyle::Jq),
+        json,
     }
+}
+
+/// Builds [`OutlineOptions`] from CLI flags or MCP arguments.
+pub(crate) fn outline_options_from_cli(o: &CliOptions) -> OutlineOptions {
+    let want_json = o.outline_json || matches!(o.to, Some(OutputFormat::Format(F::Json)));
+    build_outline_options(
+        o.budget_bytes,
+        o.budget_tokens,
+        o.max_depth,
+        None,
+        o.outline_path_style,
+        want_json,
+    )
 }
 
 pub(crate) fn fit_multi_output(mut out: String, budget: usize, json: bool) -> String {

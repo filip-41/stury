@@ -154,7 +154,7 @@ impl PruningStats {
         }
         let min = self.column.min.as_ref().unwrap_or(&ScalarValue::Null);
         let max = self.column.max.as_ref().unwrap_or(&ScalarValue::Null);
-        eval_stats_may_match_opt(pred, min, max, self.column.null_count, row_count)
+        eval_stats_op_may_match_opt(&pred.op, min, max, self.column.null_count, row_count)
     }
 }
 
@@ -443,35 +443,12 @@ pub(crate) fn eval_stats_may_match(
     null_count: u64,
     row_count: u64,
 ) -> bool {
-    eval_stats_may_match_opt(pred, min, max, Some(null_count), row_count)
+    eval_stats_op_may_match_opt(&pred.op, min, max, Some(null_count), row_count)
 }
 
 /// Sound SQL 3VL zone-map pruning test accepting an optional `null_count` (`None` is treated
 /// conservatively so `IS NULL` / `IS NOT NULL` never falsely prune and all-null shortcuts are
 /// skipped).
-#[must_use]
-#[allow(dead_code)]
-pub(crate) fn eval_stats_may_match_opt(
-    pred: &ScanPredicate,
-    min: &ScalarValue,
-    max: &ScalarValue,
-    null_count: Option<u64>,
-    row_count: u64,
-) -> bool {
-    eval_stats_op_may_match_opt(&pred.op, min, max, null_count, row_count)
-}
-
-#[allow(dead_code)]
-pub(crate) fn eval_stats_op_may_match(
-    op: &PredicateOp,
-    min: &ScalarValue,
-    max: &ScalarValue,
-    null_count: u64,
-    row_count: u64,
-) -> bool {
-    eval_stats_op_may_match_opt(op, min, max, Some(null_count), row_count)
-}
-
 #[allow(dead_code)]
 pub(crate) fn eval_stats_op_may_match_opt(
     op: &PredicateOp,

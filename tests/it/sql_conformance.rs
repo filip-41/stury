@@ -4,9 +4,11 @@
 use std::sync::Arc;
 
 use crate::common::FlagCancel;
+use crate::common::columnar::{col_dict_u16, col_f64, col_i64};
+use crate::common::mocks::{duckdb_bin, run_duckdb};
 use crate::common::sql::{
     assert_compile_err_all, assert_exec_err_all, assert_rows, assert_sql_cases, bval, dec38,
-    engine_with, fval, i32v, int, mk_table, nil, txt,
+    engine_one, engine_with, fval, i32v, int, mk_table, nil, txt,
 };
 use stury::engine::opt::aegraph::ScopedAegraph;
 use stury::engine::opt::{OptimizerConfig, optimize_plan};
@@ -176,30 +178,27 @@ fn correlated_subqueries_decorrelate_with_zero_nested_loop_and_empty_count_zero(
 fn recursive_cte_and_using_key_fixpoint() {
     let eng = QueryEngine::new();
 
-    // Standard WITH RECURSIVE counter 1..=5
-    let res = eng
-        .query_sql_serial(
-            "WITH RECURSIVE seq(n) AS ( \
-                SELECT 1 \
-                UNION ALL \
-                SELECT n + 1 FROM seq WHERE n < 5 \
-             ) SELECT n FROM seq ORDER BY n ASC",
-        )
-        .unwrap();
-    assert_eq!(
-        res.rows(),
-        (1..=5).map(|i| vec![int(i)]).collect::<Vec<_>>()
-    );
-
-    // WITH RECURSIVE USING KEY retained-state fixpoint
-    assert_rows(
+    // Standard WITH RECURSIVE counter 1..=5 & USING KEY retained-state fixpoint
+    assert_sql_cases(
         &eng,
-        "WITH RECURSIVE acc(k, v) USING KEY (k) AS ( \
-                SELECT 'a', 1 \
-                UNION \
-                SELECT k, v + 1 FROM acc WHERE v < 4 \
-             ) SELECT k, v FROM acc",
-        &[vec![txt("a"), int(4)]],
+        &[
+            (
+                "WITH RECURSIVE seq(n) AS ( \
+                    SELECT 1 \
+                    UNION ALL \
+                    SELECT n + 1 FROM seq WHERE n < 5 \
+                 ) SELECT n FROM seq ORDER BY n ASC",
+                (1..=5).map(|i| vec![int(i)]).collect(),
+            ),
+            (
+                "WITH RECURSIVE acc(k, v) USING KEY (k) AS ( \
+                    SELECT 'a', 1 \
+                    UNION \
+                    SELECT k, v + 1 FROM acc WHERE v < 4 \
+                 ) SELECT k, v FROM acc",
+                vec![vec![txt("a"), int(4)]],
+            ),
+        ],
     );
 }
 
@@ -221,7 +220,8 @@ fn pivot_unpivot_qualify_grouping_sets_windows_and_sketches() {
     assert_eq!(res_dyn_piv.column_names, &["dept", "eu", "us"]);
 
     // 3. UNPIVOT
-    let wide = mk_table(
+    let weng = engine_one(
+        "wide",
         [
             ("k", LogicalType::Utf8),
             ("q1", LogicalType::Int64),
@@ -232,7 +232,6 @@ fn pivot_unpivot_qualify_grouping_sets_windows_and_sketches() {
             vec![txt("b"), int(30), nil()],
         ],
     );
-    let weng = QueryEngine::new().with_table("wide", Arc::new(wide));
     let res_unp = weng
         .query_sql_serial("UNPIVOT wide ON q1, q2 INTO NAME quarter VALUE rev")
         .unwrap();
@@ -259,7 +258,8 @@ fn pivot_unpivot_qualify_grouping_sets_windows_and_sketches() {
     );
 
     // 6. GROUPS / EXCLUDE / IGNORE NULLS / INTERVAL RANGE windows
-    let ts_src = mk_table(
+    let ts_eng = engine_one(
+        "ts",
         [("d", LogicalType::Date32), ("v", LogicalType::Int64)],
         &[
             vec![ScalarValue::Date32(19000), int(10)],
@@ -267,7 +267,6 @@ fn pivot_unpivot_qualify_grouping_sets_windows_and_sketches() {
             vec![ScalarValue::Date32(19005), int(30)],
         ],
     );
-    let ts_eng = QueryEngine::new().with_table("ts", Arc::new(ts_src));
     let res_win = ts_eng
         .query_sql_serial(
             "SELECT d, \
@@ -575,7 +574,6 @@ fn normalize_diff_cell(raw: &str) -> String {
 fn optional_duckdb_differential_check() {
     use stury::model::columnar::TimeUnit;
 
-    let require = std::env::var("STURY_REQUIRE_DUCKDB").as_deref() == Ok("1");
     let setup_sql = "\
         CREATE TABLE orders (id BIGINT, dept VARCHAR, region VARCHAR, amt BIGINT, price DECIMAL(10,2), tax DECIMAL(10,2), dt DATE, ts TIMESTAMP); \
         INSERT INTO orders VALUES \
@@ -748,29 +746,15 @@ fn optional_duckdb_differential_check() {
     ];
 
     // Batch all 29 queries into ONE single DuckDB CLI invocation!
+    if duckdb_bin().is_none() {
+        return;
+    }
     let mut script = String::from(setup_sql);
     for (idx, (_, sql, _)) in queries.iter().enumerate() {
         script.push_str(&format!("\nSELECT '__Q_{idx}__';\n{sql};"));
     }
-    let output = match std::process::Command::new("duckdb")
-        .args(["-csv", "-noheader", "-c", &script])
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            if require {
-                panic!("STURY_REQUIRE_DUCKDB=1 set but failed to run duckdb: {e}");
-            }
-            return;
-        }
-    };
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        panic!("duckdb exited with {}: {stderr}", output.status);
-    }
-
     // Parse DuckDB batched output split by `__Q_{idx}__` sentinel lines.
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = run_duckdb(&script);
     let mut duck_results: Vec<Vec<Vec<String>>> = vec![Vec::new(); queries.len()];
     let mut cur_q: Option<usize> = None;
     for line in stdout.lines() {
@@ -938,29 +922,32 @@ fn optional_duckdb_differential_check() {
 fn unnest_set_ops_distinct_on_intervals_and_embed_registry() {
     let eng = sample_sales_engine();
 
-    // 1. UNNEST WITH ORDINALITY
-    assert_rows(
+    // 1. UNNEST WITH ORDINALITY, 2. UNION / INTERSECT / EXCEPT, 4. DATE + INTERVAL
+    assert_sql_cases(
         &eng,
-        "SELECT v, ord FROM UNNEST([10, 20, 30]) WITH ORDINALITY AS t(v, ord)",
         &[
-            vec![int(10), int(1)],
-            vec![int(20), int(2)],
-            vec![int(30), int(3)],
+            (
+                "SELECT v, ord FROM UNNEST([10, 20, 30]) WITH ORDINALITY AS t(v, ord)",
+                vec![
+                    vec![int(10), int(1)],
+                    vec![int(20), int(2)],
+                    vec![int(30), int(3)],
+                ],
+            ),
+            (
+                "(SELECT id FROM sales WHERE id <= 3 UNION SELECT id FROM sales WHERE id = 2) \
+                 EXCEPT SELECT id FROM sales WHERE id = 1 ORDER BY id",
+                vec![vec![int(2)], vec![int(3)]],
+            ),
+            (
+                "SELECT id FROM sales WHERE id <= 3 INTERSECT SELECT id FROM sales WHERE id >= 2 ORDER BY id",
+                vec![vec![int(2)], vec![int(3)]],
+            ),
+            (
+                "SELECT STRFTIME(DATE '2025-01-25' + INTERVAL '10 days', '%Y-%m-%d')",
+                vec![vec![txt("2025-02-04")]],
+            ),
         ],
-    );
-
-    // 2. UNION, INTERSECT, EXCEPT
-    assert_rows(
-        &eng,
-        "(SELECT id FROM sales WHERE id <= 3 UNION SELECT id FROM sales WHERE id = 2) \
-             EXCEPT SELECT id FROM sales WHERE id = 1 ORDER BY id",
-        &[vec![int(2)], vec![int(3)]],
-    );
-
-    assert_rows(
-        &eng,
-        "SELECT id FROM sales WHERE id <= 3 INTERSECT SELECT id FROM sales WHERE id >= 2 ORDER BY id",
-        &[vec![int(2)], vec![int(3)]],
     );
 
     // 3. DISTINCT ON
@@ -968,13 +955,6 @@ fn unnest_set_ops_distinct_on_intervals_and_embed_registry() {
         .query_sql_serial("SELECT DISTINCT ON (dept) dept, id FROM sales ORDER BY dept, id")
         .unwrap();
     assert_eq!(don.row_count(), 3);
-
-    // 4. DATE + INTERVAL arithmetic
-    assert_rows(
-        &eng,
-        "SELECT STRFTIME(DATE '2025-01-25' + INTERVAL '10 days', '%Y-%m-%d')",
-        &[vec![txt("2025-02-04")]],
-    );
 
     // 5. Built-in `~jsonpath{...}` embed registered on EmbedRegistry
     let emb = eng.query_sql_serial("SELECT * FROM ~jsonpath{$}").unwrap();
@@ -1001,15 +981,18 @@ fn decorrelation_correlated_in_wrapped_agg_limit_window_values_and_joins() {
     let ab_eng = QueryEngine::new()
         .with_table("a", Arc::new(a))
         .with_table("b", Arc::new(b));
-    assert_rows(
+    assert_sql_cases(
         &ab_eng,
-        "SELECT a.x FROM a WHERE a.x IN (SELECT SUM(b.v) FROM b WHERE b.k = a.k)",
-        &[vec![int(10)]],
-    );
-    assert_rows(
-        &ab_eng,
-        "SELECT a.x FROM a WHERE a.x NOT IN (SELECT SUM(b.v) FROM b WHERE b.k = a.k)",
-        &[vec![int(20)]],
+        &[
+            (
+                "SELECT a.x FROM a WHERE a.x IN (SELECT SUM(b.v) FROM b WHERE b.k = a.k)",
+                vec![vec![int(10)]],
+            ),
+            (
+                "SELECT a.x FROM a WHERE a.x NOT IN (SELECT SUM(b.v) FROM b WHERE b.k = a.k)",
+                vec![vec![int(20)]],
+            ),
+        ],
     );
 
     assert_sql_cases(
@@ -1078,15 +1061,14 @@ fn decorrelation_correlated_in_wrapped_agg_limit_window_values_and_joins() {
     let null_eng = QueryEngine::new()
         .with_table("t1", Arc::new(null_t.clone()))
         .with_table("t2", Arc::new(null_t));
-    let join_res = null_eng
-        .query_sql_serial(
-            "SELECT o.grp, \
-             (SELECT COUNT(*) FROM t1 l JOIN t2 r ON l.k = r.k WHERE l.grp = o.grp AND r.grp = o.grp) AS cnt \
-             FROM (VALUES (1)) o(grp)",
-        )
-        .unwrap();
     // Only k=7 matches (1 match), NULL = NULL must NOT match!
-    assert_eq!(join_res.rows(), vec![vec![int(1), int(1)]]);
+    assert_rows(
+        &null_eng,
+        "SELECT o.grp, \
+         (SELECT COUNT(*) FROM t1 l JOIN t2 r ON l.k = r.k WHERE l.grp = o.grp AND r.grp = o.grp) AS cnt \
+         FROM (VALUES (1)) o(grp)",
+        &[vec![int(1), int(1)]],
+    );
 
     // Surviving OuterCol with no enclosing DependentJoin must return Err, never silently wipe to Null.
     let mut bad_plan = stury::ir::PlanArena::new();
@@ -1150,7 +1132,8 @@ fn aggregation_having_structural_keys_and_distinct_aggregates() {
     );
     assert_compile_err_all(&eng, &["SELECT id + 100 FROM sales GROUP BY id + 1"]);
 
-    let dup_tbl = mk_table(
+    let dup_eng = engine_one(
+        "t",
         [("g", LogicalType::Utf8), ("v", LogicalType::Int64)],
         &[
             vec![txt("a"), int(10)],
@@ -1161,7 +1144,6 @@ fn aggregation_having_structural_keys_and_distinct_aggregates() {
             vec![txt("b"), int(5)],
         ],
     );
-    let dup_eng = QueryEngine::new().with_table("t", Arc::new(dup_tbl));
     assert_rows(
         &dup_eng,
         "SELECT g, COUNT(DISTINCT v), SUM(DISTINCT v), AVG(DISTINCT v) FROM t GROUP BY g ORDER BY g",
@@ -1231,16 +1213,16 @@ fn set_ops_coercion_precedence_paren_limit_and_typed_scalars() {
         ],
     );
 
-    let mix = mk_table(
-        [
-            ("k", LogicalType::Utf8),
-            ("a", LogicalType::Int64),
-            ("b", LogicalType::Float64),
-        ],
-        &[vec![txt("r1"), int(1), fval(2.5)]],
-    );
     assert_rows(
-        &QueryEngine::new().with_table("m", Arc::new(mix)),
+        &engine_one(
+            "m",
+            [
+                ("k", LogicalType::Utf8),
+                ("a", LogicalType::Int64),
+                ("b", LogicalType::Float64),
+            ],
+            &[vec![txt("r1"), int(1), fval(2.5)]],
+        ),
         "UNPIVOT m ON a, b INTO NAME col VALUE val",
         &[
             vec![txt("r1"), txt("a"), fval(1.0)],
@@ -1337,7 +1319,8 @@ fn optimizer_short_circuit_pruning_pivot_distinct_on_qualify_unnest_and_strict_t
     let eng = sample_sales_engine();
 
     // Short-circuit `x <> 0 AND 10 / x > 2` preserved by aegraph.
-    let zt = mk_table(
+    let z_eng = engine_one(
+        "z",
         [("id", LogicalType::Int64), ("x", LogicalType::Int64)],
         &[
             vec![int(1), int(0)],
@@ -1345,7 +1328,6 @@ fn optimizer_short_circuit_pruning_pivot_distinct_on_qualify_unnest_and_strict_t
             vec![int(3), int(10)],
         ],
     );
-    let z_eng = QueryEngine::new().with_table("z", Arc::new(zt));
     assert_rows(
         &z_eng,
         "SELECT id FROM z WHERE x <> 0 AND 10 / x > 2",
@@ -1382,7 +1364,8 @@ fn optimizer_short_circuit_pruning_pivot_distinct_on_qualify_unnest_and_strict_t
     );
 
     // PIVOT with NULL key and COUNT(*) default 0 (static and dynamic).
-    let p_tbl = mk_table(
+    let p_eng = engine_one(
+        "p",
         [
             ("g", LogicalType::Utf8),
             ("k", LogicalType::Utf8),
@@ -1394,7 +1377,6 @@ fn optimizer_short_circuit_pruning_pivot_distinct_on_qualify_unnest_and_strict_t
             vec![txt("r2"), txt("b"), int(7)],
         ],
     );
-    let p_eng = QueryEngine::new().with_table("p", Arc::new(p_tbl));
     let spiv = p_eng
         .query_sql_serial("PIVOT p ON k IN ('a', NULL) USING COUNT(*) GROUP BY g")
         .unwrap();
@@ -1410,45 +1392,41 @@ fn optimizer_short_circuit_pruning_pivot_distinct_on_qualify_unnest_and_strict_t
     assert_eq!(dr2[1], int(0));
     assert_eq!(dr2[2], int(1));
 
-    // DISTINCT ON sorts BEFORE deduplicating and supports non-column expressions.
-    let don = eng
-        .query_sql_serial(
-            "SELECT DISTINCT ON (dept) dept, amount FROM sales ORDER BY dept ASC, amount DESC",
-        )
-        .unwrap();
-    assert_eq!(
-        don.rows(),
-        vec![
-            vec![txt("eng"), int(200)],
-            vec![txt("ops"), int(300)],
-            vec![txt("sales"), int(150)],
-        ]
-    );
-    let don_expr = eng
-        .query_sql_serial(
-            "SELECT DISTINCT ON (UPPER(dept)) dept, amount FROM sales ORDER BY UPPER(dept) ASC, amount DESC",
-        )
-        .unwrap();
-    assert_eq!(don_expr.rows(), don.rows());
-
-    // QUALIFY resolves SELECT aliases.
-    assert_rows(
+    // DISTINCT ON sorts BEFORE deduplicating, supports non-column expressions, and QUALIFY resolves SELECT aliases.
+    let don_expected = vec![
+        vec![txt("eng"), int(200)],
+        vec![txt("ops"), int(300)],
+        vec![txt("sales"), int(150)],
+    ];
+    assert_sql_cases(
         &eng,
-        "SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount DESC) AS rn \
-             FROM sales QUALIFY rn = 1 ORDER BY id",
         &[
-            vec![int(2), int(1)],
-            vec![int(3), int(1)],
-            vec![int(5), int(1)],
+            (
+                "SELECT DISTINCT ON (dept) dept, amount FROM sales ORDER BY dept ASC, amount DESC",
+                don_expected.clone(),
+            ),
+            (
+                "SELECT DISTINCT ON (UPPER(dept)) dept, amount FROM sales ORDER BY UPPER(dept) ASC, amount DESC",
+                don_expected,
+            ),
+            (
+                "SELECT id, ROW_NUMBER() OVER (PARTITION BY dept ORDER BY amount DESC) AS rn \
+                 FROM sales QUALIFY rn = 1 ORDER BY id",
+                vec![
+                    vec![int(2), int(1)],
+                    vec![int(3), int(1)],
+                    vec![int(5), int(1)],
+                ],
+            ),
         ],
     );
 
     // Lateral UNNEST with arbitrary expression, LEFT JOIN empty-list NULL emission, and ON predicate.
-    let tags_tbl = mk_table(
+    let tag_eng = engine_one(
+        "t",
         [("id", LogicalType::Int64), ("tags", LogicalType::Utf8)],
         &[vec![int(1), txt("a,b")], vec![int(2), nil()]],
     );
-    let tag_eng = QueryEngine::new().with_table("t", Arc::new(tags_tbl));
     assert_rows(
         &tag_eng,
         "SELECT t.id, u.tok FROM t LEFT JOIN UNNEST(STRING_SPLIT(t.tags, ',')) AS u(tok) ON TRUE ORDER BY t.id, u.tok",
@@ -1460,25 +1438,19 @@ fn optimizer_short_circuit_pruning_pivot_distinct_on_qualify_unnest_and_strict_t
     );
 
     // strict_string_number_cmp across IS DISTINCT FROM, CASE, IN subquery, Quantified.
-    assert!(
-        eng.compile_sql("SELECT dept IS DISTINCT FROM 1 FROM sales")
-            .is_err()
-    );
-    assert!(
-        eng.compile_sql("SELECT CASE dept WHEN 1 THEN 'x' END FROM sales")
-            .is_err()
-    );
-    assert!(
-        eng.compile_sql("SELECT * FROM sales WHERE dept IN (SELECT amount FROM sales)")
-            .is_err()
-    );
-    assert!(
-        eng.compile_sql("SELECT * FROM sales WHERE dept = ANY (SELECT amount FROM sales)")
-            .is_err()
+    assert_compile_err_all(
+        &eng,
+        &[
+            "SELECT dept IS DISTINCT FROM 1 FROM sales",
+            "SELECT CASE dept WHEN 1 THEN 'x' END FROM sales",
+            "SELECT * FROM sales WHERE dept IN (SELECT amount FROM sales)",
+            "SELECT * FROM sales WHERE dept = ANY (SELECT amount FROM sales)",
+        ],
     );
 
     // SUMMARIZE computes avg for Decimal128.
-    let dec_tbl = mk_table(
+    let dec_eng = engine_one(
+        "d",
         [(
             "price",
             LogicalType::Decimal {
@@ -1499,7 +1471,6 @@ fn optimizer_short_circuit_pruning_pivot_distinct_on_qualify_unnest_and_strict_t
             }],
         ],
     );
-    let dec_eng = QueryEngine::new().with_table("d", Arc::new(dec_tbl));
     let sum_res = dec_eng.query_sql_serial("SUMMARIZE d").unwrap();
     assert_eq!(sum_res.rows()[0][5], txt("15.0000"));
 }
@@ -1514,29 +1485,30 @@ fn recursive_cte_limits_and_stdlib_edge_cases() {
     );
     assert!(inf.is_err(), "infinite recursive CTE must error");
 
-    // USING KEY with NaN converges instead of looping.
-    assert_rows(
+    // USING KEY with NaN converges instead of looping; recursive CTE widens anchor NULL to step Int64.
+    assert_sql_cases(
         &eng,
-        "WITH RECURSIVE r(k, v) USING KEY (k) AS ( \
-                SELECT 1, CAST('NaN' AS DOUBLE) \
-                UNION ALL \
-                SELECT k, CAST('NaN' AS DOUBLE) FROM r \
-             ) SELECT k FROM r",
-        &[vec![int(1)]],
-    );
-
-    // Recursive CTE widens anchor NULL to step Int64.
-    assert_rows(
-        &eng,
-        "WITH RECURSIVE r(n, v) AS ( \
-                SELECT 1, NULL \
-                UNION ALL \
-                SELECT n + 1, n * 10 FROM r WHERE n < 3 \
-             ) SELECT n, v FROM r ORDER BY n",
         &[
-            vec![int(1), nil()],
-            vec![int(2), int(10)],
-            vec![int(3), int(20)],
+            (
+                "WITH RECURSIVE r(k, v) USING KEY (k) AS ( \
+                    SELECT 1, CAST('NaN' AS DOUBLE) \
+                    UNION ALL \
+                    SELECT k, CAST('NaN' AS DOUBLE) FROM r \
+                 ) SELECT k FROM r",
+                vec![vec![int(1)]],
+            ),
+            (
+                "WITH RECURSIVE r(n, v) AS ( \
+                    SELECT 1, NULL \
+                    UNION ALL \
+                    SELECT n + 1, n * 10 FROM r WHERE n < 3 \
+                 ) SELECT n, v FROM r ORDER BY n",
+                vec![
+                    vec![int(1), nil()],
+                    vec![int(2), int(10)],
+                    vec![int(3), int(20)],
+                ],
+            ),
         ],
     );
 
@@ -1575,8 +1547,7 @@ fn recursive_cte_limits_and_stdlib_edge_cases() {
             .is_err()
     );
 
-    let empty_ts = mk_table([("d", LogicalType::Date32)], &[]);
-    let empty_eng = QueryEngine::new().with_table("e", Arc::new(empty_ts));
+    let empty_eng = engine_one("e", [("d", LogicalType::Date32)], &[]);
     let ep = empty_eng
         .query_sql_serial("SELECT EXTRACT(EPOCH FROM d) FROM e")
         .unwrap();
@@ -1606,14 +1577,14 @@ fn recursive_cte_limits_and_stdlib_edge_cases() {
         ]],
     );
 
-    let u_tbl = mk_table(
+    let u_eng = engine_one(
+        "u",
         [("u", LogicalType::UInt64)],
         &[
             vec![ScalarValue::UInt64(u64::MAX)],
             vec![ScalarValue::UInt64(0)],
         ],
     );
-    let u_eng = QueryEngine::new().with_table("u", Arc::new(u_tbl));
     assert_rows(
         &u_eng,
         "SELECT SIGN(u) FROM u",
@@ -1663,25 +1634,27 @@ fn dead_project_column_pruning_skips_dead_expressions() {
         .with_table("t_str", Arc::new(str_tbl))
         .with_table("t_div", Arc::new(div_tbl));
 
-    // Dead `UPPER(b)` must not be remapped to col 0 (`Int64`), avoiding TypeMismatch.
-    assert_rows(
+    // Dead `UPPER(b)` and `100 / b` must not be remapped to col 0 (avoiding TypeMismatch / DivisionByZero).
+    assert_sql_cases(
         &eng,
-        "SELECT sub.a FROM (SELECT a, UPPER(b) AS ub FROM t_str) sub ORDER BY sub.a",
-        &[vec![int(1)], vec![int(2)]],
-    );
-
-    // Dead `100 / b` must not be remapped to col 0 (`0`), avoiding DivisionByZero.
-    assert_rows(
-        &eng,
-        "SELECT sub.a FROM (SELECT a, 100 / b AS ratio FROM t_div) sub",
-        &[vec![int(0)], vec![int(0)]],
+        &[
+            (
+                "SELECT sub.a FROM (SELECT a, UPPER(b) AS ub FROM t_str) sub ORDER BY sub.a",
+                vec![vec![int(1)], vec![int(2)]],
+            ),
+            (
+                "SELECT sub.a FROM (SELECT a, 100 / b AS ratio FROM t_div) sub",
+                vec![vec![int(0)], vec![int(0)]],
+            ),
+        ],
     );
 }
 
 #[test]
 fn left_join_unnest_uncorrelated_and_correlated_with_on_predicate() {
     let list_ty = LogicalType::List(Box::new(LogicalType::Int64));
-    let tbl = mk_table(
+    let eng = engine_one(
+        "t",
         [("id", LogicalType::Int64), ("arr", list_ty)],
         &[
             vec![int(1), ScalarValue::List(vec![int(1), int(2)])],
@@ -1691,7 +1664,6 @@ fn left_join_unnest_uncorrelated_and_correlated_with_on_predicate() {
             vec![int(5), ScalarValue::List(vec![int(6), int(8)])],
         ],
     );
-    let eng = QueryEngine::new().with_table("t", Arc::new(tbl));
 
     assert_sql_cases(
         &eng,
@@ -1746,30 +1718,32 @@ fn unnest_variant_arrays_from_json_handles_empty_null_scalars_and_ordinality() {
     let src = BatchTableSource::from_tree_tape(&tape).unwrap();
     let eng = QueryEngine::new().with_primary(Arc::new(src));
 
-    assert_rows(
+    assert_sql_cases(
         &eng,
-        "SELECT id, tag FROM _, UNNEST(tags) AS u(tag) ORDER BY id, tag",
         &[
-            vec![int(1), txt("a")],
-            vec![int(1), txt("b")],
-            vec![int(5), int(10)],
-            vec![int(5), txt("x")],
-        ],
-    );
-
-    assert_rows(
-        &eng,
-        "SELECT id, tag, ord FROM _ \
-             LEFT JOIN UNNEST(tags) WITH ORDINALITY AS u(tag, ord) ON TRUE \
-             ORDER BY id, ord",
-        &[
-            vec![int(1), txt("a"), int(1)],
-            vec![int(1), txt("b"), int(2)],
-            vec![int(2), nil(), nil()],
-            vec![int(3), nil(), nil()],
-            vec![int(4), nil(), nil()],
-            vec![int(5), int(10), int(1)],
-            vec![int(5), txt("x"), int(2)],
+            (
+                "SELECT id, tag FROM _, UNNEST(tags) AS u(tag) ORDER BY id, tag",
+                vec![
+                    vec![int(1), txt("a")],
+                    vec![int(1), txt("b")],
+                    vec![int(5), int(10)],
+                    vec![int(5), txt("x")],
+                ],
+            ),
+            (
+                "SELECT id, tag, ord FROM _ \
+                 LEFT JOIN UNNEST(tags) WITH ORDINALITY AS u(tag, ord) ON TRUE \
+                 ORDER BY id, ord",
+                vec![
+                    vec![int(1), txt("a"), int(1)],
+                    vec![int(1), txt("b"), int(2)],
+                    vec![int(2), nil(), nil()],
+                    vec![int(3), nil(), nil()],
+                    vec![int(4), nil(), nil()],
+                    vec![int(5), int(10), int(1)],
+                    vec![int(5), txt("x"), int(2)],
+                ],
+            ),
         ],
     );
 }
@@ -1785,18 +1759,19 @@ fn set_op_union_intersect_order_limit_and_temporal_dedup() {
         .with_table("t2", mk(&[1, 2]))
         .with_table("t3", mk(&[1, 2]));
 
-    // Unparenthesized trailing ORDER BY / LIMIT applies to the outer UNION, not INTERSECT RHS.
-    assert_rows(
+    // Unparenthesized trailing ORDER BY / LIMIT vs parenthesized RHS ORDER BY / LIMIT.
+    assert_sql_cases(
         &eng,
-        "SELECT x FROM t1 UNION SELECT x FROM t2 INTERSECT SELECT x FROM t3 ORDER BY x LIMIT 1",
-        &[vec![int(1)]],
-    );
-
-    // Parenthesized RHS keeps its own ORDER BY / LIMIT.
-    assert_rows(
-        &eng,
-        "SELECT x FROM t1 UNION SELECT x FROM t2 INTERSECT (SELECT x FROM t3 ORDER BY x DESC LIMIT 1) ORDER BY x",
-        &[vec![int(2)], vec![int(5)]],
+        &[
+            (
+                "SELECT x FROM t1 UNION SELECT x FROM t2 INTERSECT SELECT x FROM t3 ORDER BY x LIMIT 1",
+                vec![vec![int(1)]],
+            ),
+            (
+                "SELECT x FROM t1 UNION SELECT x FROM t2 INTERSECT (SELECT x FROM t3 ORDER BY x DESC LIMIT 1) ORDER BY x",
+                vec![vec![int(2)], vec![int(5)]],
+            ),
+        ],
     );
 
     // Date32 vs Timestamp64 set-op deduplication and matching.
@@ -1857,18 +1832,19 @@ fn distinct_agg_grouping_zero_and_mixed_variant_avg() {
         .with_table("mv", Arc::new(mixed_tbl))
         .with_table("sv", Arc::new(str_only_tbl));
 
-    // SQL-level mixed-Variant SUM/AVG(DISTINCT): non-numeric "foo" must be skipped (AVG = 2.0).
-    assert_rows(
+    // SQL-level mixed-Variant & all-non-numeric SUM/AVG(DISTINCT).
+    assert_sql_cases(
         &eng,
-        "SELECT SUM(DISTINCT v), AVG(DISTINCT v) FROM mv",
-        &[vec![fval(4.0), fval(2.0)]],
-    );
-
-    // All-non-numeric Variant column yields NULL for SUM/AVG(DISTINCT).
-    assert_rows(
-        &eng,
-        "SELECT SUM(DISTINCT v), AVG(DISTINCT v) FROM sv",
-        &[vec![nil(), nil()]],
+        &[
+            (
+                "SELECT SUM(DISTINCT v), AVG(DISTINCT v) FROM mv",
+                vec![vec![fval(4.0), fval(2.0)]],
+            ),
+            (
+                "SELECT SUM(DISTINCT v), AVG(DISTINCT v) FROM sv",
+                vec![vec![nil(), nil()]],
+            ),
+        ],
     );
 
     // Direct distinct-agg fallback with AggOp::Grouping(0) across grouping sets [0, 1], [0], [].
@@ -1938,57 +1914,31 @@ fn correlated_limit_offset_overflow_and_window_over_aggregates() {
         .with_table("s", Arc::new(s))
         .with_table("g", Arc::new(g));
 
-    // `offset + limit` overflowing `i64::MAX` must not wrap negative and drop all rows.
-    assert_rows(
+    // `offset + limit` overflow, huge offset >= i64::MAX, and aggregate inside `OVER (ORDER BY ...)`.
+    assert_sql_cases(
         &eng,
-        "SELECT t.id, u.v FROM t \
-             LEFT JOIN LATERAL (SELECT s.v FROM s WHERE s.tid = t.id ORDER BY s.v LIMIT 9223372036854775807 OFFSET 1) u \
-             ON TRUE ORDER BY u.v",
-        &[vec![int(1), int(20)], vec![int(1), int(30)]],
-    );
-
-    // Huge offset >= i64::MAX skips all inner rows without wrapping negative.
-    assert_rows(
-        &eng,
-        "SELECT t.id, u.v FROM t \
-             LEFT JOIN LATERAL (SELECT s.v FROM s WHERE s.tid = t.id ORDER BY s.v LIMIT 5 OFFSET 9223372036854775807) u \
-             ON TRUE",
-        &[vec![int(1), nil()]],
-    );
-
-    // Aggregate inside `OVER (ORDER BY ...)` must be collected and rewritten post-aggregation.
-    assert_rows(
-        &eng,
-        "SELECT a, SUM(x) AS sx, RANK() OVER (ORDER BY SUM(x) DESC) AS rk \
-             FROM g GROUP BY a ORDER BY rk",
         &[
-            vec![
-                txt("hi"),
-                ScalarValue::Decimal128 {
-                    value: 30,
-                    precision: 38,
-                    scale: 0,
-                },
-                int(1),
-            ],
-            vec![
-                txt("mid"),
-                ScalarValue::Decimal128 {
-                    value: 15,
-                    precision: 38,
-                    scale: 0,
-                },
-                int(2),
-            ],
-            vec![
-                txt("lo"),
-                ScalarValue::Decimal128 {
-                    value: 5,
-                    precision: 38,
-                    scale: 0,
-                },
-                int(3),
-            ],
+            (
+                "SELECT t.id, u.v FROM t \
+                 LEFT JOIN LATERAL (SELECT s.v FROM s WHERE s.tid = t.id ORDER BY s.v LIMIT 9223372036854775807 OFFSET 1) u \
+                 ON TRUE ORDER BY u.v",
+                vec![vec![int(1), int(20)], vec![int(1), int(30)]],
+            ),
+            (
+                "SELECT t.id, u.v FROM t \
+                 LEFT JOIN LATERAL (SELECT s.v FROM s WHERE s.tid = t.id ORDER BY s.v LIMIT 5 OFFSET 9223372036854775807) u \
+                 ON TRUE",
+                vec![vec![int(1), nil()]],
+            ),
+            (
+                "SELECT a, SUM(x) AS sx, RANK() OVER (ORDER BY SUM(x) DESC) AS rk \
+                 FROM g GROUP BY a ORDER BY rk",
+                vec![
+                    vec![txt("hi"), dec38(30), int(1)],
+                    vec![txt("mid"), dec38(15), int(2)],
+                    vec![txt("lo"), dec38(5), int(3)],
+                ],
+            ),
         ],
     );
 }
@@ -2172,15 +2122,19 @@ fn read_at_csv_ndjson_union_all_and_hash_join_dag_execution() {
         let src = Arc::new(NdjsonTableSource::from_read_at(reader).unwrap());
         assert_eq!(src.row_count_hint(), Some(3));
         let eng = QueryEngine::new().with_primary(src);
-        assert_rows(
+        assert_sql_cases(
             &eng,
-            "SELECT v FROM input WHERE k >= 2 ORDER BY k ASC",
-            &[vec![txt("b")], vec![txt("c")]],
+            &[
+                (
+                    "SELECT v FROM input WHERE k >= 2 ORDER BY k ASC",
+                    vec![vec![txt("b")], vec![txt("c")]],
+                ),
+                ("SELECT COUNT(*) FROM input", vec![vec![int(3)]]),
+            ],
         );
-        assert_rows(&eng, "SELECT COUNT(*) FROM input", &[vec![int(3)]]);
     }
 
-    // 2. Same-schema UNION ALL batch concat via MultiSpoolSource + LIMIT/OFFSET + Right/Full join.
+    // 2-3. Same-schema UNION ALL batch concat, FULL OUTER JOIN, and empty join + ungrouped agg.
     let left_t = Arc::new(mk_table(
         [("id", LogicalType::Int64), ("lbl", LogicalType::Utf8)],
         &[vec![int(1), txt("l1")], vec![int(2), txt("l2")]],
@@ -2193,29 +2147,28 @@ fn read_at_csv_ndjson_union_all_and_hash_join_dag_execution() {
         .with_table("lt", left_t)
         .with_table("rt", right_t);
 
-    assert_rows(
+    assert_sql_cases(
         &eng,
-        "SELECT id, lbl FROM lt UNION ALL SELECT id, lbl FROM rt \
-             ORDER BY id ASC, lbl ASC LIMIT 2 OFFSET 1",
-        &[vec![int(2), txt("l2")], vec![int(2), txt("r2")]],
-    );
-
-    assert_rows(
-        &eng,
-        "SELECT lt.id, rt.id FROM lt FULL OUTER JOIN rt ON lt.id = rt.id \
-             ORDER BY lt.id ASC NULLS LAST, rt.id ASC NULLS LAST",
         &[
-            vec![int(1), nil()],
-            vec![int(2), int(2)],
-            vec![nil(), int(3)],
+            (
+                "SELECT id, lbl FROM lt UNION ALL SELECT id, lbl FROM rt \
+                 ORDER BY id ASC, lbl ASC LIMIT 2 OFFSET 1",
+                vec![vec![int(2), txt("l2")], vec![int(2), txt("r2")]],
+            ),
+            (
+                "SELECT lt.id, rt.id FROM lt FULL OUTER JOIN rt ON lt.id = rt.id \
+                 ORDER BY lt.id ASC NULLS LAST, rt.id ASC NULLS LAST",
+                vec![
+                    vec![int(1), nil()],
+                    vec![int(2), int(2)],
+                    vec![nil(), int(3)],
+                ],
+            ),
+            (
+                "SELECT COUNT(*), MAX(rt.id) FROM lt INNER JOIN rt ON lt.id = rt.id WHERE lt.id > 100",
+                vec![vec![int(0), nil()]],
+            ),
         ],
-    );
-
-    // 3. Empty join + ungrouped aggregate must preserve post-join schema and emit COUNT(*) = 0.
-    assert_rows(
-        &eng,
-        "SELECT COUNT(*), MAX(rt.id) FROM lt INNER JOIN rt ON lt.id = rt.id WHERE lt.id > 100",
-        &[vec![int(0), nil()]],
     );
 
     // 4. Tight-budget HashJoin with SpillIo falls back cleanly to Grace ProbeAndSpill and reports
@@ -2272,24 +2225,25 @@ fn lag_lead_signed_literal_defaults() {
 #[test]
 fn multi_ref_cte_isolation_and_exponential_cte_cap() {
     let eng = sample_sales_engine();
-    assert_rows(
+    assert_sql_cases(
         &eng,
-        "WITH t AS (SELECT id, dept FROM sales) \
-             SELECT id FROM t WHERE dept = 'eng' \
-             UNION ALL \
-             SELECT id FROM t WHERE dept = 'sales' \
-             ORDER BY id",
-        &[vec![int(1)], vec![int(2)], vec![int(3)], vec![int(4)]],
+        &[
+            (
+                "WITH t AS (SELECT id, dept FROM sales) \
+                 SELECT id FROM t WHERE dept = 'eng' \
+                 UNION ALL \
+                 SELECT id FROM t WHERE dept = 'sales' \
+                 ORDER BY id",
+                vec![vec![int(1)], vec![int(2)], vec![int(3)], vec![int(4)]],
+            ),
+            (
+                "WITH t AS (SELECT id, dept, amount FROM sales) \
+                 SELECT a.id, b.id FROM t a JOIN t b ON a.amount = b.amount \
+                 WHERE a.dept = 'eng' AND b.dept = 'ops'",
+                vec![],
+            ),
+        ],
     );
-
-    let self_join = eng
-        .query_sql_serial(
-            "WITH t AS (SELECT id, dept, amount FROM sales) \
-             SELECT a.id, b.id FROM t a JOIN t b ON a.amount = b.amount \
-             WHERE a.dept = 'eng' AND b.dept = 'ops'",
-        )
-        .unwrap();
-    assert_eq!(self_join.rows(), Vec::<Vec<ScalarValue>>::new());
 
     // With `WithCte` + `SharedCteScan` spooling, a 20-step branching CTE DAG compiles in O(N)
     // nodes with zero exponential cloning blowup (1 `Scan[sales]`, 20 `WithCte`s).
@@ -2415,19 +2369,17 @@ fn correlated_scalar_agg_empty_group_with_outer_expr_and_having() {
     ));
     let eng = QueryEngine::new().with_table("a", a).with_table("b", b);
 
-    assert_rows(
-        &eng,
-        "SELECT a.id, (SELECT COUNT(*) + a.id FROM b WHERE b.k = a.k) FROM a ORDER BY a.id",
-        &[
-            vec![int(10), int(12)],
-            vec![int(20), int(20)],
-            vec![int(30), int(30)],
-        ],
-    );
-
     assert_sql_cases(
         &eng,
         &[
+            (
+                "SELECT a.id, (SELECT COUNT(*) + a.id FROM b WHERE b.k = a.k) FROM a ORDER BY a.id",
+                vec![
+                    vec![int(10), int(12)],
+                    vec![int(20), int(20)],
+                    vec![int(30), int(30)],
+                ],
+            ),
             (
                 "SELECT a.id, (SELECT COALESCE(SUM(b.v), a.id) FROM b WHERE b.k = a.k) FROM a ORDER BY a.id",
                 vec![
@@ -2674,39 +2626,36 @@ fn sql_decimal_casts_union_null_schema_using_mixed_keys_and_grouping_sets() {
     );
 
     // 4. GROUP BY a, ROLLUP(b) / CUBE(b) / GROUPING SETS(...) + ordered GROUPING(b, a).
-    let grp_roll = eng_t
-        .query_sql_serial(
-            "SELECT a, b, COUNT(*) FROM t GROUP BY a, ROLLUP(b) ORDER BY a ASC NULLS LAST, b ASC NULLS LAST",
-        )
-        .unwrap();
-    assert_eq!(
-        grp_roll.rows(),
-        vec![
-            vec![int(1), int(10), int(1),],
-            vec![int(1), int(20), int(1),],
-            vec![int(1), nil(), int(2),],
-            vec![int(2), int(10), int(1),],
-            vec![int(2), nil(), int(1),],
-        ]
-    );
-    let grp_cube = eng_t
-        .query_sql_serial(
-            "SELECT a, b, COUNT(*) FROM t GROUP BY a, CUBE(b) ORDER BY a ASC NULLS LAST, b ASC NULLS LAST",
-        )
-        .unwrap();
-    assert_eq!(grp_cube.rows(), grp_roll.rows());
-
-    assert_rows(
+    let grp_expected = vec![
+        vec![int(1), int(10), int(1)],
+        vec![int(1), int(20), int(1)],
+        vec![int(1), nil(), int(2)],
+        vec![int(2), int(10), int(1)],
+        vec![int(2), nil(), int(1)],
+    ];
+    assert_sql_cases(
         &eng_t,
-        "SELECT a, b, GROUPING(a, b) AS gab, GROUPING(b, a) AS gba \
-             FROM t GROUP BY ROLLUP(a, b) ORDER BY a ASC NULLS LAST, b ASC NULLS LAST",
         &[
-            vec![int(1), int(10), int(0), int(0)],
-            vec![int(1), int(20), int(0), int(0)],
-            vec![int(1), nil(), int(1), int(2)],
-            vec![int(2), int(10), int(0), int(0)],
-            vec![int(2), nil(), int(1), int(2)],
-            vec![nil(), nil(), int(3), int(3)],
+            (
+                "SELECT a, b, COUNT(*) FROM t GROUP BY a, ROLLUP(b) ORDER BY a ASC NULLS LAST, b ASC NULLS LAST",
+                grp_expected.clone(),
+            ),
+            (
+                "SELECT a, b, COUNT(*) FROM t GROUP BY a, CUBE(b) ORDER BY a ASC NULLS LAST, b ASC NULLS LAST",
+                grp_expected,
+            ),
+            (
+                "SELECT a, b, GROUPING(a, b) AS gab, GROUPING(b, a) AS gba \
+                 FROM t GROUP BY ROLLUP(a, b) ORDER BY a ASC NULLS LAST, b ASC NULLS LAST",
+                vec![
+                    vec![int(1), int(10), int(0), int(0)],
+                    vec![int(1), int(20), int(0), int(0)],
+                    vec![int(1), nil(), int(1), int(2)],
+                    vec![int(2), int(10), int(0), int(0)],
+                    vec![int(2), nil(), int(1), int(2)],
+                    vec![nil(), nil(), int(3), int(3)],
+                ],
+            ),
         ],
     );
 }
@@ -2818,38 +2767,32 @@ fn sql_decorrelation_scoping_aliases_pivot_budget_and_xml_embed() {
         .unwrap();
     assert_eq!(nested_any.rows().len(), 3);
 
-    assert_rows(
-        &eng,
-        "SELECT CASE WHEN false THEN (SELECT a FROM t) ELSE 0 END",
-        &[vec![int(0)]],
-    );
-    assert_rows(
-        &eng,
-        "SELECT o.id, CASE WHEN o.id = 3 THEN (SELECT a FROM t WHERE t.a = 2) ELSE 0 END \
-             FROM o ORDER BY o.id",
-        &[vec![int(1), int(0)], vec![int(3), int(2)]],
-    );
-    assert_rows(
-        &eng,
-        "SELECT o.id, CASE WHEN o.id = 3 THEN (SELECT c FROM t WHERE t.a = 2) \
-             ELSE (SELECT c FROM t WHERE t.a = 1) END FROM o WHERE o.id = 3",
-        &[vec![int(3), int(300)]],
-    );
-
-    // 5. Scoping: SELECT DISTINCT qualified ORDER BY, DISTINCT ON input scope, QUALIFY agg, ORDER BY window.
-    assert_rows(
-        &eng,
-        "SELECT DISTINCT t.a FROM t ORDER BY t.a",
-        &[vec![int(1)], vec![int(2)]],
-    );
-    assert_rows(
-        &eng,
-        "SELECT DISTINCT ON (a) b AS a, a AS orig_a FROM t ORDER BY a, orig_a",
-        &[vec![int(10), int(1)], vec![int(10), int(2)]],
-    );
+    // 4b–5. CASE subquery guarding & scoping (SELECT DISTINCT, DISTINCT ON, QUALIFY agg, ORDER BY window).
     assert_sql_cases(
         &eng,
         &[
+            (
+                "SELECT CASE WHEN false THEN (SELECT a FROM t) ELSE 0 END",
+                vec![vec![int(0)]],
+            ),
+            (
+                "SELECT o.id, CASE WHEN o.id = 3 THEN (SELECT a FROM t WHERE t.a = 2) ELSE 0 END \
+                 FROM o ORDER BY o.id",
+                vec![vec![int(1), int(0)], vec![int(3), int(2)]],
+            ),
+            (
+                "SELECT o.id, CASE WHEN o.id = 3 THEN (SELECT c FROM t WHERE t.a = 2) \
+                 ELSE (SELECT c FROM t WHERE t.a = 1) END FROM o WHERE o.id = 3",
+                vec![vec![int(3), int(300)]],
+            ),
+            (
+                "SELECT DISTINCT t.a FROM t ORDER BY t.a",
+                vec![vec![int(1)], vec![int(2)]],
+            ),
+            (
+                "SELECT DISTINCT ON (a) b AS a, a AS orig_a FROM t ORDER BY a, orig_a",
+                vec![vec![int(10), int(1)], vec![int(10), int(2)]],
+            ),
             (
                 "SELECT a, SUM(b) AS s FROM t GROUP BY a QUALIFY ROW_NUMBER() OVER (ORDER BY SUM(b) DESC) = 1",
                 vec![vec![int(1), dec38(30)]],
@@ -3001,38 +2944,36 @@ fn outer_join_nested_in_case_temporal_cast_and_pivot_aliases() {
     );
 
     // Dead CASE branch in outer JOIN ON must NOT spuriously throw CardinalityViolation (t3 has 3 rows).
-    let rc_left = eng
-        .query_sql_serial(
-            "SELECT t1.a, t2.a FROM t1 LEFT JOIN t2 \
-             ON t1.a = t2.a AND CASE WHEN t1.a > 100 THEN (SELECT b FROM t3) = 1 ELSE true END \
-             ORDER BY t1.a",
-        )
-        .unwrap();
-    assert_eq!(
-        rc_left.rows(),
-        vec![
-            vec![int(1), int(1)],
-            vec![int(2), int(2)],
-            vec![int(3), nil()],
-        ]
-    );
-    let rc_right = eng
-        .query_sql_serial(
-            "SELECT t1.a, t2.a FROM t1 LEFT JOIN t2 \
-             ON t1.a = t2.a AND CASE WHEN t2.a > 100 THEN (SELECT b FROM t3) = 1 ELSE true END \
-             ORDER BY t1.a",
-        )
-        .unwrap();
-    assert_eq!(rc_right.rows(), rc_left.rows());
-
-    // 6. CAST(Date32 / Timestamp64 AS VARCHAR) formats ISO-8601 strings (not raw epoch ints).
-    assert_rows(
+    let rc_expected = vec![
+        vec![int(1), int(1)],
+        vec![int(2), int(2)],
+        vec![int(3), nil()],
+    ];
+    assert_sql_cases(
         &eng,
-        "SELECT CAST(CAST('2024-01-01' AS DATE) AS VARCHAR), \
-                    CAST(CAST('2024-01-01T00:00:00' AS TIMESTAMP) AS VARCHAR)",
-        &[vec![txt("2024-01-01"), txt("2024-01-01 00:00:00")]],
+        &[
+            (
+                "SELECT t1.a, t2.a FROM t1 LEFT JOIN t2 \
+                 ON t1.a = t2.a AND CASE WHEN t1.a > 100 THEN (SELECT b FROM t3) = 1 ELSE true END \
+                 ORDER BY t1.a",
+                rc_expected.clone(),
+            ),
+            (
+                "SELECT t1.a, t2.a FROM t1 LEFT JOIN t2 \
+                 ON t1.a = t2.a AND CASE WHEN t2.a > 100 THEN (SELECT b FROM t3) = 1 ELSE true END \
+                 ORDER BY t1.a",
+                rc_expected,
+            ),
+            // 6. CAST(Date32 / Timestamp64 AS VARCHAR) formats ISO-8601 strings (not raw epoch ints).
+            (
+                "SELECT CAST(CAST('2024-01-01' AS DATE) AS VARCHAR), \
+                        CAST(CAST('2024-01-01T00:00:00' AS TIMESTAMP) AS VARCHAR)",
+                vec![vec![txt("2024-01-01"), txt("2024-01-01 00:00:00")]],
+            ),
+        ],
     );
-    let dt_tbl = Arc::new(mk_table(
+    let dt_eng = engine_one(
+        "dt",
         [
             ("d", LogicalType::Date32),
             (
@@ -3054,8 +2995,7 @@ fn outer_join_nested_in_case_temporal_cast_and_pivot_aliases() {
             ],
             vec![nil(), nil()],
         ],
-    ));
-    let dt_eng = QueryEngine::new().with_table("dt", dt_tbl);
+    );
     assert_rows(
         &dt_eng,
         "SELECT CAST(d AS VARCHAR), CAST(ts AS VARCHAR) FROM dt",
@@ -3178,10 +3118,7 @@ fn sort_nan_struct_order_and_decimal_overflow() {
         st_ty,
         ColumnData::Struct {
             fields: vec![
-                (
-                    "a".into(),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 0, 1])),
-                ),
+                ("a".into(), col_i64(vec![1, 0, 1])),
                 (
                     "b".into(),
                     ColumnVector::with_validity(
@@ -3227,14 +3164,8 @@ fn sort_nan_struct_order_and_decimal_overflow() {
         za_ty,
         ColumnData::Struct {
             fields: vec![
-                (
-                    "z".into(),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
-                ),
-                (
-                    "a".into(),
-                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![2, 1])),
-                ),
+                ("z".into(), col_i64(vec![1, 2])),
+                ("a".into(), col_i64(vec![2, 1])),
             ],
             len: 2,
         },
@@ -3305,10 +3236,7 @@ fn sort_nan_struct_order_and_decimal_overflow() {
 
     // JqTotalOrder keeps NaN < -inf < finite < +inf in both sort and TopK.
     let f_batch = dense_batch(
-        ColumnVector::new(
-            LogicalType::Float64,
-            ColumnData::FlatF64(vec![1.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY]),
-        ),
+        col_f64(vec![1.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY]),
         4,
     );
     let jq_sorted = sort_batches(
@@ -3369,28 +3297,13 @@ fn sort_nan_struct_order_and_decimal_overflow() {
 
     // Narrow window frame whose individual frames do not overflow still succeeds even when the
     // full partition prefix sum exceeds i128::MAX.
-    let narrow_win = eng
-        .query_sql_serial(
-            "SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM (VALUES \
-                (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), \
-                (2, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) t(id, x)",
-        )
-        .unwrap();
     let max_d38 = 99_999_999_999_999_999_999_999_999_999_999_999_999i128;
-    assert_eq!(
-        narrow_win.rows(),
-        vec![
-            vec![ScalarValue::Decimal128 {
-                value: max_d38,
-                precision: 38,
-                scale: 0,
-            }],
-            vec![ScalarValue::Decimal128 {
-                value: max_d38,
-                precision: 38,
-                scale: 0,
-            }],
-        ]
+    assert_rows(
+        &eng,
+        "SELECT SUM(x) OVER (ORDER BY id ROWS BETWEEN CURRENT ROW AND CURRENT ROW) FROM (VALUES \
+            (1, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0))), \
+            (2, CAST('99999999999999999999999999999999999999' AS DECIMAL(38,0)))) t(id, x)",
+        &[vec![dec38(max_d38)], vec![dec38(max_d38)]],
     );
 }
 
@@ -3399,30 +3312,31 @@ fn partitioned_top1_window_elimination_and_duckdb_parity() {
     use stury::ops::query::QueryError;
     let _ = std::marker::PhantomData::<QueryError>;
 
-    let schema = TableSchema::from_pairs([
-        ("k1", LogicalType::Int64),
-        ("k2", LogicalType::Utf8),
-        ("o", LogicalType::Int64),
-        ("payload", LogicalType::Utf8),
-    ]);
-    let rows = vec![
-        // Partition (1, "a"): ties on max o=30 and min o=10, plus a NULL o.
-        vec![int(1), txt("a"), int(10), txt("p1")],
-        vec![int(1), txt("a"), int(30), txt("p2")],
-        vec![int(1), txt("a"), int(30), txt("p3")],
-        vec![int(1), txt("a"), nil(), txt("p_null")],
-        // Partition (2, "b"): all NULL o values.
-        vec![int(2), txt("b"), nil(), txt("b_null1")],
-        vec![int(2), txt("b"), nil(), txt("b_null2")],
-        // Partition (NULL, "c"): NULL partition key with non-null values.
-        vec![nil(), txt("c"), int(5), txt("c1")],
-        vec![nil(), txt("c"), int(25), txt("c2")],
-        // Partition (1, "b"): distinct second key, no NULLs.
-        vec![int(1), txt("b"), int(7), txt("x1")],
-        vec![int(1), txt("b"), int(19), txt("x2")],
-    ];
-    let src = Arc::new(BatchTableSource::from_rows(schema, &rows).unwrap());
-    let eng = QueryEngine::new().with_table("t", src);
+    let eng = engine_one(
+        "t",
+        [
+            ("k1", LogicalType::Int64),
+            ("k2", LogicalType::Utf8),
+            ("o", LogicalType::Int64),
+            ("payload", LogicalType::Utf8),
+        ],
+        &[
+            // Partition (1, "a"): ties on max o=30 and min o=10, plus a NULL o.
+            vec![int(1), txt("a"), int(10), txt("p1")],
+            vec![int(1), txt("a"), int(30), txt("p2")],
+            vec![int(1), txt("a"), int(30), txt("p3")],
+            vec![int(1), txt("a"), nil(), txt("p_null")],
+            // Partition (2, "b"): all NULL o values.
+            vec![int(2), txt("b"), nil(), txt("b_null1")],
+            vec![int(2), txt("b"), nil(), txt("b_null2")],
+            // Partition (NULL, "c"): NULL partition key with non-null values.
+            vec![nil(), txt("c"), int(5), txt("c1")],
+            vec![nil(), txt("c"), int(25), txt("c2")],
+            // Partition (1, "b"): distinct second key, no NULLs.
+            vec![int(1), txt("b"), int(7), txt("x1")],
+            vec![int(1), txt("b"), int(19), txt("x2")],
+        ],
+    );
 
     // 1. Verify optimizer actually eliminates the Window into HashAggregate for legal Top-1 forms.
     let elim_queries = [
@@ -3485,7 +3399,9 @@ fn partitioned_top1_window_elimination_and_duckdb_parity() {
         "SELECT k1 FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY k1 ORDER BY o DESC, payload ASC) AS rn FROM t) WHERE rn = 1 ORDER BY k1 NULLS LAST",
     ];
 
-    let require = std::env::var("STURY_REQUIRE_DUCKDB").as_deref() == Ok("1");
+    if duckdb_bin().is_none() {
+        return;
+    }
     let setup = "\
         CREATE TABLE t(k1 BIGINT, k2 VARCHAR, o BIGINT, payload VARCHAR);
         INSERT INTO t VALUES
@@ -3497,24 +3413,7 @@ fn partitioned_top1_window_elimination_and_duckdb_parity() {
     for (idx, q) in diff_queries.iter().enumerate() {
         script.push_str(&format!("\nSELECT '__T1_{idx}__';\n{q};"));
     }
-    let output = match std::process::Command::new("duckdb")
-        .args(["-csv", "-noheader", "-c", &script])
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            if require {
-                panic!("STURY_REQUIRE_DUCKDB=1 set but failed to run duckdb: {e}");
-            }
-            return;
-        }
-    };
-    assert!(
-        output.status.success(),
-        "duckdb failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = run_duckdb(&script);
     let mut duck_rows: Vec<Vec<Vec<String>>> = vec![Vec::new(); diff_queries.len()];
     let mut cur = None;
     for line in stdout.lines() {
@@ -3577,14 +3476,13 @@ fn query_error_source_and_clean_nav_embed_display() {
 #[test]
 fn static_pivot_approx_aggregates_and_variant_cast_neg_sql() {
     use stury::model::columnar::LogicalType;
-    use stury::ops::query::QueryEngine;
 
     // SQL CAST & unary negation on Variant column (e.g., from JSON/NDJSON).
-    let vtbl = Arc::new(mk_table(
+    let veng = engine_one(
+        "vt",
         [("v", LogicalType::Variant)],
         &[vec![int(42)], vec![txt("123")], vec![nil()]],
-    ));
-    let veng = QueryEngine::new().with_table("vt", vtbl);
+    );
     assert_rows(
         &veng,
         "SELECT CAST(v AS BIGINT), CAST(v AS VARCHAR) FROM vt",
@@ -3594,15 +3492,15 @@ fn static_pivot_approx_aggregates_and_variant_cast_neg_sql() {
             vec![nil(), nil()],
         ],
     );
-    let vneg_tbl = Arc::new(mk_table(
-        [("v", LogicalType::Variant)],
-        &[vec![int(7)], vec![nil()]],
-    ));
-    let vneg = QueryEngine::new()
-        .with_table("vn", vneg_tbl)
-        .query_sql_serial("SELECT CAST(-v AS BIGINT) FROM vn")
-        .unwrap();
-    assert_eq!(vneg.rows(), vec![vec![int(-7)], vec![nil()]]);
+    assert_rows(
+        &engine_one(
+            "vn",
+            [("v", LogicalType::Variant)],
+            &[vec![int(7)], vec![nil()]],
+        ),
+        "SELECT CAST(-v AS BIGINT) FROM vn",
+        &[vec![int(-7)], vec![nil()]],
+    );
 }
 
 #[test]
@@ -3963,31 +3861,15 @@ fn keyless_range_band_join_duckdb_parity() {
             );
         }
     }
+    if duckdb_bin().is_none() {
+        return;
+    }
     for (idx, q) in RANGE_JOIN_QUERIES.iter().enumerate() {
         script.push_str(&format!("\nSELECT '__RJ_{idx}__';\n{q};"));
     }
-    let require = std::env::var("STURY_REQUIRE_DUCKDB").as_deref() == Ok("1");
-    let output = match std::process::Command::new("duckdb")
-        .args(["-csv", "-noheader", "-c", &script])
-        .output()
-    {
-        Ok(o) => o,
-        Err(e) => {
-            assert!(
-                !require,
-                "STURY_REQUIRE_DUCKDB=1 set but failed to run duckdb: {e}"
-            );
-            return;
-        }
-    };
-    assert!(
-        output.status.success(),
-        "duckdb failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let mut duck: Vec<Vec<Vec<String>>> = vec![Vec::new(); RANGE_JOIN_QUERIES.len()];
     let mut cur = None;
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in run_duckdb(&script).lines() {
         let t = line.trim();
         if let Some(rest) = t.strip_prefix("__RJ_").and_then(|s| s.strip_suffix("__"))
             && let Ok(i) = rest.parse::<usize>()
@@ -4269,35 +4151,30 @@ fn sql_per_row_scalar_embeds_all_languages_and_guards() {
     assert_eq!(res.rows()[0][4], int(10));
     assert_eq!(res.rows()[1][4], int(20));
 
-    // 2. Per-row ~jq parsing JSON string via fromjson, plus ~jsonpath
-    assert_rows(
+    // 2–5. Per-row ~jq / ~jsonpath, guarded CASE WHEN, WHERE ~peg, nested ~sq(~jq)
+    assert_sql_cases(
         &eng,
-        "SELECT id, ~jsonpath(payload){ $.user.name } AS uname, \
-             ~jq(payload){ fromjson | .user.name } AS jq_name \
-             FROM _ WHERE payload IS NOT NULL ORDER BY id",
-        &[vec![int(1), txt("ada"), txt("ada")]],
-    );
-
-    // 3. Guarded CASE WHEN prevents executing embed on NULL / invalid rows
-    assert_rows(
-        &eng,
-        "SELECT id, CASE WHEN payload IS NOT NULL THEN ~jq(payload){ fromjson | .user.name } ELSE 'missing' END \
-             FROM _ ORDER BY id",
-        &[vec![int(1), txt("ada")], vec![int(2), txt("missing")]],
-    );
-
-    // 4. WHERE ~peg(line){...} IS NOT NULL
-    assert_rows(
-        &eng,
-        "SELECT id FROM _ WHERE ~peg(line){ main <- { lvl: 'ERR', ': ', msg: .* } } IS NOT NULL",
-        &[vec![int(1)]],
-    );
-
-    // 5. Nested ~sq(~jq(payload){...}){...}
-    assert_rows(
-        &eng,
-        "SELECT ~sq(~jq(payload){ fromjson | .user }){ upper(input.name) } FROM _ WHERE payload IS NOT NULL",
-        &[vec![txt("ADA")]],
+        &[
+            (
+                "SELECT id, ~jsonpath(payload){ $.user.name } AS uname, \
+                 ~jq(payload){ fromjson | .user.name } AS jq_name \
+                 FROM _ WHERE payload IS NOT NULL ORDER BY id",
+                vec![vec![int(1), txt("ada"), txt("ada")]],
+            ),
+            (
+                "SELECT id, CASE WHEN payload IS NOT NULL THEN ~jq(payload){ fromjson | .user.name } ELSE 'missing' END \
+                 FROM _ ORDER BY id",
+                vec![vec![int(1), txt("ada")], vec![int(2), txt("missing")]],
+            ),
+            (
+                "SELECT id FROM _ WHERE ~peg(line){ main <- { lvl: 'ERR', ': ', msg: .* } } IS NOT NULL",
+                vec![vec![int(1)]],
+            ),
+            (
+                "SELECT ~sq(~jq(payload){ fromjson | .user }){ upper(input.name) } FROM _ WHERE payload IS NOT NULL",
+                vec![vec![txt("ADA")]],
+            ),
+        ],
     );
 
     // 6. Multi-value scalar embed errors cleanly; :table collects into an array
@@ -4313,25 +4190,25 @@ fn sql_per_row_scalar_embeds_all_languages_and_guards() {
         .unwrap();
     assert_eq!(mv_tbl.rows().len(), 1);
     assert!(matches!(&mv_tbl.rows()[0][0], ScalarValue::Variant(_)));
-    assert_rows(
-        &eng,
-        "SELECT ~jq(~jq(payload):table{ fromjson | .arr[] }){ tojson } FROM _ WHERE payload IS NOT NULL",
-        &[vec![txt("[1,2]")]],
-    );
 
-    // 7. Nested ~sql(...):scalar embed on a JSON array column
-    assert_rows(
+    // 6b–8. :table tojson, nested ~sql(...):scalar, correlated subquery with per-row ~jq
+    assert_sql_cases(
         &eng,
-        "SELECT ~sql(~jq(payload){ fromjson | .arr | map({v: .}) }):scalar{ SELECT SUM(v) FROM input } FROM _ WHERE payload IS NOT NULL",
-        &[vec![int(3)]],
-    );
-
-    // 8. Correlated subquery containing per-row ~jq(outer.col){...}
-    assert_rows(
-        &eng,
-        "SELECT a.id, (SELECT ~jq(a.payload){ fromjson | .user.name } FROM _ b WHERE b.id = a.id) AS uname \
-             FROM _ a WHERE a.payload IS NOT NULL ORDER BY a.id",
-        &[vec![int(1), txt("ada")]],
+        &[
+            (
+                "SELECT ~jq(~jq(payload):table{ fromjson | .arr[] }){ tojson } FROM _ WHERE payload IS NOT NULL",
+                vec![vec![txt("[1,2]")]],
+            ),
+            (
+                "SELECT ~sql(~jq(payload){ fromjson | .arr | map({v: .}) }):scalar{ SELECT SUM(v) FROM input } FROM _ WHERE payload IS NOT NULL",
+                vec![vec![int(3)]],
+            ),
+            (
+                "SELECT a.id, (SELECT ~jq(a.payload){ fromjson | .user.name } FROM _ b WHERE b.id = a.id) AS uname \
+                 FROM _ a WHERE a.payload IS NOT NULL ORDER BY a.id",
+                vec![vec![int(1), txt("ada")]],
+            ),
+        ],
     );
 
     // 9. SQL FROM ~jsonpath / ~peg nesting depth guardrail (must not reset depth)
@@ -4645,52 +4522,43 @@ fn regexp_and_time_bucket_functions() {
 #[test]
 fn generate_series_streaming_bounds_and_temporal() {
     let eng = QueryEngine::new();
-    // Positive & negative steps
-    assert_rows(
-        &eng,
-        "SELECT i FROM generate_series(1, 5, 2) AS g(i)",
-        &[vec![int(1)], vec![int(3)], vec![int(5)]],
+    let max_sql = format!(
+        "SELECT i FROM generate_series({}, {}, 2) AS g(i)",
+        i64::MAX - 2,
+        i64::MAX
     );
-    assert_rows(
+    // Positive/negative steps, i64::MAX boundary, NULL (0 rows), streaming > BATCH_SIZE, calendar months
+    assert_sql_cases(
         &eng,
-        "SELECT i FROM generate_series(5, 1, -2) AS g(i)",
-        &[vec![int(5)], vec![int(3)], vec![int(1)]],
+        &[
+            (
+                "SELECT i FROM generate_series(1, 5, 2) AS g(i)",
+                vec![vec![int(1)], vec![int(3)], vec![int(5)]],
+            ),
+            (
+                "SELECT i FROM generate_series(5, 1, -2) AS g(i)",
+                vec![vec![int(5)], vec![int(3)], vec![int(1)]],
+            ),
+            (&max_sql, vec![vec![int(i64::MAX - 2)], vec![int(i64::MAX)]]),
+            ("SELECT i FROM generate_series(1, NULL) AS g(i)", vec![]),
+            (
+                "SELECT COUNT(*), MIN(i), MAX(i) FROM generate_series(1, 5000) AS g(i)",
+                vec![vec![int(5000), int(1), int(5000)]],
+            ),
+            (
+                "SELECT strftime(d, '%Y-%m-%d') FROM generate_series(DATE '2024-01-31', DATE '2024-03-31', '1 month') AS g(d)",
+                vec![
+                    vec![txt("2024-01-31")],
+                    vec![txt("2024-02-29")],
+                    vec![txt("2024-03-31")],
+                ],
+            ),
+        ],
     );
-    // i64::MAX boundary without overflow
-    assert_rows(
-        &eng,
-        &format!(
-            "SELECT i FROM generate_series({}, {}, 2) AS g(i)",
-            i64::MAX - 2,
-            i64::MAX
-        ),
-        &[vec![int(i64::MAX - 2)], vec![int(i64::MAX)]],
-    );
-    // NULL yields 0 rows
-    let rnull = eng
-        .query_sql_serial("SELECT i FROM generate_series(1, NULL) AS g(i)")
-        .unwrap();
-    assert!(rnull.rows().is_empty());
     // Step 0 rejected loudly
     assert!(
         eng.query_sql_serial("SELECT * FROM generate_series(1, 5, 0)")
             .is_err()
-    );
-    // Streaming > BATCH_SIZE (5000 rows)
-    assert_rows(
-        &eng,
-        "SELECT COUNT(*), MIN(i), MAX(i) FROM generate_series(1, 5000) AS g(i)",
-        &[vec![int(5000), int(1), int(5000)]],
-    );
-    // Month-anchored calendar stepping (Jan 31 -> Feb 29 -> Mar 31)
-    assert_rows(
-        &eng,
-        "SELECT strftime(d, '%Y-%m-%d') FROM generate_series(DATE '2024-01-31', DATE '2024-03-31', '1 month') AS g(d)",
-        &[
-            vec![txt("2024-01-31")],
-            vec![txt("2024-02-29")],
-            vec![txt("2024-03-31")],
-        ],
     );
 }
 
@@ -4782,7 +4650,7 @@ fn union_by_name_order_by_all_and_select_rename() {
 
 #[test]
 fn select_rename_chains_and_agg_edge_cases() {
-    use stury::model::columnar::{ColumnData, ColumnVector, DictKeys, TimeUnit, VectorBatch};
+    use stury::model::columnar::{ColumnVector, TimeUnit, VectorBatch};
 
     let eng = sample_sales_engine();
 
@@ -4861,7 +4729,8 @@ fn select_rename_chains_and_agg_edge_cases() {
     );
 
     // 5. ARRAY_AGG / ARG_MIN / ARG_MAX Variant FILTER + arity / star rejection
-    let v_tbl = mk_table(
+    let veng = engine_one(
+        "vt",
         [
             ("v", LogicalType::Int64),
             ("ord", LogicalType::Int64),
@@ -4873,7 +4742,6 @@ fn select_rename_chains_and_agg_edge_cases() {
             vec![int(30), int(3), bval(true)],
         ],
     );
-    let veng = QueryEngine::new().with_table("vt", Arc::new(v_tbl));
     assert_rows(
         &veng,
         "SELECT ARRAY_AGG(v) FILTER (WHERE vf), ARG_MIN(v, ord) FILTER (WHERE vf), ARG_MAX(v, ord) FILTER (WHERE vf) FROM vt",
@@ -4893,7 +4761,8 @@ fn select_rename_chains_and_agg_edge_cases() {
     );
 
     // 6. time_bucket with INTERVAL literal, '1 h', '0 hours 1 day', dynamic interval col, Timestamp origin
-    let tb_tbl = mk_table(
+    let tb_eng = engine_one(
+        "tb",
         [
             ("iv", LogicalType::Utf8),
             ("d", LogicalType::Date32),
@@ -4915,7 +4784,6 @@ fn select_rename_chains_and_agg_edge_cases() {
             },
         ]],
     );
-    let tb_eng = QueryEngine::new().with_table("tb", Arc::new(tb_tbl));
     let tb_res = tb_eng
         .query_sql_serial(
             "SELECT strftime(time_bucket(INTERVAL '5 minutes', ts), '%H:%M:%S'), \
@@ -4994,25 +4862,27 @@ fn select_rename_chains_and_agg_edge_cases() {
         .unwrap();
     assert!(gs_d_null.rows().is_empty());
     assert_eq!(gs_d_null.schema, vec![LogicalType::Date32]);
-    assert_rows(
+    assert_sql_cases(
         &eng,
-        "SELECT x FROM generate_series(1e308, 1e308, 1e308) AS g(x)",
-        &[vec![fval(1e308)]],
-    );
-
-    // 8. regexp_split_to_array empty match after non-empty match & regexp_extract out-of-range group
-    assert_rows(
-        &eng,
-        "SELECT regexp_split_to_array('a,b', ',*'), \
-                    regexp_split_to_array('abc', ''), \
-                    regexp_extract('abc', '(a)(z)?', 2), \
-                    regexp_extract('xyz', '(a)(b)', 2)",
-        &[vec![
-            ScalarValue::List(vec![txt("a"), txt("b")]),
-            ScalarValue::List(vec![txt("a"), txt("b"), txt("c")]),
-            txt(""),
-            txt(""),
-        ]],
+        &[
+            (
+                "SELECT x FROM generate_series(1e308, 1e308, 1e308) AS g(x)",
+                vec![vec![fval(1e308)]],
+            ),
+            // 8. regexp_split_to_array empty match after non-empty match & regexp_extract out-of-range group
+            (
+                "SELECT regexp_split_to_array('a,b', ',*'), \
+                        regexp_split_to_array('abc', ''), \
+                        regexp_extract('abc', '(a)(z)?', 2), \
+                        regexp_extract('xyz', '(a)(b)', 2)",
+                vec![vec![
+                    ScalarValue::List(vec![txt("a"), txt("b")]),
+                    ScalarValue::List(vec![txt("a"), txt("b"), txt("c")]),
+                    txt(""),
+                    txt(""),
+                ]],
+            ),
+        ],
     );
     assert!(
         eng.query_sql_serial("SELECT regexp_extract('abc', '(a)', 2)")
@@ -5024,22 +4894,13 @@ fn select_rename_chains_and_agg_edge_cases() {
     let st_ty = LogicalType::Struct(Arc::from(
         vec![(Box::<str>::from("k"), LogicalType::Int64)].into_boxed_slice(),
     ));
-    let dict_ty = LogicalType::Dict {
-        key_bits: 16,
-        value_type: Box::new(LogicalType::Utf8),
-    };
     let dict_vals =
         Arc::new(ColumnVector::try_from_scalars(LogicalType::Utf8, &[txt("tag")]).unwrap());
-    let dict_col = ColumnVector::new(
-        dict_ty.clone(),
-        ColumnData::Dictionary {
-            keys: DictKeys::U16(vec![0]),
-            values: dict_vals,
-        },
-    );
+    let dict_col = col_dict_u16(vec![0], dict_vals);
+    let dict_ty = dict_col.logical_type.clone();
     let complex_batch = VectorBatch::dense(
         vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1])),
+            col_i64(vec![1]),
             ColumnVector::try_from_scalars(
                 LogicalType::List(Box::new(LogicalType::Int64)),
                 &[ScalarValue::List(vec![int(7)])],
@@ -5102,14 +4963,14 @@ fn select_rename_chains_and_agg_edge_cases() {
 
     // 10. BIT_AND / BIT_OR / BIT_XOR over UInt64 with bit 63 set in SQL
     let hi = 1u64 << 63;
-    let u64_tbl = mk_table(
+    let u64_eng = engine_one(
+        "u64t",
         [("u", LogicalType::UInt64)],
         &[
             vec![ScalarValue::UInt64(u64::MAX)],
             vec![ScalarValue::UInt64(hi)],
         ],
     );
-    let u64_eng = QueryEngine::new().with_table("u64t", Arc::new(u64_tbl));
     assert_rows(
         &u64_eng,
         "SELECT BIT_AND(u), BIT_OR(u), BIT_XOR(u) FROM u64t",
@@ -5126,27 +4987,27 @@ fn generate_series_try_and_dict_agg_edge_cases() {
     use stury::engine::{EvalErrorCode, eval_expr_arena, eval_expr_arena_capturing};
     use stury::ir::FrameInterval;
     use stury::lang::sql::{SqlCatalog, compile_sql};
-    use stury::model::columnar::{
-        ColumnData, ColumnVector, DictKeys, TimeUnit, ValidityBitmap, VectorBatch,
-    };
+    use stury::model::columnar::{ColumnData, ColumnVector, TimeUnit, ValidityBitmap, VectorBatch};
 
     let eng = sample_sales_engine();
 
     // 1. Float64 generate_series monotonicity guard at precision limits
-    assert_rows(
+    assert_sql_cases(
         &eng,
-        "SELECT x FROM generate_series(9007199254740992.0, 9007199254740992.0, 0.5) AS g(x)",
-        &[vec![fval(9_007_199_254_740_992.0)]],
-    );
-    assert_rows(
-        &eng,
-        "SELECT x FROM generate_series(1e20, 1e20, 1e-10) AS g(x)",
-        &[vec![fval(1e20)]],
-    );
-    assert_rows(
-        &eng,
-        "SELECT x FROM generate_series(-9007199254740992.0, -9007199254740992.0, -0.5) AS g(x)",
-        &[vec![fval(-9_007_199_254_740_992.0)]],
+        &[
+            (
+                "SELECT x FROM generate_series(9007199254740992.0, 9007199254740992.0, 0.5) AS g(x)",
+                vec![vec![fval(9_007_199_254_740_992.0)]],
+            ),
+            (
+                "SELECT x FROM generate_series(1e20, 1e20, 1e-10) AS g(x)",
+                vec![vec![fval(1e20)]],
+            ),
+            (
+                "SELECT x FROM generate_series(-9007199254740992.0, -9007199254740992.0, -0.5) AS g(x)",
+                vec![vec![fval(-9_007_199_254_740_992.0)]],
+            ),
+        ],
     );
 
     // 2. TRY(...) / ErrorPolicy::Capture & try_peel in regexp_* and time_bucket
@@ -5155,14 +5016,7 @@ fn generate_series_try_and_dict_agg_edge_cases() {
         tz_id: 0,
         unit: TimeUnit::Microsecond,
     };
-    let batch_1 = VectorBatch::dense(
-        vec![ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vec![1]),
-        )],
-        1,
-        0,
-    );
+    let batch_1 = VectorBatch::dense(vec![col_i64(vec![1])], 1, 0);
     let mut a = ExprArena::new();
     let null_e = a.lit_expr(nil());
     let s_abc = a.lit_expr(txt("abc"));
@@ -5253,23 +5107,15 @@ fn generate_series_try_and_dict_agg_edge_cases() {
     let dict_pat_vals = Arc::new(
         ColumnVector::try_from_scalars(LogicalType::Utf8, &[txt("^a"), txt("[bad")]).unwrap(),
     );
-    let dict_pat_col = ColumnVector::new(
-        LogicalType::Dict {
-            key_bits: 16,
-            value_type: Box::new(LogicalType::Utf8),
-        },
-        ColumnData::Dictionary {
-            keys: DictKeys::U16(vec![0; 16]),
-            values: dict_pat_vals,
-        },
-    );
+    let dict_pat_col = col_dict_u16(vec![0; 16], dict_pat_vals);
     let peel_batch = VectorBatch::dense(vec![dict_pat_col], 16, 0);
     let peel_call = a.call(BuiltinId::RegexpMatches, &[s_abc, c0]);
     let peel_out = eval_expr_arena(&peel_batch, &a, peel_call, EvalDialect::Sql3vl).unwrap();
     assert_eq!(peel_out.slice_row_typed_scalar(0), bval(true));
 
     // SQL-level TRY_CAST around failing regex/time_bucket calls
-    let rx_tbl = mk_table(
+    let rx_eng = engine_one(
+        "rx",
         [
             ("id", LogicalType::Int64),
             ("s", LogicalType::Utf8),
@@ -5280,7 +5126,6 @@ fn generate_series_try_and_dict_agg_edge_cases() {
             vec![int(2), txt("abc"), txt("[bad")],
         ],
     );
-    let rx_eng = QueryEngine::new().with_table("rx", Arc::new(rx_tbl));
     assert_rows(
         &rx_eng,
         "SELECT TRY_CAST(regexp_extract('abc', '(a)', -1) AS VARCHAR), \
@@ -5315,27 +5160,12 @@ fn generate_series_try_and_dict_agg_edge_cases() {
     assert_eq!(gs_neg_iv.rows().len(), 3);
 
     // 4. Binder unwraps LogicalType::Dict for ARRAY_AGG / ARG_MIN / ARG_MAX / ANY_VALUE / QUANTILE_DISC
-    let dict_ty = LogicalType::Dict {
-        key_bits: 16,
-        value_type: Box::new(LogicalType::Utf8),
-    };
     let d_vals = Arc::new(
         ColumnVector::try_from_scalars(LogicalType::Utf8, &[txt("alpha"), txt("beta")]).unwrap(),
     );
-    let d_batch = VectorBatch::dense(
-        vec![
-            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
-            ColumnVector::new(
-                dict_ty.clone(),
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(vec![0, 1]),
-                    values: d_vals,
-                },
-            ),
-        ],
-        2,
-        0,
-    );
+    let d_col = col_dict_u16(vec![0, 1], d_vals);
+    let dict_ty = d_col.logical_type.clone();
+    let d_batch = VectorBatch::dense(vec![col_i64(vec![1, 2]), d_col], 2, 0);
     let dict_tbl = BatchTableSource::new(
         TableSchema::from_pairs([("id", LogicalType::Int64), ("d", dict_ty)]),
         vec![d_batch],
@@ -5426,33 +5256,32 @@ fn generate_series_try_and_dict_agg_edge_cases() {
 
 #[test]
 fn sql_under_interval_join_and_null_propagation() {
-    let sections_src = BatchTableSource::from_rows(
-        TableSchema::from_pairs([
+    let sections_src = mk_table(
+        [
             ("slug", LogicalType::Utf8),
             ("pre", LogicalType::Int32),
             ("post", LogicalType::Int32),
-        ]),
+        ],
         &[
             vec![txt("guide"), i32v(1), i32v(8)],
             vec![txt("install"), i32v(4), i32v(7)],
             vec![txt("faq"), i32v(9), i32v(12)],
         ],
     );
-    let code_src = BatchTableSource::from_rows(
-        TableSchema::from_pairs([
+    let code_src = mk_table(
+        [
             ("lang", LogicalType::Utf8),
             ("pre", LogicalType::Int32),
             ("post", LogicalType::Int32),
-        ]),
+        ],
         &[
             vec![txt("rust"), i32v(5), i32v(6)],
             vec![txt("sh"), i32v(10), i32v(11)],
         ],
     );
-
     let eng = QueryEngine::new()
-        .with_table("sections", Arc::new(sections_src.unwrap()))
-        .with_table("code", Arc::new(code_src.unwrap()));
+        .with_table("sections", Arc::new(sections_src))
+        .with_table("code", Arc::new(code_src));
 
     let res = eng
         .query_sql_serial(
@@ -5466,15 +5295,9 @@ fn sql_under_interval_join_and_null_propagation() {
     assert_eq!(rows[2][0], txt("faq"));
 
     // Strict `<` (self is not under self) + Int64 + UInt64::MAX + SQL 3VL NULL propagation.
-    let check_res = eng
-        .query_sql_serial(
-            "SELECT under(5, 6, 1, 8), under(1, 8, 1, 8), under(CAST(5 AS BIGINT), CAST(6 AS BIGINT), 1, 8), under(NULL, 6, 1, 8), under(5, 6, 1, CAST('18446744073709551615' AS UINT64))",
-        )
-        .unwrap();
-    let check = check_res.rows();
-    assert_eq!(check[0][0], bval(true));
-    assert_eq!(check[0][1], bval(false));
-    assert_eq!(check[0][2], bval(true));
-    assert_eq!(check[0][3], nil());
-    assert_eq!(check[0][4], bval(true));
+    assert_rows(
+        &eng,
+        "SELECT under(5, 6, 1, 8), under(1, 8, 1, 8), under(CAST(5 AS BIGINT), CAST(6 AS BIGINT), 1, 8), under(NULL, 6, 1, 8), under(5, 6, 1, CAST('18446744073709551615' AS UINT64))",
+        &[vec![bval(true), bval(false), bval(true), nil(), bval(true)]],
+    );
 }

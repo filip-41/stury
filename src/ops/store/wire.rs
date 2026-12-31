@@ -1227,15 +1227,8 @@ pub(crate) fn decode_index_def(c: &mut LeCursor<'_>) -> Result<IndexDef, DbError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::store::test_vfs::col;
     use alloc::vec;
-
-    fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
-        ColumnSpec {
-            name: String::from(name),
-            logical_type,
-            nullable,
-        }
-    }
 
     fn enc_pk(tid: TableId, vals: &[ScalarValue]) -> Vec<u8> {
         let mut out = Vec::new();

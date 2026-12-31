@@ -124,9 +124,7 @@ pub(super) fn sum_output_type(ty: &LogicalType) -> Result<LogicalType, EngineErr
             scale,
         }),
         LogicalType::Float64 | LogicalType::Variant => Ok(LogicalType::Float64),
-        _ => Err(EngineError::TypeMismatch(
-            "window SUM requires a numeric column",
-        )),
+        _ => Err(EngineError::TypeMismatch("SUM requires a numeric column")),
     }
 }
 

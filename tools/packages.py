@@ -354,35 +354,27 @@ def render_nfpm_config(a: Archive, packager: str, stage_dir: str) -> str:
         major, minor = glibc_floor(a.files["stury"])
         dep = f"libc6 (>= {major}.{minor})" if packager == "deb" else f"glibc >= {major}.{minor}"
         lines.extend(["depends:", f"  - {_yaml_quote(dep)}"])
-    lines.extend(
-        [
-            "contents:",
-            f"  - src: {_yaml_quote(f'{stage_posix}/stury')}",
-            '    dst: "/usr/bin/stury"',
-            "    file_info:",
-            "      mode: 0755",
-            "      owner: root",
-            "      group: root",
-            f"  - src: {_yaml_quote(f'{stage_posix}/docs/stury.1')}",
-            '    dst: "/usr/share/man/man1/stury.1"',
-            "    file_info:",
-            "      mode: 0644",
-            "      owner: root",
-            "      group: root",
-            f"  - src: {_yaml_quote(f'{stage_posix}/LICENSE')}",
-            '    dst: "/usr/share/licenses/stury/LICENSE"',
-            "    file_info:",
-            "      mode: 0644",
-            "      owner: root",
-            "      group: root",
-            f"  - src: {_yaml_quote(f'{stage_posix}/THIRD_PARTY_NOTICES.md')}",
-            '    dst: "/usr/share/licenses/stury/THIRD_PARTY_NOTICES.md"',
-            "    file_info:",
-            "      mode: 0644",
-            "      owner: root",
-            "      group: root",
-        ]
-    )
+    lines.append("contents:")
+    for rel_src, dst, mode in (
+        ("stury", "/usr/bin/stury", "0755"),
+        ("docs/stury.1", "/usr/share/man/man1/stury.1", "0644"),
+        ("LICENSE", "/usr/share/licenses/stury/LICENSE", "0644"),
+        (
+            "THIRD_PARTY_NOTICES.md",
+            "/usr/share/licenses/stury/THIRD_PARTY_NOTICES.md",
+            "0644",
+        ),
+    ):
+        lines.extend(
+            [
+                f"  - src: {_yaml_quote(f'{stage_posix}/{rel_src}')}",
+                f'    dst: "{dst}"',
+                "    file_info:",
+                f"      mode: {mode}",
+                "      owner: root",
+                "      group: root",
+            ]
+        )
     return "\n".join(lines) + "\n"
 
 

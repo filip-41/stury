@@ -28,7 +28,7 @@ pub mod synth;
 #[inline]
 #[allow(dead_code)]
 pub(crate) fn push_json_str<S: crate::model::write::AsciiSink>(out: &mut S, s: &str) {
-    crate::model::write::write_json_escaped_str_sink(s.as_bytes(), false, out);
+    crate::model::write::write_quoted_escaped_str_sink(s.as_bytes(), b'"', false, out);
 }
 
 #[cfg(feature = "__columnar")]

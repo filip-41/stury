@@ -16,14 +16,13 @@ use core::cmp::Ordering;
 
 use crate::formats::json;
 use crate::model::format_validate::{percent_decode, resolve_uri, strip_fragment};
-use crate::model::{NodeKind as TapeKind, TreeTape, pointer};
+use crate::model::pointer;
 
 use super::ir::{
-    ArraySpec, CondSpec, Decimal128, DepRequiredEntry, DepSchemaEntry, DynRefSpec, NodeKind,
-    NodeMeta, NumSpec, ObjectSpec, PatternPropEntry, PropEntry, RegexDialect, ResourceScope,
-    SchemaDoc, SchemaLiteral, SchemaNode, SchemaNodeId, SchemaType, StrSpec, StringFormat,
-    WhiteSpaceMode, escape_json_pointer_seg, node_flags, normalize_pattern, tape_children,
-    tape_obj_entries, to_u32,
+    ArraySpec, CondSpec, DepRequiredEntry, DepSchemaEntry, DynRefSpec, NodeKind, NodeMeta, NumSpec,
+    ObjectSpec, PatternPropEntry, PropEntry, RegexDialect, ResourceScope, SchemaDoc, SchemaLiteral,
+    SchemaNode, SchemaNodeId, SchemaType, StrSpec, StringFormat, WhiteSpaceMode,
+    escape_json_pointer_seg, node_flags, normalize_pattern, tape_to_schema_lit, to_u32,
 };
 use super::{SchemaDialect, SchemaError, SchemaLoadOptions, SchemaResolver};
 
@@ -99,71 +98,8 @@ fn parse_json_ast(src: &[u8], max_depth: usize) -> Result<Arc<SchemaLiteral>, Sc
         0,
         max_depth,
         &mut scratch,
+        false,
     )?))
-}
-fn tape_to_schema_lit(
-    tape: &TreeTape<'_>,
-    idx: usize,
-    depth: usize,
-    max_depth: usize,
-    scratch: &mut Vec<u8>,
-) -> Result<SchemaLiteral, SchemaError> {
-    if depth > max_depth {
-        return Err(SchemaError::LimitExceeded {
-            limit: "json schema nesting depth",
-        });
-    }
-    let node = *tape.nodes().get(idx).ok_or_else(|| SchemaError::Syntax {
-        dialect: SchemaDialect::JsonDraft202012,
-        offset: 0,
-        message: String::from("truncated JSON tape"),
-    })?;
-    Ok(match node.kind() {
-        Some(TapeKind::Null) => SchemaLiteral::Null,
-        Some(TapeKind::False) => SchemaLiteral::Bool(false),
-        Some(TapeKind::True) => SchemaLiteral::Bool(true),
-        Some(TapeKind::String) => SchemaLiteral::String(tape.decode_string_lossy(node, scratch)),
-        Some(TapeKind::Number) => {
-            let s = core::str::from_utf8(tape.raw_bytes(node).unwrap_or(&[])).map_err(|_| {
-                SchemaError::Syntax {
-                    dialect: SchemaDialect::JsonDraft202012,
-                    offset: usize::try_from(node.lo()).unwrap_or(usize::MAX),
-                    message: String::from("non-UTF-8 number token"),
-                }
-            })?;
-            let d = Decimal128::from_str_exact(s).ok_or_else(|| {
-                SchemaError::invalid(
-                    "#",
-                    format!("numeric literal `{s}` out of Decimal128 range"),
-                )
-            })?;
-            SchemaLiteral::Number(d)
-        }
-        Some(TapeKind::Array) => {
-            let mut items = Vec::new();
-            for cur in tape_children(tape, idx) {
-                items.push(tape_to_schema_lit(
-                    tape,
-                    cur,
-                    depth + 1,
-                    max_depth,
-                    scratch,
-                )?);
-            }
-            SchemaLiteral::Array(items)
-        }
-        Some(TapeKind::Object) => {
-            let mut entries = Vec::new();
-            for (k, _, vi) in tape_obj_entries(tape, idx, scratch) {
-                entries.push((
-                    k,
-                    tape_to_schema_lit(tape, vi, depth + 1, max_depth, scratch)?,
-                ));
-            }
-            SchemaLiteral::Object(entries)
-        }
-        _ => SchemaLiteral::Null,
-    })
 }
 fn decode_json_pointer_token(raw: &str) -> String {
     let pct = percent_decode(raw);
@@ -1586,6 +1522,7 @@ fn parse_num_spec(
 }
 #[cfg(test)]
 mod tests {
+    use super::super::ir::Decimal128;
     use super::super::test_util as tu;
     use super::*;
     use crate::ops::schema::{Constraint, EmptyResolver, ExecTier, MapResolver};

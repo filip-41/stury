@@ -437,7 +437,9 @@ impl CsvRowScratch {
                 let mut cur = 1usize;
                 while cur < end {
                     let kn = tape.nodes()[cur];
-                    let key = decode_tape_key_str(&tape, kn, &mut self.key_buf).to_owned();
+                    let key = std::str::from_utf8(tape.decode_key_bytes(kn, &mut self.key_buf))
+                        .unwrap_or("")
+                        .to_owned();
                     let span = Self::decode_val_into_arena(
                         &tape,
                         cur + 1,
@@ -473,7 +475,8 @@ impl CsvRowScratch {
                 let mut cur = 1usize;
                 while cur < end {
                     let kn = tape.nodes()[cur];
-                    let key = decode_tape_key_str(&tape, kn, &mut self.key_buf);
+                    let key = std::str::from_utf8(tape.decode_key_bytes(kn, &mut self.key_buf))
+                        .unwrap_or("");
                     if let Some(&col) = self.header_idx.get(key) {
                         let span = Self::decode_val_into_arena(
                             &tape,
@@ -505,25 +508,6 @@ impl CsvRowScratch {
         self.line_buf.push(b'\n');
         Ok(())
     }
-}
-
-fn decode_tape_key_str<'a>(
-    tape: &'a stury::model::TreeTape<'_>,
-    node: stury::model::Node,
-    scratch: &'a mut Vec<u8>,
-) -> &'a str {
-    let Some(raw) = tape.raw_bytes(node) else {
-        return "";
-    };
-    if (node.flags() & stury::model::node_flags::NEEDS_DECODE) != 0 {
-        scratch.clear();
-        if stury::model::unescape_json_string(raw, scratch).is_ok()
-            && let Ok(s) = std::str::from_utf8(scratch)
-        {
-            return s;
-        }
-    }
-    std::str::from_utf8(raw).unwrap_or("")
 }
 
 fn write_checked(

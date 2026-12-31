@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use crate::common::mocks::{
-    CountingReadAt, NonSliceReadAt, TrackBudget, duckdb_bin as find_duckdb,
+    CountingReadAt, NonSliceReadAt, TempFileGuard, TrackBudget, duckdb_bin as find_duckdb,
 };
 
 use stury::formats::csv::{
@@ -297,8 +297,8 @@ id,name,score,active,dt\n\
 6,\"Frank \"\"Quoted\"\" Long Name\",100.0,true,2025-06-01\n\
 7,Grace,10.5,false,2024-07-04\n";
 
-    let tmp_path = std::env::temp_dir().join(format!("stury_csv_diff_{}.csv", std::process::id()));
-    fs::write(&tmp_path, csv_data).expect("write temp csv");
+    let tmp = TempFileGuard::new("csv-diff", "csv");
+    fs::write(tmp.path(), csv_data).expect("write temp csv");
 
     let sql = format!(
         "SELECT id, replace(name, chr(10), '<LF>'), CAST(score AS VARCHAR), active, \
@@ -306,14 +306,14 @@ id,name,score,active,dt\n\
          FROM read_csv('{}', header=true) \
          WHERE score >= 10.5 AND active = true \
          ORDER BY id",
-        tmp_path.display()
+        tmp.path().display()
     );
 
     let output = Command::new(&duckdb)
         .args(["-list", "-noheader", "-separator", "\t", "-c", &sql])
         .output()
         .expect("run duckdb");
-    let _ = fs::remove_file(&tmp_path);
+    drop(tmp);
     assert!(
         output.status.success(),
         "duckdb failed: {}",
@@ -405,11 +405,10 @@ fn read_at_file_large_outline_strings_filter_pushdown_and_duckdb_parity() {
     }
     assert!(csv.len() > 256 * 1024);
 
-    let tmp_path =
-        std::env::temp_dir().join(format!("stury_csv_read_at_{}.csv", std::process::id()));
-    fs::write(&tmp_path, &csv).expect("write temp csv");
+    let tmp = TempFileGuard::new("csv-read-at", "csv");
+    fs::write(tmp.path(), &csv).expect("write temp csv");
 
-    let file_reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(&tmp_path).expect("open file"));
+    let file_reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(tmp.path()).expect("open file"));
     let proj = [0usize, 1, 2, 3, 4];
     let preds = vec![
         ScanPredicate {
@@ -499,7 +498,7 @@ fn read_at_file_large_outline_strings_filter_pushdown_and_duckdb_parity() {
             "SELECT COUNT(*), SUM(id), ROUND(SUM(score), 2) \
              FROM read_csv('{}', header=true) \
              WHERE score >= 150.0 AND active = true",
-            tmp_path.display()
+            tmp.path().display()
         );
         let output = Command::new(&duckdb)
             .args(["-list", "-noheader", "-separator", "\t", "-c", &sql])
@@ -530,8 +529,6 @@ fn read_at_file_large_outline_strings_filter_pushdown_and_duckdb_parity() {
         assert_eq!(got_sum_id, duck_sum_id);
         assert!((got_sum_score - duck_sum_score).abs() < 1e-2);
     }
-
-    let _ = fs::remove_file(&tmp_path);
 }
 
 #[test]

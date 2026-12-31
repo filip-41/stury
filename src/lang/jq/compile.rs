@@ -8,7 +8,7 @@ use alloc::{format, vec, vec::Vec};
 
 use crate::ir::{
     ACC_STEP_BACKTRACK, EMBED_HAS_ARG2, EvalDialect, FACT_ATTR, HALT_WITH_VALUE, Instr, JqBinOp,
-    JqEmbedSpec, JqFuncMeta, JqProgram, Op, STEP_OPT,
+    JqCodeBuilder, JqFuncMeta, JqProgram, Op, STEP_OPT,
 };
 use crate::model::columnar::ScalarValue as SV;
 
@@ -67,17 +67,8 @@ struct PendingUnit {
     ctx: UnitCtx,
 }
 
-#[derive(Default)]
 struct Compiler {
-    code: Vec<Instr>,
-    consts: Vec<SV>,
-    key_consts: Vec<String>,
-    key_map: BTreeMap<String, u32>,
-    funcs: Vec<JqFuncMeta>,
-    globals: Vec<String>,
-    global_inits: Vec<Option<(bool, String)>>,
-    global_map: BTreeMap<String, u32>,
-    embeds: Vec<JqEmbedSpec>,
+    b: JqCodeBuilder,
     scopes: Vec<ScopeFrame>,
     pending: Vec<PendingUnit>,
     pulled_prelude: BTreeMap<(String, u16), u32>,
@@ -85,6 +76,21 @@ struct Compiler {
     ctx: UnitCtx,
     max_depth: usize,
     rec_depth: usize,
+}
+
+impl core::ops::Deref for Compiler {
+    type Target = JqCodeBuilder;
+    #[inline]
+    fn deref(&self) -> &JqCodeBuilder {
+        &self.b
+    }
+}
+
+impl core::ops::DerefMut for Compiler {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut JqCodeBuilder {
+        &mut self.b
+    }
 }
 
 pub(crate) fn compile_program(
@@ -96,8 +102,11 @@ pub(crate) fn compile_program(
     max_depth: usize,
 ) -> Result<(JqProgram, Vec<String>), JqError> {
     let mut c = Compiler {
-        code: Vec::with_capacity(64),
+        b: JqCodeBuilder::new(EvalDialect::Jq2vl),
         scopes: vec![ScopeFrame::default()],
+        pending: Vec::new(),
+        pulled_prelude: BTreeMap::new(),
+        used_prelude: BTreeSet::new(),
         ctx: UnitCtx {
             file: String::from(file),
             src: String::from(src),
@@ -105,7 +114,7 @@ pub(crate) fn compile_program(
             aliases: Vec::new(),
         },
         max_depth,
-        ..Compiler::default()
+        rec_depth: 0,
     };
     for g in ["ENV", "DOCINDEX", "FILEINDEX", "FILENAME"]
         .into_iter()
@@ -144,12 +153,9 @@ pub(crate) fn compile_program(
     while let Some(unit) = c.pending.pop() {
         c.compile_pending(unit)?;
     }
-    strip_unused_path_pauses(&mut c.code, &mut c.funcs);
-    let mut prog = JqProgram::new(c.code, c.consts, c.key_consts, EvalDialect::Jq2vl);
-    (prog.funcs, prog.globals, prog.global_inits, prog.embeds) =
-        (c.funcs, c.globals, c.global_inits, c.embeds);
-    (prog.module_meta, prog.entry_locals, prog.entry_accs) =
-        (linked.module_meta.clone(), entry_locals, entry_accs);
+    strip_unused_path_pauses(&mut c.b.code, &mut c.b.funcs);
+    let mut prog = c.b.into_program(entry_locals, entry_accs);
+    prog.module_meta = linked.module_meta.clone();
     Ok((prog, c.used_prelude.into_iter().collect()))
 }
 
@@ -181,38 +187,12 @@ fn fmt_undef(what: &str, hint: Option<&str>) -> String {
 
 impl Compiler {
     #[inline]
-    fn emit(&mut self, ins: Instr) -> usize {
-        let pc = self.code.len();
-        self.code.push(ins);
-        pc
-    }
-    #[inline]
-    fn op(&mut self, op: Op) -> usize {
-        self.emit(Instr::new(op, 0))
-    }
-    #[inline]
-    fn op_i(&mut self, op: Op, imm: u32) -> usize {
-        self.emit(Instr::new(op, imm))
-    }
-    #[inline]
-    fn op_r(&mut self, op: Op, reg: u16) -> usize {
-        self.emit(Instr::with_reg(op, reg, 0))
-    }
-    #[inline]
-    fn op_f(&mut self, op: Op, fl: u8, r: u16, i: u32) -> usize {
-        self.emit(Instr::with_flags(op, fl, r, i))
-    }
-    #[inline]
     fn emit_pick(&mut self, depth: usize) {
         if depth == 0 {
             self.op(Op::Dup);
         } else {
             self.op_r(Op::Pick, depth as u16);
         }
-    }
-    #[inline]
-    fn patch(&mut self, pc: usize) {
-        self.code[pc].imm32 = self.code.len() as u32;
     }
     #[inline]
     fn cur_scope_mut(&mut self) -> &mut ScopeFrame {
@@ -257,20 +237,6 @@ impl Compiler {
         self.push_pending_with(func_id, body, scopes, ctx);
     }
 
-    fn intern_const(&mut self, val: SV) -> u32 {
-        if let Some(pos) = self.consts.iter().position(|c| const_eq(c, &val)) {
-            return pos as u32;
-        }
-        let id = self.consts.len() as u32;
-        self.consts.push(val);
-        id
-    }
-
-    #[inline]
-    fn emit_const(&mut self, val: SV) {
-        let c = self.intern_const(val);
-        self.op_i(Op::PushConst, c);
-    }
     #[inline]
     fn emit_lit(&mut self, val: SV) {
         emit!(self; Pop, c(val));
@@ -284,15 +250,6 @@ impl Compiler {
         });
     }
     #[inline]
-    fn emit_builtin(&mut self, name: &str, arity: u16) {
-        if let Some(id) = Op::jq_builtin_id(name) {
-            self.emit(Instr::call_builtin_id(arity, id));
-        } else {
-            let kid = self.intern_key(name);
-            self.emit(Instr::with_reg(Op::CallBuiltin, arity, kid));
-        }
-    }
-    #[inline]
     fn emit_paused(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<(), JqError>,
@@ -301,42 +258,6 @@ impl Compiler {
         let r = f(self);
         self.op_f(Op::PathBegin, 2, 0, 0);
         r
-    }
-
-    fn intern_key(&mut self, key: &str) -> u32 {
-        if let Some(&id) = self.key_map.get(key) {
-            return id;
-        }
-        let id = self.key_consts.len() as u32;
-        self.key_consts.push(String::from(key));
-        self.key_map.insert(String::from(key), id);
-        id
-    }
-
-    fn intern_global(&mut self, name: &str, init: Option<(bool, String)>) -> u32 {
-        if let Some(&id) = self.global_map.get(name) {
-            if init.is_some() {
-                self.global_inits[id as usize] = init;
-            }
-            return id;
-        }
-        let id = self.globals.len() as u32;
-        self.globals.push(String::from(name));
-        self.global_inits.push(init);
-        self.global_map.insert(String::from(name), id);
-        id
-    }
-
-    fn reserve_func(&mut self, name: &str, num_params: u16) -> u32 {
-        let id = self.funcs.len() as u32;
-        self.funcs.push(JqFuncMeta {
-            name: String::from(name),
-            entry_pc: 0,
-            num_params,
-            num_locals: 0,
-            num_accs: 0,
-        });
-        id
     }
 
     fn err(&self, off: usize, kind: JqErrorKind, msg: impl Into<String>) -> JqError {
@@ -1459,12 +1380,5 @@ fn collect_pattern_vars(pat: &Pattern, out: &mut Vec<String>) {
             }
         }
         _ => {}
-    }
-}
-
-fn const_eq(a: &SV, b: &SV) -> bool {
-    match (a, b) {
-        (SV::Float64(x), SV::Float64(y)) => x.to_bits() == y.to_bits(),
-        _ => a == b,
     }
 }

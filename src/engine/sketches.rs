@@ -340,6 +340,25 @@ impl KllSketch {
 
     /// Serializes this sketch into compact binary bytes for partial batches / spill.
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+        fn encode_flat_kll<T: Copy>(
+            f: &FlatKll<T>,
+            out: &mut Vec<u8>,
+            tmp: &mut Vec<u8>,
+            to_scalar: fn(T) -> ScalarValue,
+        ) {
+            for v in [f.min_val(), f.max_val()] {
+                out.push(1);
+                push_scalar(out, &to_scalar(v), tmp);
+            }
+            push_le!(out, f.num_levels() as u32);
+            for lvl in 0..f.num_levels() {
+                let sl = f.level_slice(lvl);
+                push_le!(out, sl.len() as u32);
+                for &item in sl {
+                    push_scalar(out, &to_scalar(item), tmp);
+                }
+            }
+        }
         push_le!(out, self.k as u32, self.n, self.rng_state);
         let mut tmp = Vec::new();
         match &self.store {
@@ -348,34 +367,8 @@ impl KllSketch {
                 out.push(0);
                 push_le!(out, 1u32, 0u32);
             }
-            KllStore::F64(f) => {
-                for v in [f.min_val(), f.max_val()] {
-                    out.push(1);
-                    push_scalar(out, &ScalarValue::Float64(v), &mut tmp);
-                }
-                push_le!(out, f.num_levels() as u32);
-                for lvl in 0..f.num_levels() {
-                    let sl = f.level_slice(lvl);
-                    push_le!(out, sl.len() as u32);
-                    for &item in sl {
-                        push_scalar(out, &ScalarValue::Float64(item), &mut tmp);
-                    }
-                }
-            }
-            KllStore::I64(i) => {
-                for v in [i.min_val(), i.max_val()] {
-                    out.push(1);
-                    push_scalar(out, &ScalarValue::Int64(v), &mut tmp);
-                }
-                push_le!(out, i.num_levels() as u32);
-                for lvl in 0..i.num_levels() {
-                    let sl = i.level_slice(lvl);
-                    push_le!(out, sl.len() as u32);
-                    for &item in sl {
-                        push_scalar(out, &ScalarValue::Int64(item), &mut tmp);
-                    }
-                }
-            }
+            KllStore::F64(f) => encode_flat_kll(f, out, &mut tmp, ScalarValue::Float64),
+            KllStore::I64(i) => encode_flat_kll(i, out, &mut tmp, ScalarValue::Int64),
             KllStore::Generic {
                 compactors,
                 min_val,
@@ -401,6 +394,19 @@ impl KllSketch {
     /// Deserializes a sketch previously written by [`Self::encode`].
     #[must_use]
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        fn try_decode_flat_kll<T: Copy>(
+            min_val: &Option<ScalarValue>,
+            max_val: &Option<ScalarValue>,
+            compactors: &[Vec<ScalarValue>],
+            as_t: fn(&ScalarValue) -> Option<T>,
+        ) -> Option<FlatKll<T>> {
+            let (lo, hi) = (as_t(min_val.as_ref()?)?, as_t(max_val.as_ref()?)?);
+            let lvls: Vec<Vec<T>> = compactors
+                .iter()
+                .map(|c| c.iter().map(as_t).collect::<Option<Vec<_>>>())
+                .collect::<Option<Vec<_>>>()?;
+            Some(FlatKll::from_levels(&lvls, lo, hi))
+        }
         let mut r = LeCursor::slice_only(bytes);
         let (k, n, rng_state) = (r.u32("").ok()? as usize, r.u64("").ok()?, r.u64("").ok()?);
         let read_opt = |r: &mut LeCursor<'_>| match r.u8("").ok()? {
@@ -431,42 +437,16 @@ impl KllSketch {
             && compactors.iter().all(Vec::is_empty)
         {
             KllStore::Empty
-        } else if let (Some(ScalarValue::Float64(lo)), Some(ScalarValue::Float64(hi))) =
-            (&min_val, &max_val)
-            && compactors
-                .iter()
-                .all(|c| c.iter().all(|v| matches!(v, ScalarValue::Float64(_))))
-        {
-            let lvls: Vec<Vec<f64>> = compactors
-                .iter()
-                .map(|c| {
-                    c.iter()
-                        .map(|v| match *v {
-                            ScalarValue::Float64(x) => x,
-                            _ => unreachable!(),
-                        })
-                        .collect()
-                })
-                .collect();
-            KllStore::F64(FlatKll::from_levels(&lvls, *lo, *hi))
-        } else if let (Some(ScalarValue::Int64(lo)), Some(ScalarValue::Int64(hi))) =
-            (&min_val, &max_val)
-            && compactors
-                .iter()
-                .all(|c| c.iter().all(|v| matches!(v, ScalarValue::Int64(_))))
-        {
-            let lvls: Vec<Vec<i64>> = compactors
-                .iter()
-                .map(|c| {
-                    c.iter()
-                        .map(|v| match *v {
-                            ScalarValue::Int64(x) => x,
-                            _ => unreachable!(),
-                        })
-                        .collect()
-                })
-                .collect();
-            KllStore::I64(FlatKll::from_levels(&lvls, *lo, *hi))
+        } else if let Some(f) = try_decode_flat_kll(&min_val, &max_val, &compactors, |v| match *v {
+            ScalarValue::Float64(x) => Some(x),
+            _ => None,
+        }) {
+            KllStore::F64(f)
+        } else if let Some(i) = try_decode_flat_kll(&min_val, &max_val, &compactors, |v| match *v {
+            ScalarValue::Int64(x) => Some(x),
+            _ => None,
+        }) {
+            KllStore::I64(i)
         } else {
             KllStore::Generic {
                 compactors,

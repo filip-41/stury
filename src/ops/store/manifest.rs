@@ -810,21 +810,13 @@ impl ManifestLog {
 mod tests {
     use super::*;
     use crate::model::columnar::LogicalType;
-    use crate::ops::store::test_vfs::MemStoreVfs;
+    use crate::ops::store::IndexKind;
+    use crate::ops::store::test_vfs::{MemStoreVfs, col};
     use crate::ops::store::wire::{
         DEFAULT_PAGE_SIZE_EXP, DEFAULT_WAL_BLOCK_EXP, SUPERBLOCK_FLAG_STRICT_DURABILITY,
         derive_db_uuid,
     };
-    use crate::ops::store::{ColumnSpec, IndexKind};
     use alloc::vec;
-
-    fn col(name: &str, logical_type: LogicalType, nullable: bool) -> ColumnSpec {
-        ColumnSpec {
-            name: String::from(name),
-            logical_type,
-            nullable,
-        }
-    }
 
     fn decode_cat(raw: &[u8]) -> Result<CatalogState, DbError> {
         let mut c = LeCursor::new(raw, DbError::CorruptManifest);

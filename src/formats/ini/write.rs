@@ -15,7 +15,7 @@ use crate::model::facts::{FactMask, FactStyle};
 use crate::model::format::FormatId;
 use crate::model::write::{
     collect_kv_entries, emit_comments_with, for_each_obj_pair, present_facts, write_f64_json_bytes,
-    write_quoted_escaped_str,
+    write_quoted_escaped_str_sink,
 };
 
 pub(crate) fn is_valid_ini_name(name: &str, is_section: bool) -> bool {
@@ -73,7 +73,7 @@ pub(crate) fn fmt_ini_str_body(s: &str, style: Option<FactStyle>, ascii: bool) -
         o.push(b'\'');
         (TF::SINGLE_QUOTED, o)
     } else if style == Some(FactStyle::Double) || need_q {
-        write_quoted_escaped_str(b, b'"', ascii, &mut o);
+        write_quoted_escaped_str_sink(b, b'"', ascii, &mut o);
         (TF::DOUBLE_QUOTED, o)
     } else {
         o.extend_from_slice(b);

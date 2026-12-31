@@ -100,7 +100,7 @@ pub use predicate::{
 #[allow(unused_imports)]
 pub(crate) use predicate::{
     apply_scan_predicates, cmp_decimal_vs_f64, cmp_decimal128_exact, eval_stats_may_match,
-    eval_stats_may_match_opt, eval_stats_op_may_match, eval_stats_op_may_match_opt,
+    eval_stats_op_may_match_opt,
 };
 #[cfg(feature = "__columnar")]
 #[doc(hidden)]

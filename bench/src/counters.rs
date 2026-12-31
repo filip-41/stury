@@ -20,7 +20,22 @@ pub fn read_hw_counters() -> Option<HwCounters> {
 
 /// Read current process peak RSS in bytes (best-effort across macOS and Linux).
 pub fn read_peak_rss_bytes() -> Option<u64> {
-    platform::read_peak_rss_bytes()
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let mut ru: libc::rusage =
+            // SAFETY: `libc::rusage` is a plain C struct where all-zeroes is valid.
+            unsafe { std::mem::zeroed() };
+        // SAFETY: Valid pointer to `rusage` struct.
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 && ru.ru_maxrss > 0 {
+            Some(maxrss_to_bytes(ru.ru_maxrss))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
 }
 
 /// Read child process peak RSS (`RUSAGE_CHILDREN`) delta/watermark helper.
@@ -86,18 +101,6 @@ mod platform {
             None
         }
     }
-
-    pub fn read_peak_rss_bytes() -> Option<u64> {
-        let mut ru: libc::rusage =
-            // SAFETY: `libc::rusage` is a plain C struct where all-zeroes is valid.
-            unsafe { std::mem::zeroed() };
-        // SAFETY: Valid pointer to `rusage` struct.
-        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 && ru.ru_maxrss > 0 {
-            Some(super::maxrss_to_bytes(ru.ru_maxrss))
-        } else {
-            None
-        }
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -111,6 +114,7 @@ mod platform {
     const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 8;
 
     #[repr(C)]
+    #[derive(Default)]
     struct PerfEventAttr {
         type_: u32,
         size: u32,
@@ -146,26 +150,8 @@ mod platform {
             type_: PERF_TYPE_HARDWARE,
             size: std::mem::size_of::<PerfEventAttr>() as u32,
             config,
-            sample_period_or_freq: 0,
-            sample_type: 0,
-            read_format: 0,
             flags,
-            wakeup_events_or_watermark: 0,
-            bp_type: 0,
-            config1: 0,
-            config2: 0,
-            branch_sample_type: 0,
-            sample_regs_user: 0,
-            sample_stack_user: 0,
-            clockid: 0,
-            sample_regs_intr: 0,
-            aux_watermark: 0,
-            sample_max_stack: 0,
-            reserved2: 0,
-            aux_sample_size: 0,
-            reserved3: 0,
-            sig_data: 0,
-            config3: 0,
+            ..Default::default()
         };
         // SAFETY: `perf_event_open` syscall with valid `PerfEventAttr` pointer for calling thread.
         let fd = unsafe {
@@ -214,18 +200,6 @@ mod platform {
             cycles: vals[1],
         })
     }
-
-    pub fn read_peak_rss_bytes() -> Option<u64> {
-        let mut ru: libc::rusage =
-            // SAFETY: `libc::rusage` is a plain C struct where all-zeroes is valid.
-            unsafe { std::mem::zeroed() };
-        // SAFETY: Valid pointer to `rusage` struct.
-        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } == 0 && ru.ru_maxrss > 0 {
-            Some(super::maxrss_to_bytes(ru.ru_maxrss))
-        } else {
-            None
-        }
-    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -233,10 +207,6 @@ mod platform {
     use super::HwCounters;
 
     pub fn read_hw_counters() -> Option<HwCounters> {
-        None
-    }
-
-    pub fn read_peak_rss_bytes() -> Option<u64> {
         None
     }
 }

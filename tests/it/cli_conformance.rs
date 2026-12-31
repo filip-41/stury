@@ -13,7 +13,7 @@ use crate::common::cli::{
     stdout_str, stury_bin as bin,
 };
 use crate::common::mocks::{TempDir, duckdb_bin};
-use crate::common::{encode_utf16, encode_utf32};
+use crate::common::{assert_contains_all, encode_utf16, encode_utf32};
 
 fn parquet_fixture() -> PathBuf {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -245,14 +245,14 @@ fn sq_multi_inputs_streaming_and_buffered_mem_cap() {
     );
 
     // Nested `inputs` falls back to bounded buffering and still produces the exact result on small input.
-    let small = dir.write("small.ndjson", b"1\n2\n3\n");
+    let small = dir.write_s("small.ndjson", b"1\n2\n3\n");
     assert_eq!(
         cli_ok(
             &[
                 "--sq",
                 "-c",
                 "for a in inputs { yield [a, count(inputs)] }",
-                small.to_str().unwrap(),
+                &small,
             ],
             None
         ),
@@ -260,23 +260,21 @@ fn sq_multi_inputs_streaming_and_buffered_mem_cap() {
     );
 
     // Nested `inputs` after output has already been emitted returns a clean error without internal tokens.
-    let nae_err = cli_err_code(
+    let nae_err = cli_err_contains(
         &[
             "--sq",
             "-c",
             "for a in inputs { yield if a == 1 then a else count(inputs) }",
-            small.to_str().unwrap(),
+            &small,
         ],
         None,
         5,
+        &["nested sq inputs"],
     );
-    assert!(
-        nae_err.contains("nested sq inputs") && !nae_err.contains("__stury_"),
-        "stderr={nae_err}"
-    );
+    assert!(!nae_err.contains("__stury_"), "stderr={nae_err}");
 
     // Unseekable multi-pass stdin enforces --max-memory incrementally while buffering.
-    let oom_err = cli_err_code(
+    let oom_err = cli_err_contains(
         &[
             "--sq",
             "--max-memory",
@@ -285,11 +283,9 @@ fn sq_multi_inputs_streaming_and_buffered_mem_cap() {
         ],
         Some(big.as_bytes()),
         5,
+        &["memory limit exceeded"],
     );
-    assert!(
-        oom_err.contains("memory limit exceeded") && !oom_err.contains("--max-memory 0"),
-        "stderr={oom_err}"
-    );
+    assert!(!oom_err.contains("--max-memory 0"), "stderr={oom_err}");
 }
 
 #[test]
@@ -329,38 +325,19 @@ fn sigpipe_and_pipe_streaming() {
 
     // Piped stdin, explicit `-`, multi-file concat, -R, -R -s, -s, -n, --seq
     let dir = TempDir::new("pipes");
-    let f1 = dir.write("f1.json", "1\n2\n");
-    let f2 = dir.write("f2.json", "3\n");
-    assert_eq!(
-        cli_ok(
-            &[
-                "--jq",
-                "-c",
-                ".",
-                f1.to_str().unwrap(),
-                f2.to_str().unwrap(),
-            ],
-            None
+    let f1 = dir.write_s("f1.json", "1\n2\n");
+    let f2 = dir.write_s("f2.json", "3\n");
+    cli_ok_cases(&[
+        (&["--jq", "-c", ".", &f1, &f2], None, "1\n2\n3\n"),
+        (&["--jq", "-c", ".", "-"], Some(b"42"), "42\n"),
+        (
+            &["--jq", "-Rc", "."],
+            Some(b"alpha\nbeta\n"),
+            "\"alpha\"\n\"beta\"\n",
         ),
-        "1\n2\n3\n"
-    );
-
-    assert_eq!(cli_ok(&["--jq", "-c", ".", "-"], Some(b"42")), "42\n");
-
-    assert_eq!(
-        cli_ok(&["--jq", "-Rc", "."], Some(b"alpha\nbeta\n")),
-        "\"alpha\"\n\"beta\"\n"
-    );
-
-    assert_eq!(
-        cli_ok(&["--jq", "-Rsc", "."], Some(b"a\nb\n")),
-        "\"a\\nb\\n\"\n"
-    );
-
-    assert_eq!(
-        cli_ok(&["--jq", "-sc", "."], Some(b"1\n2\n3\n")),
-        "[1,2,3]\n"
-    );
+        (&["--jq", "-Rsc", "."], Some(b"a\nb\n"), "\"a\\nb\\n\"\n"),
+        (&["--jq", "-sc", "."], Some(b"1\n2\n3\n"), "[1,2,3]\n"),
+    ]);
 
     // --seq in query mode skips corrupt record and warns on stderr; exit 0 (with 0x1E RS prefix)
     let seq_in = b"\x1e{\"a\":1}\n\x1e{bad\n\x1e{\"a\":2}\n";
@@ -507,27 +484,21 @@ fn jq_182_full_flag_matrix() {
 fn all_query_languages_and_cross_format_streaming() {
     let dir = TempDir::new("langs");
 
-    // Default positional `jq` runs without an explicit language flag
-    assert_eq!(
-        cli_ok(&["-c", "."], Some(b"{\"ok\":true}")),
-        "{\"ok\":true}\n"
-    );
-
-    assert_eq!(
-        cli_ok(&["--sq", "-c", "input"], Some(b"{\"ok\":true}")),
-        "{\"ok\":true}\n"
-    );
-
-    // Multi-format SQL join (--with CSV x JSON) + --to csv / tsv / ndjson + --explain / --explain-analyze
+    // Default positional `jq`, `--sq`, multi-format SQL join (`--with` CSV x JSON), `--to csv/tsv`
     let users_csv = dir.write_s("users.csv", "id,name\n1,Alice\n2,Bob\n3,Carol\n");
     let scores_ndjson = dir.write_s(
         "scores.ndjson",
         "{\"id\":1,\"score\":95}\n{\"id\":2,\"score\":88}\n",
     );
     let with_scores = format!("scores={}", &scores_ndjson);
-
-    assert_eq!(
-        cli_ok(
+    cli_ok_cases(&[
+        (&["-c", "."], Some(b"{\"ok\":true}"), "{\"ok\":true}\n"),
+        (
+            &["--sq", "-c", "input"],
+            Some(b"{\"ok\":true}"),
+            "{\"ok\":true}\n",
+        ),
+        (
             &[
                 "--sql",
                 "--with",
@@ -537,13 +508,10 @@ fn all_query_languages_and_cross_format_streaming() {
                 "SELECT u.name, s.score FROM input AS u JOIN scores AS s ON u.id = s.id ORDER BY u.id",
                 &users_csv,
             ],
-            None
+            None,
+            "name,score\nAlice,95\nBob,88\n",
         ),
-        "name,score\nAlice,95\nBob,88\n"
-    );
-
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--sql",
                 "--to",
@@ -551,10 +519,22 @@ fn all_query_languages_and_cross_format_streaming() {
                 "SELECT name FROM input WHERE id = 2",
                 &users_csv,
             ],
-            None
+            None,
+            "name\nBob\n",
         ),
-        "name\nBob\n"
-    );
+        (
+            &[
+                "--sql",
+                "--null-missing-columns",
+                "--to",
+                "ndjson",
+                "SELECT id, missing_col FROM input WHERE id = 1",
+                &users_csv,
+            ],
+            None,
+            "{\"id\":1,\"missing_col\":null}\n",
+        ),
+    ]);
 
     // --explain & --explain-analyze on stderr
     let (exp_stdout, exp_stderr) = cli_expect(
@@ -585,29 +565,13 @@ fn all_query_languages_and_cross_format_streaming() {
     assert_eq!(exp_an_stdout.as_str(), "{\"id\":2}\n{\"id\":3}\n");
     assert!(exp_an_stderr.contains("Execution Profile"));
 
-    // --null-missing-columns
-    assert_eq!(
-        cli_ok(
-            &[
-                "--sql",
-                "--null-missing-columns",
-                "--to",
-                "ndjson",
-                "SELECT id, missing_col FROM input WHERE id = 1",
-                &users_csv,
-            ],
-            None
-        ),
-        "{\"id\":1,\"missing_col\":null}\n"
-    );
-
     // --threads 1 vs --threads 4 byte-identical output determinism
     let mut big_csv = String::from("id,val\n");
     for i in 0..5000 {
         big_csv.push_str(&format!("{i},{}\n", i * 3));
     }
     let big_path = dir.write_s("big.csv", big_csv);
-    let t1 = run_cli(
+    let t1 = cli_ok(
         &[
             "--sql",
             "--threads",
@@ -619,7 +583,7 @@ fn all_query_languages_and_cross_format_streaming() {
         ],
         None,
     );
-    let t4 = run_cli(
+    let t4 = cli_ok(
         &[
             "--sql",
             "--threads",
@@ -631,9 +595,7 @@ fn all_query_languages_and_cross_format_streaming() {
         ],
         None,
     );
-    assert_eq!(code_of(&t1), 0);
-    assert_eq!(code_of(&t4), 0);
-    assert_eq!(t1.stdout, t4.stdout);
+    assert_eq!(t1, t4);
 
     // --jsonpath, --xpath + --xpath-ns, --css, --peg
     let xml = br#"<feed xmlns:a="http://example.com/atom"><a:entry><a:title>Hello</a:title></a:entry></feed>"#;
@@ -763,76 +725,54 @@ fn validate_check_and_lossless_edit() {
 
     // Lossless JSONC edit with --check and --in-place preserving comments & untouched bytes
     let jsonc_src = "{\n  // keep this comment\n  \"port\": 8080,\n  \"host\": \"localhost\",\n}\n";
-    let jsonc_file = dir.write("cfg.jsonc", jsonc_src);
+    let jsonc_file = dir.write_s("cfg.jsonc", jsonc_src);
 
     // --check when dirty -> exit 1, file untouched
-    cli_expect_raw(
-        &[
-            "edit",
-            "--check",
-            ".port = 9090",
-            jsonc_file.to_str().unwrap(),
-        ],
-        None,
-        1,
-    );
+    cli_expect_raw(&["edit", "--check", ".port = 9090", &jsonc_file], None, 1);
     assert_eq!(fs::read_to_string(&jsonc_file).unwrap(), jsonc_src);
 
-    // --check when clean -> exit 0
-    cli_ok_raw(
+    // --check when clean -> exit 0; --in-place atomic write preserves comment & trailing comma
+    cli_exit_cases(&[
+        (&["edit", "--check", ".port = 8080", &jsonc_file], None, 0),
+        (&["edit", "-i", ".port = 9090", &jsonc_file], None, 0),
+        (&["edit", "-i", ".port = 1", "-"], Some(b"{}"), 2),
+    ]);
+    assert_contains_all(
+        &fs::read_to_string(&jsonc_file).unwrap(),
         &[
-            "edit",
-            "--check",
-            ".port = 8080",
-            jsonc_file.to_str().unwrap(),
+            "// keep this comment",
+            "\"port\": 9090,",
+            "\"host\": \"localhost\",",
         ],
-        None,
     );
-
-    // --in-place atomic write preserves comment & trailing comma
-    cli_ok_raw(
-        &["edit", "-i", ".port = 9090", jsonc_file.to_str().unwrap()],
-        None,
-    );
-    let updated = fs::read_to_string(&jsonc_file).unwrap();
-    assert!(updated.contains("// keep this comment"));
-    assert!(updated.contains("\"port\": 9090,"));
-    assert!(updated.contains("\"host\": \"localhost\","));
-
-    // --in-place refuses `-` (exit 2)
-    cli_expect_raw(&["edit", "-i", ".port = 1", "-"], Some(b"{}"), 2);
 
     // --in-place refuses symlinks (exit 5)
     #[cfg(unix)]
     {
-        let link_path = dir.path("link.jsonc");
+        let link_path = dir.path_s("link.jsonc");
         std::os::unix::fs::symlink(&jsonc_file, &link_path).unwrap();
-        cli_expect_raw(
-            &["edit", "-i", ".port = 1234", link_path.to_str().unwrap()],
-            None,
-            5,
-        );
+        cli_expect_raw(&["edit", "-i", ".port = 1234", &link_path], None, 5);
     }
 
     // YAML lossless edit preserving comments
     let yaml_src = "# service config\nname: api\nreplicas: 2 # old\n";
     let yaml_file = dir.write_s("svc.yaml", yaml_src);
     cli_ok_raw(&["edit", "-i", ".replicas = 5", &yaml_file], None);
-    let y_updated = fs::read_to_string(&yaml_file).unwrap();
-    assert!(y_updated.contains("# service config"));
-    assert!(y_updated.contains("replicas: 5"));
+    assert_contains_all(
+        &fs::read_to_string(&yaml_file).unwrap(),
+        &["# service config", "replicas: 5"],
+    );
 
     // RFC 6902 JSON Patch edit on JSONC
-    let patch_out = cli_ok(
+    cli_ok_contains(
         &[
             "edit",
             r#"[{"op":"replace","path":"/port","value":7070}]"#,
-            jsonc_file.to_str().unwrap(),
+            &jsonc_file,
         ],
         None,
+        &["// keep this comment", "\"port\": 7070,"],
     );
-    assert!(patch_out.contains("// keep this comment"));
-    assert!(patch_out.contains("\"port\": 7070,"));
 }
 
 #[test]
@@ -961,17 +901,18 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
     }
     late_type.push_str("{\"a\":\"str\"}\n");
     let lt_path = dir.write_s("late_type.ndjson", &late_type);
-    assert_eq!(
-        cli_ok(&["--jq", "-c", "select(.a == \"str\")", &lt_path,], None),
-        "{\"a\":\"str\"}\n"
-    );
-    assert_eq!(
-        cli_ok(
-            &["--jq", "-c", "select(.a == \"str\") | {a}", &lt_path,],
-            None
+    cli_ok_cases(&[
+        (
+            &["--jq", "-c", "select(.a == \"str\")", &lt_path],
+            None,
+            "{\"a\":\"str\"}\n",
         ),
-        "{\"a\":\"str\"}\n"
-    );
+        (
+            &["--jq", "-c", "select(.a == \"str\") | {a}", &lt_path],
+            None,
+            "{\"a\":\"str\"}\n",
+        ),
+    ]);
 
     let mut non_obj = String::new();
     for _ in 0..200 {
@@ -979,8 +920,10 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
     }
     non_obj.push_str("[1,2,3]\n");
     let no_path = dir.write_s("non_obj.ndjson", &non_obj);
-    cli_expect_raw(&["--jq", "-c", "select(.a == 1)", &no_path], None, 5);
-    cli_expect_raw(&["--jq", "-c", ".a", &no_path], None, 5);
+    cli_exit_cases(&[
+        (&["--jq", "-c", "select(.a == 1)", &no_path], None, 5),
+        (&["--jq", "-c", ".a", &no_path], None, 5),
+    ]);
 
     // Absent keys not fabricated, key order preserved, >i64::MAX integers exact, XML structured doc.
     let abs_f = dir.write_s("abs.ndjson", "{\"a\":1,\"b\":2}\n{\"a\":3}\n");
@@ -1032,7 +975,7 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
 
     // `input` loops over remaining unconsumed inputs, `--stream` flags, `-R` invalid UTF-8, `stury edit`, `--from html`.
     let flt_f = dir.write_s("st_flt.jq", "select(length == 2 and .[0][0] == \"b\")");
-    let big_raw = dir.write("big_raw.txt", "x".repeat(128));
+    let big_raw = dir.write_s("big_raw.txt", "x".repeat(128));
     cli_ok_cases(&[
         (
             &["--jq", "-c", "[., input]"],
@@ -1138,7 +1081,7 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
                 "32",
                 "--rawfile",
                 "big",
-                big_raw.to_str().unwrap(),
+                &big_raw,
                 "-n",
                 "$big",
             ],
@@ -1243,15 +1186,28 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
 #[test]
 fn sq_cli_queries_formats_and_peg_embed() {
     let dir = TempDir::new("sq_cli");
-
-    // Explicit `--sq`, `-n`, `-c`, `-r`, `-e`, `--arg`, `--argjson`
-    assert_eq!(
-        cli_ok(&["--sq", "input.a + 1"], Some(b"{\"a\":41}")),
-        "42\n"
+    let mod_dir = dir.path_s("sq_mods");
+    dir.write("sq_mods/math.sq", "def dbl(x) = x * 2;\n");
+    let script = dir.write_s("calc.sq", "import \"math\" as m;\nm.dbl(input.v)\n");
+    let nd = dir.write_s("recs.ndjson", "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n");
+    let users = dir.write_s(
+        "users.csv",
+        "id,name,score\n1,Alice,95\n2,Bob,70\n3,Carol,88\n",
+    );
+    let with_users = format!("users={users}");
+    let yaml_f = dir.write_s(
+        "services.yaml",
+        "services:\n  - name: api\n    replicas: 3\n  - name: worker\n    replicas: 1\n",
+    );
+    let xml_f = dir.write_s(
+        "cfg.xml",
+        r#"<root><db host="db1" port="5432"/><name>stury</name></root>"#,
     );
 
-    assert_eq!(
-        cli_ok(
+    // Explicit `--sq`, `-n`, `-c`, `-r`, `--arg`/`--argjson`, `-L`/`-f`, NDJSON, CSV, `--with`, YAML, XML, `~peg`.
+    cli_ok_cases(&[
+        (&["--sq", "input.a + 1"], Some(b"{\"a\":41}"), "42\n"),
+        (
             &[
                 "--sq",
                 "-r",
@@ -1263,88 +1219,39 @@ fn sq_cli_queries_formats_and_peg_embed() {
                 "2",
                 "f\"{input.name}:{input.x + args.n}{args.suffix}\"",
             ],
-            Some(br#"{"name":"ada","x":40}"#)
+            Some(br#"{"name":"ada","x":40}"#),
+            "ada:42!\n",
         ),
-        "ada:42!\n"
-    );
-
-    assert_eq!(cli_ok(&["--sq", "-n", "2 * 21"], None), "42\n");
-    cli_expect_raw(&["--sq", "-ne", "false"], None, 1);
-    cli_expect_raw(&["--sq", "-ne", "absent"], None, 4);
-    cli_expect_raw(&["--sq", "-ne", "true"], None, 0);
-
-    // `-f script.sq` with relative `import` and `-L` module search path
-    let mod_dir = dir.path("sq_mods");
-    fs::create_dir_all(&mod_dir).unwrap();
-    fs::write(mod_dir.join("math.sq"), "def dbl(x) = x * 2;\n").unwrap();
-    let script = dir.write("calc.sq", "import \"math\" as m;\nm.dbl(input.v)\n");
-    assert_eq!(
-        cli_ok(
-            &[
-                "-L",
-                mod_dir.to_str().unwrap(),
-                "-f",
-                script.to_str().unwrap(),
-            ],
-            Some(br#"{"v":21}"#)
+        (&["--sq", "-n", "2 * 21"], None, "42\n"),
+        (
+            &["-L", &mod_dir, "-f", &script],
+            Some(br#"{"v":21}"#),
+            "42\n",
         ),
-        "42\n"
-    );
-
-    // `--sq-shadowing-keywords enforce` rejects builtin shadow with exit 3
-    cli_expect_raw(
-        &[
-            "--sq",
-            "--sq-shadowing-keywords",
-            "enforce",
-            "-n",
-            "let lower = 1; lower",
-        ],
-        None,
-        3,
-    );
-
-    // NDJSON streaming per-record and `inputs` / `-s` aggregation
-    let nd = dir.write_s("recs.ndjson", "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n");
-    assert_eq!(cli_ok(&["--sq", "input.a * 10", &nd], None), "10\n20\n30\n");
-
-    assert_eq!(cli_ok(&["--sq", "-s", "count(inputs)", &nd], None), "3\n");
-
-    // CSV relational query (both scalar yield and object yield + `--to csv`) and `--with` join
-    let users = dir.write(
-        "users.csv",
-        "id,name,score\n1,Alice,95\n2,Bob,70\n3,Carol,88\n",
-    );
-    assert_eq!(
-        cli_ok(
+        (&["--sq", "input.a * 10", &nd], None, "10\n20\n30\n"),
+        (&["--sq", "-s", "count(inputs)", &nd], None, "3\n"),
+        (
             &[
                 "--sq",
                 "-r",
                 "for u in input { where u.score >= 80; order by u.id; yield u.name }",
-                users.to_str().unwrap(),
+                &users,
             ],
-            None
+            None,
+            "Alice\nCarol\n",
         ),
-        "Alice\nCarol\n"
-    );
-
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--sq",
                 "--to",
                 "csv",
                 "for u in input { where u.score >= 80; order by u.score desc; yield { name: u.name, score: u.score } }",
-                users.to_str().unwrap(),
+                &users,
             ],
-            None
+            None,
+            "name,score\nAlice,95\nCarol,88\n",
         ),
-        "name,score\nAlice,95\nCarol,88\n"
-    );
-
-    let with_users = format!("users={}", users.to_str().unwrap());
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--sq",
                 "-n",
@@ -1353,58 +1260,57 @@ fn sq_cli_queries_formats_and_peg_embed() {
                 &with_users,
                 "[sources.users[*].name]",
             ],
-            None
+            None,
+            "[\"Alice\",\"Bob\",\"Carol\"]\n",
         ),
-        "[\"Alice\",\"Bob\",\"Carol\"]\n"
-    );
-
-    // YAML & XML documents with CST provenance (attributes & text)
-    let yaml_f = dir.write_s(
-        "services.yaml",
-        "services:\n  - name: api\n    replicas: 3\n  - name: worker\n    replicas: 1\n",
-    );
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--sq",
                 "-c",
                 "for s in input.services { where s.replicas > 1; yield { name: s.name, replicas: s.replicas } }",
                 &yaml_f,
             ],
-            None
+            None,
+            "{\"name\":\"api\",\"replicas\":3}\n",
         ),
-        "{\"name\":\"api\",\"replicas\":3}\n"
-    );
-
-    let xml_f = dir.write_s(
-        "cfg.xml",
-        r#"<root><db host="db1" port="5432"/><name>stury</name></root>"#,
-    );
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--sq",
                 "-c",
                 "[input.root.db.&host, input.root.db.&port, text(input.root.name)]",
                 &xml_f,
             ],
-            None
+            None,
+            "[\"db1\",\"5432\",\"stury\"]\n",
         ),
-        "[\"db1\",\"5432\",\"stury\"]\n"
-    );
-
-    // `sq` `~peg` embed (`parse` and `search`)
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--sq",
                 "-nc",
                 "let kv = ~peg{ pair <- { k: [a-z]+, '=', v: [0-9]+ :int } }; [for m in search('host=1 port=8080', kv) { yield { k: m.value.k, v: m.value.v } }]",
             ],
-            None
+            None,
+            "[{\"k\":\"host\",\"v\":1},{\"k\":\"port\",\"v\":8080}]\n",
         ),
-        "[{\"k\":\"host\",\"v\":1},{\"k\":\"port\",\"v\":8080}]\n"
-    );
+    ]);
+
+    // `-e` exit codes and `--sq-shadowing-keywords enforce` (exit 3).
+    cli_exit_cases(&[
+        (&["--sq", "-ne", "false"], None, 1),
+        (&["--sq", "-ne", "absent"], None, 4),
+        (&["--sq", "-ne", "true"], None, 0),
+        (
+            &[
+                "--sq",
+                "--sq-shadowing-keywords",
+                "enforce",
+                "-n",
+                "let lower = 1; lower",
+            ],
+            None,
+            3,
+        ),
+    ]);
 
     // Parquet via `sq` when fixture or duckdb is available
     let pq = parquet_fixture();
@@ -1447,79 +1353,55 @@ fn sq_cli_explain_and_explain_analyze() {
     let dir = TempDir::new("sq_explain");
     let csv = dir.write_s("sales.csv", "id,amt\n1,10\n2,25\n3,5\n");
 
-    // Relational `PlanArena` lowering on CSV
-    let (rel_ex_out, rel_ex_err) = cli_expect(
-        &[
-            "--sq",
-            "--explain",
-            "for r in input { where r.amt >= 10; order by r.amt desc; yield { id: r.id, amt: r.amt } }",
-            &csv,
-        ],
-        None,
-        0,
-    );
-    assert!(rel_ex_out.is_empty());
-    let rel_err = rel_ex_err;
-    assert!(rel_err.contains("== sq Route =="), "{rel_err}");
-    assert!(rel_err.contains("mode=relational-plan"), "{rel_err}");
-    assert!(rel_err.contains("== Logical Plan =="), "{rel_err}");
-    assert!(
-        rel_err.contains("== Optimized Physical Plan =="),
-        "{rel_err}"
-    );
-
-    let rel_ea = run_cli(
-        &[
-            "--sq",
-            "--explain-analyze",
-            "-c",
-            "for r in input { where r.amt >= 10; order by r.amt desc; yield { id: r.id, amt: r.amt } }",
-            &csv,
-        ],
-        None,
-    );
-    assert_eq!(code_of(&rel_ea), 0, "stderr: {}", stderr_str(&rel_ea));
-    assert_eq!(
-        stdout_str(&rel_ea),
-        "{\"id\":2,\"amt\":25}\n{\"id\":1,\"amt\":10}\n"
-    );
-    let rel_ea_err = stderr_str(&rel_ea);
-    assert!(rel_ea_err.contains("mode=relational-plan"), "{rel_ea_err}");
-    assert!(
-        rel_ea_err.contains("== Execution Profile =="),
-        "{rel_ea_err}"
-    );
-    assert!(rel_ea_err.contains("== sq Analyze =="), "{rel_ea_err}");
-    assert!(
-        rel_ea_err.contains("route=relational-plan outputs=2"),
-        "{rel_ea_err}"
-    );
-
-    // Unified `JqSession` VM path on JSON
-    let (vm_ex_out, vm_ex_err) = cli_expect(
-        &["--sq", "--explain", "input.x + 1"],
-        Some(br#"{"x":41}"#),
-        0,
-    );
-    assert!(vm_ex_out.is_empty());
-    let vm_err = vm_ex_err;
-    assert!(vm_err.contains("== sq Route =="), "{vm_err}");
-    assert!(vm_err.contains("mode=jq-vm"), "{vm_err}");
-    assert!(vm_err.contains("instructions="), "{vm_err}");
-
-    let vm_ea = run_cli(
-        &["--sq", "--explain-analyze", "input.x + 1"],
-        Some(br#"{"x":41}"#),
-    );
-    assert_eq!(code_of(&vm_ea), 0, "stderr: {}", stderr_str(&vm_ea));
-    assert_eq!(stdout_str(&vm_ea), "42\n");
-    let vm_ea_err = stderr_str(&vm_ea);
-    assert!(vm_ea_err.contains("mode=jq-vm"), "{vm_ea_err}");
-    assert!(vm_ea_err.contains("== sq Analyze =="), "{vm_ea_err}");
-    assert!(
-        vm_ea_err.contains("route=jq-vm inputs=1 outputs=1"),
-        "{vm_ea_err}"
-    );
+    // Relational `PlanArena` lowering on CSV + unified `JqSession` VM path on JSON.
+    let rel_q =
+        "for r in input { where r.amt >= 10; order by r.amt desc; yield { id: r.id, amt: r.amt } }";
+    type ExplainCase<'a> = (&'a [&'a str], Option<&'a [u8]>, &'a str, &'a [&'a str]);
+    let cases: &[ExplainCase<'_>] = &[
+        (
+            &["--sq", "--explain", rel_q, &csv],
+            None,
+            "",
+            &[
+                "== sq Route ==",
+                "mode=relational-plan",
+                "== Logical Plan ==",
+                "== Optimized Physical Plan ==",
+            ],
+        ),
+        (
+            &["--sq", "--explain-analyze", "-c", rel_q, &csv],
+            None,
+            "{\"id\":2,\"amt\":25}\n{\"id\":1,\"amt\":10}\n",
+            &[
+                "mode=relational-plan",
+                "== Execution Profile ==",
+                "== sq Analyze ==",
+                "route=relational-plan outputs=2",
+            ],
+        ),
+        (
+            &["--sq", "--explain", "input.x + 1"],
+            Some(br#"{"x":41}"#),
+            "",
+            &["== sq Route ==", "mode=jq-vm", "instructions="],
+        ),
+        (
+            &["--sq", "--explain-analyze", "input.x + 1"],
+            Some(br#"{"x":41}"#),
+            "42\n",
+            &[
+                "mode=jq-vm",
+                "== sq Analyze ==",
+                "route=jq-vm inputs=1 outputs=1",
+            ],
+        ),
+    ];
+    for &(args, stdin, want_out, err_needles) in cases {
+        let (out, err) = cli_expect(args, stdin, 0);
+        assert_eq!(out, want_out, "args={args:?}");
+        assert_contains_all(&err, err_needles);
+    }
 }
 
 #[test]
@@ -1531,7 +1413,7 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
         "bad.json",
         "{\n  \"name\": \"\",\n  \"services\": [\n    {\"name\": \"api\", \"replicas\": 0}\n  ]\n}\n",
     );
-    let fail_err = cli_err_code(
+    cli_err_contains(
         &[
             "check",
             "--sq",
@@ -1540,11 +1422,13 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
         ],
         None,
         1,
+        &[
+            ": error: name empty",
+            ": error: bad replicas",
+            ":2:",
+            &bad_json,
+        ],
     );
-    assert!(fail_err.contains(": error: name empty"), "{fail_err}");
-    assert!(fail_err.contains(": error: bad replicas"), "{fail_err}");
-    assert!(fail_err.contains(":2:"), "{fail_err}");
-    assert!(fail_err.contains(&bad_json), "{fail_err}");
 
     // Standalone `stury --sq 'check { ... }'` also works
     cli_expect_raw(
@@ -1557,8 +1441,8 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
         1,
     );
 
-    // Warning-only findings exit 0
-    let chk_warn = cli_err_code(
+    // Warning-only findings exit 0; passing check exits 0 with silent stderr
+    cli_err_contains(
         &[
             "check",
             "--sq",
@@ -1567,17 +1451,11 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
         ],
         None,
         0,
+        &[": warning: just a warning"],
     );
-    assert!(
-        chk_warn.as_str().contains(": warning: just a warning"),
-        "{}",
-        chk_warn.as_str()
-    );
-
-    // Passing check exits 0 with silent stderr
     assert!(
         cli_err_code(
-            &["check", "--sq", "check { assert 1 + 1 == 2 }", &bad_json,],
+            &["check", "--sq", "check { assert 1 + 1 == 2 }", &bad_json],
             None,
             0
         )
@@ -1590,47 +1468,46 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
         "assert on input.v: input.v > 0 else 'non-positive'\n",
     );
     let nd = dir.write_s("vals.ndjson", "{\"v\":1}\n{\"v\":0}\n");
-    let nd_chk = run_cli(&["check", "-f", &rules_sq, &nd], None);
-    assert_eq!(code_of(&nd_chk), 1, "stderr: {}", stderr_str(&nd_chk));
-    assert!(
-        stderr_str(&nd_chk).contains(":2:") && stderr_str(&nd_chk).contains("non-positive"),
-        "{}",
-        stderr_str(&nd_chk)
+    cli_err_contains(
+        &["check", "-f", &rules_sq, &nd],
+        None,
+        1,
+        &[":2:", "non-positive"],
     );
 
     // Lossless CST `doc update` on JSONC (stdout, --check, and --in-place)
     let jsonc_src =
         "{\n  // keep header comment\n  \"port\": 8080,\n  \"host\": \"localhost\",\n}\n";
     let jsonc_f = dir.write_s("app.jsonc", jsonc_src);
-
-    let jsonc_txt = cli_ok(
+    cli_ok_contains(
         &["edit", "--sq", "update { set input.port = 9090 }", &jsonc_f],
         None,
+        &["// keep header comment", "\"port\": 9090,"],
     );
-    assert!(jsonc_txt.contains("// keep header comment"), "{jsonc_txt}");
-    assert!(jsonc_txt.contains("\"port\": 9090,"), "{jsonc_txt}");
     assert_eq!(fs::read_to_string(&jsonc_f).unwrap(), jsonc_src);
 
-    // `--check` exits 1 when dirty, 0 when clean
-    cli_expect_raw(
-        &["edit", "--sq", "--check", "set input.port = 9090", &jsonc_f],
-        None,
-        1,
+    // `--check` exits 1 when dirty, 0 when clean; `--in-place` preserves comments & trailing comma
+    cli_exit_cases(&[
+        (
+            &["edit", "--sq", "--check", "set input.port = 9090", &jsonc_f],
+            None,
+            1,
+        ),
+        (
+            &["edit", "--sq", "--check", "set input.port = 8080", &jsonc_f],
+            None,
+            0,
+        ),
+        (
+            &["edit", "--sq", "-i", "set input.port = 9090", &jsonc_f],
+            None,
+            0,
+        ),
+    ]);
+    assert_contains_all(
+        &fs::read_to_string(&jsonc_f).unwrap(),
+        &["// keep header comment", "\"port\": 9090,"],
     );
-    cli_expect_raw(
-        &["edit", "--sq", "--check", "set input.port = 8080", &jsonc_f],
-        None,
-        0,
-    );
-
-    // `--in-place` with unwrapped `sq` edit statement preserves comments & trailing comma
-    cli_ok_raw(
-        &["edit", "--sq", "-i", "set input.port = 9090", &jsonc_f],
-        None,
-    );
-    let jsonc_saved = fs::read_to_string(&jsonc_f).unwrap();
-    assert!(jsonc_saved.contains("// keep header comment"));
-    assert!(jsonc_saved.contains("\"port\": 9090,"));
 
     // YAML lossless `update { ... }` preserving comments via default `stury` invocation
     let yaml_src = "# service config\nname: api\nreplicas: 2\n";
@@ -1639,14 +1516,15 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
         &["--sq", "-i", "update { set input.replicas = 5 }", &yaml_f],
         None,
     );
-    let yaml_saved = fs::read_to_string(&yaml_f).unwrap();
-    assert!(yaml_saved.contains("# service config"), "{yaml_saved}");
-    assert!(yaml_saved.contains("replicas: 5"), "{yaml_saved}");
+    assert_contains_all(
+        &fs::read_to_string(&yaml_f).unwrap(),
+        &["# service config", "replicas: 5"],
+    );
 
     // XML lossless `input update { ... }` preserving comments & attributes
     let xml_src = "<!-- cfg --><root><port>80</port></root>";
     let xml_f = dir.write_s("srv.xml", xml_src);
-    let xml_out = cli_ok(
+    cli_ok_contains(
         &[
             "edit",
             "--sq",
@@ -1654,64 +1532,56 @@ fn sq_cli_check_findings_and_lossless_doc_update() {
             &xml_f,
         ],
         None,
+        &["<!-- cfg -->", "443"],
     );
-    assert!(xml_out.contains("<!-- cfg -->"), "{xml_out}");
-    assert!(xml_out.contains("443"), "{xml_out}");
 }
 
 #[test]
 fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     let dir = TempDir::new("sq_cli_edges");
-    let simple = dir.write("simple.json", r#"{"a":1,"b":"hi"}"#);
+    let simple_s = dir.write_s("simple.json", r#"{"a":1,"b":"hi"}"#);
     let ab_csv = dir.write_s("ab.csv", "a,b\n1,x\n2,y\n");
 
     // 1. `stury check '<expr>' --sq <file>` and `--sq-shadowing-keywords` without `--sq`.
-    let chk_after = cli_err_code(
+    cli_err_contains(
         &[
             "check",
             "assert on input.a: input.a == 2 else 'bad'",
             "--sq",
-            simple.to_str().unwrap(),
+            &simple_s,
         ],
         None,
         1,
+        &[": error: bad"],
     );
-    assert!(
-        chk_after.as_str().contains(": error: bad"),
-        "stderr: {}",
-        chk_after.as_str()
-    );
-
     cli_expect_raw(
         &[
             "check",
             "--sq-shadowing-keywords",
             "enforce",
             "let lower = 1; assert input.a == lower",
-            simple.to_str().unwrap(),
+            &simple_s,
         ],
         None,
         3,
     );
-    assert!(
-        cli_err_code(
-            &[
-                "check",
-                "--sq-shadowing-keywords",
-                "enforce",
-                "assert on input.a: input.a == 2 else 'bad'",
-                simple.to_str().unwrap(),
-            ],
-            None,
-            1
-        )
-        .contains(": error: bad")
+    cli_err_contains(
+        &[
+            "check",
+            "--sq-shadowing-keywords",
+            "enforce",
+            "assert on input.a: input.a == 2 else 'bad'",
+            &simple_s,
+        ],
+        None,
+        1,
+        &[": error: bad"],
     );
 
     // 2. Tabular `for r in input` VM fallback on CSV, NDJSON, multi-file CSV, and Parquet.
     let recs_nd = dir.write_s("recs.ndjson", "{\"a\":1}\n{\"a\":2}\n");
     let nd_arr = dir.write_s("arrs.ndjson", "[1,2]\n[3,4]\n");
-    let simple_s = simple.to_str().unwrap();
+    let simple_s = simple_s.as_str();
     cli_ok_cases(&[
         (
             &[
@@ -1954,8 +1824,8 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
 #[test]
 fn cli_jq_stream_null_input_and_fused_fromstream() {
     let arr = br#"[{"a":1,"b":"x"},{"a":2,"b":[3,4]}]"#;
-    assert_eq!(
-        cli_ok(
+    cli_ok_cases(&[
+        (
             &[
                 "--jq",
                 "-c",
@@ -1963,14 +1833,10 @@ fn cli_jq_stream_null_input_and_fused_fromstream() {
                 "--stream",
                 "fromstream(1|truncate_stream(inputs))",
             ],
-            Some(arr)
+            Some(arr),
+            "{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":[3,4]}\n",
         ),
-        "{\"a\":1,\"b\":\"x\"}\n{\"a\":2,\"b\":[3,4]}\n"
-    );
-
-    // Depth 2 truncation and empty-array emission parity with jq 1.8.2.
-    assert_eq!(
-        cli_ok(
+        (
             &[
                 "--jq",
                 "-c",
@@ -1978,11 +1844,41 @@ fn cli_jq_stream_null_input_and_fused_fromstream() {
                 "--stream",
                 "fromstream( 2 | truncate_stream( inputs ) )",
             ],
-            Some(br#"[[{"a":1},{"a":2}],[{"b":3}]]"#)
+            Some(br#"[[{"a":1},{"a":2}],[{"b":3}]]"#),
+            "{\"a\":1}\n{\"a\":2}\n{\"b\":3}\n",
         ),
-        "{\"a\":1}\n{\"a\":2}\n{\"b\":3}\n"
-    );
-
+        (
+            &["--jq", "-c", "-n", "--stream", "fromstream(inputs)"],
+            Some(b"42\n"),
+            "42\n",
+        ),
+        (
+            &["--jq", "-c", "-n", "--stream", "[inputs]"],
+            Some(b"{\"a\":1,\"b\":[2,3]}\n"),
+            "[[[\"a\"],1],[[\"b\",0],2],[[\"b\",1],3],[[\"b\",1]],[[\"b\"]]]\n",
+        ),
+        (
+            &["--jq", "-c", "-n", "--stream", "input"],
+            Some(b"{\"a\":1,\"b\":2}\n"),
+            "[[\"a\"],1]\n",
+        ),
+        (
+            &[
+                "--jq",
+                "-c",
+                "-n",
+                "--stream",
+                "fromstream(1|truncate_stream(inputs)) | .a",
+            ],
+            Some(arr),
+            "1\n2\n",
+        ),
+        (
+            &["--jq", "-c", "--stream", "[., inputs]"],
+            Some(b"{\"a\":1,\"b\":2}\n"),
+            "[[[\"a\"],1],[[\"b\"],2],[[\"b\"]]]\n",
+        ),
+    ]);
     assert_eq!(
         cli_expect(
             &[
@@ -1999,53 +1895,6 @@ fn cli_jq_stream_null_input_and_fused_fromstream() {
         .0,
         ""
     );
-
-    assert_eq!(
-        cli_ok(
-            &["--jq", "-c", "-n", "--stream", "fromstream(inputs)"],
-            Some(b"42\n")
-        ),
-        "42\n"
-    );
-
-    // Non-fused `-n --stream` with `inputs`, `input`, piped `fromstream`, and `-s`.
-    assert_eq!(
-        cli_ok(
-            &["--jq", "-c", "-n", "--stream", "[inputs]"],
-            Some(b"{\"a\":1,\"b\":[2,3]}\n")
-        ),
-        "[[[\"a\"],1],[[\"b\",0],2],[[\"b\",1],3],[[\"b\",1]],[[\"b\"]]]\n"
-    );
-
-    assert_eq!(
-        cli_ok(
-            &["--jq", "-c", "-n", "--stream", "input"],
-            Some(b"{\"a\":1,\"b\":2}\n")
-        ),
-        "[[\"a\"],1]\n"
-    );
-
-    assert_eq!(
-        cli_ok(
-            &[
-                "--jq",
-                "-c",
-                "-n",
-                "--stream",
-                "fromstream(1|truncate_stream(inputs)) | .a",
-            ],
-            Some(arr)
-        ),
-        "1\n2\n"
-    );
-
-    assert_eq!(
-        cli_ok(
-            &["--jq", "-c", "--stream", "[., inputs]"],
-            Some(b"{\"a\":1,\"b\":2}\n")
-        ),
-        "[[[\"a\"],1],[[\"b\"],2],[[\"b\"]]]\n"
-    );
 }
 
 #[test]
@@ -2053,45 +1902,25 @@ fn cli_streaming_validate_nonroot_tape_pretty_incremental_lines_and_table_jq() {
     let dir = TempDir::new("m1m2-perf-bugs");
 
     // 1. Streaming `stury validate` for CSV, TSV, and Parquet (valid + malformed + --max-memory).
-    let csv_ok = dir.write("ok.csv", "id,name,val\n1,alice,10\n2,bob,20\n");
-    let tsv_ok = dir.write("ok.tsv", "id\tname\tval\n1\talice\t10\n2\tbob\t20\n");
+    let csv_ok = dir.write_s("ok.csv", "id,name,val\n1,alice,10\n2,bob,20\n");
+    let tsv_ok = dir.write_s("ok.tsv", "id\tname\tval\n1\talice\t10\n2\tbob\t20\n");
     let csv_bad = dir.write_s("bad.csv", "id,name\n1,alice\n2,bob,extra\n");
-    let pq_ok = dir.path("ok.parquet");
-    std::fs::write(
-        &pq_ok,
+    let pq_ok = dir.write_s(
+        "ok.parquet",
         &cli_ok_raw(
-            &[
-                "--sql",
-                "--to",
-                "parquet",
-                "SELECT * FROM input",
-                csv_ok.to_str().unwrap(),
-            ],
+            &["--sql", "--to", "parquet", "SELECT * FROM input", &csv_ok],
             None,
         )
         .stdout,
-    )
-    .unwrap();
-
-    for p in [&csv_ok, &tsv_ok, &pq_ok] {
-        cli_ok_raw(
-            &["validate", "--max-memory", "67108864", p.to_str().unwrap()],
-            None,
-        );
-    }
-    cli_err(&["validate", &csv_bad], None);
-    assert_eq!(
-        cli_ok(
-            &[
-                "--jq",
-                "-c",
-                "select(.id == 2) | .name",
-                pq_ok.to_str().unwrap(),
-            ],
-            None
-        ),
-        "\"bob\"\n"
     );
+
+    cli_exit_cases(&[
+        (&["validate", "--max-memory", "67108864", &csv_ok], None, 0),
+        (&["validate", "--max-memory", "67108864", &tsv_ok], None, 0),
+        (&["validate", "--max-memory", "67108864", &pq_ok], None, 0),
+        (&["--jq", "-c", "-e", "select(.id > 99)", &csv_ok], None, 4),
+    ]);
+    cli_err(&["validate", &csv_bad], None);
 
     // 2. Incremental line counting in `for_each_json_doc` matches exact 1-based line numbers
     //    across blank lines, multi-line objects, and many concatenated docs.
@@ -2110,166 +1939,107 @@ fn cli_streaming_validate_nonroot_tape_pretty_incremental_lines_and_table_jq() {
     assert_eq!(lines[2], "[2,6]");
     assert_eq!(lines[599], "[599,603]");
 
-    // 3. Non-root TreeNode streaming via `write_tape_json_at` under pretty-print, -S, -r, --raw-output0.
+    // 3. Non-root TreeNode streaming via `write_tape_json_at` under pretty-print, -S, -r + Parquet jq.
     let nested = br#"{"items":[{"b":1,"a":"hi"},{"b":2,"a":"ok"}]}"#;
-    assert_eq!(
-        cli_ok(&["--jq", "-S", ".items[]"], Some(nested)),
-        "{\n  \"a\": \"hi\",\n  \"b\": 1\n}\n{\n  \"a\": \"ok\",\n  \"b\": 2\n}\n"
-    );
-    assert_eq!(
-        cli_ok(&["--jq", "-r", ".items[].a"], Some(nested)),
-        "hi\nok\n"
-    );
+    cli_ok_cases(&[
+        (
+            &["--jq", "-c", "select(.id == 2) | .name", &pq_ok],
+            None,
+            "\"bob\"\n",
+        ),
+        (
+            &["--jq", "-S", ".items[]"],
+            Some(nested),
+            "{\n  \"a\": \"hi\",\n  \"b\": 1\n}\n{\n  \"a\": \"ok\",\n  \"b\": 2\n}\n",
+        ),
+        (&["--jq", "-r", ".items[].a"], Some(nested), "hi\nok\n"),
+    ]);
 
-    // 4. CLI `run_jq` on CSV / TSV / Parquet routed through `query_jq_table_into_json` with full parity.
-    let (jq_csv_out, jq_csv_err) = cli_expect(
-        &[
-            "--jq",
-            "--explain-analyze",
-            "-c",
-            "select(.id > 1) | {name, doubled: (.val * 2)}",
-            csv_ok.to_str().unwrap(),
-        ],
-        None,
-        0,
-    );
-    assert_eq!(jq_csv_out, "{\"name\":\"bob\",\"doubled\":40}\n");
-    assert!(
-        jq_csv_err.as_str().contains("route=hybrid-columnar-prefix"),
-        "expected tabular CSV jq to take hybrid-columnar-prefix route, got stderr:\n{}",
-        jq_csv_err.as_str()
-    );
-
-    let (jq_tsv_nd_out, jq_tsv_nd_err) = cli_expect(
-        &[
-            "--jq",
-            "--explain-analyze",
-            "--to",
-            "ndjson",
-            ".name",
-            tsv_ok.to_str().unwrap(),
-        ],
-        None,
-        0,
-    );
-    assert_eq!(jq_tsv_nd_out, "\"alice\"\n\"bob\"\n");
-    assert!(
-        jq_tsv_nd_err
-            .as_str()
-            .contains("route=hybrid-columnar-prefix"),
-        "expected tabular TSV jq to take hybrid-columnar-prefix route, got stderr:\n{}",
-        jq_tsv_nd_err.as_str()
-    );
-
-    // `-e` exit status on empty filter output over CSV must return exit code 4.
-    cli_expect_raw(
-        &[
-            "--jq",
-            "-c",
-            "-e",
-            "select(.id > 99)",
-            csv_ok.to_str().unwrap(),
-        ],
-        None,
-        4,
-    );
-
-    // Non-compatible CLI hooks (`--argjson`, `$ARGS`, `--with`, `input_line_number`) still fall
-    // back cleanly to jq-vm with exact parity.
-    let (jq_csv_arg_out, jq_csv_arg_err) = cli_expect(
-        &[
-            "--jq",
-            "--explain-analyze",
-            "-c",
-            "--argjson",
-            "k",
-            "5",
-            "[input_line_number, .val + $k]",
-            csv_ok.to_str().unwrap(),
-        ],
-        None,
-        0,
-    );
-    assert_eq!(jq_csv_arg_out, "[1,15]\n[2,25]\n");
-    assert!(
-        jq_csv_arg_err.as_str().contains("route=jq-vm"),
-        "expected CLI-hook query to fall back to jq-vm, got stderr:\n{}",
-        jq_csv_arg_err.as_str()
-    );
-
-    let (jq_csv_arg_only_out, jq_csv_arg_only_err) = cli_expect(
-        &[
-            "--jq",
-            "--explain-analyze",
-            "-c",
-            "--argjson",
-            "k",
-            "5",
-            "{name, shifted: (.val + $k)}",
-            csv_ok.to_str().unwrap(),
-        ],
-        None,
-        0,
-    );
-    assert_eq!(
-        jq_csv_arg_only_out,
-        "{\"name\":\"alice\",\"shifted\":15}\n{\"name\":\"bob\",\"shifted\":25}\n"
-    );
-    assert!(
-        jq_csv_arg_only_err.as_str().contains("route=jq-vm"),
-        "expected $k LoadGlobal query to fall back to jq-vm, got stderr:\n{}",
-        jq_csv_arg_only_err.as_str()
-    );
-
-    let (jq_csv_with_out, jq_csv_with_err) = cli_expect(
-        &[
-            "--jq",
-            "--explain-analyze",
-            "-c",
-            "--with",
-            &format!("other={}", csv_ok.to_str().unwrap()),
-            "{name, n: ($other | length)}",
-            csv_ok.to_str().unwrap(),
-        ],
-        None,
-        0,
-    );
-    assert_eq!(
-        jq_csv_with_out,
-        "{\"name\":\"alice\",\"n\":2}\n{\"name\":\"bob\",\"n\":2}\n"
-    );
-    assert!(
-        jq_csv_with_err.as_str().contains("route=jq-vm"),
-        "expected --with query to fall back to jq-vm, got stderr:\n{}",
-        jq_csv_with_err.as_str()
-    );
-
-    // Parquet `--jq --explain-analyze -c` routes through hybrid-columnar-prefix and emits compact JSON.
-    let (jq_pq_hybrid_out, jq_pq_hybrid_err) = cli_expect(
-        &[
-            "--jq",
-            "--explain-analyze",
-            "-c",
-            "select(.id > 1) | {name}",
-            pq_ok.to_str().unwrap(),
-        ],
-        None,
-        0,
-    );
-    assert_eq!(jq_pq_hybrid_out, "{\"name\":\"bob\"}\n");
-    assert!(
-        jq_pq_hybrid_err
-            .as_str()
-            .contains("route=hybrid-columnar-prefix"),
-        "expected tabular Parquet jq to take hybrid-columnar-prefix route, got stderr:\n{}",
-        jq_pq_hybrid_err.as_str()
-    );
-
-    assert!(
-        !cli_ok(&["--jq", "-c", ".", pq_ok.to_str().unwrap()], None)
-            .trim()
-            .is_empty()
-    );
+    // 4. CLI `run_jq` on CSV / TSV / Parquet routed through `query_jq_table_into_json` vs `jq-vm` fallback.
+    let other_csv = format!("other={csv_ok}");
+    let route_cases: &[(&[&str], &str, &str)] = &[
+        (
+            &[
+                "--jq",
+                "--explain-analyze",
+                "-c",
+                "select(.id > 1) | {name, doubled: (.val * 2)}",
+                &csv_ok,
+            ],
+            "{\"name\":\"bob\",\"doubled\":40}\n",
+            "route=hybrid-columnar-prefix",
+        ),
+        (
+            &[
+                "--jq",
+                "--explain-analyze",
+                "--to",
+                "ndjson",
+                ".name",
+                &tsv_ok,
+            ],
+            "\"alice\"\n\"bob\"\n",
+            "route=hybrid-columnar-prefix",
+        ),
+        (
+            &[
+                "--jq",
+                "--explain-analyze",
+                "-c",
+                "--argjson",
+                "k",
+                "5",
+                "[input_line_number, .val + $k]",
+                &csv_ok,
+            ],
+            "[1,15]\n[2,25]\n",
+            "route=jq-vm",
+        ),
+        (
+            &[
+                "--jq",
+                "--explain-analyze",
+                "-c",
+                "--argjson",
+                "k",
+                "5",
+                "{name, shifted: (.val + $k)}",
+                &csv_ok,
+            ],
+            "{\"name\":\"alice\",\"shifted\":15}\n{\"name\":\"bob\",\"shifted\":25}\n",
+            "route=jq-vm",
+        ),
+        (
+            &[
+                "--jq",
+                "--explain-analyze",
+                "-c",
+                "--with",
+                &other_csv,
+                "{name, n: ($other | length)}",
+                &csv_ok,
+            ],
+            "{\"name\":\"alice\",\"n\":2}\n{\"name\":\"bob\",\"n\":2}\n",
+            "route=jq-vm",
+        ),
+        (
+            &[
+                "--jq",
+                "--explain-analyze",
+                "-c",
+                "select(.id > 1) | {name}",
+                &pq_ok,
+            ],
+            "{\"name\":\"bob\"}\n",
+            "route=hybrid-columnar-prefix",
+        ),
+    ];
+    for &(args, want_out, want_route) in route_cases {
+        let (out, err) = cli_expect(args, None, 0);
+        assert_eq!(out, want_out, "args={args:?}");
+        assert!(err.contains(want_route), "args={args:?} stderr:\n{err}");
+    }
+    assert!(!cli_ok(&["--jq", "-c", ".", &pq_ok], None).trim().is_empty());
 }
 
 #[test]
@@ -2279,34 +2049,25 @@ fn cli_all_formats_query_convert_and_sniff() {
     // TOML, HCL, HTML5, INI, Dotenv, Java Properties, Lua table: query + validate + stdin sniff.
     let toml_src = "[server]\nhost = \"localhost\"\nport = 8080\n";
     let html_src = "<!DOCTYPE html><html><body><div class=\"card\"><p>hello<br><img src=\"a.png\"><p>world</div></body></html>";
-    let toml_file = dir.write("cfg.toml", toml_src);
-    let hcl_file = dir.write("main.hcl", "region = \"us-east-1\"\nreplicas = 3\n");
-    let ini_file = dir.write("app.ini", "[db]\nhost = pg.local\nport = 5432\n");
-    let env_file = dir.write(".env", "APP_ENV=prod\nPORT=9000\n");
-    let prop_file = dir.write(
+    let toml_file = dir.write_s("cfg.toml", toml_src);
+    let hcl_file = dir.write_s("main.hcl", "region = \"us-east-1\"\nreplicas = 3\n");
+    let ini_file = dir.write_s("app.ini", "[db]\nhost = pg.local\nport = 5432\n");
+    let env_file = dir.write_s(".env", "APP_ENV=prod\nPORT=9000\n");
+    let prop_file = dir.write_s(
         "app.properties",
         "service.name = billing\nservice.port = 7070\n",
     );
-    let lua_file = dir.write("cfg.lua", "return { name = \"stury\", workers = 4 }\n");
+    let lua_file = dir.write_s("cfg.lua", "return { name = \"stury\", workers = 4 }\n");
 
     for f in [
         &toml_file, &hcl_file, &ini_file, &env_file, &prop_file, &lua_file,
     ] {
-        cli_ok_raw(&["validate", f.to_str().unwrap()], None);
+        cli_ok_raw(&["validate", f], None);
     }
     cli_ok_cases(&[
+        (&["--jq", "-c", ".server.port", &toml_file], None, "8080\n"),
         (
-            &["--jq", "-c", ".server.port", toml_file.to_str().unwrap()],
-            None,
-            "8080\n",
-        ),
-        (
-            &[
-                "--sq",
-                "-c",
-                "input.server.host",
-                toml_file.to_str().unwrap(),
-            ],
+            &["--sq", "-c", "input.server.host", &toml_file],
             None,
             "\"localhost\"\n",
         ),
@@ -2315,11 +2076,7 @@ fn cli_all_formats_query_convert_and_sniff() {
             Some(toml_src.as_bytes()),
             "8080\n",
         ),
-        (
-            &["--jq", "-c", ".replicas", hcl_file.to_str().unwrap()],
-            None,
-            "3\n",
-        ),
+        (&["--jq", "-c", ".replicas", &hcl_file], None, "3\n"),
         (
             &["--from", "html", "--css", "p text{}"],
             Some(html_src.as_bytes()),
@@ -2330,31 +2087,14 @@ fn cli_all_formats_query_convert_and_sniff() {
             Some(html_src.as_bytes()),
             "hello\nworld\n",
         ),
+        (&["--jq", "-r", ".db.host", &ini_file], None, "pg.local\n"),
+        (&["--jq", "-r", ".APP_ENV", &env_file], None, "prod\n"),
         (
-            &["--jq", "-r", ".db.host", ini_file.to_str().unwrap()],
-            None,
-            "pg.local\n",
-        ),
-        (
-            &["--jq", "-r", ".APP_ENV", env_file.to_str().unwrap()],
-            None,
-            "prod\n",
-        ),
-        (
-            &[
-                "--jq",
-                "-r",
-                ".\"service.name\"",
-                prop_file.to_str().unwrap(),
-            ],
+            &["--jq", "-r", ".\"service.name\"", &prop_file],
             None,
             "billing\n",
         ),
-        (
-            &["--jq", "-c", ".workers", lua_file.to_str().unwrap()],
-            None,
-            "4\n",
-        ),
+        (&["--jq", "-c", ".workers", &lua_file], None, "4\n"),
     ]);
 
     // CBOR & MessagePack: JSON -> binary -> query + validate.
@@ -2965,52 +2705,50 @@ fn cli_facts_policy_multi_doc_guard_and_multi_doc_diff() {
 
     // 2. --facts-policy strict rejects TOML comments -> CSV.
     let toml_cmt = dir.write_s("cmt.toml", "# header\na = 1\n");
-    let strict_csv = cli_err_code(
+    cli_err_contains(
         &["fmt", "--facts-policy", "strict", "--to", "csv", &toml_cmt],
         None,
         5,
-    );
-    assert!(
-        strict_csv.as_str().contains("--facts-policy strict"),
-        "{}",
-        strict_csv.as_str()
+        &["--facts-policy strict"],
     );
 
     // 3. Multi-doc `stury diff` works on NDJSON, YAML, RFC 7464, CBOR, and MsgPack.
-    let nd_diff = cli_expect(&["diff", &nd1, &nd2], None, 1).0;
-    assert!(nd_diff.as_str().contains("/1/a"), "{}", nd_diff.as_str());
-
-    let nd_patch = cli_expect(&["diff", "--emit-patch", &nd1, &nd2], None, 1).0;
     assert!(
-        nd_patch.as_str().contains("\"/1/a\""),
-        "{}",
-        nd_patch.as_str()
+        cli_expect(&["diff", &nd1, &nd2], None, 1)
+            .0
+            .contains("/1/a")
     );
-
-    cli_ok_raw(&["diff", &nd1, &nd1], None);
+    assert!(
+        cli_expect(&["diff", "--emit-patch", &nd1, &nd2], None, 1)
+            .0
+            .contains("\"/1/a\"")
+    );
 
     let y1 = dir.write_s("a.yaml", "---\na: 1\n---\nb: 2\n");
     let y2 = dir.write_s("b.yaml", "---\na: 1\n---\nb: 9\n");
-    cli_expect_raw(&["diff", &y1, &y2], None, 1);
-
     let r1 = dir.write_s("a.json-seq", "\x1e{\"k\":1}\n\x1e{\"k\":2}\n");
     let r2 = dir.write_s("b.json-seq", "\x1e{\"k\":1}\n\x1e{\"k\":9}\n");
-    cli_expect_raw(&["diff", "--from", "json-seq", &r1, &r2], None, 1);
+    cli_exit_cases(&[
+        (&["diff", &nd1, &nd1], None, 0),
+        (&["diff", &y1, &y2], None, 1),
+        (&["diff", "--from", "json-seq", &r1, &r2], None, 1),
+    ]);
 
     for fmt_name in ["cbor", "msgpack"] {
-        let b1 = run_cli(&["fmt", "--to", fmt_name, &nd1], None);
-        let b2 = run_cli(&["fmt", "--to", fmt_name, &nd2], None);
-        assert_eq!(code_of(&b1), 0);
-        assert_eq!(code_of(&b2), 0);
-        let f1 = dir.write_s(&format!("a.{fmt_name}"), &b1.stdout);
-        let f2 = dir.write_s(&format!("b.{fmt_name}"), &b2.stdout);
+        let f1 = dir.write_s(
+            &format!("a.{fmt_name}"),
+            &cli_ok_raw(&["fmt", "--to", fmt_name, &nd1], None).stdout,
+        );
+        let f2 = dir.write_s(
+            &format!("b.{fmt_name}"),
+            &cli_ok_raw(&["fmt", "--to", fmt_name, &nd2], None).stdout,
+        );
         cli_expect_raw(&["diff", "--from", fmt_name, &f1, &f2], None, 1);
     }
 
     // 4. `stury edit . --to yaml ed.xml` succeeds cleanly.
     let ed_xml = dir.write_s("ed.xml", "<root><a>1</a><b>hi</b></root>");
-    let xml_yaml = cli_ok(&["edit", ".", "--to", "yaml", &ed_xml], None);
-    assert!(xml_yaml.as_str().contains("hi"), "{}", xml_yaml.as_str());
+    cli_ok_contains(&["edit", ".", "--to", "yaml", &ed_xml], None, &["hi"]);
 }
 
 #[test]
@@ -3018,48 +2756,21 @@ fn cli_html_css_raw_output_toml_jq_and_config_merge_add() {
     let dir = TempDir::new("html-toml-merge");
 
     // 1. `-r --from html --css` unwraps elements to raw text matching explicit `text{}`.
-    let html = dir.write(
+    let html = dir.write_s(
         "page.html",
         "<!doctype html><html><body><article class=\"card\"><h3>Service Card 00000</h3></article><article class=\"card\"><h3>Service Card 00001</h3></article></body></html>",
     );
-    assert_eq!(
-        cli_ok(
-            &[
-                "-r",
-                "--from",
-                "html",
-                "--css",
-                "article.card > h3",
-                html.to_str().unwrap(),
-            ],
-            None
-        ),
-        "Service Card 00000\nService Card 00001\n"
-    );
-
-    let json_css = cli_ok(
-        &[
-            "--from",
-            "html",
-            "--css",
-            "article.card > h3",
-            html.to_str().unwrap(),
-        ],
-        None,
-    );
-    assert!(
-        json_css.as_str().contains("\"tag\": \"h3\""),
-        "{}",
-        json_css.as_str()
-    );
-
-    // 2. Zero-copy TOML `--jq -c` query.
     let toml_f = dir.write_s(
         "items.toml",
         "[[items]]\nname = \"alpha\"\nactive = true\n[[items]]\nname = \"beta\"\nactive = false\n[[items]]\nname = \"gamma\"\nactive = true\n",
     );
-    assert_eq!(
-        cli_ok(
+    cli_ok_cases(&[
+        (
+            &["-r", "--from", "html", "--css", "article.card > h3", &html],
+            None,
+            "Service Card 00000\nService Card 00001\n",
+        ),
+        (
             &[
                 "--from",
                 "toml",
@@ -3068,9 +2779,14 @@ fn cli_html_css_raw_output_toml_jq_and_config_merge_add() {
                 ".items[] | select(.active) | .name",
                 &toml_f,
             ],
-            None
+            None,
+            "\"alpha\"\n\"gamma\"\n",
         ),
-        "\"alpha\"\n\"gamma\"\n"
+    ]);
+    cli_ok_contains(
+        &["--from", "html", "--css", "article.card > h3", &html],
+        None,
+        &["\"tag\": \"h3\""],
     );
 
     // 3. `stury merge` adding keys on TOML & HCL via CLI.
@@ -3087,63 +2803,35 @@ fn cli_strict_root_comments_toml_aot_merge_and_wide_uint_conversion() {
     let dir = TempDir::new("polish_cfg_ops");
 
     // 1. `--facts-policy strict --to toml|hcl` preserves root comments from Lua and JSONC.
-    let lua_f = dir.write("root.lua", "-- leading comment\nreturn { a = 1 }\n");
-    let jsonc_f = dir.write("root.jsonc", "// leading comment\n{\"a\": 1}\n");
+    let lua_f = dir.write_s("root.lua", "-- leading comment\nreturn { a = 1 }\n");
+    let jsonc_f = dir.write_s("root.jsonc", "// leading comment\n{\"a\": 1}\n");
     for src in [&lua_f, &jsonc_f] {
         for to in ["toml", "hcl"] {
-            let s = cli_ok(
-                &[
-                    "fmt",
-                    "--facts-policy",
-                    "strict",
-                    "--to",
-                    to,
-                    src.to_str().unwrap(),
-                ],
+            cli_ok_contains(
+                &["fmt", "--facts-policy", "strict", "--to", to, src],
                 None,
-            );
-            assert!(
-                s.contains("leading comment") && s.contains("a = 1"),
-                "missing root comment in {to}:\n{s}"
+                &["leading comment", "a = 1"],
             );
         }
     }
 
     // 2. `stury merge` on TOML `[[items]]` (keyed and unkeyed).
-    let kb = dir.write("kb.toml", "[[items]]\nid = 1\nv = 10\n");
-    let ko = dir.write("ko.toml", "[[items]]\nid = 1\nv = 20\n");
-    let kt = dir.write("kt.toml", "[[items]]\nid = 1\nv = 10\nextra = 30\n");
-    let kms = cli_ok(
-        &[
-            "merge",
-            "--key",
-            "id",
-            kb.to_str().unwrap(),
-            ko.to_str().unwrap(),
-            kt.to_str().unwrap(),
-        ],
+    let kb = dir.write_s("kb.toml", "[[items]]\nid = 1\nv = 10\n");
+    let ko = dir.write_s("ko.toml", "[[items]]\nid = 1\nv = 20\n");
+    let kt = dir.write_s("kt.toml", "[[items]]\nid = 1\nv = 10\nextra = 30\n");
+    cli_ok_contains(
+        &["merge", "--key", "id", &kb, &ko, &kt],
         None,
-    );
-    assert!(
-        kms.contains("v = 20") && kms.contains("extra = 30"),
-        "keyed merge output:\n{kms}"
+        &["v = 20", "extra = 30"],
     );
 
-    let ub = dir.write("ub.toml", "root = 1\n[[items]]\na = 1\n");
-    let uo = dir.write("uo.toml", "root = 2\n[[items]]\na = 1\n");
-    let ut = dir.write("ut.toml", "root = 1\n[[items]]\na = 1\nb = 2\n");
-    let ums = cli_ok(
-        &[
-            "merge",
-            ub.to_str().unwrap(),
-            uo.to_str().unwrap(),
-            ut.to_str().unwrap(),
-        ],
+    let ub = dir.write_s("ub.toml", "root = 1\n[[items]]\na = 1\n");
+    let uo = dir.write_s("uo.toml", "root = 2\n[[items]]\na = 1\n");
+    let ut = dir.write_s("ut.toml", "root = 1\n[[items]]\na = 1\nb = 2\n");
+    cli_ok_contains(
+        &["merge", &ub, &uo, &ut],
         None,
-    );
-    assert!(
-        ums.contains("root = 2") && ums.contains("a = 1") && ums.contains("b = 2"),
-        "unkeyed merge output:\n{ums}"
+        &["root = 2", "a = 1", "b = 2"],
     );
 
     // 3. JSON array mixing `u64 > i64::MAX` and `i64` converts losslessly to tabular targets.
@@ -3189,26 +2877,16 @@ fn cli_strict_root_comments_toml_aot_merge_and_wide_uint_conversion() {
         "u64_f64.parquet",
         &cli_ok_raw(&["fmt", "--to", "parquet", &u64_f64_json], None).stdout,
     );
-    let b2 = cli_ok(&["fmt", "--to", "csv", &pq_f64], None);
-    assert!(b2.contains("1.5"), "{}", b2.as_str());
+    cli_ok_contains(&["fmt", "--to", "csv", &pq_f64], None, &["1.5"]);
 }
 
 #[test]
 fn cli_diff_rejects_in_place_with_usage_error() {
     let dir = TempDir::new("diff-in-place");
-    let a = dir.write("a.json", "{\"x\":1}\n");
-    let b = dir.write("b.json", "{\"x\":2}\n");
+    let a = dir.write_s("a.json", "{\"x\":1}\n");
+    let b = dir.write_s("b.json", "{\"x\":2}\n");
     for flag in ["-i", "--in-place"] {
-        let out = cli_err_code(
-            &["diff", flag, a.to_str().unwrap(), b.to_str().unwrap()],
-            None,
-            2,
-        );
-        assert!(
-            out.as_str().contains("--in-place"),
-            "stderr: {}",
-            out.as_str()
-        );
+        cli_err_contains(&["diff", flag, &a, &b], None, 2, &["--in-place"]);
     }
     assert_eq!(fs::read_to_string(&a).unwrap(), "{\"x\":1}\n");
     assert_eq!(fs::read_to_string(&b).unwrap(), "{\"x\":2}\n");
@@ -3260,34 +2938,29 @@ fn cli_transparent_decompression_and_utf16_utf32_transcoding() {
     let json_bytes = br#"{"user":"ada","score":42}"#;
     let ndjson_bytes = b"{\"k\":1}\n{\"k\":2}\n";
 
-    // Gzip file (.json.gz + .ndjson.gz suffix stripping) and piped gzip stdin.
-    let gz_json = dir.write_s("sample.json.gz", make_gzip(json_bytes));
-    assert_eq!(cli_ok(&["--jq", "-r", ".user", &gz_json], None), "ada\n");
-
+    // Gzip, Zstd, LZ4 files + piped stdin.
+    let gz_bytes = make_gzip(json_bytes);
+    let gz_json = dir.write_s("sample.json.gz", &gz_bytes);
     let gz_nd = dir.write_s("rows.ndjson.gz", make_gzip(ndjson_bytes));
-    assert_eq!(cli_ok(&["--jq", ".k", &gz_nd], None), "1\n2\n");
+    let lz4_bytes = make_lz4_frame_uncompressed_and_compressed(json_bytes);
+    let lz4_file = dir.write_s("sample.json.lz4", &lz4_bytes);
+    cli_ok_cases(&[
+        (&["--jq", "-r", ".user", &gz_json], None, "ada\n"),
+        (&["--jq", ".k", &gz_nd], None, "1\n2\n"),
+        (&["--jq", ".score"], Some(&gz_bytes), "42\n"),
+        (&["--jq", "-r", ".user", &lz4_file], None, "ada\n"),
+        (&["--jq", ".score"], Some(&lz4_bytes), "42\n"),
+    ]);
 
-    assert_eq!(
-        cli_ok(&["--jq", ".score"], Some(&make_gzip(json_bytes))),
-        "42\n"
-    );
-
-    // Zstd file (.json.zst) and piped zstd stdin.
     #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm")))]
     {
         let zst_bytes = zstd::bulk::compress(json_bytes, 1).unwrap();
         let zst_file = dir.write_s("sample.json.zst", &zst_bytes);
-        assert_eq!(cli_ok(&["--jq", "-r", ".user", &zst_file], None), "ada\n");
-
-        assert_eq!(cli_ok(&["--jq", ".score"], Some(&zst_bytes)), "42\n");
+        cli_ok_cases(&[
+            (&["--jq", "-r", ".user", &zst_file], None, "ada\n"),
+            (&["--jq", ".score"], Some(&zst_bytes), "42\n"),
+        ]);
     }
-
-    // LZ4 frame file (.json.lz4) and piped lz4 stdin.
-    let lz4_bytes = make_lz4_frame_uncompressed_and_compressed(json_bytes);
-    let lz4_file = dir.write_s("sample.json.lz4", &lz4_bytes);
-    assert_eq!(cli_ok(&["--jq", "-r", ".user", &lz4_file], None), "ada\n");
-
-    assert_eq!(cli_ok(&["--jq", ".score"], Some(&lz4_bytes)), "42\n");
 
     // Decompression memory cap rejects oversized expanded payload cleanly with exit 5.
     let big_json = format!("{{\"s\":\"{}\"}}", "a".repeat(32_768));
@@ -3325,40 +2998,33 @@ fn cli_fmt_jsonc_json5_preserves_comments_and_multidoc_to_json_array() {
         "cfg.jsonc",
         "// top comment\n{\"a\":1,/* inline */\"b\":2}\n",
     );
-    let s_jc = cli_ok(&["fmt", &jc], None);
-    assert!(
-        s_jc.contains("// top comment") && s_jc.contains("/* inline */"),
-        "{s_jc}"
-    );
-
+    cli_ok_contains(&["fmt", &jc], None, &["// top comment", "/* inline */"]);
     cli_ok_raw(&["fmt", "-i", &jc], None);
-    let on_disk = fs::read_to_string(&jc).unwrap();
-    assert!(
-        on_disk.contains("// top comment") && on_disk.contains("/* inline */"),
-        "{on_disk}"
+    assert_contains_all(
+        &fs::read_to_string(&jc).unwrap(),
+        &["// top comment", "/* inline */"],
     );
     // Formatted file passes `stury fmt --check` idempotently.
     cli_ok_raw(&["fmt", "--check", &jc], None);
 
     let j5 = dir.write_s("cfg.json5", "// header\n{key: 'val', num: 0x10,}\n");
-    let s_j5 = cli_ok(&["fmt", &j5], None);
-    assert!(
-        s_j5.contains("// header") && s_j5.contains("'val'"),
-        "{s_j5}"
-    );
+    cli_ok_contains(&["fmt", &j5], None, &["// header", "'val'"]);
 
     // Multi-doc streams convert cleanly to a valid JSON array under `stury fmt --to json`.
     let nd = dir.write_s("docs.ndjson", "{\"a\":1}\n{\"a\":2}\n");
-    assert_eq!(
-        cli_ok(&["fmt", "-c", "--to", "json", &nd], None),
-        "[{\"a\":1},{\"a\":2}]\n"
-    );
-
     let ym = dir.write_s("docs.yaml", "---\na: 1\n---\na: 2\n");
-    assert_eq!(
-        cli_ok(&["fmt", "-c", "--to", "json", &ym], None),
-        "[{\"a\":1},{\"a\":2}]\n"
-    );
+    cli_ok_cases(&[
+        (
+            &["fmt", "-c", "--to", "json", &nd],
+            None,
+            "[{\"a\":1},{\"a\":2}]\n",
+        ),
+        (
+            &["fmt", "-c", "--to", "json", &ym],
+            None,
+            "[{\"a\":1},{\"a\":2}]\n",
+        ),
+    ]);
 
     // INI supports `--tab` via `CapFlags::WRITE_PRETTY`.
     let ini = dir.write_s("a.ini", "[sec]\nk = v\n");
@@ -3368,26 +3034,40 @@ fn cli_fmt_jsonc_json5_preserves_comments_and_multidoc_to_json_array() {
 #[test]
 fn cli_nav_peg_batch_outputs_and_empty_stream_tables() {
     let dir = TempDir::new("nav-peg-batch");
-    let items = dir.write(
+    let items = dir.write_s(
         "items.json",
         r#"{"items":[{"id":1,"name":"a"},{"id":2,"name":"b"}]}"#,
     );
+    let xml = dir.write_s("doc.xml", "<root><item>x</item><item>y</item></root>");
+    let html = dir.write_s("p.html", "<div><p>one</p><p>two</p></div>");
+    let peg_in = dir.write_s("kv.txt", "host=db01");
 
-    // JSONPath -> CSV and Parquet.
-    assert_eq!(
-        cli_ok(
+    // JSONPath, XPath, and PEG -> CSV.
+    cli_ok_cases(&[
+        (
+            &["--jsonpath", "--to", "csv", "$.items[*]", &items],
+            None,
+            "id,name\n1,a\n2,b\n",
+        ),
+        (
+            &["--xpath", "--to", "csv", "//item/text()", &xml],
+            None,
+            "value\nx\ny\n",
+        ),
+        (
             &[
-                "--jsonpath",
+                "--peg",
                 "--to",
                 "csv",
-                "$.items[*]",
-                items.to_str().unwrap(),
+                "main <- { k: [a-z]+ '=' v: [a-z0-9]+ }",
+                &peg_in,
             ],
-            None
+            None,
+            "k,v\nhost,db01\n",
         ),
-        "id,name\n1,a\n2,b\n"
-    );
+    ]);
 
+    // JSONPath -> Parquet & CSS -> Arrow IPC.
     let pq_path = dir.path_s("nav.parquet");
     cli_ok_raw(
         &[
@@ -3397,40 +3077,15 @@ fn cli_nav_peg_batch_outputs_and_empty_stream_tables() {
             "-o",
             &pq_path,
             "$.items[*]",
-            items.to_str().unwrap(),
+            &items,
         ],
         None,
     );
     assert!(fs::read(&pq_path).unwrap().starts_with(b"PAR1"));
-
-    // XPath -> CSV and CSS -> Arrow IPC.
-    let xml = dir.write_s("doc.xml", "<root><item>x</item><item>y</item></root>");
-    assert_eq!(
-        cli_ok(&["--xpath", "--to", "csv", "//item/text()", &xml,], None),
-        "value\nx\ny\n"
-    );
-
-    let html = dir.write_s("p.html", "<div><p>one</p><p>two</p></div>");
     assert!(
         cli_ok_raw(&["--css", "--to", "arrow", "p text{}", &html], None)
             .stdout
             .starts_with(b"ARROW1\0\0")
-    );
-
-    // PEG -> CSV.
-    let peg_in = dir.write_s("kv.txt", "host=db01");
-    assert_eq!(
-        cli_ok(
-            &[
-                "--peg",
-                "--to",
-                "csv",
-                "main <- { k: [a-z]+ '=' v: [a-z0-9]+ }",
-                &peg_in,
-            ],
-            None
-        ),
-        "k,v\nhost,db01\n"
     );
 
     // Empty streams emit valid Arrow/XLSX/ODS/CSV and cleanly error (exit 5) on 0-column Parquet.
@@ -3790,38 +3445,23 @@ fn cli_safety_atomic_output_color_guard_compressed_in_place_and_flag_matrix() {
     assert_eq!(std::fs::read_to_string(&f).unwrap(), "{\"a\":1,\"b\":2}\n");
 
     // 2. Parse error with `-o existing.json` must NOT truncate `existing.json`.
-    let keep = dir.write("keep.json", "{\"preserved\":true}\n");
-    let bad = dir.write("bad.json", "{broken");
-    cli_expect_raw(
-        &["fmt", "-o", keep.to_str().unwrap(), bad.to_str().unwrap()],
-        None,
-        5,
-    );
+    let keep = dir.write_s("keep.json", "{\"preserved\":true}\n");
+    let bad = dir.write_s("bad.json", "{broken");
+    cli_expect_raw(&["fmt", "-o", &keep, &bad], None, 5);
     assert_eq!(
         std::fs::read_to_string(&keep).unwrap(),
         "{\"preserved\":true}\n"
     );
 
     // 3. Strict merge conflict with `-o existing.json` must NOT truncate target.
-    let base = dir.write("base.json", "{\"x\":1}\n");
-    let ours = dir.write("ours.json", "{\"x\":2}\n");
-    let theirs = dir.write("theirs.json", "{\"x\":3}\n");
-    let m_err = cli_err_code(
-        &[
-            "merge",
-            "-o",
-            keep.to_str().unwrap(),
-            base.to_str().unwrap(),
-            ours.to_str().unwrap(),
-            theirs.to_str().unwrap(),
-        ],
+    let base = dir.write_s("base.json", "{\"x\":1}\n");
+    let ours = dir.write_s("ours.json", "{\"x\":2}\n");
+    let theirs = dir.write_s("theirs.json", "{\"x\":3}\n");
+    cli_err_contains(
+        &["merge", "-o", &keep, &base, &ours, &theirs],
         None,
         1,
-    );
-    assert!(m_err.contains("modify/modify"), "{m_err}");
-    assert!(
-        m_err.contains("base:") && m_err.contains("ours:") && m_err.contains("theirs:"),
-        "{m_err}"
+        &["modify/modify", "base:", "ours:", "theirs:"],
     );
     assert_eq!(
         std::fs::read_to_string(&keep).unwrap(),
@@ -3829,16 +3469,16 @@ fn cli_safety_atomic_output_color_guard_compressed_in_place_and_flag_matrix() {
     );
 
     // 4. `fmt -i -C` and `fmt --check -C` force color=false (no ANSI written; clean exits 0).
-    let clean = dir.write("clean.json", "{\n  \"a\": 1\n}\n");
-    cli_ok_raw(&["fmt", "--check", "-C", clean.to_str().unwrap()], None);
-    let dirty = dir.write("dirty.json", "{\"a\":1}\n");
-    let chk_d = cli_err_code(&["fmt", "--check", "-C", dirty.to_str().unwrap()], None, 1);
-    assert!(
-        chk_d.as_str().contains("would reformat:"),
-        "{}",
-        chk_d.as_str()
+    let clean = dir.write_s("clean.json", "{\n  \"a\": 1\n}\n");
+    cli_ok_raw(&["fmt", "--check", "-C", &clean], None);
+    let dirty = dir.write_s("dirty.json", "{\"a\":1}\n");
+    cli_err_contains(
+        &["fmt", "--check", "-C", &dirty],
+        None,
+        1,
+        &["would reformat:"],
     );
-    cli_ok_raw(&["fmt", "-i", "-C", dirty.to_str().unwrap()], None);
+    cli_ok_raw(&["fmt", "-i", "-C", &dirty], None);
     let after = std::fs::read_to_string(&dirty).unwrap();
     assert!(
         !after.contains('\x1b'),
@@ -3866,79 +3506,44 @@ fn cli_safety_atomic_output_color_guard_compressed_in_place_and_flag_matrix() {
             gz_path.as_str(),
         ],
     ] {
-        let out = cli_err_code(&argv, None, 2);
-        assert!(
-            out.as_str().contains("(use -o FILE)"),
-            "argv={argv:?} stderr={}",
-            out.as_str()
-        );
+        cli_err_contains(&argv, None, 2, &["(use -o FILE)"]);
     }
 
-    // 6. Flag-vs-subcommand validation matrix (exit 2).
+    // 6. Flag-vs-subcommand validation matrix (exit 2) & unsupported containers (exit 5).
     let csv_a = dir.write_s("a.csv", "id,v\n1,a\n");
     let csv_b = dir.write_s("b.csv", "id,v\n1,b\n");
     let csv_c = dir.write_s("c.csv", "id,v\n1,c\n");
-    for argv in [
-        vec![
-            "merge",
-            "--check",
-            base.to_str().unwrap(),
-            ours.to_str().unwrap(),
-            theirs.to_str().unwrap(),
-        ],
-        vec![
-            "diff",
-            "--check",
-            base.to_str().unwrap(),
-            ours.to_str().unwrap(),
-        ],
-        vec!["validate", "-i", base.to_str().unwrap()],
-        vec![
-            "validate",
-            "-o",
-            keep.to_str().unwrap(),
-            base.to_str().unwrap(),
-        ],
-        vec!["validate", "--check", base.to_str().unwrap()],
-        vec!["fmt", "--to", "parquet", csv_a.as_str(), csv_b.as_str()],
-        vec![
-            "diff",
-            "--key",
-            "a,b",
-            base.to_str().unwrap(),
-            ours.to_str().unwrap(),
-        ],
-        vec![
-            "merge",
-            "--key",
-            "a,b",
-            base.to_str().unwrap(),
-            ours.to_str().unwrap(),
-            theirs.to_str().unwrap(),
-        ],
-        vec![
-            "merge",
-            "--strategy",
-            "conflict-markers",
-            csv_a.as_str(),
-            csv_b.as_str(),
-            csv_c.as_str(),
-        ],
-    ] {
-        cli_expect_raw(&argv, None, 2);
-    }
-
-    // 7. Fast-fail with hints on unsupported containers (bzip2, xz, OLE2 .xls, generic ZIP).
     let bz = dir.write_s("x.bz2", b"BZh91AY&SY\x00\x00\x00\x01");
-    cli_expect_raw(&["validate", &bz], None, 5);
-    let xz = dir.write("x.xz", b"\xFD7zXZ\x00\x00\x04\xE6\xD6\xB4F");
-    cli_expect_raw(&["validate", xz.to_str().unwrap()], None, 5);
+    let xz = dir.write_s("x.xz", b"\xFD7zXZ\x00\x00\x04\xE6\xD6\xB4F");
     let xls = dir.write_s(
         "old.xls",
         b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1\x00\x00\x00\x00",
     );
-    let xls_out = cli_err_code(&["validate", &xls], None, 5);
-    assert!(xls_out.as_str().contains(".xls"), "{}", xls_out.as_str());
+    cli_exit_cases(&[
+        (&["merge", "--check", &base, &ours, &theirs], None, 2),
+        (&["diff", "--check", &base, &ours], None, 2),
+        (&["validate", "-i", &base], None, 2),
+        (&["validate", "-o", &keep, &base], None, 2),
+        (&["validate", "--check", &base], None, 2),
+        (&["fmt", "--to", "parquet", &csv_a, &csv_b], None, 2),
+        (&["diff", "--key", "a,b", &base, &ours], None, 2),
+        (&["merge", "--key", "a,b", &base, &ours, &theirs], None, 2),
+        (
+            &[
+                "merge",
+                "--strategy",
+                "conflict-markers",
+                &csv_a,
+                &csv_b,
+                &csv_c,
+            ],
+            None,
+            2,
+        ),
+        (&["validate", &bz], None, 5),
+        (&["validate", &xz], None, 5),
+    ]);
+    cli_err_contains(&["validate", &xls], None, 5, &[".xls"]);
 }
 
 #[test]
@@ -3952,16 +3557,16 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         "changes.patch.json",
         &cli_expect_raw(&["diff", "--emit-patch", &jc_old, &jc_new], None, 1).stdout,
     );
-    let ps = cli_ok(&["patch", &patch_file, &jc_old], None);
-    assert!(
-        ps.contains("// keep comment") && ps.contains("10") && ps.contains("\"c\""),
-        "{ps}"
+    cli_ok_contains(
+        &["patch", &patch_file, &jc_old],
+        None,
+        &["// keep comment", "10", "\"c\""],
     );
 
     // 2. Multi-file `--sql` with `--with-filename` and `--sql -r` 1-col scalar unwrapping.
     let c1 = dir.write_s("p1.csv", "id,name\n1,alice\n");
     let c2 = dir.write_s("p2.csv", "id,name\n2,bob\n");
-    let msql_s = cli_ok(
+    cli_ok_contains(
         &[
             "--sql",
             "--with-filename",
@@ -3971,14 +3576,7 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
             &c2,
         ],
         None,
-    );
-    assert!(
-        msql_s.contains("alice") && msql_s.contains("p1.csv"),
-        "{msql_s}"
-    );
-    assert!(
-        msql_s.contains("bob") && msql_s.contains("p2.csv"),
-        "{msql_s}"
+        &["alice", "p1.csv", "bob", "p2.csv"],
     );
 
     assert_eq!(
@@ -3990,7 +3588,7 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
     );
 
     // 3. `--table` aligned rendering + `stury inspect` on Parquet & CSV.
-    let ts = cli_ok(
+    cli_ok_contains(
         &[
             "--sql",
             "--table",
@@ -3999,10 +3597,7 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
             &c2,
         ],
         None,
-    );
-    assert!(
-        ts.contains("alice") && ts.contains("bob") && ts.contains("(2 rows)"),
-        "{ts}"
+        &["alice", "bob", "(2 rows)"],
     );
 
     let pq = dir.path_s("out.parquet");
@@ -4011,12 +3606,10 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         "{\"id\":1,\"k\":\"a\"}\n{\"id\":2,\"k\":\"b\"}\n",
     );
     cli_ok_raw(&["fmt", "--to", "parquet", "-o", &pq, &nd], None);
-    let ins = cli_ok(&["inspect", "-c", &pq], None);
-    assert!(
-        ins.contains("\"format\":\"parquet\"")
-            && ins.contains("\"rows\":2")
-            && ins.contains("\"row_groups\":1"),
-        "{ins}"
+    cli_ok_contains(
+        &["inspect", "-c", &pq],
+        None,
+        &["\"format\":\"parquet\"", "\"rows\":2", "\"row_groups\":1"],
     );
 
     // 4. `--sheet` and `--eval-formulas` on XLSX.
@@ -4051,7 +3644,7 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         .trim(),
         "42"
     );
-    assert!(cli_ok(&["inspect", "-c", &xlsx_p], None).contains("\"sheet_count\":2"));
+    cli_ok_contains(&["inspect", "-c", &xlsx_p], None, &["\"sheet_count\":2"]);
 
     // 5-9. `--expand-env`, CSV `--comment`/`--all-strings`, TOML 1.0 vs 1.1, Arrow stream, `--peg -R`, CSS `table{}`, `edit`, `--facts-policy warn`, `diff --stat`, batch `validate`, hints, `--help`.
     let env_f = dir.write_s("app.env", "BASE=hello\nGREET=${BASE}_world\n");
@@ -4060,10 +3653,10 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
     let html_tbl = b"<table><thead><tr><th>Name</th><th>Age</th></tr></thead><tbody><tr><td>Ada</td><td>36</td></tr><tr><td>Bob</td><td>40</td></tr></tbody></table>";
     let ed_f = dir.write_s("ed.json", "{\"a.b\": [1, 2], \"name\": \"old\"}\n");
     let jc_warn = dir.write_s("w.jsonc", "// hi\n{\"a\": 1}\n");
-    let d1 = dir.write("d1.json", "{\"keep\":1,\"gone\":42}\n");
-    let d2 = dir.write("d2.json", "{\"keep\":1,\"added\":9}\n");
-    let bad1 = dir.write("bad1.json", "{\"a\": bad}");
-    let bad2 = dir.write("bad2.json", "{\"b\": [1,]}");
+    let d1 = dir.write_s("d1.json", "{\"keep\":1,\"gone\":42}\n");
+    let d2 = dir.write_s("d2.json", "{\"keep\":1,\"added\":9}\n");
+    let bad1 = dir.write_s("bad1.json", "{\"a\": bad}");
+    let bad2 = dir.write_s("bad2.json", "{\"b\": [1,]}");
     let xml_ns = b"<root xmlns=\"http://example.com/ns\"><item>hi</item></root>";
 
     cli_ok_cases(&[
@@ -4117,20 +3710,9 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
     cli_ok_contains(&["edit", "--help"], None, &["EDIT GRAMMAR"]);
 
     let eds = cli_expect(&["edit", "--diff", ".\"a.b\"[-1] = 99", &ed_f], None, 1).0;
-    assert!(
-        eds.contains("---") && eds.contains("+++") && eds.contains("99"),
-        "{eds}"
-    );
-    let ds = cli_expect(
-        &["diff", "--stat", d1.to_str().unwrap(), d2.to_str().unwrap()],
-        None,
-        1,
-    )
-    .0;
-    assert!(
-        ds.contains("- /gone: 42") && ds.contains("+1 added, -1 removed"),
-        "{ds}"
-    );
+    assert_contains_all(&eds, &["---", "+++", "99"]);
+    let ds = cli_expect(&["diff", "--stat", &d1, &d2], None, 1).0;
+    assert_contains_all(&ds, &["- /gone: 42", "+1 added, -1 removed"]);
 
     cli_err_contains(
         &["edit", ".naem = \"x\"", &ed_f],
@@ -4145,7 +3727,7 @@ fn cli_streaming_patch_union_sql_inspect_table_and_ux_polish() {
         &["comment"],
     );
     cli_err_contains(
-        &["validate", bad1.to_str().unwrap(), bad2.to_str().unwrap()],
+        &["validate", &bad1, &bad2],
         None,
         5,
         &["bad1.json", "bad2.json", " | "],
@@ -4411,19 +3993,23 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
     cli_ok_raw(&["diff", "-o", &diff_stale, &j1, &j1], None);
     assert_eq!(fs::read_to_string(&diff_stale).unwrap(), "");
 
-    // `add()` array insert vs overwrite.
-    assert_eq!(
-        cli_ok(&["edit", "add(.[0]; \"x\")"], Some(b"[\"a\", \"b\"]")),
-        "[\"x\", \"a\", \"b\"]"
-    );
-    assert_eq!(
-        cli_ok(&["edit", "add(.[2]; \"c\")"], Some(b"[\"a\", \"b\"]")),
-        "[\"a\", \"b\", \"c\"]"
-    );
-
-    // `--to json --table` conflict rejected with exit 2.
-    cli_expect_raw(&["--to", "json", "--table", "."], Some(b"{}"), 2);
-    cli_expect_raw(&["--table", "--to", "json", "."], Some(b"{}"), 2);
+    // `add()` array insert vs overwrite; `--to json --table` conflict rejected with exit 2.
+    cli_ok_cases(&[
+        (
+            &["edit", "add(.[0]; \"x\")"],
+            Some(b"[\"a\", \"b\"]"),
+            "[\"x\", \"a\", \"b\"]",
+        ),
+        (
+            &["edit", "add(.[2]; \"c\")"],
+            Some(b"[\"a\", \"b\"]"),
+            "[\"a\", \"b\", \"c\"]",
+        ),
+    ]);
+    cli_exit_cases(&[
+        (&["--to", "json", "--table", "."], Some(b"{}"), 2),
+        (&["--table", "--to", "json", "."], Some(b"{}"), 2),
+    ]);
 
     // `--peg -R` NoMatch reports accurate file line number.
     let peg_log = dir.write_s("lines.log", "k=1\nk=2\nbadline\n");
@@ -4445,14 +4031,16 @@ fn cli_atomic_output_symlinks_decompression_and_diff_guards() {
         &["fmt", "--to", "arrow:stream", "-o", &arrows_p, &src_csv],
         None,
     );
-    let insp_s = cli_ok(&["inspect", "-c", &arrows_p], None);
-    assert!(
-        insp_s.contains("\"arrow_framing\":\"stream\"")
-            && insp_s.contains("\"columns\"")
-            && !insp_s.contains("\"name\":\"alice\"")
-            && insp_s.contains("\"name\":\"id\""),
-        "{insp_s}"
+    let insp_s = cli_ok_contains(
+        &["inspect", "-c", &arrows_p],
+        None,
+        &[
+            "\"arrow_framing\":\"stream\"",
+            "\"columns\"",
+            "\"name\":\"id\"",
+        ],
     );
+    assert!(!insp_s.contains("\"name\":\"alice\""), "{insp_s}");
 }
 
 #[test]
@@ -4463,19 +4051,20 @@ fn dbsty_cli_lifecycle_sql_sq_inspect_export_and_verify() {
     let db_arg_slash = format!("{db_arg}/");
 
     // 1. Help & usage error checks.
-    assert!(cli_ok(&["help", "db"], None).contains("stury db init"));
-    assert!(cli_ok(&["db", "--help"], None).contains("stury db verify"));
-    cli_expect_raw(&["db"], None, 2);
-    let bad_sub = cli_err_code(&["db", "stauts", db_arg], None, 2);
-    assert!(
-        bad_sub.as_str().contains("status"),
-        "expected did-you-mean hint: {}",
-        bad_sub.as_str()
-    );
-    cli_expect_raw(&["--budget-bytes", "4096", "--jq", "."], Some(b"1"), 2);
+    cli_ok_contains(&["help", "db"], None, &["stury db init"]);
+    cli_ok_contains(&["db", "--help"], None, &["stury db verify"]);
+    cli_exit_cases(&[
+        (&["db"], None, 2),
+        (&["--budget-bytes", "4096", "--jq", "."], Some(b"1"), 2),
+    ]);
+    cli_err_contains(&["db", "stauts", db_arg], None, 2, &["status"]);
 
     // 2. Init + duplicate init rejection.
-    assert!(cli_ok(&["db", "init", "-c", db_arg], None).contains("\"status\":\"initialized\""));
+    cli_ok_contains(
+        &["db", "init", "-c", db_arg],
+        None,
+        &["\"status\":\"initialized\""],
+    );
     assert!(db_dir.join("CURRENT").is_file());
     cli_expect_raw(&["db", "init", db_arg], None, 5);
 
@@ -4484,53 +4073,42 @@ fn dbsty_cli_lifecycle_sql_sq_inspect_export_and_verify() {
         "users.csv",
         "id,name,dept\n1,alice,eng\n2,bob,ops\n3,carol,eng\n",
     );
-    let imp1_s = cli_ok(
+    cli_ok_contains(
         &[
             "db", "import", "-c", db_arg, "users", &users_csv, "--key", "id",
         ],
         None,
-    );
-    assert!(
-        imp1_s.contains("\"rows_imported\":3") && imp1_s.contains("\"created_table\":true"),
-        "{imp1_s}"
+        &["\"rows_imported\":3", "\"created_table\":true"],
     );
 
     // Single-table DB supports primary `_` in SQL AND default `sq`!
-    assert_eq!(
-        cli_ok(
+    cli_ok_cases(&[
+        (
             &["--sql", "-c", "SELECT COUNT(*) AS n FROM _", &db_arg_slash],
-            None
-        )
-        .trim(),
-        "{\"n\":3}"
-    );
-
-    assert_eq!(
-        cli_ok(
+            None,
+            "{\"n\":3}\n",
+        ),
+        (
             &[
                 "--sq",
                 "-c",
                 "for r in input { where r.id == 2; yield { name: r.name } }",
                 &db_arg_slash,
             ],
-            None
-        )
-        .trim(),
-        "{\"name\":\"bob\"}"
-    );
+            None,
+            "{\"name\":\"bob\"}\n",
+        ),
+    ]);
 
     // Upsert/append NDJSON into existing `users`.
     let users_ndj = dir.write_s(
         "more_users.ndjson",
         "{\"id\":2,\"name\":\"bobby\",\"dept\":\"ops\"}\n{\"id\":4,\"name\":\"dave\",\"dept\":\"sec\"}\n",
     );
-    let imp2 = run_cli(&["db", "import", "-c", db_arg, "users", &users_ndj], None);
-    assert_eq!(code_of(&imp2), 0, "stderr={}", stderr_str(&imp2));
-    assert!(
-        stdout_str(&imp2).contains("\"rows_imported\":2")
-            && stdout_str(&imp2).contains("\"created_table\":false"),
-        "{}",
-        stdout_str(&imp2)
+    cli_ok_contains(
+        &["db", "import", "-c", db_arg, "users", &users_ndj],
+        None,
+        &["\"rows_imported\":2", "\"created_table\":false"],
     );
 
     // 4. Import Parquet into second table `orders`.
@@ -4540,53 +4118,45 @@ fn dbsty_cli_lifecycle_sql_sq_inspect_export_and_verify() {
         &["fmt", "--to", "parquet", "-o", &orders_pq, &orders_csv],
         None,
     );
-    assert!(
-        cli_ok(
-            &[
-                "db", "import", "-c", db_arg, "orders", &orders_pq, "--key", "oid",
-            ],
-            None
-        )
-        .contains("\"rows_imported\":3")
+    cli_ok_contains(
+        &[
+            "db", "import", "-c", db_arg, "orders", &orders_pq, "--key", "oid",
+        ],
+        None,
+        &["\"rows_imported\":3"],
     );
 
     // 5. SQL queries directly against `.dbsty/` directory (point lookup + multi-table JOIN).
-    assert_eq!(
-        cli_ok(
+    cli_ok_cases(&[
+        (
             &[
                 "--sql",
                 "-c",
                 "SELECT name, dept FROM users WHERE id = 2",
                 &db_arg_slash,
             ],
-            None
-        )
-        .trim(),
-        "{\"name\":\"bobby\",\"dept\":\"ops\"}"
-    );
-
-    assert_eq!(
-        cli_ok(
+            None,
+            "{\"name\":\"bobby\",\"dept\":\"ops\"}\n",
+        ),
+        (
             &[
                 "--sql",
                 "-c",
                 "SELECT u.name, o.total FROM users u JOIN orders o ON u.id = o.uid ORDER BY o.oid",
                 &db_arg_slash,
             ],
-            None
+            None,
+            "{\"name\":\"alice\",\"total\":100}\n{\"name\":\"bobby\",\"total\":250}\n{\"name\":\"dave\",\"total\":50}\n",
         ),
-        "{\"name\":\"alice\",\"total\":100}\n{\"name\":\"bobby\",\"total\":250}\n{\"name\":\"dave\",\"total\":50}\n"
-    );
+    ]);
 
     // 6. Export to CSV, Parquet, STY, and terminal table.
-    let csv_s = cli_ok(&["db", "export", db_arg, "users", "--to", "csv"], None);
-    assert!(
-        csv_s.starts_with("id,name,dept\n")
-            && csv_s.contains("1,alice,eng")
-            && csv_s.contains("2,bobby,ops")
-            && csv_s.contains("4,dave,sec"),
-        "{csv_s}"
+    let csv_s = cli_ok_contains(
+        &["db", "export", db_arg, "users", "--to", "csv"],
+        None,
+        &["1,alice,eng", "2,bobby,ops", "4,dave,sec"],
     );
+    assert!(csv_s.starts_with("id,name,dept\n"), "{csv_s}");
 
     let exp_pq_path = dir.path_s("exported_users.parquet");
     cli_ok_raw(
@@ -4604,14 +4174,17 @@ fn dbsty_cli_lifecycle_sql_sq_inspect_export_and_verify() {
     );
     assert_eq!(
         cli_ok(
-            &["--sql", "-c", "SELECT COUNT(*) AS n FROM _", &exp_pq_path,],
+            &["--sql", "-c", "SELECT COUNT(*) AS n FROM _", &exp_pq_path],
             None
         )
         .trim(),
         "{\"n\":4}"
     );
-
-    assert!(cli_ok(&["db", "export", db_arg, "orders", "--table"], None).contains("(3 rows)"));
+    cli_ok_contains(
+        &["db", "export", db_arg, "orders", "--table"],
+        None,
+        &["(3 rows)"],
+    );
 
     cli_ok_contains(
         &["inspect", "-c", &db_arg_slash],
@@ -4676,68 +4249,38 @@ fn dbsty_cli_import_safety_chunking_decimal_and_zero_row_validation() {
     cli_expect_raw(&["db", "init", db_arg], None, 0);
 
     // 1. Seed `users (id, email, name)`.
-    let seed = dir.write(
+    let seed = dir.write_s(
         "seed.csv",
         "id,email,name\n1,a@ex.com,alice\n2,b@ex.com,bob\n",
     );
     cli_ok_raw(
-        &[
-            "db",
-            "import",
-            db_arg,
-            "users",
-            seed.to_str().unwrap(),
-            "--key",
-            "id",
-        ],
+        &["db", "import", db_arg, "users", &seed, "--key", "id"],
         None,
     );
 
     // 2. Column-name mismatch MUST fail loudly naming missing columns unless `--no-header` is set.
-    let mismatch = dir.write("mismatch.csv", "id,name,dept\n3,carol,eng\n");
-    let err_cols = cli_err_code(
-        &["db", "import", db_arg, "users", mismatch.to_str().unwrap()],
+    let mismatch = dir.write_s("mismatch.csv", "id,name,dept\n3,carol,eng\n");
+    cli_err_contains(
+        &["db", "import", db_arg, "users", &mismatch],
         None,
         5,
-    );
-    assert!(
-        err_cols.contains("email") && err_cols.contains("--no-header"),
-        "expected missing column name and --no-header hint: {err_cols}"
+        &["email", "--no-header"],
     );
 
     // With `--no-header`, positional mapping is explicitly allowed.
-    let no_hdr = dir.write("no_hdr.csv", "3,c@ex.com,carol\n");
+    let no_hdr = dir.write_s("no_hdr.csv", "3,c@ex.com,carol\n");
     cli_ok_raw(
-        &[
-            "db",
-            "import",
-            db_arg,
-            "users",
-            no_hdr.to_str().unwrap(),
-            "--no-header",
-        ],
+        &["db", "import", db_arg, "users", &no_hdr, "--no-header"],
         None,
     );
 
     // 3. `--key` mismatch on existing table MUST reject with exit 2.
-    let extra = dir.write("extra.csv", "id,email,name\n4,d@ex.com,dave\n");
-    let r_bad_key = cli_err_code(
-        &[
-            "db",
-            "import",
-            db_arg,
-            "users",
-            extra.to_str().unwrap(),
-            "--key",
-            "email",
-        ],
+    let extra = dir.write_s("extra.csv", "id,email,name\n4,d@ex.com,dave\n");
+    cli_err_contains(
+        &["db", "import", db_arg, "users", &extra, "--key", "email"],
         None,
         2,
-    );
-    assert!(
-        r_bad_key.as_str().contains("primary key"),
-        "{}",
-        r_bad_key.as_str()
+        &["primary key"],
     );
     // Matching `--key` succeeds (also via stdin `-`).
     cli_ok_raw(
@@ -4749,15 +4292,11 @@ fn dbsty_cli_import_safety_chunking_decimal_and_zero_row_validation() {
 
     // 4. 0-row import still validates schema compatibility (wrong type rejected!).
     let bad_zero_csv = dir.write_s("bad_zero.csv", "id,email,name\n");
-    let r_bad_zero = cli_err_code(
+    cli_err_contains(
         &["db", "import", db_arg, "users", &bad_zero_csv, "--header"],
         None,
         5,
-    );
-    assert!(
-        r_bad_zero.as_str().contains("incompatible"),
-        "{}",
-        r_bad_zero.as_str()
+        &["incompatible"],
     );
 
     // 5. Arbitrary Decimal scale coercion (Int64 -> Decimal(10, 2) rescaled by 10^2).
@@ -4819,36 +4358,27 @@ fn dbsty_cli_import_safety_chunking_decimal_and_zero_row_validation() {
     }
 
     // 6. Chunked multi-thousand-row import (> 4_096 rows splits across multiple WriteTx commits).
+    let db_commit_seq = |p: &Path| -> u64 {
+        let vfs = Arc::new(OsStoreVfs::new(p.to_path_buf()));
+        DbEngine::open_read_only(vfs, DbOptions::read_only())
+            .unwrap()
+            .status()
+            .published_commit_seq
+    };
     let mut big_csv = String::from("id,v\n");
     for i in 0..5_000u64 {
         let _ = writeln!(big_csv, "{i},row_{i}");
     }
     let big_path = dir.write_s("big.csv", &big_csv);
-    let before_seq: u64 = {
-        let vfs = Arc::new(OsStoreVfs::new(db_dir.clone()));
-        DbEngine::open_read_only(vfs, DbOptions::read_only())
-            .unwrap()
-            .status()
-            .published_commit_seq
-    };
-    let r_big = cli_ok(
+    let before_seq = db_commit_seq(&db_dir);
+    cli_ok_contains(
         &[
             "db", "import", "-c", db_arg, "big", &big_path, "--key", "id",
         ],
         None,
+        &["\"rows_imported\":5000"],
     );
-    assert!(
-        r_big.as_str().contains("\"rows_imported\":5000"),
-        "{}",
-        r_big.as_str()
-    );
-    let after_seq: u64 = {
-        let vfs = Arc::new(OsStoreVfs::new(db_dir.clone()));
-        DbEngine::open_read_only(vfs, DbOptions::read_only())
-            .unwrap()
-            .status()
-            .published_commit_seq
-    };
+    let after_seq = db_commit_seq(&db_dir);
     assert!(
         after_seq >= before_seq + 2,
         "expected chunked import to commit across >=2 transactions (before={before_seq}, after={after_seq})"
@@ -4873,71 +4403,58 @@ fn dbsty_cli_routing_exit_codes_rocksdb_guard_and_flag_validation() {
 
     let dir = TempDir::new("routing");
 
-    // 1. Missing <DB_DIR> returns exit 2 across db subcommands.
+    // 1–2. Missing <DB_DIR> and flag validation return exit 2; `--help` documents db import flags.
     let missing = dir.path_s("does_not_exist.dbsty");
-    for args in [
-        vec!["db", "status", missing.as_str()],
-        vec!["db", "verify", missing.as_str()],
-        vec!["db", "compact", missing.as_str()],
-        vec!["db", "export", missing.as_str(), "users"],
-    ] {
-        cli_expect_raw(&args, None, 2);
-    }
+    cli_exit_cases(&[
+        (&["db", "status", &missing], None, 2),
+        (&["db", "verify", &missing], None, 2),
+        (&["db", "compact", &missing], None, 2),
+        (&["db", "export", &missing, "users"], None, 2),
+        (
+            &["db", "import", &missing, "t", "f.csv", "--key", "a,,b"],
+            None,
+            2,
+        ),
+        (&["db", "status", "--in-place", &missing], None, 2),
+        (&["db", "status", "--check", &missing], None, 2),
+    ]);
+    cli_ok_contains(&["--help"], None, &["db import", "--budget-bytes"]);
 
-    // 2. Flag validation: empty `--key` component, inapplicable `--in-place`/`--check` on `db`,
-    //    and top-level `--help` documents `db import` on `--key` and `--budget-bytes`.
-    cli_expect_raw(
-        &["db", "import", &missing, "t", "f.csv", "--key", "a,,b"],
-        None,
-        2,
-    );
-    cli_expect_raw(&["db", "status", "--in-place", &missing], None, 2);
-    cli_expect_raw(&["db", "status", "--check", &missing], None, 2);
-    let help_s = cli_ok(&["--help"], None);
-    assert!(
-        help_s.contains("db import") && help_s.contains("--budget-bytes"),
-        "expected --help to document db import --key & --budget-bytes"
-    );
-
-    // 3. RocksDB-like `CURRENT` non-dbsty dir MUST NOT be misclassified as `.dbsty/`.
-    let rocks_dir = dir.path("rocksdb_like");
-    fs::create_dir_all(&rocks_dir).unwrap();
-    fs::write(rocks_dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
-    let rocks_err = cli_err(&["inspect", rocks_dir.to_str().unwrap()], None)
-        .1
-        .to_ascii_lowercase();
+    // 3. RocksDB-like `CURRENT` and 8KiB non-magic CURRENT dirs MUST NOT be misclassified as `.dbsty/`.
+    dir.write("rocksdb_like/CURRENT", b"MANIFEST-000001\n");
+    let rocks_s = dir.path_s("rocksdb_like");
+    let rocks_err = cli_err(&["inspect", &rocks_s], None).1.to_ascii_lowercase();
     assert!(
         !rocks_err.contains("dbsty") && !rocks_err.contains("superblock"),
         "RocksDB-like dir was misclassified as dbsty: {rocks_err}"
     );
-
-    // Non-`.dbsty`-named dir with an 8 KiB non-magic CURRENT is also rejected.
-    let fake8k_dir = dir.path("fake8k");
-    fs::create_dir_all(&fake8k_dir).unwrap();
-    fs::write(fake8k_dir.join("CURRENT"), vec![0u8; 8192]).unwrap();
-    let insp_fake = run_cli(&["inspect", fake8k_dir.to_str().unwrap()], None);
-    assert_ne!(code_of(&insp_fake), 0);
+    dir.write("fake8k/CURRENT", vec![0u8; 8192]);
+    let fake8k_s = dir.path_s("fake8k");
+    let fake_err = cli_err(&["inspect", &fake8k_s], None)
+        .1
+        .to_ascii_lowercase();
     assert!(
-        !stderr_str(&insp_fake)
-            .to_ascii_lowercase()
-            .contains("superblock"),
-        "fake 8KiB CURRENT was misclassified as dbsty: {}",
-        stderr_str(&insp_fake)
+        !fake_err.contains("superblock"),
+        "fake 8KiB CURRENT was misclassified as dbsty: {fake_err}"
     );
 
     // Valid `.dbsty` dir renamed without `.dbsty` suffix + uppercase `.DBSTY/` ARE detected!
     let renamed_dir = dir.path_s("renamed_store");
-    cli_expect_raw(&["db", "init", &renamed_dir], None, 0);
-    let insp_ren = cli_ok(&["inspect", "-c", &renamed_dir], None);
-    assert!(
-        insp_ren.as_str().contains("\"format\":\"dbsty\""),
-        "{}",
-        insp_ren.as_str()
-    );
-
     let upper_dir = dir.path_s("UPPER.DBSTY");
-    cli_expect_raw(&["db", "init", &upper_dir], None, 0);
-    assert!(cli_ok(&["inspect", "-c", &upper_dir], None).contains("\"format\":\"dbsty\""));
+    cli_exit_cases(&[
+        (&["db", "init", &renamed_dir], None, 0),
+        (&["db", "init", &upper_dir], None, 0),
+    ]);
+    cli_ok_contains(
+        &["inspect", "-c", &renamed_dir],
+        None,
+        &["\"format\":\"dbsty\""],
+    );
+    cli_ok_contains(
+        &["inspect", "-c", &upper_dir],
+        None,
+        &["\"format\":\"dbsty\""],
+    );
 
     // 4. `-e`/`--exit-status` on `db export`: exit 4 on 0 rows, exit 0 on non-empty table.
     let db_dir = dir.path("multi.dbsty");
@@ -4960,33 +4477,20 @@ fn dbsty_cli_routing_exit_codes_rocksdb_guard_and_flag_validation() {
         tx.commit().unwrap();
         db.close().unwrap();
     }
-    cli_expect_raw(&["db", "export", "-e", db_arg, "empty_t"], None, 4);
-
     let u_csv = dir.write_s("u.csv", "id,name\n1,alice\n2,bob\n");
     let o_csv = dir.write_s("o.csv", "oid,uid\n10,1\n");
-    cli_expect_raw(&["db", "import", db_arg, "users", &u_csv], None, 0);
-    cli_expect_raw(&["db", "import", db_arg, "orders", &o_csv], None, 0);
-    cli_ok_raw(&["db", "export", "-e", db_arg, "users"], None);
+    cli_exit_cases(&[
+        (&["db", "export", "-e", db_arg, "empty_t"], None, 4),
+        (&["db", "import", db_arg, "users", &u_csv], None, 0),
+        (&["db", "import", db_arg, "orders", &o_csv], None, 0),
+        (&["db", "export", "-e", db_arg, "users"], None, 0),
+    ]);
 
     // 5. `sq` fallback error on multi-table `.dbsty/` (NOT raw `Is a directory`!) + `--jq` hint.
-    let sq_err = cli_err_code(&["input", db_arg], None, 2);
-    assert!(
-        !sq_err.contains("Is a directory") && sq_err.contains("--sql"),
-        "expected actionable hint without OS Is a directory: {sq_err}"
-    );
-
-    let jq_fb = run_cli(&["--jq", ".", db_arg], None);
-    assert_eq!(
-        code_of(&jq_fb),
-        2,
-        "expected exit 2 on --jq against .dbsty/; stderr={}",
-        stderr_str(&jq_fb)
-    );
-    assert!(
-        !stderr_str(&jq_fb).contains("Is a directory") && stderr_str(&jq_fb).contains("--sql"),
-        "{}",
-        stderr_str(&jq_fb)
-    );
+    for args in [&["input", db_arg][..], &["--jq", ".", db_arg]] {
+        let err = cli_err_contains(args, None, 2, &["--sql"]);
+        assert!(!err.contains("Is a directory"), "args={args:?} err={err}");
+    }
 
     // 6. `--with users=multi.dbsty/` resolves matching table; colliding table names across two
     //    `.dbsty/` dirs fail loudly with exit 2 instead of silently overwriting.
@@ -5006,13 +4510,15 @@ fn dbsty_cli_routing_exit_codes_rocksdb_guard_and_flag_validation() {
     );
 
     let db2_dir = dir.path_s("collide.dbsty");
-    cli_expect_raw(&["db", "init", &db2_dir], None, 0);
-    cli_expect_raw(&["db", "import", &db2_dir, "users", &u_csv], None, 0);
-    let collide = cli_err_code(&["--sql", "SELECT * FROM users", db_arg, &db2_dir], None, 2);
-    assert!(
-        collide.as_str().contains("duplicate table 'users'"),
-        "{}",
-        collide.as_str()
+    cli_exit_cases(&[
+        (&["db", "init", &db2_dir], None, 0),
+        (&["db", "import", &db2_dir, "users", &u_csv], None, 0),
+    ]);
+    cli_err_contains(
+        &["--sql", "SELECT * FROM users", db_arg, &db2_dir],
+        None,
+        2,
+        &["duplicate table 'users'"],
     );
 }
 
@@ -5026,12 +4532,14 @@ fn dbsty_cli_index_create_list_drop() {
     );
     let users_csv = dir.write_s("users.csv", b"id,name\n1,alice\n");
 
-    cli_expect_raw(&["db", "init", &db_dir], None, 0);
-    cli_expect_raw(&["db", "import", &db_dir, "docs", &docs_csv], None, 0);
-    cli_expect_raw(&["db", "import", &db_dir, "users", &users_csv], None, 0);
+    cli_exit_cases(&[
+        (&["db", "init", &db_dir], None, 0),
+        (&["db", "import", &db_dir, "docs", &docs_csv], None, 0),
+        (&["db", "import", &db_dir, "users", &users_csv], None, 0),
+    ]);
 
     // 1. Default `--unique` index, explicit `--secondary`, and weighted `--search`.
-    let u_out = cli_ok(
+    cli_ok_contains(
         &[
             "db",
             "index",
@@ -5044,34 +4552,29 @@ fn dbsty_cli_index_create_list_drop() {
             "email",
         ],
         None,
+        &[
+            "\"status\":\"created\"",
+            "\"kind\":\"unique\"",
+            "\"columns\":[\"email\"]",
+        ],
     );
-    assert!(
-        u_out.contains("\"status\":\"created\"")
-            && u_out.contains("\"kind\":\"unique\"")
-            && u_out.contains("\"columns\":[\"email\"]"),
-        "{u_out}"
+    cli_ok_contains(
+        &[
+            "db",
+            "index",
+            "create",
+            "-c",
+            &db_dir,
+            "docs",
+            "idx_tag",
+            "--cols",
+            "tag",
+            "--secondary",
+        ],
+        None,
+        &["\"kind\":\"secondary\""],
     );
-
-    assert!(
-        cli_ok(
-            &[
-                "db",
-                "index",
-                "create",
-                "-c",
-                &db_dir,
-                "docs",
-                "idx_tag",
-                "--cols",
-                "tag",
-                "--secondary",
-            ],
-            None
-        )
-        .contains("\"kind\":\"secondary\"")
-    );
-
-    let s_out = cli_ok(
+    cli_ok_contains(
         &[
             "db",
             "index",
@@ -5087,90 +4590,92 @@ fn dbsty_cli_index_create_list_drop() {
             "2.5,1.0",
         ],
         None,
-    );
-    assert!(
-        s_out.contains("\"kind\":\"search\"")
-            && s_out.contains("\"columns\":[\"title\",\"body\"]")
-            && s_out.contains("\"weights\":[2.5,1"),
-        "{s_out}"
+        &[
+            "\"kind\":\"search\"",
+            "\"columns\":[\"title\",\"body\"]",
+            "\"weights\":[2.5,1",
+        ],
     );
 
     // 2. `db index list` (all tables + filtered by table).
-    let la_s = cli_ok(&["db", "index", "list", "-c", &db_dir], None);
-    assert!(
-        la_s.contains("\"name\":\"idx_email\"")
-            && la_s.contains("\"name\":\"idx_tag\"")
-            && la_s.contains("\"name\":\"idx_ft\""),
-        "{la_s}"
+    cli_ok_contains(
+        &["db", "index", "list", "-c", &db_dir],
+        None,
+        &[
+            "\"name\":\"idx_email\"",
+            "\"name\":\"idx_tag\"",
+            "\"name\":\"idx_ft\"",
+        ],
     );
-
-    let list_users = cli_ok(&["db", "index", "list", "-c", &db_dir, "users"], None);
-    assert!(
-        list_users.as_str().contains("\"indexes\":[]"),
-        "{}",
-        list_users.as_str()
+    cli_ok_contains(
+        &["db", "index", "list", "-c", &db_dir, "users"],
+        None,
+        &["\"indexes\":[]"],
     );
 
     // 3. `db status`, `inspect`, and `db verify` surface `indexes`, `live_sidx_segments`,
     //    and `verified_sidx_segments`.
     for args in [
-        vec!["db", "status", "-c", db_dir.as_str()],
-        vec!["inspect", "-c", db_dir.as_str()],
+        &["db", "status", "-c", &db_dir][..],
+        &["inspect", "-c", &db_dir],
     ] {
-        let out = cli_ok(&args, None);
-        assert!(
-            out.contains("\"live_sidx_segments\":")
-                && out.contains("\"indexes\":[")
-                && out.contains("\"name\":\"idx_ft\""),
-            "{out}"
+        cli_ok_contains(
+            args,
+            None,
+            &[
+                "\"live_sidx_segments\":",
+                "\"indexes\":[",
+                "\"name\":\"idx_ft\"",
+            ],
         );
     }
-    let ver = cli_ok(&["db", "verify", "-c", &db_dir], None);
-    assert!(
-        ver.as_str().contains("\"verified_sidx_segments\":"),
-        "{}",
-        ver.as_str()
+    cli_ok_contains(
+        &["db", "verify", "-c", &db_dir],
+        None,
+        &["\"verified_sidx_segments\":"],
     );
 
     // 4. Usage error guards (missing subcommand, conflicting kinds, --weights without --search).
-    cli_expect_raw(&["db", "index"], None, 2);
-    cli_expect_raw(
-        &[
-            "db", "index", "create", &db_dir, "docs", "bad", "--cols", "email", "--unique",
-            "--search",
-        ],
-        None,
-        2,
-    );
-    cli_expect_raw(
-        &[
-            "db",
-            "index",
-            "create",
-            &db_dir,
-            "docs",
-            "badw",
-            "--cols",
-            "email",
-            "--weights",
-            "2.0",
-        ],
-        None,
-        2,
-    );
+    cli_exit_cases(&[
+        (&["db", "index"], None, 2),
+        (
+            &[
+                "db", "index", "create", &db_dir, "docs", "bad", "--cols", "email", "--unique",
+                "--search",
+            ],
+            None,
+            2,
+        ),
+        (
+            &[
+                "db",
+                "index",
+                "create",
+                &db_dir,
+                "docs",
+                "badw",
+                "--cols",
+                "email",
+                "--weights",
+                "2.0",
+            ],
+            None,
+            2,
+        ),
+    ]);
 
     // 5. `db index drop` removes index cleanly and updates `db index list`.
-    assert!(
-        cli_ok(&["db", "index", "drop", "-c", &db_dir, "idx_tag"], None)
-            .contains("\"status\":\"dropped\"")
+    cli_ok_contains(
+        &["db", "index", "drop", "-c", &db_dir, "idx_tag"],
+        None,
+        &["\"status\":\"dropped\""],
     );
-    let after_s = cli_ok(&["db", "index", "list", "-c", &db_dir, "docs"], None);
-    assert!(
-        after_s.contains("\"name\":\"idx_email\"")
-            && after_s.contains("\"name\":\"idx_ft\"")
-            && !after_s.contains("\"name\":\"idx_tag\""),
-        "{after_s}"
+    let after_s = cli_ok_contains(
+        &["db", "index", "list", "-c", &db_dir, "docs"],
+        None,
+        &["\"name\":\"idx_email\"", "\"name\":\"idx_ft\""],
     );
+    assert!(!after_s.contains("\"name\":\"idx_tag\""), "{after_s}");
 }
 
 #[test]
@@ -5274,8 +4779,8 @@ fn cli_edit_markup_root_hint_and_spreadsheet_patch_workbook() {
 #[test]
 fn cli_merge_git_refuses_compressed_ours_file() {
     let dir = TempDir::new("merge_git_gz");
-    let base = dir.write("base.json", br#"{"a":1}"#);
-    let theirs = dir.write("theirs.json", br#"{"a":2}"#);
+    let base = dir.write_s("base.json", br#"{"a":1}"#);
+    let theirs = dir.write_s("theirs.json", br#"{"a":2}"#);
     let mut gz_bytes = Vec::new();
     stury::io::compress::compress_bytes(
         stury::io::OutputCodec::Gzip,
@@ -5284,24 +4789,13 @@ fn cli_merge_git_refuses_compressed_ours_file() {
         &mut gz_bytes,
     )
     .expect("gzip compress");
-    let ours = dir.write("ours.json.gz", &gz_bytes);
+    let ours = dir.write_s("ours.json.gz", &gz_bytes);
 
-    let out = cli_err_code(
-        &[
-            "merge",
-            "--git",
-            base.to_str().unwrap(),
-            ours.to_str().unwrap(),
-            theirs.to_str().unwrap(),
-        ],
+    cli_err_contains(
+        &["merge", "--git", &base, &ours, &theirs],
         None,
         2,
-    );
-    assert!(
-        out.as_str()
-            .contains("--git is not supported on compressed files"),
-        "unexpected stderr: {}",
-        out.as_str()
+        &["--git is not supported on compressed files"],
     );
     assert_eq!(
         fs::read(&ours).unwrap(),
@@ -5326,34 +4820,29 @@ fn cli_jq_reads_comments_tags_and_xml_attrs() {
         br#"<catalog><book id="42"><title>Stury</title></book></catalog>"#,
     );
 
-    assert_eq!(
-        cli_ok(&[
-            "--jq",
-            "-c",
-            "{note: .host.@comment_inline[0], tag: .secret.@tag, notes: [.items[] | .@comment_inline[0]]}",
-            &yaml,
-        ], None).trim(),
-        r##"{"note":"# primary","tag":"!vault","notes":["# first","# second"]}"##
-    );
-
-    assert_eq!(
-        cli_ok(
+    cli_ok_cases(&[
+        (
+            &[
+                "--jq",
+                "-c",
+                "{note: .host.@comment_inline[0], tag: .secret.@tag, notes: [.items[] | .@comment_inline[0]]}",
+                &yaml,
+            ],
+            None,
+            "{\"note\":\"# primary\",\"tag\":\"!vault\",\"notes\":[\"# first\",\"# second\"]}\n",
+        ),
+        (
             &[
                 "--jq",
                 "-c",
                 "{head: .server.host.@comment[0], inline: .server.host.@comment_inline[0]}",
                 &toml,
             ],
-            None
-        )
-        .trim(),
-        r##"{"head":"# bind host","inline":"# loopback"}"##
-    );
-
-    assert_eq!(
-        cli_ok(&["--jq", "-r", ".catalog.book.&id", &xml], None).trim(),
-        "42"
-    );
+            None,
+            "{\"head\":\"# bind host\",\"inline\":\"# loopback\"}\n",
+        ),
+        (&["--jq", "-r", ".catalog.book.&id", &xml], None, "42\n"),
+    ]);
 }
 
 #[test]
@@ -5362,11 +4851,11 @@ fn cli_parse_snippets_yaml_dups_dynamic_pivot_and_diagnostic_polish() {
 
     // 1. YAML / TOML / XML / JSONC / JSON5 parse errors include line:col and caret snippet,
     //    and `validate` does not duplicate `stury: <file>:` in its message.
-    let bad_yaml = dir.write("bad.yaml", "a: [1, 2\n");
-    let bad_toml = dir.write("bad.toml", "a = [1, 2\n");
-    let bad_xml = dir.write("bad.xml", "<a><b></a>");
-    let bad_jsonc = dir.write("bad.jsonc", "{ /* ok */ \"a\": [1, 2 }");
-    let bad_json5 = dir.write("bad.json5", "{ a: [1, 2 }");
+    let bad_yaml = dir.write_s("bad.yaml", "a: [1, 2\n");
+    let bad_toml = dir.write_s("bad.toml", "a = [1, 2\n");
+    let bad_xml = dir.write_s("bad.xml", "<a><b></a>");
+    let bad_jsonc = dir.write_s("bad.jsonc", "{ /* ok */ \"a\": [1, 2 }");
+    let bad_json5 = dir.write_s("bad.json5", "{ a: [1, 2 }");
 
     for (path, extra) in [
         (&bad_yaml, &[] as &[&str]),
@@ -5377,36 +4866,24 @@ fn cli_parse_snippets_yaml_dups_dynamic_pivot_and_diagnostic_polish() {
     ] {
         let mut args = extra.to_vec();
         args.push(".");
-        args.push(path.to_str().unwrap());
-        let se = cli_err_code(&args, None, 5);
-        assert!(
-            se.contains(":1:") && se.contains('^'),
-            "expected line:col + caret snippet for {args:?}, got:\n{se}"
-        );
+        args.push(path);
+        cli_err_contains(&args, None, 5, &[":1:", "^"]);
     }
 
-    let val_se = cli_err_code(&["validate", bad_toml.to_str().unwrap()], None, 5);
-    assert!(
-        val_se.contains(":1:") && val_se.contains('^'),
-        "validate should show line:col + caret:\n{val_se}"
-    );
+    cli_err_contains(&["validate", &bad_toml], None, 5, &[":1:", "^"]);
     let _dummy_schema = dir.write("dummy.schema.json", r#"{"type":"object"}"#);
     let rule_cfg = dir.write_s(
         "rule.toml",
         "version = 1\n[[rules]]\nfiles = [\"*.json\"]\nschema = \"dummy.schema.json\"\n",
     );
-    let val_cfg_se = cli_err_code(
-        &[
-            "validate",
-            "--config",
-            &rule_cfg,
-            bad_toml.to_str().unwrap(),
-        ],
+    let val_cfg_se = cli_err_contains(
+        &["validate", "--config", &rule_cfg, &bad_toml],
         None,
         1,
+        &["[syntax]"],
     );
     assert!(
-        !val_cfg_se.contains("stury: ") && val_cfg_se.contains("[syntax]"),
+        !val_cfg_se.contains("stury: "),
         "schema-mode validate should not double 'stury: ' prefix:\n{val_cfg_se}"
     );
 
@@ -5420,7 +4897,7 @@ fn cli_parse_snippets_yaml_dups_dynamic_pivot_and_diagnostic_polish() {
     );
 
     // 3. Dynamic PIVOT preserves pivoted column names in CSV, JSON, and table output.
-    let cities = dir.write(
+    let cities = dir.write_s(
         "cities.csv",
         "city,country,population\nOslo,NO,709000\nStockholm,SE,984000\nBergen,NO,286000\n",
     );
@@ -5430,7 +4907,7 @@ fn cli_parse_snippets_yaml_dups_dynamic_pivot_and_diagnostic_polish() {
             "PIVOT _ ON country USING SUM(population) GROUP BY city",
             "--to",
             "csv",
-            cities.to_str().unwrap(),
+            &cities,
         ],
         None,
     );
@@ -5439,193 +4916,130 @@ fn cli_parse_snippets_yaml_dups_dynamic_pivot_and_diagnostic_polish() {
         "expected real dynamic PIVOT headers, got:\n{piv_out}"
     );
 
-    // 4. `stury edit` with no expression returns a usage error (exit 2) even on piped empty stdin.
-    cli_expect_raw(&["edit"], Some(b""), 2);
-
-    // 5. HTML missing attribute blames `@class` at `.ul.li[0]`, not `'ul'`.
-    let page = dir.write(
+    // 4–10. Edit/HTML/XML/XLSX/SQL/typo/OOM diagnostic polish & usage errors.
+    let page = dir.write_s(
         "page.html",
         "<html><body><ul><li>hi</li></ul></body></html>",
     );
-    let html_se = cli_err_code(
-        &[
-            "edit",
-            ".ul.li[0].\"@class\" = \"x\"",
-            page.to_str().unwrap(),
-        ],
-        None,
-        5,
-    );
-    assert!(
-        html_se.contains("@class") && html_se.contains(".ul.li[0]"),
-        "HTML attr diagnostic should blame @class at .ul.li[0]:\n{html_se}"
-    );
-
-    // 6. XML `."#text"` edit suggests setting the element directly without `."#text"`.
-    let books = dir.write(
+    let books = dir.write_s(
         "books.xml",
         "<catalog><book>Alpha</book><book>Beta</book></catalog>",
     );
-    let xt1_se = cli_err_code(
-        &[
-            "edit",
-            ".book[0].\"#text\" = \"Alpha2\"",
-            books.to_str().unwrap(),
-        ],
-        None,
-        5,
-    );
-    assert!(
-        xt1_se.contains(".catalog.book[0] ="),
-        "XML #text hint should omit #text:\n{xt1_se}"
-    );
-    let xt2_se = cli_err_code(
-        &[
-            "edit",
-            ".catalog.book[0].\"#text\" = \"Alpha2\"",
-            books.to_str().unwrap(),
-        ],
-        None,
-        5,
-    );
-    assert!(
-        xt2_se.contains(".catalog.book[0] ="),
-        "rooted XML #text hint should suggest direct assignment:\n{xt2_se}"
-    );
-
-    // 7. `edit --sq` on XLSX returns a clear usage error mentioning dot-path edits.
     let xlsx_path = dir.write_s(
         "cities.xlsx",
-        &cli_ok_raw(&["fmt", "--to", "xlsx", cities.to_str().unwrap()], None).stdout,
+        &cli_ok_raw(&["fmt", "--to", "xlsx", &cities], None).stdout,
     );
-    let sq_xlsx = cli_err_code(
+    let nested_json = dir.write_s("nested.json", r#"{"items":[1,2,3]}"#);
+
+    cli_exit_cases(&[
+        (&["edit"], Some(b""), 2),
+        (&["--version", "extra"], None, 2),
+    ]);
+    cli_err_contains(
+        &["edit", ".ul.li[0].\"@class\" = \"x\"", &page],
+        None,
+        5,
+        &["@class", ".ul.li[0]"],
+    );
+    cli_err_contains(
+        &["edit", ".book[0].\"#text\" = \"Alpha2\"", &books],
+        None,
+        5,
+        &[".catalog.book[0] ="],
+    );
+    cli_err_contains(
+        &["edit", ".catalog.book[0].\"#text\" = \"Alpha2\"", &books],
+        None,
+        5,
+        &[".catalog.book[0] ="],
+    );
+    cli_err_contains(
         &["edit", "--sq", "set input.A1 = \"x\"", &xlsx_path],
         None,
         2,
+        &["dot-path"],
     );
-    assert!(
-        sq_xlsx.as_str().contains("dot-path"),
-        "stderr: {}",
-        sq_xlsx.as_str()
+    cli_err_contains(
+        &["--sql", "SELECT * FROM _.items", &nested_json],
+        None,
+        3,
+        &["UNNEST"],
     );
-
-    // 8. SQL `SELECT * FROM _.items` emits a clean SQL compile error (exit 3), not plan crash.
-    let nested_json = dir.write_s("nested.json", r#"{"items":[1,2,3]}"#);
-    let bad_from = cli_err_code(&["--sql", "SELECT * FROM _.items", &nested_json], None, 3);
-    assert!(
-        bad_from.as_str().contains("UNNEST"),
-        "stderr: {}",
-        bad_from.as_str()
+    cli_err_contains(
+        &["chek", &nested_json],
+        None,
+        3,
+        &["did you mean the 'check' subcommand"],
     );
-
-    // 9. CLI typo/arg polish: `stury chek <file>`, `--jsn`, `--version extra`.
-    let chek = cli_err_code(&["chek", &nested_json], None, 3);
-    assert!(
-        chek.as_str()
-            .contains("did you mean the 'check' subcommand"),
-        "stderr: {}",
-        chek.as_str()
-    );
-
-    let jsn_se = cli_err_code(&["--jsn", ".", &nested_json], None, 2);
-    assert!(
-        !jsn_se.contains("--sq") && jsn_se.contains("--from/--to"),
-        "stderr: {jsn_se}"
-    );
-
-    cli_expect_raw(&["--version", "extra"], None, 2);
-
-    // 10. OOM error names configured limit and suggests `--max-memory`.
-    let oom_se = cli_err_code(&["--max-memory", "65536", "-n", "[range(100000)]"], None, 5);
-    assert!(
-        oom_se.contains("--max-memory") && oom_se.contains("65536"),
-        "OOM error should mention cap and --max-memory:\n{oom_se}"
+    let jsn_se = cli_err_contains(&["--jsn", ".", &nested_json], None, 2, &["--from/--to"]);
+    assert!(!jsn_se.contains("--sq"), "stderr: {jsn_se}");
+    cli_err_contains(
+        &["--max-memory", "65536", "-n", "[range(100000)]"],
+        None,
+        5,
+        &["--max-memory", "65536"],
     );
 }
 
 #[test]
 fn cli_cross_language_embeds_all_hosts() {
     let dir = TempDir::new("cli_cross_embeds");
-    let log = dir.0.join("access.log");
-    std::fs::write(&log, "1.1.1.1 200\n2.2.2.2 503\n3.3.3.3 503\n").unwrap();
+    let log = dir.write_s("access.log", "1.1.1.1 200\n2.2.2.2 503\n3.3.3.3 503\n");
+    let html = dir.write_s("page.html", r#"<a class="story" href="/x">hello</a>"#);
+    let jp = dir.write_s(
+        "items.json",
+        r#"{"items":[{"name":"a","x":2,"y":3},{"name":"b","x":1,"y":1}]}"#,
+    );
+    let nd = dir.write_s(
+        "rows.ndjson",
+        "{\"id\":1,\"p\":\"{\\\"k\\\":\\\"ada\\\"}\"}\n",
+    );
 
-    // `-R --peg` with trailing `~sql{...}` aggregates across all matched lines.
-    let ps_out = cli_ok(
+    // `-R --peg` with trailing `~sql`, `--sql` with per-row scalar `~jq`, `--css ~sq`, `--jsonpath ~jq`.
+    cli_ok_contains(
         &[
             "-c",
             "-R",
             "--peg",
             "line <- { ip: [0-9.]+, ' ', status: [0-9]+ :int } ~sql{ SELECT status, COUNT(*) AS n FROM input GROUP BY status ORDER BY status }",
-            log.to_str().unwrap(),
+            &log,
         ],
         None,
+        &["200", "503", "\"n\":2"],
     );
-    assert!(
-        ps_out.contains("200") && ps_out.contains("503") && ps_out.contains("\"n\":2"),
-        "stdout: {ps_out}"
-    );
-
-    // `--css` with trailing `~sq{...}`.
-    let html = dir.0.join("page.html");
-    std::fs::write(&html, r#"<a class="story" href="/x">hello</a>"#).unwrap();
-    assert_eq!(
-        cli_ok(
-            &[
-                "--css",
-                "-r",
-                "a.story text{} ~sq{ upper(input) }",
-                html.to_str().unwrap(),
-            ],
-            None
-        )
-        .trim(),
-        "HELLO"
-    );
-
-    // `--jsonpath` with inline predicate `~jq`.
-    let jp = dir.0.join("items.json");
-    std::fs::write(
-        &jp,
-        r#"{"items":[{"name":"a","x":2,"y":3},{"name":"b","x":1,"y":1}]}"#,
-    )
-    .unwrap();
-    assert_eq!(
-        cli_ok(
+    cli_ok_cases(&[
+        (
+            &["--css", "-r", "a.story text{} ~sq{ upper(input) }", &html],
+            None,
+            "HELLO\n",
+        ),
+        (
             &[
                 "--jsonpath",
                 "-r",
                 "$.items[? ~jq(@){ .x + .y } == 5].name",
-                jp.to_str().unwrap(),
+                &jp,
             ],
-            None
-        )
-        .trim(),
-        "a"
-    );
-
-    // `--sql` with per-row scalar `~jq`.
-    let nd = dir.0.join("rows.ndjson");
-    std::fs::write(&nd, "{\"id\":1,\"p\":\"{\\\"k\\\":\\\"ada\\\"}\"}\n").unwrap();
-    let sql_jq = cli_ok(
+            None,
+            "a\n",
+        ),
+    ]);
+    cli_ok_contains(
         &[
             "-c",
             "--sql",
             "SELECT id, ~jq(p){ fromjson | .k } AS k FROM _",
-            nd.to_str().unwrap(),
+            &nd,
         ],
         None,
-    );
-    assert!(
-        sql_jq.as_str().contains("\"k\":\"ada\""),
-        "stdout: {}",
-        sql_jq.as_str()
+        &["\"k\":\"ada\""],
     );
 }
 
 #[test]
 fn check_sql_ddl_multi_row_pk_unique_and_nulls() {
     let dir = TempDir::new("sql-ddl-check");
-    let ddl = dir.write(
+    let sp = dir.write_s(
         "items.sql",
         "CREATE TABLE items (\n\
            id INTEGER PRIMARY KEY,\n\
@@ -5635,73 +5049,70 @@ fn check_sql_ddl_multi_row_pk_unique_and_nulls() {
            code TEXT UNIQUE\n\
          ) STRICT;\n",
     );
-    let sp = ddl.to_str().unwrap();
 
-    // Single JSON object with omitted DEFAULT column succeeds.
-    cli_ok_raw(
-        &["check", "--from", "json", "--schema", sp],
-        Some(br#"{"id":10,"qty":5,"name":"def"}"#),
-    );
+    // Valid JSON object/array, CSV, NDJSON, and `--dups first` checks.
+    cli_exit_cases(&[
+        (
+            &["check", "--from", "json", "--schema", &sp],
+            Some(br#"{"id":10,"qty":5,"name":"def"}"#),
+            0,
+        ),
+        (
+            &["check", "--from", "json", "--schema", &sp],
+            Some(
+                br#"[{"id":1,"qty":5,"name":"a","code":null},{"id":2,"qty":10,"name":"b","code":null}]"#,
+            ),
+            0,
+        ),
+        (
+            &["check", "--from", "csv", "--schema", &sp],
+            Some(b"id,qty,max_qty,name,code\n1,5,10,a,\n2,3,10,b,\n"),
+            0,
+        ),
+        (
+            &["check", "--from", "ndjson", "--schema", &sp],
+            Some(
+                b"{\"id\":1,\"qty\":5,\"name\":\"a\",\"code\":null}\n{\"id\":2,\"qty\":6,\"name\":\"b\",\"code\":null}\n",
+            ),
+            0,
+        ),
+        (
+            &["check", "--from", "json", "--dups", "first", "--schema", &sp],
+            Some(br#"[{"id":1,"id":2,"qty":5,"name":"a"},{"id":2,"qty":6,"name":"b"}]"#),
+            0,
+        ),
+    ]);
 
-    // JSON array: distinct PK/UNIQUE + multiple NULLs in nullable UNIQUE succeeds.
-    cli_ok_raw(&["check", "--from", "json", "--schema", sp], Some(
-            br#"[{"id":1,"qty":5,"name":"a","code":null},{"id":2,"qty":10,"name":"b","code":null}]"#,
-        ));
-
-    // JSON array duplicate PRIMARY KEY and UNIQUE fail with exit 1 and row/pointer diagnostics.
+    // Duplicate PRIMARY KEY and UNIQUE fail with exit 1 across JSON, CSV, and NDJSON.
     cli_err_contains(
-        &["check", "--from", "json", "--schema", sp],
+        &["check", "--from", "json", "--schema", &sp],
         Some(br#"[{"id":1,"qty":5,"name":"a"},{"id":1,"qty":6,"name":"b"}]"#),
         1,
         &["[primary-key]", "/1/id"],
     );
     cli_err_contains(
-        &["check", "--from", "json", "--schema", sp],
+        &["check", "--from", "json", "--schema", &sp],
         Some(br#"[{"id":1,"qty":5,"name":"same"},{"id":2,"qty":6,"name":"same"}]"#),
         1,
         &["[unique]", "/1/name"],
     );
-
-    // CSV: ok, PK dup, UNIQUE dup.
-    cli_ok_raw(
-        &["check", "--from", "csv", "--schema", sp],
-        Some(b"id,qty,max_qty,name,code\n1,5,10,a,\n2,3,10,b,\n"),
-    );
-
-    let csv_pk_dup = cli_err_code(
-        &["check", "--from", "csv", "--schema", sp],
+    cli_err_contains(
+        &["check", "--from", "csv", "--schema", &sp],
         Some(b"id,qty,max_qty,name,code\n1,5,10,a,x\n1,3,10,b,y\n"),
         1,
+        &["[primary-key]"],
     );
-    assert!(
-        csv_pk_dup.as_str().contains("[primary-key]"),
-        "stderr: {}",
-        csv_pk_dup.as_str()
-    );
-
-    let csv_uniq_dup = cli_err_code(
-        &["check", "--from", "csv", "--schema", sp],
+    cli_err_contains(
+        &["check", "--from", "csv", "--schema", &sp],
         Some(b"id,qty,max_qty,name,code\n1,5,10,same,x\n2,3,10,same,y\n"),
         1,
+        &["[unique]"],
     );
-    assert!(
-        csv_uniq_dup.as_str().contains("[unique]"),
-        "stderr: {}",
-        csv_uniq_dup.as_str()
-    );
-
-    // NDJSON: duplicate PK fails, NULL UNIQUE passes.
-    cli_ok_raw(&["check", "--from", "ndjson", "--schema", sp], Some(b"{\"id\":1,\"qty\":5,\"name\":\"a\",\"code\":null}\n{\"id\":2,\"qty\":6,\"name\":\"b\",\"code\":null}\n"));
-
-    let nd_dup = cli_err_code(
-        &["check", "--from", "ndjson", "--schema", sp],
+    cli_err_contains(
+        &["check", "--from", "ndjson", "--schema", &sp],
         Some(b"{\"id\":1,\"qty\":5,\"name\":\"a\"}\n{\"id\":1,\"qty\":6,\"name\":\"b\"}\n"),
         1,
-    );
-    assert!(
-        nd_dup.as_str().contains("[primary-key]"),
-        "stderr: {}",
-        nd_dup.as_str()
+        &["[primary-key]"],
     );
 
     // Quarantine with >64 duplicate rows quarantines row #65+ (never silently accepted as GOOD).
@@ -5717,7 +5128,7 @@ fn check_sql_ddl_multi_row_pk_unique_and_nulls() {
             "--from",
             "ndjson",
             "--schema",
-            sp,
+            &sp,
             "--quarantine",
             &q_file,
         ],
@@ -5731,19 +5142,13 @@ fn check_sql_ddl_multi_row_pk_unique_and_nulls() {
     assert_eq!(q_count, 69, "all 69 duplicate rows must be quarantined");
 
     // Multi-constraint transactionality: failing UNIQUE on row 2 must not poison PK for row 3.
-    let tx = cli_err_code(&["check", "--from", "json", "--schema", sp],
+    let tx = cli_err_contains(
+        &["check", "--from", "json", "--schema", &sp],
         Some(
             br#"[{"id":1,"qty":5,"name":"dup"},{"id":2,"qty":5,"name":"dup"},{"id":2,"qty":5,"name":"ok"}]"#,
-        ), 1);
-    assert!(
-        tx.as_str().contains("[unique]") && !tx.as_str().contains("[primary-key]"),
-        "stderr: {}",
-        tx.as_str()
+        ),
+        1,
+        &["[unique]"],
     );
-
-    // --dups first respects first occurrence of key within a row.
-    cli_ok_raw(
-        &["check", "--from", "json", "--dups", "first", "--schema", sp],
-        Some(br#"[{"id":1,"id":2,"qty":5,"name":"a"},{"id":2,"qty":6,"name":"b"}]"#),
-    );
+    assert!(!tx.contains("[primary-key]"), "stderr: {tx}");
 }

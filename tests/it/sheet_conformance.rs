@@ -671,90 +671,147 @@ fn zip_bomb_zip_slip_crc_and_security_rejections() {
     );
 }
 
+struct ZipRawBuf(Vec<u8>);
+
+impl ZipRawBuf {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn pos(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn bytes(&mut self, b: &[u8]) {
+        self.0.extend_from_slice(b);
+    }
+    fn z64_extra(vals: &[u64]) -> Vec<u8> {
+        let mut b = Self::new();
+        b.u16(0x0001);
+        b.u16((vals.len() * 8) as u16);
+        for &v in vals {
+            b.u64(v);
+        }
+        b.0
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn push_lfh(
+        &mut self,
+        ver: u16,
+        method: u16,
+        crc: u32,
+        comp: u32,
+        uncomp: u32,
+        name: &[u8],
+        extra: &[u8],
+    ) {
+        self.u32(0x0403_4B50);
+        for w in [ver, 0, method, 0, 0] {
+            self.u16(w);
+        }
+        for d in [crc, comp, uncomp] {
+            self.u32(d);
+        }
+        self.u16(name.len() as u16);
+        self.u16(extra.len() as u16);
+        self.bytes(name);
+        self.bytes(extra);
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn push_cdfh(
+        &mut self,
+        ver: u16,
+        method: u16,
+        crc: u32,
+        comp: u32,
+        uncomp: u32,
+        local_off: u32,
+        name: &[u8],
+        extra: &[u8],
+    ) {
+        self.u32(0x0201_4B50);
+        for w in [ver, ver, 0, method, 0, 0] {
+            self.u16(w);
+        }
+        for d in [crc, comp, uncomp] {
+            self.u32(d);
+        }
+        for w in [name.len() as u16, extra.len() as u16, 0, 0, 0] {
+            self.u16(w);
+        }
+        self.u32(0);
+        self.u32(local_off);
+        self.bytes(name);
+        self.bytes(extra);
+    }
+    fn push_eocd(&mut self, disk: u16, entries: u16, cd_size: u32, cd_off: u32) {
+        self.u32(0x0605_4B50);
+        for w in [disk, disk, entries, entries] {
+            self.u16(w);
+        }
+        self.u32(cd_size);
+        self.u32(cd_off);
+        self.u16(0);
+    }
+}
+
 #[test]
 fn zip64_eocd64_locator_and_cd_extra_parsing() {
     // Hand-craft a minimal valid ZIP64 archive using 0xFFFF / 0xFFFFFFFF sentinels + ZIP64 extra.
-    let name = b"hello.txt";
-    let payload = b"zip64 works!";
-    let crc = crc32_ieee(payload);
+    let (name, payload) = (b"hello.txt", b"zip64 works!");
+    let (crc, plen) = (crc32_ieee(payload), payload.len() as u64);
+    let mut buf = ZipRawBuf::new();
+    buf.push_lfh(
+        45,
+        0,
+        crc,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        name,
+        &ZipRawBuf::z64_extra(&[plen, plen]),
+    );
+    buf.bytes(payload);
 
-    let mut buf = Vec::new();
-    // LFH with ZIP64 extra (uncomp + comp)
-    buf.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
-    buf.extend_from_slice(&45u16.to_le_bytes()); // ver needed
-    buf.extend_from_slice(&0u16.to_le_bytes()); // flags
-    buf.extend_from_slice(&0u16.to_le_bytes()); // STORED
-    buf.extend_from_slice(&0u16.to_le_bytes()); // time
-    buf.extend_from_slice(&0u16.to_le_bytes()); // date
-    buf.extend_from_slice(&crc.to_le_bytes());
-    buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-    buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-    buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&20u16.to_le_bytes()); // extra len
-    buf.extend_from_slice(name);
-    buf.extend_from_slice(&0x0001u16.to_le_bytes());
-    buf.extend_from_slice(&16u16.to_le_bytes());
-    buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    buf.extend_from_slice(payload);
+    let cd_off = buf.pos();
+    buf.push_cdfh(
+        45,
+        0,
+        crc,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        name,
+        &ZipRawBuf::z64_extra(&[plen, plen, 0]),
+    );
+    let cd_size = buf.pos() - cd_off;
 
-    let cd_off = buf.len() as u64;
-    // CDFH with ZIP64 sentinels for uncomp, comp, offset
-    buf.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
-    buf.extend_from_slice(&45u16.to_le_bytes());
-    buf.extend_from_slice(&45u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&crc.to_le_bytes());
-    buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-    buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-    buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&28u16.to_le_bytes()); // 4 + 24
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-    buf.extend_from_slice(name);
-    buf.extend_from_slice(&0x0001u16.to_le_bytes());
-    buf.extend_from_slice(&24u16.to_le_bytes());
-    buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    buf.extend_from_slice(&(payload.len() as u64).to_le_bytes());
-    buf.extend_from_slice(&0u64.to_le_bytes());
-    let cd_size = (buf.len() as u64) - cd_off;
+    // ZIP64 EOCD + Locator + Classic EOCD with sentinels
+    let eocd64_off = buf.pos();
+    buf.u32(0x0606_4B50);
+    buf.u64(44);
+    for w in [45u16, 45] {
+        buf.u16(w);
+    }
+    for d in [0u32, 0] {
+        buf.u32(d);
+    }
+    for q in [1u64, 1, cd_size, cd_off] {
+        buf.u64(q);
+    }
+    buf.u32(0x0706_4B50);
+    buf.u32(0);
+    buf.u64(eocd64_off);
+    buf.u32(1);
+    buf.push_eocd(0xFFFF, 0xFFFF, 0xFFFF_FFFF, 0xFFFF_FFFF);
 
-    // ZIP64 EOCD
-    let eocd64_off = buf.len() as u64;
-    buf.extend_from_slice(&0x0606_4B50u32.to_le_bytes());
-    buf.extend_from_slice(&44u64.to_le_bytes());
-    buf.extend_from_slice(&45u16.to_le_bytes());
-    buf.extend_from_slice(&45u16.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&1u64.to_le_bytes());
-    buf.extend_from_slice(&1u64.to_le_bytes());
-    buf.extend_from_slice(&cd_size.to_le_bytes());
-    buf.extend_from_slice(&cd_off.to_le_bytes());
-
-    // ZIP64 EOCD Locator
-    buf.extend_from_slice(&0x0706_4B50u32.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&eocd64_off.to_le_bytes());
-    buf.extend_from_slice(&1u32.to_le_bytes());
-
-    // Classic EOCD with sentinels
-    buf.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
-    buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
-    buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
-    buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
-    buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
-    buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-    buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-
-    let arc = ZipArchive::open(&buf, &SheetLimits::default()).expect("open zip64");
+    let arc = ZipArchive::open(&buf.0, &SheetLimits::default()).expect("open zip64");
     assert_eq!(arc.entries().len(), 1);
     assert_eq!(arc.entries()[0].name, "hello.txt");
     assert_eq!(arc.read_entry(&arc.entries()[0]).unwrap(), payload);
@@ -1262,43 +1319,21 @@ fn sheet_table_source_integrates_with_sql_query_engine() {
 #[test]
 fn zip64_overflowing_local_header_offset_rejected_safely() {
     for bad_offset in [u64::MAX - 29, usize::MAX as u64 - 29, u64::MAX] {
-        let name = b"a.txt";
-        let mut buf = Vec::new();
-        let cd_off = 0u64;
-        // CDFH with ZIP64 sentinel for local_offset pointing to overflowing value.
-        buf.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
-        buf.extend_from_slice(&45u16.to_le_bytes());
-        buf.extend_from_slice(&45u16.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&12u16.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf.extend_from_slice(&0u32.to_le_bytes());
-        buf.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
-        buf.extend_from_slice(name);
-        buf.extend_from_slice(&0x0001u16.to_le_bytes());
-        buf.extend_from_slice(&8u16.to_le_bytes());
-        buf.extend_from_slice(&bad_offset.to_le_bytes());
-        let cd_size = buf.len() as u32;
+        let mut buf = ZipRawBuf::new();
+        buf.push_cdfh(
+            45,
+            0,
+            0,
+            0,
+            0,
+            0xFFFF_FFFF,
+            b"a.txt",
+            &ZipRawBuf::z64_extra(&[bad_offset]),
+        );
+        let cd_size = buf.pos() as u32;
+        buf.push_eocd(0, 1, cd_size, 0);
 
-        buf.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-        buf.extend_from_slice(&1u16.to_le_bytes());
-        buf.extend_from_slice(&1u16.to_le_bytes());
-        buf.extend_from_slice(&cd_size.to_le_bytes());
-        buf.extend_from_slice(&(cd_off as u32).to_le_bytes());
-        buf.extend_from_slice(&0u16.to_le_bytes());
-
-        let err = ZipArchive::open(&buf, &SheetLimits::default())
+        let err = ZipArchive::open(&buf.0, &SheetLimits::default())
             .err()
             .expect("overflowing local_offset must be rejected");
         assert!(matches!(err, SheetError::InvalidZip(_)), "got {err:?}");
@@ -1418,49 +1453,16 @@ fn zip_forged_large_deflate_header_fails_fast_without_prealloc_and_charges_budge
     let bogus = [0xFFu8, 0xFFu8];
     let claimed = 256u32 * 1024 * 1024;
 
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
-    buf.extend_from_slice(&20u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&8u16.to_le_bytes()); // DEFLATE
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes()); // crc
-    buf.extend_from_slice(&(bogus.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&claimed.to_le_bytes());
-    buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(name);
-    buf.extend_from_slice(&bogus);
+    let mut buf = ZipRawBuf::new();
+    buf.push_lfh(20, 8, 0, bogus.len() as u32, claimed, name, &[]);
+    buf.bytes(&bogus);
 
-    let cd_off = buf.len() as u32;
-    buf.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
-    buf.extend_from_slice(&20u16.to_le_bytes());
-    buf.extend_from_slice(&20u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&8u16.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&(bogus.len() as u32).to_le_bytes());
-    buf.extend_from_slice(&claimed.to_le_bytes());
-    buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(name);
-    let cd_size = (buf.len() as u32) - cd_off;
+    let cd_off = buf.pos() as u32;
+    buf.push_cdfh(20, 8, 0, bogus.len() as u32, claimed, 0, name, &[]);
+    let cd_size = (buf.pos() as u32) - cd_off;
+    buf.push_eocd(0, 1, cd_size, cd_off);
 
-    buf.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes());
-    buf.extend_from_slice(&1u16.to_le_bytes());
-    buf.extend_from_slice(&cd_size.to_le_bytes());
-    buf.extend_from_slice(&cd_off.to_le_bytes());
-    buf.extend_from_slice(&0u16.to_le_bytes());
-
-    let arc = ZipArchive::open(&buf, &SheetLimits::default()).unwrap();
+    let arc = ZipArchive::open(&buf.0, &SheetLimits::default()).unwrap();
     let err = arc.read_entry(&arc.entries()[0]).unwrap_err();
     assert!(matches!(err, SheetError::InvalidZip(_)), "got {err:?}");
 

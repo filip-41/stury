@@ -18,7 +18,7 @@ use crate::model::columnar::{
     ColumnVector, DynamicFilter, DynamicFilterSlot, LogicalType, MAX_VARIANT_DEPTH, MorselSource,
     OwnedBatch, ScanPredicate, SelectivityGate, StringView, VARIANT_EMPTY_METADATA, ValidityBitmap,
     VariantColumn, VariantMeta, VariantSubtreeEncoder, VectorBatch, apply_dynamic_filters_to_batch,
-    encode_col_row_into, eval_column_predicate, variant_enc,
+    encode_col_row_into, variant_enc,
 };
 use crate::model::decimal::fits_decimal_precision;
 
@@ -78,6 +78,7 @@ pub struct OrcWorkerState {
     dyn_gen: u64,
     dyn_pred: Option<Arc<ColumnPredicate>>,
     dyn_filters: Option<Arc<[Arc<DynamicFilter>]>>,
+    dyn_always_false: bool,
     dyn_gates: Vec<SelectivityGate>,
 }
 
@@ -87,7 +88,7 @@ pub struct OrcSource {
     file_meta: Arc<OrcFileMeta>,
     projection: Vec<usize>,
     logical_schema: Vec<LogicalType>,
-    predicates: Vec<ScanPredicate>,
+    predicates: ColumnPredicate,
     dynamic_filter: Option<Arc<DynamicFilterSlot>>,
     budget: Option<Arc<dyn BudgetAccount>>,
     target_parallelism: usize,
@@ -149,7 +150,7 @@ impl OrcSource {
             file_meta,
             projection,
             logical_schema,
-            predicates: opts.predicates,
+            predicates: ColumnPredicate::new(opts.predicates),
             dynamic_filter: opts.dynamic_filter,
             budget: opts.budget,
             target_parallelism: opts.target_parallelism,
@@ -226,7 +227,7 @@ impl OrcSource {
                 &self.file_meta,
                 idx,
                 &self.projection,
-                &self.predicates,
+                self.predicates.predicates(),
                 dyn_slice,
             ) {
                 let Ok(rows) = usize::try_from(self.file_meta.footer.stripes[idx].number_of_rows)
@@ -293,26 +294,8 @@ impl OrcSource {
             }
 
             // Apply pushed static predicates (post-projection column indices).
-            if !self.predicates.is_empty() {
-                for pred in &self.predicates {
-                    if let Some(col) = out.columns.get(pred.col) {
-                        eval_column_predicate(
-                            col,
-                            &pred.op,
-                            out.sel.as_deref(),
-                            out.raw_len,
-                            &mut state.sel_a,
-                        );
-                        let empty = state.sel_a.is_empty();
-                        match &mut out.sel {
-                            Some(dst) => core::mem::swap(dst, &mut state.sel_a),
-                            None => out.sel = Some(core::mem::take(&mut state.sel_a)),
-                        }
-                        if empty {
-                            break;
-                        }
-                    }
-                }
+            if !self.predicates.predicates().is_empty() {
+                self.predicates.apply_to_batch(out, &mut state.sel_a);
                 if out.is_empty() {
                     continue;
                 }
@@ -320,50 +303,31 @@ impl OrcSource {
 
             // Apply dynamic filters (post-projection column indices).
             if let Some(slot) = &self.dynamic_filter {
-                if slot.is_always_false() {
+                if slot.refresh_all(
+                    &mut state.dyn_gen,
+                    &mut state.dyn_pred,
+                    &mut state.dyn_filters,
+                    &mut state.dyn_always_false,
+                ) {
+                    state.dyn_gates.clear();
+                }
+                if state.dyn_always_false {
                     morsel.decoded = None;
                     morsel.row_offset = morsel.total_rows;
                     return Ok(false);
                 }
-                let g = slot.generation();
-                if g != 0 {
-                    if g != state.dyn_gen {
-                        state.dyn_filters = slot.filters_snapshot();
-                        state.dyn_pred = slot.snapshot();
-                        state.dyn_gen = g;
-                        state.dyn_gates.clear();
-                    }
-                    if let Some(filters) = &state.dyn_filters {
-                        apply_dynamic_filters_to_batch(
-                            filters,
-                            out,
-                            &mut state.sel_b,
-                            &mut state.dyn_gates,
-                        );
-                    } else if let Some(pred) = &state.dyn_pred {
-                        for p in pred.predicates() {
-                            if let Some(col) = out.columns.get(p.col) {
-                                eval_column_predicate(
-                                    col,
-                                    &p.op,
-                                    out.sel.as_deref(),
-                                    out.raw_len,
-                                    &mut state.sel_b,
-                                );
-                                let empty = state.sel_b.is_empty();
-                                match &mut out.sel {
-                                    Some(dst) => core::mem::swap(dst, &mut state.sel_b),
-                                    None => out.sel = Some(core::mem::take(&mut state.sel_b)),
-                                }
-                                if empty {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if out.is_empty() {
-                        continue;
-                    }
+                if let Some(filters) = &state.dyn_filters {
+                    apply_dynamic_filters_to_batch(
+                        filters,
+                        out,
+                        &mut state.sel_b,
+                        &mut state.dyn_gates,
+                    );
+                } else if let Some(pred) = &state.dyn_pred {
+                    pred.apply_to_batch(out, &mut state.sel_b);
+                }
+                if out.is_empty() {
+                    continue;
                 }
             }
             return Ok(true);
@@ -1085,6 +1049,42 @@ impl<'a> StripeDecodeCtx<'a> {
         Ok(make_col_vec(lt, data, validity))
     }
 
+    #[inline(always)]
+    fn alloc_string_views(&self, rows: usize) -> Result<Vec<StringView>, OrcError> {
+        let view_bytes = rows
+            .checked_mul(core::mem::size_of::<StringView>())
+            .ok_or(OrcError::OutOfMemory)?;
+        self.lease
+            .borrow_mut()
+            .try_grow_or(view_bytes, OrcError::OutOfMemory)?;
+        let mut views = Vec::new();
+        views
+            .try_reserve_exact(rows)
+            .map_err(|_| OrcError::OutOfMemory)?;
+        Ok(views)
+    }
+
+    #[inline(always)]
+    fn finish_string_view_col(
+        &self,
+        logical_type: LogicalType,
+        views: Vec<StringView>,
+        out_buf: Vec<u8>,
+        validity: Option<ValidityBitmap>,
+    ) -> Result<ColumnVector<'static>, OrcError> {
+        let mut buffers = BufferBackingList::default();
+        if !out_buf.is_empty() {
+            let backing = BufferBacking::from_vec_with_budget(out_buf, self.budget)
+                .ok_or(OrcError::OutOfMemory)?;
+            buffers.push(backing);
+        }
+        Ok(make_col_vec(
+            logical_type,
+            ColumnData::StringView { views, buffers },
+            validity,
+        ))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn decode_string_or_binary(
         &self,
@@ -1165,16 +1165,7 @@ impl<'a> StripeDecodeCtx<'a> {
 
             // Zero-copy DICTIONARY_V2: store dictionary bytes ONCE in a budget-tracked
             // `BufferBacking` and point every >12 B `StringView` directly into it.
-            let view_bytes = rows
-                .checked_mul(core::mem::size_of::<StringView>())
-                .ok_or(OrcError::OutOfMemory)?;
-            self.lease
-                .borrow_mut()
-                .try_grow_or(view_bytes, OrcError::OutOfMemory)?;
-            let mut views = Vec::new();
-            views
-                .try_reserve_exact(rows)
-                .map_err(|_| OrcError::OutOfMemory)?;
+            let mut views = self.alloc_string_views(rows)?;
             let mut need_dict_buf = false;
             if non_null > 0 {
                 let idx_raw = self
@@ -1209,36 +1200,21 @@ impl<'a> StripeDecodeCtx<'a> {
                 views.resize(rows, StringView::new_inline(&[]));
             }
 
-            let mut buffers = BufferBackingList::default();
-            if need_dict_buf {
-                let mut owned = Vec::new();
-                owned
-                    .try_reserve_exact(dict_data.len())
+            let owned = if need_dict_buf {
+                let mut buf = Vec::new();
+                buf.try_reserve_exact(dict_data.len())
                     .map_err(|_| OrcError::OutOfMemory)?;
-                owned.extend_from_slice(dict_data);
-                let backing = BufferBacking::from_vec_with_budget(owned, self.budget)
-                    .ok_or(OrcError::OutOfMemory)?;
-                buffers.push(backing);
-            }
-            return Ok(make_col_vec(
-                base_lt,
-                ColumnData::StringView { views, buffers },
-                validity,
-            ));
+                buf.extend_from_slice(dict_data);
+                buf
+            } else {
+                Vec::new()
+            };
+            return self.finish_string_view_col(base_lt, views, owned, validity);
         }
 
         // Direct / DirectV2 (also covers Dictionary-free Binary)
-        let view_bytes = rows
-            .checked_mul(core::mem::size_of::<StringView>())
-            .ok_or(OrcError::OutOfMemory)?;
-        self.lease
-            .borrow_mut()
-            .try_grow_or(view_bytes, OrcError::OutOfMemory)?;
+        let mut views = self.alloc_string_views(rows)?;
         let mut out_buf = Vec::new();
-        let mut views = Vec::new();
-        views
-            .try_reserve_exact(rows)
-            .map_err(|_| OrcError::OutOfMemory)?;
         if non_null > 0 {
             let data_raw = self
                 .stream(type_id, StreamKind::Data)
@@ -1274,17 +1250,7 @@ impl<'a> StripeDecodeCtx<'a> {
         } else {
             views.resize(rows, StringView::new_inline(&[]));
         }
-        let mut buffers = BufferBackingList::default();
-        if !out_buf.is_empty() {
-            let backing = BufferBacking::from_vec_with_budget(out_buf, self.budget)
-                .ok_or(OrcError::OutOfMemory)?;
-            buffers.push(backing);
-        }
-        Ok(make_col_vec(
-            base_lt,
-            ColumnData::StringView { views, buffers },
-            validity,
-        ))
+        self.finish_string_view_col(base_lt, views, out_buf, validity)
     }
 
     fn decode_union(
@@ -1580,16 +1546,11 @@ fn expand_struct_child(
                     0
                 });
             }
-            let mut out = gather_col(&make_col_vec(lt, other, None), &sel);
+            let mut out = make_col_vec(lt, other, None);
+            out.compact_by_sel(&sel);
             out.set_validity_and_absent(Some(final_valid), None);
             return Ok(out);
         }
     };
     Ok(make_col_vec(lt, data, Some(final_valid)))
-}
-
-fn gather_col(col: &ColumnVector<'static>, sel: &[u32]) -> ColumnVector<'static> {
-    let mut c = col.clone();
-    c.compact_by_sel(sel);
-    c
 }

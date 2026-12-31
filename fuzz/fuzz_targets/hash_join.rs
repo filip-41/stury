@@ -14,18 +14,6 @@ use stury::model::columnar::{
 };
 use stury_fuzz::{encode_variant_scalar, flatten_rows};
 
-fn decode_variant_framed(framed: &[u8]) -> Option<(&[u8], &[u8])> {
-    if framed.len() < 4 {
-        return None;
-    }
-    let meta_len = u32::from_le_bytes([framed[0], framed[1], framed[2], framed[3]]) as usize;
-    let rest = framed.get(4..)?;
-    if meta_len > rest.len() {
-        return None;
-    }
-    Some(rest.split_at(meta_len))
-}
-
 #[derive(Arbitrary, Clone, Copy, Debug)]
 enum FuzzKeyType {
     Int64,
@@ -135,8 +123,10 @@ fn scalar_key_eq(a: &ScalarValue, b: &ScalarValue, null_eq: bool) -> Option<bool
             }
             (ScalarValue::Variant(fa), ScalarValue::Variant(fb)) => {
                 match (
-                    decode_variant_framed(fa).and_then(|(m, r)| VariantRef::decode(m, r)),
-                    decode_variant_framed(fb).and_then(|(m, r)| VariantRef::decode(m, r)),
+                    a.variant_parts()
+                        .and_then(|(m, r)| VariantRef::decode(m, r)),
+                    b.variant_parts()
+                        .and_then(|(m, r)| VariantRef::decode(m, r)),
                 ) {
                     (Some(va), Some(vb)) => va.cmp_jq_total(&vb) == Ordering::Equal,
                     _ => fa == fb,
@@ -167,8 +157,7 @@ fn row_pair_match(
 
 fn canonicalize_scalar(s: &ScalarValue, variant_delim: bool) -> String {
     let decoded;
-    let s = if let ScalarValue::Variant(framed) = s
-        && let Some((m, r)) = decode_variant_framed(framed)
+    let s = if let Some((m, r)) = s.variant_parts()
         && let Some(v) = VariantRef::decode(m, r)
     {
         decoded = v.to_scalar(r, true);

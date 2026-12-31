@@ -1382,35 +1382,51 @@ mod tests {
         (buf, nodes)
     }
 
+    fn css_desc_plan(tag: &str, html_ci: bool, filter: Option<NavPred>) -> NavPlan {
+        let mut ops = vec![
+            NavOp::Root,
+            NavOp::Step {
+                axis: NavAxis::Descendant,
+                test: NodeTest::element(None, true, Some(String::from(tag)), html_ci),
+            },
+        ];
+        if let Some(pred) = filter {
+            ops.push(NavOp::Filter(pred));
+        }
+        NavPlan::with_ops(NavDialect::Css, ops)
+    }
+
+    fn eval_nodes_len(tape: &TreeTape<'_>, plan: &NavPlan, opts: &NavOptions) -> usize {
+        crate::engine::nav::eval_plan(tape, plan, opts)
+            .unwrap()
+            .value
+            .as_nodes()
+            .unwrap()
+            .len()
+    }
+
     #[test]
     fn css_nth_child_cached_and_step_limit_enforced() {
         let items: Vec<TestElem<'_>> = vec![(b"item", node_ns::NONE, &[]); 500];
         let (buf, nodes) = make_elem_tape(&items);
         let tape = TreeTape::from_parallel_parts(&buf, nodes, Vec::new(), Vec::new(), 0);
 
-        let mut plan = NavPlan::with_ops(
-            NavDialect::Css,
-            vec![
-                NavOp::Root,
-                NavOp::Step {
-                    axis: NavAxis::Descendant,
-                    test: NodeTest::element(None, true, Some(String::from("item")), false),
-                },
-                NavOp::Filter(NavPred::CssPseudo(CssPseudo::NthChild {
-                    a: 2,
-                    b: 0,
-                    from_end: false,
-                    of_filter: None,
-                })),
-            ],
+        let mut plan = css_desc_plan(
+            "item",
+            false,
+            Some(NavPred::CssPseudo(CssPseudo::NthChild {
+                a: 2,
+                b: 0,
+                from_end: false,
+                of_filter: None,
+            })),
         );
         plan.order = NavResultOrder::DedupDocOrder;
         let opts = NavOptions {
             max_steps: 4_000,
             ..NavOptions::default()
         };
-        let res = crate::engine::nav::eval_plan(&tape, &plan, &opts).unwrap();
-        assert_eq!(res.value.as_nodes().unwrap().len(), 250);
+        assert_eq!(eval_nodes_len(&tape, &plan, &opts), 250);
 
         let tiny = NavOptions {
             max_steps: 20,
@@ -1447,75 +1463,32 @@ mod tests {
             ..NavOptions::default()
         };
 
-        let div_plan = NavPlan::with_ops(
-            NavDialect::Css,
-            vec![
-                NavOp::Root,
-                NavOp::Step {
-                    axis: NavAxis::Descendant,
-                    test: NodeTest::element(None, true, Some(String::from("div")), true),
-                },
-                NavOp::Filter(NavPred::AttrMatch {
-                    name: NameTest::new(None, false, Some(String::from("viewbox")), true),
-                    op: AttrOp::Eq,
-                    value: String::from("1"),
-                    case: AttrCase::HtmlAuto,
-                }),
-            ],
+        let div_plan = css_desc_plan(
+            "div",
+            true,
+            Some(NavPred::AttrMatch {
+                name: NameTest::new(None, false, Some(String::from("viewbox")), true),
+                op: AttrOp::Eq,
+                value: String::from("1"),
+                case: AttrCase::HtmlAuto,
+            }),
         );
-        assert_eq!(
-            crate::engine::nav::eval_plan(&tape, &div_plan, &html_opts)
-                .unwrap()
-                .value
-                .as_nodes()
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(eval_nodes_len(&tape, &div_plan, &html_opts), 1);
 
-        let svg_wrong = NavPlan::with_ops(
-            NavDialect::Css,
-            vec![
-                NavOp::Root,
-                NavOp::Step {
-                    axis: NavAxis::Descendant,
-                    test: NodeTest::element(None, true, Some(String::from("lineargradient")), true),
-                },
-            ],
-        );
-        assert!(
-            crate::engine::nav::eval_plan(&tape, &svg_wrong, &html_opts)
-                .unwrap()
-                .value
-                .as_nodes()
-                .unwrap()
-                .is_empty()
-        );
+        let svg_wrong = css_desc_plan("lineargradient", true, None);
+        assert_eq!(eval_nodes_len(&tape, &svg_wrong, &html_opts), 0);
 
-        let svg_exact = NavPlan::with_ops(
-            NavDialect::Css,
-            vec![
-                NavOp::Root,
-                NavOp::Step {
-                    axis: NavAxis::Descendant,
-                    test: NodeTest::element(None, true, Some(String::from("linearGradient")), true),
-                },
-                NavOp::Filter(NavPred::AttrMatch {
-                    name: NameTest::new(None, false, Some(String::from("viewbox")), true),
-                    op: AttrOp::Exists,
-                    value: String::new(),
-                    case: AttrCase::HtmlAuto,
-                }),
-            ],
+        let svg_exact = css_desc_plan(
+            "linearGradient",
+            true,
+            Some(NavPred::AttrMatch {
+                name: NameTest::new(None, false, Some(String::from("viewbox")), true),
+                op: AttrOp::Exists,
+                value: String::new(),
+                case: AttrCase::HtmlAuto,
+            }),
         );
-        assert!(
-            crate::engine::nav::eval_plan(&tape, &svg_exact, &html_opts)
-                .unwrap()
-                .value
-                .as_nodes()
-                .unwrap()
-                .is_empty()
-        );
+        assert_eq!(eval_nodes_len(&tape, &svg_exact, &html_opts), 0);
     }
 
     #[test]

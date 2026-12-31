@@ -320,27 +320,6 @@ fn is_html_block_type1_start(rest: &str) -> bool {
     false
 }
 
-/// Checks if `line` contains any case-insensitive CommonMark 0.31.2 Type 1 end tag
-/// (`</pre>`, `</script>`, `</style>`, `</textarea>` — cross-tag close allowed).
-#[inline]
-fn contains_html_block_type1_end(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while let Some(rel) = kern_md::memchr_byte(b'<', &bytes[i..]) {
-        let p = i + rel;
-        if bytes.get(p + 1) == Some(&b'/') {
-            let after = &bytes[p + 2..];
-            for tag in [b"pre>".as_slice(), b"script>", b"style>", b"textarea>"] {
-                if after.len() >= tag.len() && after[..tag.len()].eq_ignore_ascii_case(tag) {
-                    return true;
-                }
-            }
-        }
-        i = p + 1;
-    }
-    false
-}
-
 #[inline]
 fn is_html_block_type6_start(rest: &str) -> bool {
     let Some(after_lt) = rest.strip_prefix('<') else {
@@ -405,7 +384,7 @@ impl HtmlBlockType {
             return Some((Self::Type2, closes));
         }
         if is_html_block_type1_start(rest) {
-            let closes = contains_html_block_type1_end(rest);
+            let closes = html_end_bytes(Self::Type1, rest.as_bytes());
             return Some((Self::Type1, closes));
         }
         if rest.starts_with("<?") {
@@ -436,11 +415,9 @@ impl HtmlBlockType {
     #[inline]
     pub(super) fn is_end(self, line: &str) -> bool {
         match self {
-            Self::Type1 => contains_html_block_type1_end(line),
-            Self::Type2 => line.contains("-->"),
-            Self::Type3 => line.contains("?>"),
-            Self::Type4 => line.contains('>'),
-            Self::Type5 => line.contains("]]>"),
+            Self::Type1 | Self::Type2 | Self::Type3 | Self::Type4 | Self::Type5 => {
+                html_end_bytes(self, line.as_bytes())
+            }
             Self::Type6 | Self::Type7 => is_blank(line),
         }
     }
@@ -546,7 +523,7 @@ fn parse_fence_open_at(line: &str, start_col: usize) -> Option<(u8, usize, usize
         return None;
     }
     let info = &rest[len..];
-    if ch == b'`' && kern_md::memchr_byte(b'`', info.as_bytes()).is_some() {
+    if ch == b'`' && memchr::memchr(b'`', info.as_bytes()).is_some() {
         return None;
     }
     Some((ch, len, cols, info))
@@ -687,6 +664,20 @@ fn strip_indent_cols_cow_counted<'a>(
                 other => Cow::Owned(other.into_owned()),
             };
             (out, consumed)
+        }
+    }
+}
+
+#[inline(always)]
+fn map_cow_str<'a, T, F>(cur: Cow<'a, str>, f: F) -> (Cow<'a, str>, T)
+where
+    F: for<'b> FnOnce(&'b str) -> (Cow<'b, str>, T),
+{
+    match cur {
+        Cow::Borrowed(s) => f(s),
+        Cow::Owned(s) => {
+            let (sub, extra) = f(&s);
+            (Cow::Owned(sub.into_owned()), extra)
         }
     }
 }
@@ -983,7 +974,7 @@ pub(super) fn split_table_row<'a>(line: &'a str) -> Vec<Cow<'a, str>> {
         s = before;
     }
     let bytes = s.as_bytes();
-    if kern_md::memchr_byte(b'\\', bytes).is_none() {
+    if memchr::memchr(b'\\', bytes).is_none() {
         return s.split('|').map(|c| Cow::Borrowed(c.trim())).collect();
     }
     // Split on unescaped `|` bytes per GFM §4.10 (`cmark-gfm`): ONLY `\|` escapes a pipe,
@@ -1026,7 +1017,7 @@ fn push_unescaped_table_pipes(cell: &str, out: &mut String) {
     let bytes = cell.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
-    while let Some(rel) = kern_md::memchr_byte(b'\\', &bytes[i..]) {
+    while let Some(rel) = memchr::memchr(b'\\', &bytes[i..]) {
         let pos = i + rel;
         if bytes.get(pos + 1) == Some(&b'|') {
             out.push_str(&cell[start..pos]);
@@ -1132,12 +1123,10 @@ pub(super) fn split_fence_info_fast(info: &str) -> Option<(&str, &str)> {
         return Some(("", ""));
     }
     let bytes = trimmed.as_bytes();
-    if kern_md::memchr3_byte(b'\\', b'&', 0, bytes).is_some()
-        || kern_md::memchr_byte(b',', bytes).is_some()
-    {
+    if memchr::memchr3(b'\\', b'&', 0, bytes).is_some() || memchr::memchr(b',', bytes).is_some() {
         return None;
     }
-    match kern_md::memchr2_byte(b' ', b'\t', bytes) {
+    match memchr::memchr2(b' ', b'\t', bytes) {
         Some(ws) => Some((&trimmed[..ws], trimmed[ws..].trim_matches([' ', '\t']))),
         None => Some((trimmed, "")),
     }
@@ -2202,6 +2191,28 @@ impl BlockMachineCore {
         }
     }
 
+    #[inline(always)]
+    fn close_leaf_at_last(&mut self, sink: &mut dyn BlockSink) -> Result<(), MarkdownError> {
+        let (end_b, end_l) = (self.last_end_byte, self.last_end_line);
+        self.close_leaf(sink, end_b, end_l)
+    }
+
+    #[inline(always)]
+    fn begin_block(&mut self, sink: &mut dyn BlockSink) -> Result<(), MarkdownError> {
+        self.close_leaf_at_last(sink)?;
+        self.fresh_bq_id = None;
+        self.fresh_list_item_id = None;
+        self.mark_item_saw_content(sink);
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn finish_line(&mut self, meta: LineMeta) -> Result<(), MarkdownError> {
+        self.last_end_byte = meta.byte_end;
+        self.last_end_line = meta.line_num;
+        Ok(())
+    }
+
     fn feed_line(
         &mut self,
         sink: &mut dyn BlockSink,
@@ -2221,35 +2232,22 @@ impl BlockMachineCore {
                 ActiveLeaf::FencedCode { strip_indent, .. } => {
                     let stripped = strip_indent_cols(line, 0, *strip_indent as usize);
                     sink.on_fence_line(&stripped, meta)?;
-                    self.last_end_byte = meta.byte_end;
-                    self.last_end_line = meta.line_num;
-                    return Ok(());
                 }
                 ActiveLeaf::HtmlBlock { kind }
                     if !matches!(kind, HtmlBlockType::Type6 | HtmlBlockType::Type7) =>
                 {
                     sink.on_html_block_line(line, meta)?;
-                    self.last_end_byte = meta.byte_end;
-                    self.last_end_line = meta.line_num;
-                    return Ok(());
                 }
                 ActiveLeaf::IndentedCode { trailing_blank } => {
                     *trailing_blank = true;
                     let stripped = strip_indent_cols(line, 0, 4);
                     sink.on_indented_code_line(&stripped, meta)?;
-                    self.last_end_byte = meta.byte_end;
-                    self.last_end_line = meta.line_num;
-                    return Ok(());
                 }
                 _ => {
-                    let end_b = self.last_end_byte;
-                    let end_l = self.last_end_line;
-                    self.close_leaf(sink, end_b, end_l)?;
-                    self.last_end_byte = meta.byte_end;
-                    self.last_end_line = meta.line_num;
-                    return Ok(());
+                    self.close_leaf_at_last(sink)?;
                 }
             }
+            return self.finish_line(meta);
         }
 
         // Phase 1: Match open containers down `self.containers`.
@@ -2421,61 +2419,37 @@ impl BlockMachineCore {
                         let stripped = strip_indent_cols(&cur, col, strip_indent as usize);
                         sink.on_fence_line(&stripped, meta)?;
                     }
-                    self.last_end_byte = meta.byte_end;
-                    self.last_end_line = meta.line_num;
-                    return Ok(());
+                    return self.finish_line(meta);
                 }
                 ActiveLeaf::HtmlBlock { kind } => {
                     if matches!(kind, HtmlBlockType::Type6 | HtmlBlockType::Type7) && rem_blank {
-                        let end_b = self.last_end_byte;
-                        let end_l = self.last_end_line;
-                        self.close_leaf(sink, end_b, end_l)?;
+                        self.close_leaf_at_last(sink)?;
                     } else {
                         sink.on_html_block_line(&cur, meta)?;
                         if kind.is_end(&cur) {
                             self.leaf = ActiveLeaf::None;
                             sink.on_html_block_close(meta.byte_end, meta.line_num)?;
                         }
-                        self.last_end_byte = meta.byte_end;
-                        self.last_end_line = meta.line_num;
-                        return Ok(());
+                        return self.finish_line(meta);
                     }
                 }
                 ActiveLeaf::IndentedCode { .. } => {
-                    if rem_blank {
+                    if rem_blank || leading_spaces_at(&cur, col).0 >= 4 {
                         let stripped = strip_indent_cols(&cur, col, 4);
                         sink.on_indented_code_line(&stripped, meta)?;
                         self.leaf = ActiveLeaf::IndentedCode {
-                            trailing_blank: true,
+                            trailing_blank: rem_blank,
                         };
-                        self.last_end_byte = meta.byte_end;
-                        self.last_end_line = meta.line_num;
-                        return Ok(());
+                        return self.finish_line(meta);
                     }
-                    if leading_spaces_at(&cur, col).0 >= 4 {
-                        let stripped = strip_indent_cols(&cur, col, 4);
-                        sink.on_indented_code_line(&stripped, meta)?;
-                        self.leaf = ActiveLeaf::IndentedCode {
-                            trailing_blank: false,
-                        };
-                        self.last_end_byte = meta.byte_end;
-                        self.last_end_line = meta.line_num;
-                        return Ok(());
-                    }
-                    let end_b = self.last_end_byte;
-                    let end_l = self.last_end_line;
-                    self.close_leaf(sink, end_b, end_l)?;
+                    self.close_leaf_at_last(sink)?;
                 }
                 ActiveLeaf::Table => {
                     if !rem_blank && !is_non_para_block_interrupt_at(&cur, col) {
                         sink.on_table_row(&cur, meta)?;
-                        self.last_end_byte = meta.byte_end;
-                        self.last_end_line = meta.line_num;
-                        return Ok(());
+                        return self.finish_line(meta);
                     }
-                    let end_b = self.last_end_byte;
-                    let end_l = self.last_end_line;
-                    self.close_leaf(sink, end_b, end_l)?;
+                    self.close_leaf_at_last(sink)?;
                 }
                 ActiveLeaf::None | ActiveLeaf::Paragraph { .. } => {}
             }
@@ -2485,9 +2459,7 @@ impl BlockMachineCore {
         if all_matched && rem_blank {
             self.fresh_bq_id = None;
             self.fresh_list_item_id = None;
-            let end_b = self.last_end_byte;
-            let end_l = self.last_end_line;
-            self.close_leaf(sink, end_b, end_l)?;
+            self.close_leaf_at_last(sink)?;
             let n = self.containers.len();
             if n >= 2
                 && matches!(self.containers[n - 1].kind, ContainerKind::ListItem { .. })
@@ -2498,9 +2470,7 @@ impl BlockMachineCore {
             {
                 *pending_blank_between_items = true;
             }
-            self.last_end_byte = meta.byte_end;
-            self.last_end_line = meta.line_num;
-            return Ok(());
+            return self.finish_line(meta);
         }
 
         // Check lazy continuation for Paragraph before closing unmatched containers.
@@ -2525,16 +2495,13 @@ impl BlockMachineCore {
             && !starts_pipe_table
         {
             self.feed_paragraph_line(sink, &cur, col, meta)?;
-            self.last_end_byte = meta.byte_end;
-            self.last_end_line = meta.line_num;
-            return Ok(());
+            return self.finish_line(meta);
         }
 
         // Close unmatched leaf + containers.
         if !all_matched {
             let end_b = self.last_end_byte;
-            let end_l = self.last_end_line;
-            self.close_leaf(sink, end_b, end_l)?;
+            self.close_leaf_at_last(sink)?;
             // If next line starts a matching list item directly under the deepest matched List,
             // keep that List open; otherwise pop it.
             let mut keep = matched;
@@ -2600,9 +2567,7 @@ impl BlockMachineCore {
                     self.has_prev_para = false;
                     self.ref_buf.clear();
                     sink.on_setext_heading(self.container_depth, lvl, meta)?;
-                    self.last_end_byte = meta.byte_end;
-                    self.last_end_line = meta.line_num;
-                    return Ok(());
+                    return self.finish_line(meta);
                 }
                 if sink.wants_ref_defs() && self.ref_buf.awaiting_dest {
                     let buffered = core::mem::take(&mut self.ref_buf.lines);
@@ -2614,9 +2579,7 @@ impl BlockMachineCore {
                     self.leaf = ActiveLeaf::None;
                     self.has_prev_para = false;
                     sink.on_setext_heading(self.container_depth, lvl, meta)?;
-                    self.last_end_byte = meta.byte_end;
-                    self.last_end_line = meta.line_num;
-                    return Ok(());
+                    return self.finish_line(meta);
                 }
             }
 
@@ -2639,51 +2602,30 @@ impl BlockMachineCore {
                 self.fresh_list_item_id = None;
                 sink.on_table_open(self.container_depth, &cur, prev_meta)?;
                 sink.on_table_row(&self.prev_para_buf, prev_meta)?;
-                self.last_end_byte = meta.byte_end;
-                self.last_end_line = meta.line_num;
-                return Ok(());
+                return self.finish_line(meta);
             }
 
             // 3. Thematic break (checked BEFORE ListItem so `- - -` never adds depth!).
             if lead <= 3 && is_thematic_break_at(&cur, col) {
-                let end_b = self.last_end_byte;
-                let end_l = self.last_end_line;
-                self.close_leaf(sink, end_b, end_l)?;
-                self.fresh_bq_id = None;
-                self.fresh_list_item_id = None;
-                self.mark_item_saw_content(sink);
+                self.begin_block(sink)?;
                 sink.on_thematic_break(self.container_depth, meta)?;
-                self.last_end_byte = meta.byte_end;
-                self.last_end_line = meta.line_num;
-                return Ok(());
+                return self.finish_line(meta);
             }
 
             // 4. ATX heading.
             if lead <= 3
                 && let Some((lvl, content, title_off)) = parse_atx_heading_with_off_at(&cur, col)
             {
-                let end_b = self.last_end_byte;
-                let end_l = self.last_end_line;
-                self.close_leaf(sink, end_b, end_l)?;
-                self.fresh_bq_id = None;
-                self.fresh_list_item_id = None;
-                self.mark_item_saw_content(sink);
+                self.begin_block(sink)?;
                 sink.on_atx_heading(self.container_depth, lvl, content, title_off, meta)?;
-                self.last_end_byte = meta.byte_end;
-                self.last_end_line = meta.line_num;
-                return Ok(());
+                return self.finish_line(meta);
             }
 
             // 5. Fenced code block.
             if lead <= 3
                 && let Some((fc, flen, findent, info)) = parse_fence_open_at(&cur, col)
             {
-                let end_b = self.last_end_byte;
-                let end_l = self.last_end_line;
-                self.close_leaf(sink, end_b, end_l)?;
-                self.fresh_bq_id = None;
-                self.fresh_list_item_id = None;
-                self.mark_item_saw_content(sink);
+                self.begin_block(sink)?;
                 sink.on_fence_open(
                     self.container_depth,
                     &self.containers,
@@ -2698,30 +2640,21 @@ impl BlockMachineCore {
                     fence_len: flen as u32,
                     strip_indent: findent as u16,
                 };
-                self.last_end_byte = meta.byte_end;
-                self.last_end_line = meta.line_num;
-                return Ok(());
+                return self.finish_line(meta);
             }
 
             // 6. HTML Block Types 1..=7 (Type 7 forbidden when interrupting a paragraph).
             if lead <= 3
                 && let Some((hkind, closes)) = HtmlBlockType::match_start_at(&cur, col, !in_para)
             {
-                let end_b = self.last_end_byte;
-                let end_l = self.last_end_line;
-                self.close_leaf(sink, end_b, end_l)?;
-                self.fresh_bq_id = None;
-                self.fresh_list_item_id = None;
-                self.mark_item_saw_content(sink);
+                self.begin_block(sink)?;
                 sink.on_html_block_open(self.container_depth, hkind, &cur, meta)?;
                 if closes {
                     sink.on_html_block_close(meta.byte_end, meta.line_num)?;
                 } else {
                     self.leaf = ActiveLeaf::HtmlBlock { kind: hkind };
                 }
-                self.last_end_byte = meta.byte_end;
-                self.last_end_line = meta.line_num;
-                return Ok(());
+                return self.finish_line(meta);
             }
 
             // 7. GFM Footnote definition container (`[^label]:`, interrupts paragraph).
@@ -2729,12 +2662,7 @@ impl BlockMachineCore {
                 && let Some((lbl, after_colon, after_colon_col)) =
                     parse_footnote_def_start_at(&cur, col)
             {
-                let end_b = self.last_end_byte;
-                let end_l = self.last_end_line;
-                self.close_leaf(sink, end_b, end_l)?;
-                self.fresh_bq_id = None;
-                self.fresh_list_item_id = None;
-                self.mark_item_saw_content(sink);
+                self.begin_block(sink)?;
                 self.push_container(sink, ContainerKind::FootnoteDef, lbl, meta)?;
                 let (ws_cols, ws_idx) = leading_spaces_at(after_colon, after_colon_col);
                 cur = Cow::Owned(String::from(&after_colon[ws_idx..]));
@@ -2744,25 +2672,13 @@ impl BlockMachineCore {
 
             // 8. Blockquote container.
             if lead <= 3 && strip_blockquote_prefix_at(&cur, col).is_some() {
-                let end_b = self.last_end_byte;
-                let end_l = self.last_end_line;
-                self.close_leaf(sink, end_b, end_l)?;
-                self.fresh_bq_id = None;
-                self.fresh_list_item_id = None;
-                self.mark_item_saw_content(sink);
+                self.begin_block(sink)?;
                 let bq_id = self.push_container(sink, ContainerKind::BlockQuote, "", meta)?;
                 if self.container_depth == 1 {
                     self.fresh_bq_id = Some(bq_id);
                 }
-                let (next_cur, next_col) = match cur {
-                    Cow::Borrowed(s) => strip_blockquote_prefix_at(s, col).unwrap(),
-                    Cow::Owned(s) => {
-                        let (sub, nc) = strip_blockquote_prefix_at(&s, col).unwrap();
-                        (Cow::Owned(sub.into_owned()), nc)
-                    }
-                };
-                cur = next_cur;
-                col = next_col;
+                (cur, col) =
+                    map_cow_str(cur, |s: &str| strip_blockquote_prefix_at(s, col).unwrap());
                 continue;
             }
 
@@ -2773,10 +2689,7 @@ impl BlockMachineCore {
                 let item_empty = is_blank(&cur[m.marker_end_idx..]);
                 let can_interrupt = !in_para || (!item_empty && (!m.ordered || m.start == 1));
                 if can_interrupt {
-                    let end_b = self.last_end_byte;
-                    let end_l = self.last_end_line;
-                    self.close_leaf(sink, end_b, end_l)?;
-                    self.mark_item_saw_content(sink);
+                    self.begin_block(sink)?;
                     // Reuse matching open List at top of stack if present.
                     let reuse_list = self.containers.last().is_some_and(|f| {
                         matches!(
@@ -2818,48 +2731,26 @@ impl BlockMachineCore {
                         "",
                         meta,
                     )?;
-                    self.fresh_bq_id = None;
                     self.fresh_list_item_id = Some(item_id);
-                    let (next_cur, next_col) = match cur {
-                        Cow::Borrowed(s) => {
-                            if m.strip_one_col {
-                                let (sub, consumed) = strip_indent_cols_counted(
-                                    &s[m.marker_end_idx..],
-                                    m.marker_end_col,
-                                    1,
-                                );
-                                (sub, m.marker_end_col + consumed)
-                            } else {
-                                (Cow::Borrowed(&s[m.after_idx..]), m.next_col)
-                            }
+                    (cur, col) = map_cow_str(cur, |s: &str| {
+                        if m.strip_one_col {
+                            let (sub, consumed) = strip_indent_cols_counted(
+                                &s[m.marker_end_idx..],
+                                m.marker_end_col,
+                                1,
+                            );
+                            (sub, m.marker_end_col + consumed)
+                        } else {
+                            (Cow::Borrowed(&s[m.after_idx..]), m.next_col)
                         }
-                        Cow::Owned(s) => {
-                            if m.strip_one_col {
-                                let (sub, consumed) = strip_indent_cols_counted(
-                                    &s[m.marker_end_idx..],
-                                    m.marker_end_col,
-                                    1,
-                                );
-                                (Cow::Owned(sub.into_owned()), m.marker_end_col + consumed)
-                            } else {
-                                (Cow::Owned(String::from(&s[m.after_idx..])), m.next_col)
-                            }
-                        }
-                    };
-                    cur = next_cur;
-                    col = next_col;
+                    });
                     continue;
                 }
             }
 
             // 10. Indented code block (cannot interrupt an open Paragraph).
             if !in_para && lead >= 4 {
-                let end_b = self.last_end_byte;
-                let end_l = self.last_end_line;
-                self.close_leaf(sink, end_b, end_l)?;
-                self.fresh_bq_id = None;
-                self.fresh_list_item_id = None;
-                self.mark_item_saw_content(sink);
+                self.begin_block(sink)?;
                 let (rem_spaces, tail, _) = strip_indent_cols_parts(&cur, col, 4);
                 let stripped: Cow<'_, str> = if rem_spaces == 0 {
                     Cow::Borrowed(tail)
@@ -2888,9 +2779,7 @@ impl BlockMachineCore {
                 self.leaf = ActiveLeaf::IndentedCode {
                     trailing_blank: false,
                 };
-                self.last_end_byte = meta.byte_end;
-                self.last_end_line = meta.line_num;
-                return Ok(());
+                return self.finish_line(meta);
             }
 
             // 11. Paragraph content line.
@@ -2900,9 +2789,7 @@ impl BlockMachineCore {
             break;
         }
 
-        self.last_end_byte = meta.byte_end;
-        self.last_end_line = meta.line_num;
-        Ok(())
+        self.finish_line(meta)
     }
 
     fn mark_item_saw_content(&mut self, sink: &mut dyn BlockSink) {
@@ -3030,8 +2917,8 @@ impl BlockMachineCore {
 
     fn finish(&mut self, sink: &mut dyn BlockSink, eof_byte: u64) -> Result<(), MarkdownError> {
         let end_b = self.last_end_byte.max(eof_byte);
-        let end_l = self.last_end_line;
-        self.close_leaf(sink, end_b, end_l)?;
+        self.last_end_byte = end_b;
+        self.close_leaf_at_last(sink)?;
         self.pop_containers_to(sink, 0, end_b)
     }
 }
@@ -3327,7 +3214,7 @@ pub(super) fn find_subseq_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize>
         return Some(0);
     };
     let mut i = 0usize;
-    while let Some(rel) = kern_md::memchr_byte(first, &haystack[i..]) {
+    while let Some(rel) = memchr::memchr(first, &haystack[i..]) {
         let p = i + rel;
         if haystack[p..].starts_with(needle) {
             return Some(p);
@@ -3342,7 +3229,7 @@ fn html_end_bytes(kind: HtmlBlockType, bytes: &[u8]) -> bool {
     match kind {
         HtmlBlockType::Type1 => {
             let mut i = 0usize;
-            while let Some(rel) = kern_md::memchr_byte(b'<', &bytes[i..]) {
+            while let Some(rel) = memchr::memchr(b'<', &bytes[i..]) {
                 let p = i + rel;
                 if bytes.get(p + 1) == Some(&b'/') {
                     let after = &bytes[p + 2..];
@@ -3359,7 +3246,7 @@ fn html_end_bytes(kind: HtmlBlockType, bytes: &[u8]) -> bool {
         }
         HtmlBlockType::Type2 => find_subseq_bytes(bytes, b"-->").is_some(),
         HtmlBlockType::Type3 => find_subseq_bytes(bytes, b"?>").is_some(),
-        HtmlBlockType::Type4 => kern_md::memchr_byte(b'>', bytes).is_some(),
+        HtmlBlockType::Type4 => memchr::memchr(b'>', bytes).is_some(),
         HtmlBlockType::Type5 => find_subseq_bytes(bytes, b"]]>").is_some(),
         HtmlBlockType::Type6 | HtmlBlockType::Type7 => false,
     }

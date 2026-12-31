@@ -341,8 +341,9 @@ pub(crate) mod test_util {
 
     use crate::host::{CancelToken, IoError, MemSpillIo, SpillFile, SpillIo};
     use crate::model::columnar::{
-        BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, OwnedBatch,
-        ScalarValue, StringView, ValidityBitmap, VariantColumn, VectorBatch, variant_enc,
+        BufferBacking, BufferBackingList, ColumnData, ColumnVector, DictKeys, LogicalType,
+        OwnedBatch, ScalarValue, StringView, ValidityBitmap, VariantColumn, VectorBatch,
+        variant_enc,
     };
 
     use super::{BatchSink, EngineError};
@@ -639,6 +640,86 @@ pub(crate) mod test_util {
             let _ = vc.buffers.push(BufferBacking::from_vec(arena));
         }
         ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc)))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn make_opt_bytes_col(
+        ty: LogicalType,
+        vals: &[Option<&[u8]>],
+    ) -> ColumnVector<'static> {
+        let mut arena = Vec::new();
+        let mut views = Vec::with_capacity(vals.len());
+        let mut bm = ValidityBitmap::all_valid(vals.len());
+        let mut any_null = false;
+        for (i, opt) in vals.iter().enumerate() {
+            match opt {
+                Some(b) => {
+                    if let Some(sv) = StringView::try_new_inline(b) {
+                        views.push(sv);
+                    } else {
+                        let off = arena.len() as u32;
+                        arena.extend_from_slice(b);
+                        views.push(StringView::new_outline(b, 0, off));
+                    }
+                }
+                None => {
+                    views.push(StringView::EMPTY);
+                    bm.set_null(i);
+                    any_null = true;
+                }
+            }
+        }
+        let buffers = if arena.is_empty() {
+            BufferBackingList::Empty
+        } else {
+            BufferBackingList::One(BufferBacking::from_vec(arena))
+        };
+        ColumnVector::with_validity(
+            ty,
+            ColumnData::StringView { views, buffers },
+            any_null.then_some(bm),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mk_dict_col(
+        ty: LogicalType,
+        keys: DictKeys,
+        values: Arc<ColumnVector<'static>>,
+        val: Option<ValidityBitmap>,
+    ) -> ColumnVector<'static> {
+        ColumnVector::with_validity(ty, ColumnData::Dictionary { keys, values }, val)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn bm_with_nulls(
+        len: usize,
+        nulls: impl IntoIterator<Item = usize>,
+    ) -> ValidityBitmap {
+        let mut bm = ValidityBitmap::all_valid(len);
+        for i in nulls {
+            bm.set_null(i);
+        }
+        bm
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn col_scalars(batches: &[OwnedBatch], col: usize) -> Vec<ScalarValue> {
+        batches
+            .iter()
+            .flat_map(|b| (0..b.len()).map(move |r| b.columns[col].slice_row_scalar(r)))
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn col_i64s(batches: &[OwnedBatch], col: usize) -> Vec<i64> {
+        col_scalars(batches, col)
+            .into_iter()
+            .map(|s| match s {
+                ScalarValue::Int64(v) => v,
+                other => panic!("expected i64, got {other:?}"),
+            })
+            .collect()
     }
 }
 

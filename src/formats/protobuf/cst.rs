@@ -34,7 +34,7 @@ use crate::model::cst::{FormatId, SyntaxKind as SK, TokenKind as TK};
 use crate::model::diag::CstLimitError;
 use crate::model::facts::TreeFacts;
 use crate::model::typed_model::TapeBuilder;
-use crate::model::write::write_quoted_escaped_str;
+use crate::model::write::write_quoted_escaped_str_sink;
 use crate::model::{MAX_SCALAR_LEN, TreeTape};
 
 const DEFAULT_TP_OPTS: ProtobufOptions = ProtobufOptions {
@@ -776,7 +776,7 @@ fn format_tp_scalar(val: &ValueSpec, old_flags: u8) -> Result<(TK, u8, Vec<u8>),
             } else {
                 TF::DOUBLE_QUOTED
             };
-            write_quoted_escaped_str(s.as_bytes(), q, false, &mut b);
+            write_quoted_escaped_str_sink(s.as_bytes(), q, false, &mut b);
             Ok((TK::STRING, fl, b))
         }
         ValueSpec::Raw(raw) => {

@@ -1,9 +1,78 @@
 //! Cross-layer integration tests for `FormatId::Markdown` (`MARKUP_TREE` + `TreeFacts`).
 
+use crate::common::assert_contains_all;
+#[cfg(feature = "cli")]
+use crate::common::mocks::TempDir;
 use stury::formats::detect::sniff_bytes;
 use stury::formats::markdown::{parse_markdown, write_markdown};
 use stury::model::format::FormatId;
 use stury::model::write::{FactsPolicy, WriteOptions};
+
+#[cfg(feature = "fmt-csv")]
+fn csv_to_md_table(csv: &[u8], opts: WriteOptions, sel: Option<Vec<u32>>) -> String {
+    use stury::model::write::FormatBatchWriter;
+    let (schema, mut batches) = stury::formats::csv::read_csv_batches(
+        csv,
+        stury::formats::csv::CsvOptions::default(),
+        None,
+        Vec::new(),
+        &stury::host::InlineExecutor,
+        &stury::host::NeverCancel,
+    )
+    .unwrap();
+    if let Some(s) = sel {
+        batches[0].sel = Some(s);
+    }
+    let mut bw = stury::formats::markdown::MarkdownBatchWriter::new(opts).unwrap();
+    let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    let types: Vec<_> = schema
+        .columns
+        .iter()
+        .map(|c| c.logical_type.clone())
+        .collect();
+    let mut out = Vec::new();
+    bw.begin(&names, &types, &mut out).unwrap();
+    for b in &batches {
+        bw.write_batch(b, &mut out).unwrap();
+    }
+    bw.finish(&mut out).unwrap();
+    String::from_utf8(out).unwrap()
+}
+
+#[cfg(feature = "query-nav")]
+fn nav_count(tape: &stury::model::TreeTape<'_>, plan: &stury::ir::nav::NavPlan) -> usize {
+    let r = stury::engine::nav::eval_plan(tape, plan, &stury::engine::nav::NavOptions::default())
+        .unwrap();
+    match r.value {
+        stury::engine::nav::NavValue::NodeSet(ns) => ns.len(),
+        other => panic!("expected NodeSet, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "query-nav")]
+fn render_nav_matches(
+    tape: &stury::model::TreeTape<'_>,
+    facts: Option<&stury::model::facts::TreeFacts>,
+    plan: &stury::ir::nav::NavPlan,
+) -> (usize, String) {
+    let stury::engine::nav::NavValue::NodeSet(handles) =
+        stury::engine::nav::eval_plan(tape, plan, &stury::engine::nav::NavOptions::default())
+            .unwrap()
+            .value
+    else {
+        panic!("expected nodeset");
+    };
+    let mut out = Vec::new();
+    stury::formats::markdown::write_markdown_matches(
+        tape,
+        &handles,
+        facts,
+        &stury::formats::markdown::MarkdownWriteOptions::default(),
+        &mut out,
+    )
+    .unwrap();
+    (handles.len(), String::from_utf8(out).unwrap())
+}
 
 #[test]
 fn markdown_to_html_and_html_to_markdown() {
@@ -16,18 +85,15 @@ fn markdown_to_html_and_html_to_markdown() {
             stury::formats::html::write_html(&tape, facts.as_ref(), &WriteOptions::default())
                 .unwrap();
         let html_s = String::from_utf8(html).unwrap();
-        assert!(
-            html_s.contains("<section id=\"hello\" data-level=\"1\" data-title=\"Hello\">"),
-            "{html_s}"
-        );
-        assert!(html_s.contains("<h1 id=\"hello\">Hello</h1>"), "{html_s}");
-        assert!(
-            html_s.contains("<a href=\"https://example.com\">link</a>"),
-            "{html_s}"
-        );
-        assert!(
-            html_s.contains("class=\"language-rust\"") && html_s.contains("data-lang=\"rust\""),
-            "{html_s}"
+        assert_contains_all(
+            &html_s,
+            &[
+                "<section id=\"hello\" data-level=\"1\" data-title=\"Hello\">",
+                "<h1 id=\"hello\">Hello</h1>",
+                "<a href=\"https://example.com\">link</a>",
+                "class=\"language-rust\"",
+                "data-lang=\"rust\"",
+            ],
         );
 
         let (flat_tape, flat_facts) = stury::formats::markdown::parse_markdown_with_options(
@@ -54,9 +120,7 @@ fn markdown_to_html_and_html_to_markdown() {
         .unwrap();
         let md_out = write_markdown(&htape, hfacts.as_ref(), &WriteOptions::default()).unwrap();
         let md_s = String::from_utf8(md_out).unwrap();
-        assert!(md_s.contains("## Sub"), "{md_s}");
-        assert!(md_s.contains("Hi **all**!"), "{md_s}");
-        assert!(md_s.contains("- One\n- Two"), "{md_s}");
+        assert_contains_all(&md_s, &["## Sub", "Hi **all**!", "- One\n- Two"]);
     }
 }
 
@@ -68,10 +132,15 @@ fn structured_json_and_batch_writer_emit_gfm_tables() {
         let tape = stury::formats::json::build(json).unwrap();
         let out = write_markdown(&tape, None, &WriteOptions::default()).unwrap();
         let s = String::from_utf8(out).unwrap();
-        assert!(s.contains("| name | note |"), "{s}");
-        assert!(s.contains("| --- | --- |"), "{s}");
-        assert!(s.contains("| a\\|b | line1<br>line2 |"), "{s}");
-        assert!(s.contains("| c | ok |"), "{s}");
+        assert_contains_all(
+            &s,
+            &[
+                "| name | note |",
+                "| --- | --- |",
+                "| a\\|b | line1<br>line2 |",
+                "| c | ok |",
+            ],
+        );
 
         // Object root renders as single-row GFM table (no magic key-name heuristics).
         let obj = br#"{"title":"fake","body":"still a table"}"#;
@@ -79,37 +148,12 @@ fn structured_json_and_batch_writer_emit_gfm_tables() {
         let oout =
             String::from_utf8(write_markdown(&otape, None, &WriteOptions::default()).unwrap())
                 .unwrap();
-        assert!(oout.contains("| title | body |"), "{oout}");
-        assert!(oout.contains("| fake | still a table |"), "{oout}");
+        assert_contains_all(&oout, &["| title | body |", "| fake | still a table |"]);
     }
 
     #[cfg(feature = "fmt-csv")]
     {
-        use stury::model::write::FormatBatchWriter;
-        let (schema, batches) = stury::formats::csv::read_csv_batches(
-            b"k,v\na|b,1\nc,2\n",
-            stury::formats::csv::CsvOptions::default(),
-            None,
-            Vec::new(),
-            &stury::host::InlineExecutor,
-            &stury::host::NeverCancel,
-        )
-        .unwrap();
-        let mut bw =
-            stury::formats::markdown::MarkdownBatchWriter::new(WriteOptions::default()).unwrap();
-        let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
-        let types: Vec<_> = schema
-            .columns
-            .iter()
-            .map(|c| c.logical_type.clone())
-            .collect();
-        let mut out = Vec::new();
-        bw.begin(&names, &types, &mut out).unwrap();
-        for b in &batches {
-            bw.write_batch(b, &mut out).unwrap();
-        }
-        bw.finish(&mut out).unwrap();
-        let s = String::from_utf8(out).unwrap();
+        let s = csv_to_md_table(b"k,v\na|b,1\nc,2\n", WriteOptions::default(), None);
         assert!(
             s.contains("| k | v |\n| --- | --- |\n| a\\|b | 1 |\n| c | 2 |\n"),
             "{s}"
@@ -141,40 +185,23 @@ fn run() {}
 | A | 42 |
 ";
         let (tape, _) = parse_markdown(md.as_bytes()).unwrap();
-        let nopts = stury::engine::nav::NavOptions::default();
-
-        let node_len = |v: stury::engine::nav::NavValue| match v {
-            stury::engine::nav::NavValue::NodeSet(ns) => ns.len(),
-            other => panic!("expected NodeSet, got {other:?}"),
-        };
-
-        let css_h2 = stury::lang::css::compile("h2").unwrap();
-        let r = stury::engine::nav::eval_plan(&tape, &css_h2, &nopts).unwrap();
-        assert_eq!(node_len(r.value), 1);
-
-        let css_td = stury::lang::css::compile("table tbody tr td").unwrap();
-        let r = stury::engine::nav::eval_plan(&tape, &css_td, &nopts).unwrap();
-        assert_eq!(node_len(r.value), 2);
-
-        let css_code = stury::lang::css::compile("pre > code.language-rust").unwrap();
-        let r = stury::engine::nav::eval_plan(&tape, &css_code, &nopts).unwrap();
-        assert_eq!(node_len(r.value), 1);
-
-        let css_link = stury::lang::css::compile("a[href]").unwrap();
-        let r = stury::engine::nav::eval_plan(&tape, &css_link, &nopts).unwrap();
-        assert_eq!(node_len(r.value), 1);
-
-        let xp_h1 = stury::lang::xpath::compile("//h1").unwrap();
-        let r = stury::engine::nav::eval_plan(&tape, &xp_h1, &nopts).unwrap();
-        assert_eq!(node_len(r.value), 1);
-
-        let xp_href = stury::lang::xpath::compile("//a/@href").unwrap();
-        let r = stury::engine::nav::eval_plan(&tape, &xp_href, &nopts).unwrap();
-        assert_eq!(node_len(r.value), 1);
-
-        let xp_fm = stury::lang::xpath::compile("//frontmatter[@lang='yaml']").unwrap();
-        let r = stury::engine::nav::eval_plan(&tape, &xp_fm, &nopts).unwrap();
-        assert_eq!(node_len(r.value), 1);
+        for (css_sel, want) in [
+            ("h2", 1),
+            ("table tbody tr td", 2),
+            ("pre > code.language-rust", 1),
+            ("a[href]", 1),
+        ] {
+            let plan = stury::lang::css::compile(css_sel).unwrap();
+            assert_eq!(nav_count(&tape, &plan), want, "css={css_sel}");
+        }
+        for (xp, want) in [
+            ("//h1", 1),
+            ("//a/@href", 1),
+            ("//frontmatter[@lang='yaml']", 1),
+        ] {
+            let plan = stury::lang::xpath::compile(xp).unwrap();
+            assert_eq!(nav_count(&tape, &plan), want, "xpath={xp}");
+        }
 
         #[cfg(feature = "query-core")]
         {
@@ -224,102 +251,48 @@ fn facts_policy_strict_passes_markdown_to_markdown_and_rejects_lossy_json() {
 
 #[test]
 fn detect_sniff_markdown_and_non_collisions() {
-    assert_eq!(
-        sniff_bytes(b"# Title\n\nSee [docs](https://example.com) for details.\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_eq!(
-        sniff_bytes(b"---\ntitle: Hi\n---\n\n# Heading\n\nBody text.\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_eq!(
-        sniff_bytes(b"---\ntitle: Hi\n---\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_eq!(
-        sniff_bytes(b"| a | b |\n| --- | --- |\n| 1 | 2 |\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_eq!(
-        sniff_bytes(b"# Guide\n\n```rust\nfn main() {}\n```\n").format,
-        Some(FormatId::Markdown)
-    );
+    for md in [
+        b"# Title\n\nSee [docs](https://example.com) for details.\n".as_slice(),
+        b"---\ntitle: Hi\n---\n\n# Heading\n\nBody text.\n",
+        b"---\ntitle: Hi\n---\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n",
+        b"| a | b |\n| --- | --- |\n| 1 | 2 |\n",
+        b"# Guide\n\n```rust\nfn main() {}\n```\n",
+    ] {
+        assert_eq!(sniff_bytes(md).format, Some(FormatId::Markdown), "{md:?}");
+    }
 
-    assert_ne!(
-        sniff_bytes(b"---\nfoo: bar\nbaz: 1\n").format,
-        Some(FormatId::Markdown)
-    );
     assert_eq!(
         sniff_bytes(b"---\nfoo: bar\nbaz: 1\n").format,
         Some(FormatId::Yaml)
     );
-    assert_ne!(
-        sniff_bytes(b"---\nfoo: bar\n---\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"+++\nfoo = 1\nbar = \"x\"\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"#!/bin/bash\n# Install\necho hello\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"# Setup\nexport FOO=bar\necho $FOO\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"resource \"a\" \"b\" {\n  name = \"x\"\n}\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"[section]\nkey = value\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"app.name=stury\napp.port=8080\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"level=info msg=\"started\" port=8080\n").format,
-        Some(FormatId::Markdown)
-    );
-
-    // Non-collisions: multi-doc YAML, commented TOML/YAML config, code `arr[0](x)`, adversarial `](`.
-    assert_ne!(
-        sniff_bytes(b"---\na: 1\n---\n- hello world\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"---\na: 1\n---\n# doc 2\nb: 2\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"---\na: 1\n---\nhello\n---\nb: 2\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"# H1\n## H2\na = 1\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"# Config\n## Server\nhost: localhost\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"# Note\narr[0](x)\n").format,
-        Some(FormatId::Markdown)
-    );
-    assert_ne!(
-        sniff_bytes(b"# Script\nimport os\ndef main():\n    pass\n").format,
-        Some(FormatId::Markdown)
-    );
     let many_links = format!("{})", "](".repeat(30_000));
-    assert_ne!(
-        sniff_bytes(many_links.as_bytes()).format,
-        Some(FormatId::Markdown)
-    );
+    for non_md in [
+        b"---\nfoo: bar\nbaz: 1\n".as_slice(),
+        b"---\nfoo: bar\n---\n",
+        b"+++\nfoo = 1\nbar = \"x\"\n",
+        b"#!/bin/bash\n# Install\necho hello\n",
+        b"# Setup\nexport FOO=bar\necho $FOO\n",
+        b"resource \"a\" \"b\" {\n  name = \"x\"\n}\n",
+        b"[section]\nkey = value\n",
+        b"app.name=stury\napp.port=8080\n",
+        b"level=info msg=\"started\" port=8080\n",
+        // Non-collisions: multi-doc YAML, commented TOML/YAML config, code `arr[0](x)`, adversarial `](`.
+        b"---\na: 1\n---\n- hello world\n",
+        b"---\na: 1\n---\n# doc 2\nb: 2\n",
+        b"---\na: 1\n---\nhello\n---\nb: 2\n",
+        b"# H1\n## H2\na = 1\n",
+        b"# Config\n## Server\nhost: localhost\n",
+        b"# Note\narr[0](x)\n",
+        b"# Script\nimport os\ndef main():\n    pass\n",
+        many_links.as_bytes(),
+    ] {
+        assert_ne!(
+            sniff_bytes(non_md).format,
+            Some(FormatId::Markdown),
+            "unexpected Markdown sniff for {:?}",
+            &non_md[..non_md.len().min(64)]
+        );
+    }
 }
 
 #[test]
@@ -336,14 +309,19 @@ fn html_headless_table_ol_u64_max_and_escaping_to_markdown() {
         let md =
             String::from_utf8(write_markdown(&ht, hf.as_ref(), &WriteOptions::default()).unwrap())
                 .unwrap();
-        assert!(md.contains("| a | b |\n| --- | --- |\n| 1 | 2 |"), "{md}");
-        assert!(md.contains("18446744073709551615. max"), "{md}");
-        assert!(md.contains("18446744073709551615. clamped"), "{md}");
-        assert!(md.contains("<https://example.com/a b>"), "{md}");
-        assert!(md.contains("\"say \\\"hi\\\"\""), "{md}");
-        assert!(md.contains("![a\\]b](<x).png> \"t\\\"1\")"), "{md}");
-        assert!(md.contains("<https://example.com/a \\>b>"), "{md}");
-        assert!(md.contains("<https://example.com/a%0Ab>"), "{md}");
+        assert_contains_all(
+            &md,
+            &[
+                "| a | b |\n| --- | --- |\n| 1 | 2 |",
+                "18446744073709551615. max",
+                "18446744073709551615. clamped",
+                "<https://example.com/a b>",
+                "\"say \\\"hi\\\"\"",
+                "![a\\]b](<x).png> \"t\\\"1\")",
+                "<https://example.com/a \\>b>",
+                "<https://example.com/a%0Ab>",
+            ],
+        );
 
         // Roundtrip `<a href="...a >b">` and `<a href="...a%0Ab">` back through `parse_markdown`.
         let (rt, _) = parse_markdown(md.as_bytes()).unwrap();
@@ -379,92 +357,55 @@ fn html_headless_table_ol_u64_max_and_escaping_to_markdown() {
 fn batch_writer_selection_vector_no_header_and_html_escaping() {
     #[cfg(feature = "fmt-csv")]
     {
-        use stury::model::write::FormatBatchWriter;
-        let (schema, mut batches) = stury::formats::csv::read_csv_batches(
-            b"k,v\n<script>,1\nskip,2\nkeep|me,3\n",
-            stury::formats::csv::CsvOptions::default(),
-            None,
-            Vec::new(),
-            &stury::host::InlineExecutor,
-            &stury::host::NeverCancel,
-        )
-        .unwrap();
-        // Filter via SelectionVector selecting rows 0 and 2.
-        batches[0].sel = Some(vec![0, 2]);
         let opts = {
             let mut __o = WriteOptions::default();
             __o.write_header = false;
             __o
         };
-        let mut bw = stury::formats::markdown::MarkdownBatchWriter::new(opts).unwrap();
-        let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
-        let types: Vec<_> = schema
-            .columns
-            .iter()
-            .map(|c| c.logical_type.clone())
-            .collect();
-        let mut out = Vec::new();
-        bw.begin(&names, &types, &mut out).unwrap();
-        for b in &batches {
-            bw.write_batch(b, &mut out).unwrap();
-        }
-        bw.finish(&mut out).unwrap();
-        let s = String::from_utf8(out).unwrap();
+        let s = csv_to_md_table(
+            b"k,v\n<script>,1\nskip,2\nkeep|me,3\n",
+            opts,
+            Some(vec![0, 2]),
+        );
         assert!(!s.contains("| --- |"), "header should be omitted: {s}");
         assert!(!s.contains("skip"), "selection vector ignored: {s}");
-        assert!(s.contains("&lt;script&gt;"), "HTML not escaped: {s}");
-        assert!(s.contains("keep\\|me"), "pipe not escaped: {s}");
+        assert_contains_all(&s, &["&lt;script&gt;", "keep\\|me"]);
     }
 }
 
 #[cfg(feature = "cli")]
 #[test]
 fn cli_markdown_e2e_fmt_inspect_strict_and_from() {
-    let dir = std::env::temp_dir().join(format!("stury_md_e2e_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let html = dir.join("doc.html");
-    let md = dir.join("doc.md");
-    let json = dir.join("data.json");
-    std::fs::write(
-        &html,
+    let dir = TempDir::new("md_e2e");
+    let html_s = dir.write_s(
+        "doc.html",
         "<html><body><h1>Title</h1><p>Visit <a href=\"https://example.com\">site</a>.</p></body></html>\n",
-    )
-    .unwrap();
-    std::fs::write(
-        &md,
+    );
+    let md_s = dir.write_s(
+        "doc.md",
         "---\ntitle: Demo\n---\n\n# One\n\n## Two\n\n```rust\nfn main() {}\n```\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n",
-    )
-    .unwrap();
-    std::fs::write(
-        &json,
+    );
+    let json_s = dir.write_s(
+        "data.json",
         r#"[{"name":"ada","note":"a very long description that should wrap or truncate"}]"#,
-    )
-    .unwrap();
-
-    use crate::common::cli::cli_ok_contains;
-    let (html_s, json_s, md_s) = (
-        html.to_str().unwrap(),
-        json.to_str().unwrap(),
-        md.to_str().unwrap(),
     );
 
+    use crate::common::cli::cli_ok_contains;
     for (args, needles) in [
         (
-            vec!["fmt", html_s, "--to", "markdown"],
+            vec!["fmt", &html_s, "--to", "markdown"],
             vec!["# Title", "[site](https://example.com)"],
         ),
         (
-            vec!["fmt", json_s, "--to", "markdown", "--max-width", "36"],
+            vec!["fmt", &json_s, "--to", "markdown", "--max-width", "36"],
             vec!["| name", "…"],
         ),
         (
-            vec!["fmt", md_s, "--facts-policy", "strict"],
+            vec!["fmt", &md_s, "--facts-policy", "strict"],
             vec!["---\ntitle: Demo\n---", "```rust"],
         ),
         (
-            vec!["inspect", md_s],
+            vec!["inspect", &md_s],
             vec![
                 "\"format\": \"markdown\"",
                 "\"frontmatter\": \"yaml\"",
@@ -478,16 +419,14 @@ fn cli_markdown_e2e_fmt_inspect_strict_and_from() {
                 "markdown",
                 "--css",
                 "pre > code.language-rust",
-                md_s,
+                &md_s,
             ],
             vec!["fn main() {}"],
         ),
-        (vec!["--css", "h2", md_s], vec!["Two"]),
+        (vec!["--css", "h2", &md_s], vec!["Two"]),
     ] {
         cli_ok_contains(&args, None, &needles);
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 #[test]
 fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
@@ -698,35 +637,12 @@ fn hard_break_roundtrip_escapes_links_entities_refs_and_blocks() {
     // 7. MarkdownBatchWriter honors `sort_keys: true`.
     #[cfg(feature = "fmt-csv")]
     {
-        use stury::model::write::FormatBatchWriter;
-        let (schema, batches) = stury::formats::csv::read_csv_batches(
-            b"z,a\n1,2\n",
-            stury::formats::csv::CsvOptions::default(),
-            None,
-            Vec::new(),
-            &stury::host::InlineExecutor,
-            &stury::host::NeverCancel,
-        )
-        .unwrap();
-        let mut bw = stury::formats::markdown::MarkdownBatchWriter::new({
+        let opts = {
             let mut __o = WriteOptions::default();
             __o.sort_keys = true;
             __o
-        })
-        .unwrap();
-        let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
-        let types: Vec<_> = schema
-            .columns
-            .iter()
-            .map(|c| c.logical_type.clone())
-            .collect();
-        let mut out = Vec::new();
-        bw.begin(&names, &types, &mut out).unwrap();
-        for b in &batches {
-            bw.write_batch(b, &mut out).unwrap();
-        }
-        bw.finish(&mut out).unwrap();
-        let s = String::from_utf8(out).unwrap();
+        };
+        let s = csv_to_md_table(b"z,a\n1,2\n", opts, None);
         assert_eq!(s, "| a | z |\n| --- | --- |\n| 2 | 1 |\n");
     }
 }
@@ -747,9 +663,7 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     {
         let json = stury::convert(md, FormatId::Markdown, FormatId::Json, &wo).unwrap();
         let js = String::from_utf8(json).unwrap();
-        assert!(js.contains("\"frontmatter\""), "{js}");
-        assert!(js.contains("\"section\""), "{js}");
-        assert!(js.contains("Alpha") && js.contains("Beta"), "{js}");
+        assert_contains_all(&js, &["\"frontmatter\"", "\"section\"", "Alpha", "Beta"]);
     }
 
     // 3. YAML conversion preserves frontmatter AND both sections.
@@ -757,11 +671,7 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     {
         let yaml = stury::convert(md, FormatId::Markdown, FormatId::Yaml, &wo).unwrap();
         let ys = String::from_utf8(yaml).unwrap();
-        assert!(
-            ys.contains("frontmatter:") && ys.contains("section:"),
-            "{ys}"
-        );
-        assert!(ys.contains("Alpha") && ys.contains("Beta"), "{ys}");
+        assert_contains_all(&ys, &["frontmatter:", "section:", "Alpha", "Beta"]);
     }
 
     // 4. CBOR & MsgPack preserve all top-level elements.
@@ -771,10 +681,7 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
             let bin = stury::convert(md, FormatId::Markdown, bin_fmt, &wo).unwrap();
             let back = stury::convert(&bin, bin_fmt, FormatId::Json, &wo).unwrap();
             let bs = String::from_utf8(back).unwrap();
-            assert!(
-                bs.contains("frontmatter") && bs.contains("Alpha") && bs.contains("Beta"),
-                "{bin_fmt:?}: {bs}"
-            );
+            assert_contains_all(&bs, &["frontmatter", "Alpha", "Beta"]);
         }
     }
 
@@ -783,11 +690,7 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     {
         let xml = stury::convert(md, FormatId::Markdown, FormatId::Xml, &wo).unwrap();
         let xs = String::from_utf8(xml).unwrap();
-        assert!(
-            xs.contains("<document>") && xs.contains("</document>"),
-            "{xs}"
-        );
-        assert!(xs.contains("<frontmatter") && xs.contains("Beta"), "{xs}");
+        assert_contains_all(&xs, &["<document>", "</document>", "<frontmatter", "Beta"]);
 
         use stury::model::write::FormatWriter;
         let mut xw = stury::formats::xml::XmlWriter::new(WriteOptions::default()).unwrap();
@@ -925,12 +828,9 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     // 8b. typed_model `tape_to_compact_json` walks multi-root Document preserving all sections.
     {
         let compact = stury::model::typed_model::tape_to_compact_json(&tape);
-        assert!(
-            compact.contains("\"frontmatter\"")
-                && compact.contains("\"section\":[")
-                && compact.contains("Alpha")
-                && compact.contains("Beta"),
-            "{compact}"
+        assert_contains_all(
+            &compact,
+            &["\"frontmatter\"", "\"section\":[", "Alpha", "Beta"],
         );
     }
 
@@ -947,17 +847,14 @@ fn multi_root_document_contract_across_all_formats_diff_serde_and_validation() {
     {
         let csv = stury::convert(md, FormatId::Markdown, FormatId::Csv, &wo).unwrap();
         let cs = String::from_utf8(csv).unwrap();
-        assert!(
-            cs.contains("section_idx,level,slug,heading,heading_path"),
-            "{cs}"
-        );
-        assert!(
-            cs.contains("first,First") && cs.contains("second,Second"),
-            "{cs}"
-        );
-        assert!(
-            cs.contains("\"title\""),
-            "expected parsed JSON frontmatter: {cs}"
+        assert_contains_all(
+            &cs,
+            &[
+                "section_idx,level,slug,heading,heading_path",
+                "first,First",
+                "second,Second",
+                "\"title\"",
+            ],
         );
     }
 }
@@ -1310,22 +1207,26 @@ fn markdown_outline_wide_changelog_budget_and_tiers() {
     )
     .unwrap();
     let rtxt = rrep.render_text(&rich_opts);
-    assert!(rtxt.contains("fm: {"), "expected fm digest:\n{rtxt}");
-    assert!(
-        rtxt.contains("code:1(rust)"),
-        "expected Tier 2 code:\n{rtxt}"
-    );
-    assert!(rtxt.contains("tbl:1(2x2)"), "expected Tier 2 tbl:\n{rtxt}");
-    assert!(rtxt.contains("tasks:1/2"), "expected Tier 2 tasks:\n{rtxt}");
-    assert!(
-        rtxt.contains("cols:[Field,Type]"),
-        "expected Tier 3 cols:\n{rtxt}"
+    assert_contains_all(
+        &rtxt,
+        &[
+            "fm: {",
+            "code:1(rust)",
+            "tbl:1(2x2)",
+            "tasks:1/2",
+            "cols:[Field,Type]",
+        ],
     );
 
     let rjs = rrep.render_json(&rich_opts);
-    assert!(rjs.contains("\"view\":\"outline\""), "{rjs}");
-    assert!(rjs.contains("\"used_bytes\":"), "{rjs}");
-    assert!(rjs.contains("\"budget_bytes\":4096"), "{rjs}");
+    assert_contains_all(
+        &rjs,
+        &[
+            "\"view\":\"outline\"",
+            "\"used_bytes\":",
+            "\"budget_bytes\":4096",
+        ],
+    );
 
     let tok_opts = OutlineOptions {
         budget_bytes: 4096,
@@ -1346,32 +1247,14 @@ fn markdown_outline_wide_changelog_budget_and_tiers() {
 #[cfg(feature = "query-nav")]
 #[test]
 fn markdown_write_matches_dedups_subsumed_and_prepends_thead_for_tr() {
-    use stury::engine::nav::{NavOptions, NavValue, eval_plan};
-    use stury::formats::markdown::{MarkdownWriteOptions, write_markdown_matches};
     use stury::lang::css;
 
     let md = b"# Alpha\nOuter text.\n\n## Child\nInner text.\n\n| Name | Role |\n| :--- | ---: |\n| Alice | Admin |\n| Bob | User |\n";
     let (tape, facts) = parse_markdown(md).unwrap();
 
     // Subsumption dedup: matching both outer <section> and nested <section> emits outer once.
-    let plan = css::compile("section").unwrap();
-    let NavValue::NodeSet(handles) = eval_plan(&tape, &plan, &NavOptions::default())
-        .unwrap()
-        .value
-    else {
-        panic!("expected nodeset");
-    };
-    assert_eq!(handles.len(), 2);
-    let mut out = Vec::new();
-    write_markdown_matches(
-        &tape,
-        &handles,
-        facts.as_ref(),
-        &MarkdownWriteOptions::default(),
-        &mut out,
-    )
-    .unwrap();
-    let s = String::from_utf8(out).unwrap();
+    let (cnt, s) = render_nav_matches(&tape, facts.as_ref(), &css::compile("section").unwrap());
+    assert_eq!(cnt, 2);
     assert_eq!(
         s.matches("## Child").count(),
         1,
@@ -1379,27 +1262,16 @@ fn markdown_write_matches_dedups_subsumed_and_prepends_thead_for_tr() {
     );
 
     // Standalone <tr> match automatically prepends <thead> + alignment separator row.
-    let tr_plan = css::compile("tbody tr:contains(\"Bob\")").unwrap();
-    let NavValue::NodeSet(tr_handles) = eval_plan(&tape, &tr_plan, &NavOptions::default())
-        .unwrap()
-        .value
-    else {
-        panic!("expected nodeset");
-    };
-    assert_eq!(tr_handles.len(), 1);
-    let mut tr_out = Vec::new();
-    write_markdown_matches(
+    let (tr_cnt, ts) = render_nav_matches(
         &tape,
-        &tr_handles,
         facts.as_ref(),
-        &MarkdownWriteOptions::default(),
-        &mut tr_out,
-    )
-    .unwrap();
-    let ts = String::from_utf8(tr_out).unwrap();
-    assert!(ts.contains("| Name | Role |"), "missing header:\n{ts}");
-    assert!(ts.contains("| :--- | ---: |"), "missing align sep:\n{ts}");
-    assert!(ts.contains("| Bob | User |"), "missing row:\n{ts}");
+        &css::compile("tbody tr:contains(\"Bob\")").unwrap(),
+    );
+    assert_eq!(tr_cnt, 1);
+    assert_contains_all(
+        &ts,
+        &["| Name | Role |", "| :--- | ---: |", "| Bob | User |"],
+    );
     assert!(!ts.contains("Alice"), "unexpected sibling row:\n{ts}");
 }
 
@@ -1550,9 +1422,7 @@ Body text.
     )
     .unwrap();
     let txt = rep.render_text(&outline_opts);
-    assert!(txt.contains("fm: {"), "{txt}");
-    assert!(txt.contains("tags:list[2]"), "{txt}");
-    assert!(txt.contains("meta:map[2]"), "{txt}");
+    assert_contains_all(&txt, &["fm: {", "tags:list[2]", "meta:map[2]"]);
     assert!(
         !txt.contains("B\\\""),
         "should not split inside quotes: {txt}"
@@ -1716,129 +1586,44 @@ fn markdown_outline_scaling_tiny_budgets_and_max_depth() {
     )
     .unwrap();
     let md_txt = md_rep.render_text(&md_opts);
-    assert!(md_txt.contains("# Top"), "{md_txt}");
-    assert!(
-        md_txt.contains("## ShallowSecond"),
-        "skipped H3 before H2 must not hide H2:\n{md_txt}"
-    );
+    assert_contains_all(&md_txt, &["# Top", "## ShallowSecond"]);
     assert!(!md_txt.contains("### DeepFirst"), "{md_txt}");
 }
 
 #[cfg(feature = "query-nav")]
 #[test]
 fn markdown_write_matches_header_dedup_inlines_and_scalars() {
-    use stury::engine::nav::{NavOptions, NavValue, eval_plan};
-    use stury::formats::markdown::{MarkdownWriteOptions, write_markdown_matches};
     use stury::lang::css;
 
     let md = b"# Doc\n\nSee [link](https://example.com) and `code_tok`.\n\n| A | B |\n| --- | --- |\n| 1 |\n| 2 | 3 |\n";
     let (tape, facts) = parse_markdown(md).unwrap();
 
     // `thead tr` emits header + separator once, without duplicating header row as a body row.
-    let th_plan = css::compile("thead tr").unwrap();
-    let NavValue::NodeSet(th_h) = eval_plan(&tape, &th_plan, &NavOptions::default())
-        .unwrap()
-        .value
-    else {
-        panic!("expected nodeset");
-    };
-    let mut out = Vec::new();
-    write_markdown_matches(
-        &tape,
-        &th_h,
-        facts.as_ref(),
-        &MarkdownWriteOptions::default(),
-        &mut out,
-    )
-    .unwrap();
-    let th_s = String::from_utf8(out).unwrap();
+    let (_, th_s) = render_nav_matches(&tape, facts.as_ref(), &css::compile("thead tr").unwrap());
     assert_eq!(th_s.matches("| A | B |").count(), 1, "dup header:\n{th_s}");
 
     // `tr` emits header once and pads short body rows to header width.
-    let tr_plan = css::compile("tr").unwrap();
-    let NavValue::NodeSet(tr_h) = eval_plan(&tape, &tr_plan, &NavOptions::default())
-        .unwrap()
-        .value
-    else {
-        panic!("expected nodeset");
-    };
-    let mut out = Vec::new();
-    write_markdown_matches(
-        &tape,
-        &tr_h,
-        facts.as_ref(),
-        &MarkdownWriteOptions::default(),
-        &mut out,
-    )
-    .unwrap();
-    let tr_s = String::from_utf8(out).unwrap();
+    let (_, tr_s) = render_nav_matches(&tape, facts.as_ref(), &css::compile("tr").unwrap());
     assert_eq!(tr_s.matches("| A | B |").count(), 1, "dup header:\n{tr_s}");
-    assert!(tr_s.contains("| 1 |  |"), "expected padded row:\n{tr_s}");
-    assert!(tr_s.contains("| 2 | 3 |"), "{tr_s}");
+    assert_contains_all(&tr_s, &["| 1 |  |", "| 2 | 3 |"]);
 
     // Inline matches `a` and `code` render Markdown syntax instead of empty output.
-    let a_plan = css::compile("a").unwrap();
-    let NavValue::NodeSet(a_h) = eval_plan(&tape, &a_plan, &NavOptions::default())
-        .unwrap()
-        .value
-    else {
-        panic!("expected nodeset");
-    };
-    let mut out = Vec::new();
-    write_markdown_matches(
-        &tape,
-        &a_h,
-        facts.as_ref(),
-        &MarkdownWriteOptions::default(),
-        &mut out,
-    )
-    .unwrap();
-    let a_s = String::from_utf8(out).unwrap();
+    let (_, a_s) = render_nav_matches(&tape, facts.as_ref(), &css::compile("a").unwrap());
     assert!(a_s.contains("[link](https://example.com)"), "{a_s}");
 
-    let c_plan = css::compile("code").unwrap();
-    let NavValue::NodeSet(c_h) = eval_plan(&tape, &c_plan, &NavOptions::default())
-        .unwrap()
-        .value
-    else {
-        panic!("expected nodeset");
-    };
-    let mut out = Vec::new();
-    write_markdown_matches(
-        &tape,
-        &c_h,
-        facts.as_ref(),
-        &MarkdownWriteOptions::default(),
-        &mut out,
-    )
-    .unwrap();
-    let c_s = String::from_utf8(out).unwrap();
+    let (_, c_s) = render_nav_matches(&tape, facts.as_ref(), &css::compile("code").unwrap());
     assert!(c_s.contains("`code_tok`"), "{c_s}");
 
     // JSON scalar/object node matches emit output instead of silently dropping to 0 bytes.
     #[cfg(feature = "fmt-json")]
     {
-        use stury::formats::json;
-        use stury::lang::jsonpath;
-
-        let jtape = json::build(br#"{"a": "hello", "b": {"x": 1}}"#).unwrap();
-        let jp = jsonpath::compile("$.a").unwrap();
-        let NavValue::NodeSet(jh) = eval_plan(&jtape, &jp, &NavOptions::default())
-            .unwrap()
-            .value
-        else {
-            panic!("expected nodeset");
-        };
-        let mut out = Vec::new();
-        write_markdown_matches(
+        let jtape = stury::formats::json::build(br#"{"a": "hello", "b": {"x": 1}}"#).unwrap();
+        let (_, js) = render_nav_matches(
             &jtape,
-            &jh,
             None,
-            &MarkdownWriteOptions::default(),
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), "hello\n");
+            &stury::lang::jsonpath::compile("$.a").unwrap(),
+        );
+        assert_eq!(js, "hello\n");
     }
 }
 
@@ -1915,13 +1700,15 @@ fn markdown_dos_guards_fence_space_and_outline_fm_quoting() {
     )
     .unwrap();
     let txt = rep.render_text(&opts);
-    assert!(txt.contains("a:\"NaN\""), "{txt}");
-    assert!(txt.contains("b:\"inf\""), "{txt}");
-    assert!(txt.contains("c:\"1.0\""), "{txt}");
-    assert!(txt.contains("d:42"), "{txt}");
-    assert!(
-        txt.contains("# Multi Line [L"),
-        "Setext heading newline should collapse to space:\n{txt}"
+    assert_contains_all(
+        &txt,
+        &[
+            "a:\"NaN\"",
+            "b:\"inf\"",
+            "c:\"1.0\"",
+            "d:42",
+            "# Multi Line [L",
+        ],
     );
 
     // 5. Shorter root heading retry succeeds when first (higher-priority) heading exceeds budget
@@ -1956,13 +1743,9 @@ fn markdown_dos_guards_fence_space_and_outline_fm_quoting() {
 #[cfg(feature = "cli")]
 #[test]
 fn cli_md_view_all_views_frontmatter_fmt_conflicts_and_completions() {
-    let dir = std::env::temp_dir().join(format!("stury-md-view-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-
-    let md_path = dir.join("guide.md");
-    std::fs::write(
-        &md_path,
+    let dir = TempDir::new("md-view");
+    let md_str = dir.write_s(
+        "guide.md",
         r#"---
 title: Guide
 meta:
@@ -1993,14 +1776,12 @@ fn greet() -> &'static str { "hi" }
 SELECT 1;
 ```
 "#,
-    )
-    .unwrap();
-    let md_str = md_path.to_str().unwrap();
+    );
 
     use crate::common::cli::{cli_err_contains, cli_ok, cli_ok_contains};
 
     // 1-4. `--md-view` (`sections`, `tables`, `code`, `links`) via `--sql`, `--jq`, and `fmt --to csv`.
-    let md_s = md_str;
+    let md_s = md_str.as_str();
     for (args, must_have, must_not) in [
         (
             vec![
@@ -2160,15 +1941,11 @@ SELECT 1;
             &[flag_tok, "sections", "tables", "code", "links"],
         );
     }
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn lossless_markdown_cst_edit_session_preserves_untouched_prose_byte_for_byte() {
-    use crate::common::cst::{
-        SessionExt, assert_contains_all, assert_noop_roundtrip, edit_str, idx, k, vstr,
-    };
+    use crate::common::cst::{SessionExt, assert_noop_roundtrip, edit_str, idx, k, vstr};
     use stury::{Position, ValueSpec};
 
     let md = concat!(
@@ -2252,7 +2029,6 @@ fn lossless_markdown_cst_edit_session_preserves_untouched_prose_byte_for_byte() 
 #[test]
 fn cli_markdown_edit_patch_merge_atomic_verify_query_and_mcp() {
     use crate::common::cli::{cli_err, cli_ok, cli_ok_contains};
-    use crate::common::mocks::TempDir;
 
     let dir = TempDir::new("md_cst_e2e");
     let initial_toml_md = concat!(
@@ -2394,7 +2170,7 @@ fn cli_markdown_edit_patch_merge_atomic_verify_query_and_mcp() {
 
 #[test]
 fn markdown_cst_edge_case_regressions() {
-    use crate::common::cst::{SessionExt, assert_contains_all, edit_str, idx, k, open, p, vstr};
+    use crate::common::cst::{SessionExt, edit_str, idx, k, open, p, vstr};
     use stury::{EditError, EditOptions, Position, ValueSpec};
 
     // 1. Links inside fenced/indented code blocks inside list items are never misparsed as SK_LINK,

@@ -342,7 +342,7 @@ pub fn parse_rfc3339_timestamp64(b: &[u8]) -> Option<(i64, u32, u16)> {
 #[must_use]
 pub fn format_date32_iso(days: i32) -> String {
     let mut out = String::with_capacity(11);
-    crate::model::write::format_date32(days, &mut out);
+    crate::model::write::write_date32_bytes(days, &mut out);
     out
 }
 
@@ -429,6 +429,24 @@ pub fn valid_date(s: &str, xsd: bool) -> bool {
     )
 }
 
+fn parse_hms_frac(c: &str) -> Option<(u32, u32, u32, Option<&str>)> {
+    let (hms, frac) = c.split_once('.').map_or((c, None), |(a, b)| (a, Some(b)));
+    let b = hms.as_bytes();
+    if frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|x| x.is_ascii_digit()))
+        || b.len() != 8
+        || b[2] != b':'
+        || b[5] != b':'
+    {
+        return None;
+    }
+    Some((
+        parse_ascii_u32(&b[0..2])?,
+        parse_ascii_u32(&b[3..5])?,
+        parse_ascii_u32(&b[6..8])?,
+        frac,
+    ))
+}
+
 /// Validates an ISO-8601 / RFC 3339 time string (`HH:MM:SS[.frac][Z|±HH:MM]`) with an optional
 /// timezone suffix (`ss <= 60`).
 #[allow(dead_code)]
@@ -437,23 +455,7 @@ pub(crate) fn valid_iso_time(s: &str) -> bool {
     let Some((c, _)) = strip_tz(s, false, false) else {
         return false;
     };
-    let (hms, frac) = c.split_once('.').map_or((c, None), |(a, b)| (a, Some(b)));
-    let b = hms.as_bytes();
-    if frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|x| x.is_ascii_digit()))
-        || b.len() != 8
-        || b[2] != b':'
-        || b[5] != b':'
-    {
-        return false;
-    }
-    matches!(
-        (
-            parse_ascii_u32(&b[0..2]),
-            parse_ascii_u32(&b[3..5]),
-            parse_ascii_u32(&b[6..8]),
-        ),
-        (Some(hh), Some(mm), Some(ss)) if hh <= 23 && mm <= 59 && ss <= 60
-    )
+    matches!(parse_hms_frac(c), Some((hh, mm, ss, _)) if hh <= 23 && mm <= 59 && ss <= 60)
 }
 
 /// Validates an RFC 3339 (`xsd = false`) or XSD 1.0 (`xsd = true`) time string.
@@ -462,20 +464,7 @@ pub fn valid_time(s: &str, xsd: bool) -> bool {
     let Some((c, tz)) = strip_tz(s, !xsd, xsd) else {
         return false;
     };
-    let (hms, frac) = c.split_once('.').map_or((c, None), |(a, b)| (a, Some(b)));
-    let b = hms.as_bytes();
-    if frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|x| x.is_ascii_digit()))
-        || b.len() != 8
-        || b[2] != b':'
-        || b[5] != b':'
-    {
-        return false;
-    }
-    let (Some(hh), Some(mm), Some(ss)) = (
-        parse_ascii_u32(&b[0..2]),
-        parse_ascii_u32(&b[3..5]),
-        parse_ascii_u32(&b[6..8]),
-    ) else {
+    let Some((hh, mm, ss, frac)) = parse_hms_frac(c) else {
         return false;
     };
     (xsd && hh == 24 && mm == 0 && ss == 0 && frac.is_none_or(|f| f.bytes().all(|x| x == b'0')))

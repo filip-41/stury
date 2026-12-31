@@ -1,9 +1,10 @@
 //! XML 1.0 writer, namespace scaling, and CST namespace-fixup hardening conformance tests.
 
+use crate::common::cst::make_xml_doctype_tree;
 use stury::formats::xml::cst::project_xml_tape;
 use stury::formats::xml::parse_xml_to_tape;
 use stury::formats::xml::write::{XmlWriteOptions, XmlWriter};
-use stury::model::cst::{CstBuilder, FormatId, SourceBuf, SpanRef, SyntaxKind, TokenKind};
+use stury::model::cst::{FormatId, SourceBuf};
 use stury::model::write::{FormatWriter, WriteError, WriteOptions};
 use stury::ops::edit::{EditOptions, EditSession, EditStep, EditTarget, Position};
 
@@ -50,63 +51,6 @@ fn xml_writer_many_attributes_and_namespaces_linear_scaling() {
 
 #[test]
 fn xml_writer_doctype_rejects_angle_brackets_bad_pi_and_entity_subsets() {
-    let make_doctype_tape = |dt: &'static [u8]| {
-        let mut raw = dt.to_vec();
-        raw.extend_from_slice(b"<root/>");
-        let dt_len = dt.len();
-        let src = SourceBuf::from_utf8(raw).expect("utf8");
-        let mut b = CstBuilder::new(FormatId::Xml, src);
-        b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::DIRECTIVE,
-            0,
-            SpanRef::source(0, dt_len).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(dt_len, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(dt_len + 1, 4).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(dt_len + 5, 2).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        b.push_token(
-            TokenKind::EOF,
-            0,
-            SpanRef::source(dt_len + 7, 0).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish().unwrap()
-    };
-
     for bad in [
         b"<!DOCTYPE root <injected>".as_slice(),
         b"<!DOCTYPE root ]>",
@@ -118,7 +62,7 @@ fn xml_writer_doctype_rejects_angle_brackets_bad_pi_and_entity_subsets() {
         b"<!DOCTYPE root [ <?xml version=\"1.0\"?> ]>",
         b"<!DOCTYPE root [ <?1bad data?> ]>",
     ] {
-        let tree = make_doctype_tape(bad);
+        let tree = make_xml_doctype_tree(bad, b"root", true);
         let (tape, facts, _) = project_xml_tape(&tree).expect("project");
         let mut writer = XmlWriter::with_options(XmlWriteOptions::default()).unwrap();
         let mut out = Vec::new();
@@ -136,7 +80,7 @@ fn xml_writer_doctype_rejects_angle_brackets_bad_pi_and_entity_subsets() {
         b"<!DOCTYPE root [ <!-- ok --> ]>".as_slice(),
         b"<!DOCTYPE root [ <?valid-pi payload?> ]>",
     ] {
-        let tree = make_doctype_tape(good);
+        let tree = make_xml_doctype_tree(good, b"root", true);
         let (tape, facts, _) = project_xml_tape(&tree).expect("project");
         let mut writer = XmlWriter::with_options(XmlWriteOptions::default()).unwrap();
         let mut out = Vec::new();

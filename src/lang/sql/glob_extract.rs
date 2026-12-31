@@ -166,7 +166,7 @@ impl ExtractState {
             Stmt::SetOp(so) => {
                 self.visit_stmt(&so.left);
                 self.visit_stmt(&so.right);
-                self.visit_exprs(so.order_by.iter().map(|ob| &ob.expr));
+                self.visit_exprs(so.order_limit.order_by.iter().map(|ob| &ob.expr));
             }
             Stmt::Pivot(p) => self.visit_pivot(p),
             Stmt::Unpivot(u) => self.visit_table_ref(&u.input),
@@ -239,7 +239,7 @@ impl ExtractState {
                     .chain(nw.spec.order_by.iter().map(|ob| &ob.expr)),
             );
         }
-        self.visit_exprs(sel.order_by.iter().map(|ob| &ob.expr));
+        self.visit_exprs(sel.order_limit.order_by.iter().map(|ob| &ob.expr));
         if let DistinctClause::On(es) = &sel.distinct {
             self.visit_exprs(es);
         }

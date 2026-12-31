@@ -834,27 +834,12 @@ pub(super) mod test_util {
     }
     #[cfg(feature = "__columnar")]
     pub(crate) fn col_sv(vals: &[&str]) -> crate::model::columnar::ColumnVector<'static> {
-        use crate::model::columnar::{
-            BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, StringView,
-        };
-        let mut heap = Vec::new();
-        let mut views = Vec::with_capacity(vals.len());
-        for s in vals {
-            let b = s.as_bytes();
-            if let Some(sv) = StringView::try_new_inline(b) {
-                views.push(sv);
-            } else {
-                let off = heap.len() as u32;
-                heap.extend_from_slice(b);
-                views.push(StringView::new_outline(b, 0, off));
-            }
-        }
-        let buffers = if heap.is_empty() {
-            BufferBackingList::Empty
-        } else {
-            BufferBackingList::One(BufferBacking::from_vec(heap))
-        };
-        ColumnVector::new(LogicalType::Utf8, ColumnData::StringView { views, buffers })
+        use crate::model::columnar::{ColumnVector, LogicalType, ScalarValue};
+        let scalars: Vec<_> = vals
+            .iter()
+            .map(|&s| ScalarValue::Utf8(String::from(s)))
+            .collect();
+        ColumnVector::try_from_scalars(LogicalType::Utf8, &scalars).unwrap()
     }
     #[cfg(feature = "__columnar")]
     pub(crate) fn col_const(

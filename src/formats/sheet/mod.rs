@@ -101,9 +101,9 @@ use crate::host::{CancelToken, IoError};
 use crate::io::compress::CompressError;
 use crate::io::zip::{ZipArchive as IoZipArchive, ZipError, ZipLimits};
 use crate::model::columnar::{
-    BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
-    MorselSource, OwnedBatch, ScalarValue, ScanPredicate, StringView, TimeUnit, VectorBatch,
-    eval_column_predicate,
+    BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnPredicate, ColumnVector,
+    LogicalType, MorselSource, OwnedBatch, ScalarValue, ScanPredicate, StringView, TimeUnit,
+    VectorBatch,
 };
 use crate::model::{
     DemandSink, NodeKind, NodeRole, ParseError, SinkAction, SourceError, SourceErrorKind, TapeSink,
@@ -1262,7 +1262,7 @@ pub struct SheetTableSource {
     schema: SheetSchema,
     logical_schema: Vec<LogicalType>,
     batches: Arc<[OwnedBatch]>,
-    predicates: Vec<ScanPredicate>,
+    predicates: ColumnPredicate,
     row_count: usize,
     next_idx: AtomicUsize,
 }
@@ -1286,7 +1286,7 @@ impl SheetTableSource {
             schema,
             logical_schema,
             batches: Arc::from(batches),
-            predicates: Vec::new(),
+            predicates: ColumnPredicate::default(),
             row_count,
             next_idx: AtomicUsize::new(0),
         }
@@ -1295,7 +1295,7 @@ impl SheetTableSource {
     /// Attaches pushed [`ScanPredicate`] filters evaluated per batch during [`MorselSource`] scans.
     #[must_use]
     pub fn with_predicates(mut self, predicates: Vec<ScanPredicate>) -> Self {
-        self.predicates = predicates;
+        self.predicates = ColumnPredicate::new(predicates);
         self
     }
 
@@ -1385,25 +1385,8 @@ impl MorselSource<'static> for SheetTableSource {
             return Ok(false);
         };
         let mut batch = self.batches[idx].clone();
-        if !self.predicates.is_empty() && !batch.is_empty() {
-            let mut sel_buf = Vec::new();
-            for pred in &self.predicates {
-                if let Some(col) = batch.columns.get(pred.col) {
-                    eval_column_predicate(
-                        col,
-                        &pred.op,
-                        batch.sel.as_deref(),
-                        batch.raw_len,
-                        &mut sel_buf,
-                    );
-                    if sel_buf.is_empty() {
-                        batch.sel = Some(Vec::new());
-                        break;
-                    }
-                    batch.sel = Some(core::mem::take(&mut sel_buf));
-                }
-            }
-        }
+        let mut sel_buf = Vec::new();
+        self.predicates.apply_to_batch(&mut batch, &mut sel_buf);
         *out = batch;
         Ok(!out.is_empty())
     }

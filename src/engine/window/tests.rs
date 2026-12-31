@@ -10,8 +10,9 @@ use crate::engine::radix_partition::{
     MaterializedBucket, RadixPartitionStore, materialize_buckets_owned,
 };
 use crate::engine::test_util::{
-    CountingSpillIo, batch_of, col_f64, col_i64, col_u64, i64_batch, i64_pair_batch,
-    make_outline_utf8_col, total_rows, variant_col_from_scalars,
+    CountingSpillIo, batch_of, bm_with_nulls, col_f64, col_i64, col_i64s, col_scalars, col_u64,
+    i64_batch, i64_pair_batch, make_outline_utf8_col, mk_dict_col, total_rows,
+    variant_col_from_scalars,
 };
 use crate::engine::{BatchSliceSource, EngineConfig, MemoryReservation, PipelineGraph, Sink};
 use crate::host::{
@@ -67,12 +68,6 @@ fn eval_sql(batches: &[OwnedBatch], spec: &WindowSpec) -> Result<Vec<OwnedBatch>
     )
 }
 
-fn col_scalars(b: &OwnedBatch, c: usize) -> Vec<ScalarValue> {
-    (0..b.len())
-        .map(|r| b.columns[c].slice_row_scalar(r))
-        .collect()
-}
-
 fn rn_spec_unbounded() -> WindowSpec {
     wspec(
         vec![0],
@@ -89,15 +84,14 @@ fn dict_col_u32(
     keys: Vec<u32>,
     values: ColumnVector<'static>,
 ) -> ColumnVector<'static> {
-    ColumnVector::new(
+    mk_dict_col(
         LogicalType::Dict {
             key_bits: 32,
             value_type: Box::new(val_ty),
         },
-        ColumnData::Dictionary {
-            keys: DictKeys::U32(keys),
-            values: Arc::new(values),
-        },
+        DictKeys::U32(keys),
+        Arc::new(values),
+        None,
     )
 }
 
@@ -294,18 +288,6 @@ fn collect_debug_sorted<const K: usize>(bs: &[OwnedBatch]) -> Vec<[ScalarValue; 
         .collect();
     rows.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
     rows
-}
-
-fn extract_i64_col(batches: &[OwnedBatch], col: usize) -> Vec<i64> {
-    batches
-        .iter()
-        .flat_map(|b| {
-            (0..b.len()).map(|r| match b.columns[col].slice_row_scalar(r) {
-                ScalarValue::Int64(v) => v,
-                other => panic!("expected Int64 at col {col}, got {other:?}"),
-            })
-        })
-        .collect()
 }
 
 fn extract_i64_pair_sorted(batches: &[OwnedBatch], c0: usize, c1: usize) -> Vec<(i64, i64)> {
@@ -603,16 +585,9 @@ fn frame_bounds_reject_negative_and_handle_i64_max_safely() {
 fn streaming_window_partition_collector_nulls_strings_and_high_card_parity() {
     let n = if cfg!(miri) { 32usize } else { 128usize };
     let schema = [LogicalType::Utf8, LogicalType::Int64, LogicalType::Float64];
-    let mut val_bm = ValidityBitmap::all_valid(n);
+    let val_bm = bm_with_nulls(n, (0..n).filter(|i| i % 9 == 0));
     let fvals: Vec<f64> = (0..n)
-        .map(|i| {
-            if i % 9 == 0 {
-                val_bm.set_null(i);
-                0.0
-            } else {
-                (i as f64) * 1.5
-            }
-        })
+        .map(|i| if i % 9 == 0 { 0.0 } else { (i as f64) * 1.5 })
         .collect();
     let batch = batch_of(
         vec![
@@ -672,9 +647,7 @@ fn mixed_batch_stream_window_partition_hash_parity_via_pipeline() {
         ],
         4,
     );
-    let mut bm1 = ValidityBitmap::all_valid(4);
-    bm1.set_null(1);
-    bm1.set_null(3);
+    let bm1 = bm_with_nulls(4, [1, 3]);
     let b1 = VectorBatch::dense(
         vec![
             ColumnVector::with_validity(
@@ -833,7 +806,7 @@ fn range_i64_past_2_pow_53_is_exact_and_non_numeric_range_rejected() {
     )
     .unwrap();
     assert_eq!(
-        col_scalars(&out[0], 1),
+        col_scalars(&out[..1], 1),
         vec![
             ScalarValue::Int64(1),
             ScalarValue::Int64(2),
@@ -1217,9 +1190,8 @@ fn window_multi_chunk_variant_remap_absent_dict_constant_range_and_1fd_spill() {
         },
     );
     let mut absent_col = col_i64(vec![1, 0, 3, 0]);
-    let (mut v_bm, mut a_bm) = (ValidityBitmap::all_valid(4), ValidityBitmap::all_null(4));
-    v_bm.set_null(1);
-    v_bm.set_null(3);
+    let v_bm = bm_with_nulls(4, [1, 3]);
+    let mut a_bm = ValidityBitmap::all_null(4);
     a_bm.set_valid(3); // row 1 is Null, row 3 is Absent
     absent_col.set_validity_and_absent(Some(v_bm), Some(Box::new(a_bm)));
 
@@ -1481,7 +1453,7 @@ fn window_range_decimal_scale_and_variant_sum_avg() {
         vec![WindowOp::CountStar],
     );
     assert_eq!(
-        extract_i64_col(&eval_sql(&[dec_batch], &dec_spec).unwrap(), 1),
+        col_i64s(&eval_sql(&[dec_batch], &dec_spec).unwrap(), 1),
         vec![1, 2, 3, 1]
     );
 
@@ -1537,7 +1509,7 @@ fn window_range_decimal_scale_and_variant_sum_avg() {
     );
     let w_seq = eval_sql(core::slice::from_ref(&b_dec), &w_spec).unwrap();
     assert_eq!(
-        col_scalars(&w_seq[0], 2),
+        col_scalars(&w_seq[..1], 2),
         vec![ScalarValue::Float64(1.5), ScalarValue::Float64(2.0)]
     );
 
@@ -1546,7 +1518,7 @@ fn window_range_decimal_scale_and_variant_sum_avg() {
         let tp = ThreadPoolExecutor::new(2);
         let w_par = eval_window(&[b_dec], &w_spec, CmpMode::Sql3vl, &tp, &NeverCancel).unwrap();
         assert_eq!(
-            col_scalars(&w_par[0], 2),
+            col_scalars(&w_par[..1], 2),
             vec![ScalarValue::Float64(1.5), ScalarValue::Float64(2.0)]
         );
     }
@@ -1816,11 +1788,10 @@ fn window_phase_b_repartitions_colliding_bucket_and_enforces_eval_budget() {
 #[test]
 fn window_spilled_utf8_outline_and_jq_total_order_parity() {
     let n = if cfg!(miri) { 64usize } else { 800usize };
-    let mut bm = ValidityBitmap::all_valid(n);
+    let bm = bm_with_nulls(n, (0..n).filter(|i| i % 11 == 0));
     let vals: Vec<f64> = (0..n)
         .map(|i| {
             if i % 11 == 0 {
-                bm.set_null(i);
                 0.0
             } else if i % 13 == 0 {
                 f64::NAN
@@ -1957,7 +1928,7 @@ fn window_uint64_numeric_range_frame() {
         vec![WindowOp::CountStar],
     );
     assert_eq!(
-        extract_i64_col(&eval_sql(&[batch], &spec).unwrap(), 1),
+        col_i64s(&eval_sql(&[batch], &spec).unwrap(), 1),
         vec![2, 2, 2, 1, 2, 2]
     );
 }
@@ -2026,7 +1997,7 @@ fn window_bounded_halo_rows_do_not_cause_spurious_overflow() {
         None,
     )
     .unwrap();
-    let got: Vec<ScalarValue> = out.iter().flat_map(|b| col_scalars(b, 1)).collect();
+    let got = col_scalars(&out, 1);
     assert_eq!(
         got,
         vec![
@@ -2090,7 +2061,7 @@ fn window_sum_i192_exact_associative_cancellation() {
         vec![WindowOp::Sum(0)],
     );
     assert_eq!(
-        col_scalars(&eval_sql(&[batch2], &spec_all).unwrap()[0], 1),
+        col_scalars(&eval_sql(&[batch2], &spec_all).unwrap()[..1], 1),
         vec![ScalarValue::Int128(0); 4]
     );
 }
@@ -2175,17 +2146,15 @@ fn window_parallel_and_serial_i192_block_split_match() {
     );
     let exec = ThreadPoolExecutor::new(4);
     let collect = |ex: &dyn Executor| -> Vec<ScalarValue> {
-        eval_window(
+        let out = eval_window(
             core::slice::from_ref(&batch),
             &spec,
             CmpMode::Sql3vl,
             ex,
             &NeverCancel,
         )
-        .unwrap()
-        .iter()
-        .flat_map(|b| col_scalars(b, 1))
-        .collect()
+        .unwrap();
+        col_scalars(&out, 1)
     };
     let (ser, par) = (collect(&InlineExecutor), collect(&exec));
     assert_eq!((ser.len(), &par), (n, &ser));
@@ -2243,7 +2212,7 @@ fn window_prefix_overflow_uses_i192_exact_cancellation() {
     )
     .unwrap();
     assert_eq!(
-        col_scalars(&out[0], 1),
+        col_scalars(&out[..1], 1),
         vec![
             ScalarValue::Int128(11),
             ScalarValue::Int128(30),
@@ -2567,8 +2536,85 @@ fn window_tracked_buf_batch_accounts_bb_total_in_partition_out_est() {
         false,
     )
     .unwrap();
-    assert_eq!(extract_i64_col(&out, 2), (1..=n as i64).collect::<Vec<_>>());
+    assert_eq!(col_i64s(&out, 2), (1..=n as i64).collect::<Vec<_>>());
     assert!(ok_pool.peak() >= expected_peak && ok_pool.used() == 0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_heavy_hitter_spool(
+    batch: OwnedBatch,
+    spec: &WindowSpec,
+    in_row_w: usize,
+    out_row_w: usize,
+    out_est: usize,
+    reload_bytes: Option<usize>,
+    limit: usize,
+    check: impl FnOnce(&[OwnedBatch]),
+) {
+    run_spool_window(
+        limit,
+        |budget, locked_sink| {
+            let reload_res = reload_bytes.map(|b| budget.reserve(b).unwrap());
+            let guard = Some(budget.reserve(out_est).unwrap());
+            eval_heavy_hitter_bucket_into_sink(
+                batch,
+                reload_res,
+                spec,
+                CmpMode::Sql3vl,
+                SEED,
+                in_row_w,
+                out_row_w,
+                guard,
+                &InlineExecutor,
+                &NeverCancel,
+                locked_sink,
+            )
+            .unwrap();
+        },
+        |(), out| check(out),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_materialized_spool(
+    batch: OwnedBatch,
+    spec: &WindowSpec,
+    in_row_w: usize,
+    out_row_w: usize,
+    limit: usize,
+    expect_single: bool,
+    check_res_zero: bool,
+    check: impl FnOnce(&[OwnedBatch]),
+) {
+    let bb = estimate_batch_untracked_bytes(&batch);
+    run_spool_window(
+        limit,
+        |budget, locked_sink| {
+            let mut res = budget.register_reservation(0);
+            res.set_usage(bb).unwrap();
+            let mut sc = BucketScratch::default();
+            let single = group_bucket_rows(&batch, spec, SEED, &mut sc);
+            assert_eq!(single, expect_single);
+            eval_materialized_bucket_into_sink(
+                batch,
+                single,
+                spec,
+                CmpMode::Sql3vl,
+                in_row_w,
+                out_row_w,
+                Some((&mut res, bb)),
+                &NeverCancel,
+                None,
+                &mut sc,
+                locked_sink,
+            )
+            .unwrap();
+            if check_res_zero {
+                assert_eq!((res.used(), res.reserved()), (0, 0));
+            }
+        },
+        |(), out| check(out),
+    );
 }
 
 #[test]
@@ -2604,32 +2650,12 @@ fn window_heavy_hitter_and_materialized_into_budgeted_spool_no_double_count() {
             .saturating_add(n * 8);
         let limit = out_est + if cfg!(miri) { 1024 } else { 64 * 1024 };
         assert!(out_est * 2 > limit);
-        run_spool_window(
-            limit,
-            |budget, locked_sink| {
-                let guard = Some(budget.reserve(out_est).unwrap());
-                eval_heavy_hitter_bucket_into_sink(
-                    batch,
-                    None,
-                    &spec,
-                    CmpMode::Sql3vl,
-                    SEED,
-                    32,
-                    40,
-                    guard,
-                    &InlineExecutor,
-                    &NeverCancel,
-                    locked_sink,
-                )
-                .unwrap();
-            },
-            |(), out| {
-                if !cfg!(miri) {
-                    assert_eq!(out.len(), 4);
-                }
-                assert_eq!(extract_i64_col(out, 4), (1..=n as i64).collect::<Vec<_>>());
-            },
-        );
+        run_heavy_hitter_spool(batch, &spec, 32, 40, out_est, None, limit, |out| {
+            if !cfg!(miri) {
+                assert_eq!(out.len(), 4);
+            }
+            assert_eq!(col_i64s(out, 4), (1..=n as i64).collect::<Vec<_>>());
+        });
     }
 
     // 1b. Single-group wide-string heavy hitter into budgeted SpoolBatchSink.
@@ -2641,26 +2667,15 @@ fn window_heavy_hitter_and_materialized_into_budgeted_spool_no_double_count() {
             .saturating_add(n * (out_row_w - in_row_w));
         let limit = out_est + 64 * 1024;
         assert!(out_est * 2 > limit);
-        run_spool_window(
+        run_heavy_hitter_spool(
+            batch,
+            &spec,
+            in_row_w,
+            out_row_w,
+            out_est,
+            None,
             limit,
-            |budget, locked_sink| {
-                let guard = Some(budget.reserve(out_est).unwrap());
-                eval_heavy_hitter_bucket_into_sink(
-                    batch,
-                    None,
-                    &spec,
-                    CmpMode::Sql3vl,
-                    SEED,
-                    in_row_w,
-                    out_row_w,
-                    guard,
-                    &InlineExecutor,
-                    &NeverCancel,
-                    locked_sink,
-                )
-                .unwrap();
-            },
-            |(), out| assert_eq!(extract_i64_col(out, 3), (1..=n as i64).collect::<Vec<_>>()),
+            |out| assert_eq!(col_i64s(out, 3), (1..=n as i64).collect::<Vec<_>>()),
         );
     }
 
@@ -2676,29 +2691,15 @@ fn window_heavy_hitter_and_materialized_into_budgeted_spool_no_double_count() {
             .saturating_add(n * (out_row_w - in_row_w));
         let limit = in_bytes + out_est + 64 * 1024;
         assert!(in_bytes + out_est + out_est / 2 > limit);
-        run_spool_window(
+        run_heavy_hitter_spool(
+            batch,
+            &spec,
+            in_row_w,
+            out_row_w,
+            out_est,
+            Some(in_bytes),
             limit,
-            |budget, locked_sink| {
-                let (reload_res, out_guard) = (
-                    Some(budget.reserve(in_bytes).unwrap()),
-                    Some(budget.reserve(out_est).unwrap()),
-                );
-                eval_heavy_hitter_bucket_into_sink(
-                    batch,
-                    reload_res,
-                    &spec,
-                    CmpMode::Sql3vl,
-                    SEED,
-                    in_row_w,
-                    out_row_w,
-                    out_guard,
-                    &InlineExecutor,
-                    &NeverCancel,
-                    locked_sink,
-                )
-                .unwrap();
-            },
-            |(), out| {
+            |out| {
                 let want: Vec<_> = [1i64, 2]
                     .into_iter()
                     .flat_map(|k| (1..=n_per_group as i64).map(move |rn| (k, rn)))
@@ -2716,31 +2717,17 @@ fn window_heavy_hitter_and_materialized_into_budgeted_spool_no_double_count() {
         let group_est = partition_out_est(bb, n_per_group, n, in_row_w, out_row_w);
         let limit = bb + out_est + 64 * 1024;
         assert!(bb + out_est + group_est > limit);
-        run_spool_window(
+        run_materialized_spool(
+            batch,
+            &spec,
+            in_row_w,
+            out_row_w,
             limit,
-            |budget, locked_sink| {
-                let mut res = budget.register_reservation(0);
-                res.set_usage(bb).unwrap();
-                let mut sc = BucketScratch::default();
-                let single = group_bucket_rows(&batch, &spec, SEED, &mut sc);
-                assert!(!single);
-                eval_materialized_bucket_into_sink(
-                    batch,
-                    single,
-                    &spec,
-                    CmpMode::Sql3vl,
-                    in_row_w,
-                    out_row_w,
-                    Some((&mut res, bb)),
-                    &NeverCancel,
-                    None,
-                    &mut sc,
-                    locked_sink,
-                )
-                .unwrap();
-                assert_eq!((res.used(), res.reserved()), (0, 0));
+            false,
+            true,
+            |out| {
+                assert_eq!(total_rows(out), n);
             },
-            |(), out| assert_eq!(total_rows(out), n),
         );
     }
 
@@ -2760,55 +2747,31 @@ fn window_heavy_hitter_and_materialized_into_budgeted_spool_no_double_count() {
         let out_est = partition_out_est(bb, n, n, 16, 48);
         let limit = bb + out_est + if cfg!(miri) { 512 } else { 32 * 1024 };
         assert!(out_est * 2 > limit);
-        run_spool_window(
-            limit,
-            |budget, locked_sink| {
-                let mut res = budget.register_reservation(0);
-                res.set_usage(bb).unwrap();
-                let mut sc = BucketScratch::default();
-                let single = group_bucket_rows(&batch, &multi_op_spec, SEED, &mut sc);
-                assert!(single);
-                eval_materialized_bucket_into_sink(
-                    batch,
-                    single,
-                    &multi_op_spec,
-                    CmpMode::Sql3vl,
-                    16,
-                    48,
-                    Some((&mut res, bb)),
-                    &NeverCancel,
-                    None,
-                    &mut sc,
-                    locked_sink,
-                )
-                .unwrap();
-            },
-            |(), out| {
-                if !cfg!(miri) {
-                    assert_eq!(out.len(), 3);
+        run_materialized_spool(batch, &multi_op_spec, 16, 48, limit, true, false, |out| {
+            if !cfg!(miri) {
+                assert_eq!(out.len(), 3);
+            }
+            let mut idx = 0usize;
+            for b in out {
+                for r in 0..b.len() {
+                    let v = idx as i64;
+                    assert_eq!(
+                        (
+                            b.columns[2].slice_row_scalar(r),
+                            b.columns[3].slice_row_scalar(r),
+                            b.columns[4].slice_row_scalar(r)
+                        ),
+                        (
+                            ScalarValue::Int64(v + 1),
+                            ScalarValue::Int128(i128::from(v) * i128::from(v + 1) / 2),
+                            ScalarValue::Int64(0)
+                        )
+                    );
+                    idx += 1;
                 }
-                let mut idx = 0usize;
-                for b in out {
-                    for r in 0..b.len() {
-                        let v = idx as i64;
-                        assert_eq!(
-                            (
-                                b.columns[2].slice_row_scalar(r),
-                                b.columns[3].slice_row_scalar(r),
-                                b.columns[4].slice_row_scalar(r)
-                            ),
-                            (
-                                ScalarValue::Int64(v + 1),
-                                ScalarValue::Int128(i128::from(v) * i128::from(v + 1) / 2),
-                                ScalarValue::Int64(0)
-                            )
-                        );
-                        idx += 1;
-                    }
-                }
-                assert_eq!(idx, n);
-            },
-        );
+            }
+            assert_eq!(idx, n);
+        });
     }
 }
 

@@ -8,13 +8,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use crate::common::FlagCancel;
+use crate::common::columnar::col_i64;
 use stury::host::{Clock, InlineExecutor, NeverCancel, NoopClock};
 use stury::lang::ModuleLoader;
 use stury::lang::sq::{
     ShadowingPolicy, SqCompileOptions, SqErrorKind, compile_sq, compile_sq_with_options,
 };
-use stury::lang::sql::{ColumnDef, TableSchema};
-use stury::model::columnar::{ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue};
+use stury::lang::sql::TableSchema;
+use stury::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
 use stury::model::cst::FormatId;
 use stury::ops::edit::EditOptions;
 use stury::ops::query::{BatchTableSource, QueryEngine, QueryError, SqRunOptions, SqSeverity};
@@ -161,17 +162,27 @@ fn eval_seq(src: &str, json: &str) -> Vec<String> {
     vals.iter().map(scalar_to_json).collect()
 }
 
+#[track_caller]
 fn expect_one(src: &str, json: &str, want: &str) {
     let got = eval_one(src, json);
     assert_eq!(got, want, "query `{src}` on `{json}`");
 }
 
+#[track_caller]
+fn expect_one_cases(cases: &[(&str, &str, &str)]) {
+    for &(src, json, want) in cases {
+        expect_one(src, json, want);
+    }
+}
+
+#[track_caller]
 fn expect_seq(src: &str, json: &str, want: &[&str]) {
     let got = eval_seq(src, json);
     let want_vec: Vec<String> = want.iter().map(|s| String::from(*s)).collect();
     assert_eq!(got, want_vec, "query `{src}` on `{json}`");
 }
 
+#[track_caller]
 fn expect_compile_err(src: &str, kind: SqErrorKind, substr: &str) {
     let err = compile_sq(src).expect_err(&format!("expected compile error for `{src}`"));
     assert_eq!(
@@ -188,6 +199,14 @@ fn expect_compile_err(src: &str, kind: SqErrorKind, substr: &str) {
     }
 }
 
+#[track_caller]
+fn expect_compile_err_cases(cases: &[(&str, SqErrorKind, &str)]) {
+    for &(src, kind, substr) in cases {
+        expect_compile_err(src, kind, substr);
+    }
+}
+
+#[track_caller]
 fn expect_runtime_err(src: &str, json: &str, substr: &str) {
     let err = eval_doc_with_opts(src, json, FormatId::Json, &SqRunOptions::default())
         .expect_err(&format!("expected runtime error for `{src}` on `{json}`"));
@@ -200,22 +219,11 @@ fn expect_runtime_err(src: &str, json: &str, substr: &str) {
     }
 }
 
-fn make_i64_table_batch(cols: &[(&str, Vec<i64>)]) -> (TableSchema, OwnedBatch) {
-    let row_count = cols.first().map_or(0, |c| c.1.len());
-    let mut col_defs = Vec::new();
-    let mut columns = Vec::new();
-    for (name, vals) in cols {
-        col_defs.push(ColumnDef {
-            name: String::from(*name),
-            logical_type: LogicalType::Int64,
-        });
-        columns.push(ColumnVector::new(
-            LogicalType::Int64,
-            ColumnData::FlatI64(vals.clone()),
-        ));
+#[track_caller]
+fn expect_runtime_err_cases(cases: &[(&str, &str, &str)]) {
+    for &(src, json, substr) in cases {
+        expect_runtime_err(src, json, substr);
     }
-    let batch = OwnedBatch::dense(columns, row_count, 0);
-    (TableSchema { columns: col_defs }, batch)
 }
 
 // ---------------------------------------------------------------------------
@@ -224,91 +232,96 @@ fn make_i64_table_batch(cols: &[(&str, Vec<i64>)]) -> (TableSchema, OwnedBatch) 
 
 #[test]
 fn pipe_operator_rejected_with_targeted_diagnostic() {
-    expect_compile_err(
-        "input |> count()",
-        SqErrorKind::Syntax,
-        "'|>' pipe operator is not supported in sq; use nested calls or 'for' blocks",
-    );
-    expect_compile_err(
-        "input.name |> trim() |> lower()",
-        SqErrorKind::Syntax,
-        "'|>' pipe operator is not supported in sq",
-    );
-    expect_compile_err("input | count()", SqErrorKind::Syntax, "");
-    expect_compile_err("input.name | trim()", SqErrorKind::Syntax, "");
+    expect_compile_err_cases(&[
+        (
+            "input |> count()",
+            SqErrorKind::Syntax,
+            "'|>' pipe operator is not supported in sq; use nested calls or 'for' blocks",
+        ),
+        (
+            "input.name |> trim() |> lower()",
+            SqErrorKind::Syntax,
+            "'|>' pipe operator is not supported in sq",
+        ),
+        ("input | count()", SqErrorKind::Syntax, ""),
+        ("input.name | trim()", SqErrorKind::Syntax, ""),
+    ]);
 }
 
 #[test]
 fn precedence_strings_numbers_and_adjacency() {
-    expect_one("1 + 2 * 3", "null", "7");
-    expect_one("(1 + 2) * 3", "null", "9");
-    expect_one("2 * -3", "null", "-6");
-    expect_one(
-        "if not input.a == 1 and input.b != 2 or input.c then 10 else -20",
-        r#"{"a":2,"b":3,"c":false}"#,
-        "10",
-    );
-    expect_one(
-        "if not input.a == 1 and input.b != 2 or input.c then 10 else -20",
-        r#"{"a":1,"b":2,"c":false}"#,
-        "-20",
-    );
-    expect_one(
-        "to_string(input.port ?? 8080) with { @style: 'double' }",
-        "{}",
-        "\"8080\"",
-    );
-    expect_one(
-        "lower(trim(input.name)) with { @comment: 'a' } == 'core'",
-        r#"{"name":"  CORE  "}"#,
-        "true",
-    );
-    expect_one(
-        "'it''s \\n raw {not interp}'",
-        "null",
-        "\"it's \\\\n raw {not interp}\"",
-    );
-    expect_one(
-        "\"A\\t\\\"B\\\" \\u0041 \\uD83D\\uDE00\"",
-        "null",
-        "\"A\\t\\\"B\\\" A \u{1F600}\"",
-    );
-    expect_one(
-        "f\"n={count(for x in input { yield x })} {if true then 'yes' else 'no'} {{lit}}\"",
-        "[1,2,3]",
-        "\"n=3 yes {lit}\"",
-    );
-    expect_one(
-        "f'v={input.x} ''q'' {{lit}}'",
-        r#"{"x":7}"#,
-        "\"v=7 'q' {lit}\"",
-    );
-    expect_one(
-        "f\"outer={f'inner={input.x}'}\"",
-        r#"{"x":9}"#,
-        "\"outer=inner=9\"",
-    );
-
-    // Contextual keywords allowed as identifiers
-    expect_one(
-        "let order = 10; let limit = 5; let set = 2; order + limit + set",
-        "null",
-        "17",
-    );
-    expect_one(
-        "let return = 1; let window = 2; return + window",
-        "null",
-        "3",
-    );
+    expect_one_cases(&[
+        ("1 + 2 * 3", "null", "7"),
+        ("(1 + 2) * 3", "null", "9"),
+        ("2 * -3", "null", "-6"),
+        (
+            "if not input.a == 1 and input.b != 2 or input.c then 10 else -20",
+            r#"{"a":2,"b":3,"c":false}"#,
+            "10",
+        ),
+        (
+            "if not input.a == 1 and input.b != 2 or input.c then 10 else -20",
+            r#"{"a":1,"b":2,"c":false}"#,
+            "-20",
+        ),
+        (
+            "to_string(input.port ?? 8080) with { @style: 'double' }",
+            "{}",
+            "\"8080\"",
+        ),
+        (
+            "lower(trim(input.name)) with { @comment: 'a' } == 'core'",
+            r#"{"name":"  CORE  "}"#,
+            "true",
+        ),
+        (
+            "'it''s \\n raw {not interp}'",
+            "null",
+            "\"it's \\\\n raw {not interp}\"",
+        ),
+        (
+            "\"A\\t\\\"B\\\" \\u0041 \\uD83D\\uDE00\"",
+            "null",
+            "\"A\\t\\\"B\\\" A \u{1F600}\"",
+        ),
+        (
+            "f\"n={count(for x in input { yield x })} {if true then 'yes' else 'no'} {{lit}}\"",
+            "[1,2,3]",
+            "\"n=3 yes {lit}\"",
+        ),
+        (
+            "f'v={input.x} ''q'' {{lit}}'",
+            r#"{"x":7}"#,
+            "\"v=7 'q' {lit}\"",
+        ),
+        (
+            "f\"outer={f'inner={input.x}'}\"",
+            r#"{"x":9}"#,
+            "\"outer=inner=9\"",
+        ),
+        // Contextual keywords allowed as identifiers
+        (
+            "let order = 10; let limit = 5; let set = 2; order + limit + set",
+            "null",
+            "17",
+        ),
+        (
+            "let return = 1; let window = 2; return + window",
+            "null",
+            "3",
+        ),
+    ]);
 
     // Chained comparison and invalid adjacency/lexical forms rejected
-    expect_compile_err("input.a == 1 == 2", SqErrorKind::Syntax, "");
-    expect_compile_err("input. field", SqErrorKind::Syntax, "");
-    expect_compile_err("input.@ comment", SqErrorKind::Syntax, "");
-    expect_compile_err("01", SqErrorKind::Syntax, "");
-    expect_compile_err("\"unterminated", SqErrorKind::Syntax, "");
-    expect_compile_err("'unterminated", SqErrorKind::Syntax, "");
-    expect_compile_err("~r/a/q", SqErrorKind::Syntax, "");
+    expect_compile_err_cases(&[
+        ("input.a == 1 == 2", SqErrorKind::Syntax, ""),
+        ("input. field", SqErrorKind::Syntax, ""),
+        ("input.@ comment", SqErrorKind::Syntax, ""),
+        ("01", SqErrorKind::Syntax, ""),
+        ("\"unterminated", SqErrorKind::Syntax, ""),
+        ("'unterminated", SqErrorKind::Syntax, ""),
+        ("~r/a/q", SqErrorKind::Syntax, ""),
+    ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -317,71 +330,71 @@ fn precedence_strings_numbers_and_adjacency() {
 
 #[test]
 fn four_valued_logic_absent_and_null_semantics() {
-    expect_one("absent == absent", "null", "true");
-    expect_one("absent == null", "null", "false");
-    expect_one("absent != null", "null", "true");
-    expect_one("present(null)", "null", "true");
-    expect_one("present(absent)", "null", "false");
-    expect_one("present(input.missing)", "{}", "false");
-    expect_one("present(input.a)", r#"{"a":null}"#, "true");
-
-    // Coalesce `??` coalesces BOTH null and absent, preserves 0/false/""
-    expect_one("absent ?? 5", "null", "5");
-    expect_one("null ?? 5", "null", "5");
-    expect_one("0 ?? 5", "null", "0");
-    expect_one("false ?? true", "null", "false");
-    expect_one("'' ?? 'x'", "null", "\"\"");
-
-    // Arithmetic propagates null, safe div-by-zero -> null (or errors cleanly), errors on absent
-    expect_one("1 + null", "null", "null");
-    expect_one("null * 5", "null", "null");
-    expect_one("1 / 2", "null", "0.5");
-    expect_one("'a' + 'b' + 'c'", "null", "\"abc\"");
-    expect_one("[1, 2] + [3]", "null", "[1,2,3]");
-    expect_one(
-        "[7 % 2.5, 7.5 % 2, -7 % 3, 7 % 3, -7.5 % 2, 7 % 0.5]",
-        "null",
-        "[2,1.5,-1,1,-1.5,0]",
-    );
-
-    // 2VL strict boolean conditions: bool/null/absent only
-    expect_one("not false", "null", "true");
-    expect_one("not null", "null", "true");
-    expect_one("not absent", "null", "true");
-    expect_one("if null then 1 else 2", "null", "2");
-    expect_one("if absent then 1 else 2", "null", "2");
-    expect_one("true and false", "null", "false");
-    expect_one("false or true", "null", "true");
-    expect_one("false and (absent + 1 == 2)", "null", "false");
-    expect_one("true or (absent + 1 == 2)", "null", "true");
+    expect_one_cases(&[
+        ("absent == absent", "null", "true"),
+        ("absent == null", "null", "false"),
+        ("absent != null", "null", "true"),
+        ("present(null)", "null", "true"),
+        ("present(absent)", "null", "false"),
+        ("present(input.missing)", "{}", "false"),
+        ("present(input.a)", r#"{"a":null}"#, "true"),
+        // Coalesce `??` coalesces BOTH null and absent, preserves 0/false/""
+        ("absent ?? 5", "null", "5"),
+        ("null ?? 5", "null", "5"),
+        ("0 ?? 5", "null", "0"),
+        ("false ?? true", "null", "false"),
+        ("'' ?? 'x'", "null", "\"\""),
+        // Arithmetic propagates null, safe div-by-zero -> null (or errors cleanly), errors on absent
+        ("1 + null", "null", "null"),
+        ("null * 5", "null", "null"),
+        ("1 / 2", "null", "0.5"),
+        ("'a' + 'b' + 'c'", "null", "\"abc\""),
+        ("[1, 2] + [3]", "null", "[1,2,3]"),
+        (
+            "[7 % 2.5, 7.5 % 2, -7 % 3, 7 % 3, -7.5 % 2, 7 % 0.5]",
+            "null",
+            "[2,1.5,-1,1,-1.5,0]",
+        ),
+        // 2VL strict boolean conditions: bool/null/absent only
+        ("not false", "null", "true"),
+        ("not null", "null", "true"),
+        ("not absent", "null", "true"),
+        ("if null then 1 else 2", "null", "2"),
+        ("if absent then 1 else 2", "null", "2"),
+        ("true and false", "null", "false"),
+        ("false or true", "null", "true"),
+        ("false and (absent + 1 == 2)", "null", "false"),
+        ("true or (absent + 1 == 2)", "null", "true"),
+    ]);
 
     // Strict condition rejections (numbers, strings, containers -> runtime error)
-    expect_runtime_err("if 42 then 1 else 2", "null", "");
-    expect_runtime_err("if 'hi' then 1 else 2", "null", "");
-    expect_runtime_err("if [] then 1 else 2", "null", "");
-    expect_runtime_err("if {} then 1 else 2", "null", "");
-    expect_runtime_err("not 0", "null", "");
+    // and absent errors in arithmetic, ordered comparison, array elements, f-strings
+    expect_runtime_err_cases(&[
+        ("if 42 then 1 else 2", "null", ""),
+        ("if 'hi' then 1 else 2", "null", ""),
+        ("if [] then 1 else 2", "null", ""),
+        ("if {} then 1 else 2", "null", ""),
+        ("not 0", "null", ""),
+        ("absent + 1", "null", "absent"),
+        ("input.none < 3", "{}", "absent"),
+        ("3 >= absent", "null", "absent"),
+        ("[absent]", "null", "absent"),
+        ("f\"{absent}\"", "null", "absent"),
+    ]);
 
-    // Absent errors in arithmetic, ordered comparison, array elements, f-strings
-    expect_runtime_err("absent + 1", "null", "absent");
-    expect_runtime_err("input.none < 3", "{}", "absent");
-    expect_runtime_err("3 >= absent", "null", "absent");
-    expect_runtime_err("[absent]", "null", "absent");
-    expect_runtime_err("f\"{absent}\"", "null", "absent");
-
-    // Null ordered comparison is false (not error)
-    expect_one(
-        "[null < 3, 3 >= null, (input.x ?? 0) < 3, input.x == 3]",
-        "{}",
-        "[false,false,true,false]",
-    );
-
-    // Object literal omits absent keys, keeps null keys
-    expect_one(
-        "{ a: 1, b: absent, c: null }",
-        "null",
-        "{\"a\":1,\"c\":null}",
-    );
+    // Null ordered comparison is false (not error); object literal omits absent keys, keeps null keys
+    expect_one_cases(&[
+        (
+            "[null < 3, 3 >= null, (input.x ?? 0) < 3, input.x == 3]",
+            "{}",
+            "[false,false,true,false]",
+        ),
+        (
+            "{ a: 1, b: absent, c: null }",
+            "null",
+            "{\"a\":1,\"c\":null}",
+        ),
+    ]);
 
     // Bare top-level `absent` emits 0 values
     expect_seq("absent", "null", &[]);
@@ -393,29 +406,30 @@ fn four_valued_logic_absent_and_null_semantics() {
 
 #[test]
 fn three_way_equality_facts_and_view_identity() {
-    expect_one("1 == 1.0", "null", "true");
-    expect_one("1 same 1.0", "null", "false");
-    expect_one("1 same 1", "null", "true");
-    expect_one("{ a: 1, b: 2 } == { b: 2, a: 1 }", "null", "true");
-    expect_one("{ a: 1, b: 2 } same { b: 2, a: 1 }", "null", "false");
-    expect_one("[1, 2] == [1, 2]", "null", "true");
-    expect_one("1 == '1'", "null", "false");
-    expect_one("2 in [1, 2, 3]", "null", "true");
-    expect_one("2 not in [1, 3]", "null", "true");
-    expect_one("null in [null]", "null", "true");
-    expect_one("absent in [1, 2]", "null", "false");
-    expect_one("'a' in { a: 1 }", "null", "true");
-    expect_one("'ell' in 'hello'", "null", "true");
-
-    // View provenance identity (`is`)
-    expect_one("input.a is input.a", r#"{"a":{"x":1},"b":{"x":1}}"#, "true");
-    expect_one(
-        "input.a is input.b",
-        r#"{"a":{"x":1},"b":{"x":1}}"#,
-        "false",
-    );
-    expect_one("input.a is { x: 1 }", r#"{"a":{"x":1}}"#, "false");
-    expect_one("input.a same { x: 1 }", r#"{"a":{"x":1}}"#, "true");
+    expect_one_cases(&[
+        ("1 == 1.0", "null", "true"),
+        ("1 same 1.0", "null", "false"),
+        ("1 same 1", "null", "true"),
+        ("{ a: 1, b: 2 } == { b: 2, a: 1 }", "null", "true"),
+        ("{ a: 1, b: 2 } same { b: 2, a: 1 }", "null", "false"),
+        ("[1, 2] == [1, 2]", "null", "true"),
+        ("1 == '1'", "null", "false"),
+        ("2 in [1, 2, 3]", "null", "true"),
+        ("2 not in [1, 3]", "null", "true"),
+        ("null in [null]", "null", "true"),
+        ("absent in [1, 2]", "null", "false"),
+        ("'a' in { a: 1 }", "null", "true"),
+        ("'ell' in 'hello'", "null", "true"),
+        // View provenance identity (`is`)
+        ("input.a is input.a", r#"{"a":{"x":1},"b":{"x":1}}"#, "true"),
+        (
+            "input.a is input.b",
+            r#"{"a":{"x":1},"b":{"x":1}}"#,
+            "false",
+        ),
+        ("input.a is { x: 1 }", r#"{"a":{"x":1}}"#, "false"),
+        ("input.a same { x: 1 }", r#"{"a":{"x":1}}"#, "true"),
+    ]);
 
     // `uses_facts` compiler analysis: `==` NEVER forces uses_facts; `.@`/`.&`/`same`/`is`/`with` DO!
     assert!(!compile_sq("input.a == input.b").unwrap().uses_facts);
@@ -431,48 +445,50 @@ fn three_way_equality_facts_and_view_identity() {
     );
 
     // `with` overlays, facts & attributes
-    expect_one(
-        "(8080 with { @comment: 'listen port' }).@comment",
-        "null",
-        "[\"listen port\"]",
-    );
-    expect_one(
-        "('x' with { &\"data-kind\": 'title' }).&\"data-kind\"",
-        "null",
-        "\"title\"",
-    );
-    expect_one(
-        "(8080 with { @comment: 'a' }).@style ?? 'none'",
-        "null",
-        "\"none\"",
-    );
-    expect_one(
-        "(1 + 2 with { @comment: 'sum' }).@comment",
-        "null",
-        "[\"sum\"]",
-    );
-    expect_one(
-        "input with { @comment: 'a' } == input",
-        r#"{"x":1}"#,
-        "true",
-    );
-    expect_one(
-        "(1 with { @comment: 'a' }) same (1 with { @comment: 'b' })",
-        "null",
-        "false",
-    );
-    expect_one(
-        "(1 with { @comment: 'a' }) same (1 with { @comment: 'a' })",
-        "null",
-        "true",
-    );
-    expect_one(
-        "copy_facts(1, 2 with { @comment: 'hi' }).@comment",
-        "null",
-        "[\"hi\"]",
-    );
-    expect_one("fact(1 with { @style: 'hex' }, 'style')", "null", "\"hex\"");
-    expect_one("attr('x' with { &href: '/a' }, 'href')", "null", "\"/a\"");
+    expect_one_cases(&[
+        (
+            "(8080 with { @comment: 'listen port' }).@comment",
+            "null",
+            "[\"listen port\"]",
+        ),
+        (
+            "('x' with { &\"data-kind\": 'title' }).&\"data-kind\"",
+            "null",
+            "\"title\"",
+        ),
+        (
+            "(8080 with { @comment: 'a' }).@style ?? 'none'",
+            "null",
+            "\"none\"",
+        ),
+        (
+            "(1 + 2 with { @comment: 'sum' }).@comment",
+            "null",
+            "[\"sum\"]",
+        ),
+        (
+            "input with { @comment: 'a' } == input",
+            r#"{"x":1}"#,
+            "true",
+        ),
+        (
+            "(1 with { @comment: 'a' }) same (1 with { @comment: 'b' })",
+            "null",
+            "false",
+        ),
+        (
+            "(1 with { @comment: 'a' }) same (1 with { @comment: 'a' })",
+            "null",
+            "true",
+        ),
+        (
+            "copy_facts(1, 2 with { @comment: 'hi' }).@comment",
+            "null",
+            "[\"hi\"]",
+        ),
+        ("fact(1 with { @style: 'hex' }, 'style')", "null", "\"hex\""),
+        ("attr('x' with { &href: '/a' }, 'href')", "null", "\"/a\""),
+    ]);
 
     // XML attributes & self-closing elements
     let xml = r#"<root><!-- primary --><db host="db1" port="5432"/><name>stury</name></root>"#;
@@ -497,76 +513,82 @@ fn paths_slices_projections_and_sequence_categories() {
         r#"{"users":[{"email":"a@x"},{"email":"b@x"},{"email":"c@x"}]}"#,
         &["\"a@x\"", "\"b@x\""],
     );
-    expect_one("input.nums[1:3]", r#"{"nums":[10,20,30,40]}"#, "[20,30]");
-    expect_one("input.nums[-2:]", r#"{"nums":[10,20,30,40]}"#, "[30,40]");
-    expect_one("'héllo'[1:4]", "null", "\"éll\"");
-    expect_one("input.arr[-1]", r#"{"arr":[9,8]}"#, "8");
-    expect_one("input.arr[99] ?? null", r#"{"arr":[9,8]}"#, "null");
-    expect_one(
-        "input.m?.missing ?? 'fallback'",
-        r#"{"m":{"a":1}}"#,
-        "\"fallback\"",
-    );
-    expect_one("[1, ...[2, 3], 4]", "null", "[1,2,3,4]");
-    expect_one(
-        "{ a: 1, ['k' + 'ey']: 2, ...input.o }",
-        r#"{"o":{"x":3}}"#,
-        "{\"a\":1,\"key\":2,\"x\":3}",
-    );
+    expect_one_cases(&[
+        ("input.nums[1:3]", r#"{"nums":[10,20,30,40]}"#, "[20,30]"),
+        ("input.nums[-2:]", r#"{"nums":[10,20,30,40]}"#, "[30,40]"),
+        ("'héllo'[1:4]", "null", "\"éll\""),
+        ("input.arr[-1]", r#"{"arr":[9,8]}"#, "8"),
+        ("input.arr[99] ?? null", r#"{"arr":[9,8]}"#, "null"),
+        (
+            "input.m?.missing ?? 'fallback'",
+            r#"{"m":{"a":1}}"#,
+            "\"fallback\"",
+        ),
+        ("[1, ...[2, 3], 4]", "null", "[1,2,3,4]"),
+        (
+            "{ a: 1, ['k' + 'ey']: 2, ...input.o }",
+            r#"{"o":{"x":3}}"#,
+            "{\"a\":1,\"key\":2,\"x\":3}",
+        ),
+    ]);
 
     // Sequence-vs-value static rules
     assert!(compile_sq("[input.users[*].email]").is_ok());
     assert!(compile_sq("[1, ...input.users[*].email]").is_ok());
-    expect_compile_err("[input.users[*].email, 1]", SqErrorKind::Semantic, "");
-    expect_compile_err("input.users[*].email + 'x'", SqErrorKind::Semantic, "");
-    expect_compile_err(
-        "{ emails: input.users[*].email }",
-        SqErrorKind::Semantic,
-        "",
-    );
-    expect_compile_err("f\"{input.users[*].email}\"", SqErrorKind::Semantic, "");
-    expect_compile_err(
-        "replace(input.a[*], input.b[*], '-')",
-        SqErrorKind::Semantic,
-        "",
-    );
+    expect_compile_err_cases(&[
+        ("[input.users[*].email, 1]", SqErrorKind::Semantic, ""),
+        ("input.users[*].email + 'x'", SqErrorKind::Semantic, ""),
+        (
+            "{ emails: input.users[*].email }",
+            SqErrorKind::Semantic,
+            "",
+        ),
+        ("f\"{input.users[*].email}\"", SqErrorKind::Semantic, ""),
+        (
+            "replace(input.a[*], input.b[*], '-')",
+            SqErrorKind::Semantic,
+            "",
+        ),
+    ]);
 
     // Auto-mapping scalar builtins and defs over a single sequence argument
-    expect_one(
-        "[lower(input.tags[*])]",
-        r#"{"tags":["A","B"]}"#,
-        "[\"a\",\"b\"]",
-    );
-    expect_one(
-        "[replace(trim(input.tags[*]), '-', '_')]",
-        r#"{"tags":[" foo-bar "," baz-qux "]}"#,
-        "[\"foo_bar\",\"baz_qux\"]",
-    );
-    expect_one(
-        "str_join(distinct(lower(trim(input.tags[*]))), ', ')",
-        r#"{"tags":[" Foo ","bar","FOO"]}"#,
-        "\"foo, bar\"",
-    );
-    expect_one(
-        "[replace('a-b-c', ['a', 'b'][*], 'X')]",
-        "null",
-        "[\"X-b-c\",\"a-X-c\"]",
-    );
-    expect_one(
-        "def tag(prefix, s) = prefix + lower(s); [tag('k:', input.tags[*])]",
-        r#"{"tags":["A","B"]}"#,
-        "[\"k:a\",\"k:b\"]",
-    );
-    expect_one(
-        "def keep_pos(x) = if x > 0 then x else absent; [keep_pos([-1, 2, -3, 4][*])]",
-        "null",
-        "[2,4]",
-    );
-    expect_one(
-        "def dup(x) = for _ in [1, 2] { yield x }; [dup([10, 20][*])]",
-        "null",
-        "[10,10,20,20]",
-    );
+    expect_one_cases(&[
+        (
+            "[lower(input.tags[*])]",
+            r#"{"tags":["A","B"]}"#,
+            "[\"a\",\"b\"]",
+        ),
+        (
+            "[replace(trim(input.tags[*]), '-', '_')]",
+            r#"{"tags":[" foo-bar "," baz-qux "]}"#,
+            "[\"foo_bar\",\"baz_qux\"]",
+        ),
+        (
+            "str_join(distinct(lower(trim(input.tags[*]))), ', ')",
+            r#"{"tags":[" Foo ","bar","FOO"]}"#,
+            "\"foo, bar\"",
+        ),
+        (
+            "[replace('a-b-c', ['a', 'b'][*], 'X')]",
+            "null",
+            "[\"X-b-c\",\"a-X-c\"]",
+        ),
+        (
+            "def tag(prefix, s) = prefix + lower(s); [tag('k:', input.tags[*])]",
+            r#"{"tags":["A","B"]}"#,
+            "[\"k:a\",\"k:b\"]",
+        ),
+        (
+            "def keep_pos(x) = if x > 0 then x else absent; [keep_pos([-1, 2, -3, 4][*])]",
+            "null",
+            "[2,4]",
+        ),
+        (
+            "def dup(x) = for _ in [1, 2] { yield x }; [dup([10, 20][*])]",
+            "null",
+            "[10,10,20,20]",
+        ),
+    ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -614,48 +636,52 @@ fn for_comprehensions_clauses_and_streaming_inputs() {
     );
 
     // Header `where` on `for` and destructuring `let`
-    expect_one(
-        "[for x in input where x.active { yield x.id }]",
-        r#"[{"id":1,"active":true},{"id":2,"active":false},{"id":3,"active":true}]"#,
-        "[1,3]",
-    );
-    expect_one(
-        "[for r in input { let { a, b } = r; yield a + b }]",
-        r#"[{"a":1,"b":2},{"a":3,"b":4}]"#,
-        "[3,7]",
-    );
-    expect_one(
-        "let { host, port, ...extra } = input.db; [host, port, extra]",
-        r#"{"db":{"host":"db1","port":5432,"tls":true}}"#,
-        "[\"db1\",5432,{\"tls\":true}]",
-    );
-    expect_one(
-        "let [head, ...rest] = input.items; [head, rest]",
-        r#"{"items":[10,20,30]}"#,
-        "[10,[20,30]]",
-    );
+    expect_one_cases(&[
+        (
+            "[for x in input where x.active { yield x.id }]",
+            r#"[{"id":1,"active":true},{"id":2,"active":false},{"id":3,"active":true}]"#,
+            "[1,3]",
+        ),
+        (
+            "[for r in input { let { a, b } = r; yield a + b }]",
+            r#"[{"a":1,"b":2},{"a":3,"b":4}]"#,
+            "[3,7]",
+        ),
+        (
+            "let { host, port, ...extra } = input.db; [host, port, extra]",
+            r#"{"db":{"host":"db1","port":5432,"tls":true}}"#,
+            "[\"db1\",5432,{\"tls\":true}]",
+        ),
+        (
+            "let [head, ...rest] = input.items; [head, rest]",
+            r#"{"items":[10,20,30]}"#,
+            "[10,[20,30]]",
+        ),
+    ]);
 
     // Clause ordering & limit/offset scope checks
-    expect_compile_err(
-        "for x in input { order by x.a; where x.b; yield x }",
-        SqErrorKind::Syntax,
-        "",
-    );
-    expect_compile_err(
-        "for x in input { limit 1; order by x.a; yield x }",
-        SqErrorKind::Syntax,
-        "",
-    );
-    expect_compile_err(
-        "for x in input { offset 1; limit 2; yield x }",
-        SqErrorKind::Syntax,
-        "",
-    );
-    expect_compile_err(
-        "for x in input { limit x.n; yield x }",
-        SqErrorKind::Semantic,
-        "",
-    );
+    expect_compile_err_cases(&[
+        (
+            "for x in input { order by x.a; where x.b; yield x }",
+            SqErrorKind::Syntax,
+            "",
+        ),
+        (
+            "for x in input { limit 1; order by x.a; yield x }",
+            SqErrorKind::Syntax,
+            "",
+        ),
+        (
+            "for x in input { offset 1; limit 2; yield x }",
+            SqErrorKind::Syntax,
+            "",
+        ),
+        (
+            "for x in input { limit x.n; yield x }",
+            SqErrorKind::Semantic,
+            "",
+        ),
+    ]);
 
     // Streaming `inputs` without `-s`
     let eng = QueryEngine::new();
@@ -747,26 +773,28 @@ fn all_six_joins_and_scope_rules() {
     );
 
     // Scope rules: semi_join/anti_join RHS out of scope after `on`; lateral right_join/full_join rejected
-    expect_compile_err(
-        "for a in input.a { semi_join d in input.d on a.id == d.id; yield d.id }",
-        SqErrorKind::Semantic,
-        "",
-    );
-    expect_compile_err(
-        "for a in input.a { anti_join e in input.e on a.id == e.id; where e.ok; yield a.id }",
-        SqErrorKind::Semantic,
-        "",
-    );
-    expect_compile_err(
-        "for o in input.orders { right_join c in o.items on o.id == c.id; yield c }",
-        SqErrorKind::Semantic,
-        "lateral",
-    );
-    expect_compile_err(
-        "for o in input.orders { full_join c in o.items on o.id == c.id; yield c }",
-        SqErrorKind::Semantic,
-        "lateral",
-    );
+    expect_compile_err_cases(&[
+        (
+            "for a in input.a { semi_join d in input.d on a.id == d.id; yield d.id }",
+            SqErrorKind::Semantic,
+            "",
+        ),
+        (
+            "for a in input.a { anti_join e in input.e on a.id == e.id; where e.ok; yield a.id }",
+            SqErrorKind::Semantic,
+            "",
+        ),
+        (
+            "for o in input.orders { right_join c in o.items on o.id == c.id; yield c }",
+            SqErrorKind::Semantic,
+            "lateral",
+        ),
+        (
+            "for o in input.orders { full_join c in o.items on o.id == c.id; yield c }",
+            SqErrorKind::Semantic,
+            "lateral",
+        ),
+    ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -908,81 +936,85 @@ fn declarative_window_functions() {
 
 #[test]
 fn match_patterns_absent_or_patterns_and_regex_fragments() {
-    expect_one(
-        "match '2026-12-18' { ~r/(?<y>[0-9]{4})-(?<m>[0-9]{2})/ -> f\"{y}/{m}\", _ -> 'none' }",
-        "null",
-        "\"2026/12\"",
-    );
-    expect_one(
-        "match 'prod-web' { ~g/prod-*/ -> 'prod', _ -> 'other' }",
-        "null",
-        "\"prod\"",
-    );
-    expect_one(
-        "match { a: 1, b: 2, c: 3 } { { a: x, ...rest } -> [x, rest], _ -> [] }",
-        "null",
-        "[1,{\"b\":2,\"c\":3}]",
-    );
-    expect_one(
-        "match [1,2,3,4] { [h, ...rest] if h > 0 -> { h, n: count(rest) }, _ -> null }",
-        "null",
-        "{\"h\":1,\"n\":3}",
-    );
-    // `or`-patterns with shared bindings & guards
-    expect_one(
-        "[for c in input { yield match c { 200 or 201 or 204 -> 'ok', 404 or 410 -> 'gone', _ -> 'other' } }]",
-        "[200,201,204,404,410,500]",
-        "[\"ok\",\"ok\",\"ok\",\"gone\",\"gone\",\"other\"]",
-    );
-    expect_one(
-        "[for x in input { yield match x { { kind: 'a', val: v } or { kind: 'b', num: v } if v > 5 -> v, _ -> 0 } }]",
-        r#"[{"kind":"a","val":10},{"kind":"b","num":3},{"kind":"b","num":9}]"#,
-        "[10,0,9]",
-    );
-    // Explicit `absent` pattern; `_` does NOT match `absent`!
-    expect_one(
-        "match input.missing { absent -> 'm', _ -> 'p' }",
-        r#"{"a":1}"#,
-        "\"m\"",
-    );
-    expect_one(
-        "match input.a { absent or null -> 'empty', _ -> 'val' }",
-        r#"{"a":null}"#,
-        "\"empty\"",
-    );
-    expect_one(
-        "match input { { host: h, tls: absent } -> h, _ -> 'has-tls' }",
-        r#"{"host":"a"}"#,
-        "\"a\"",
-    );
+    expect_one_cases(&[
+        (
+            "match '2026-12-18' { ~r/(?<y>[0-9]{4})-(?<m>[0-9]{2})/ -> f\"{y}/{m}\", _ -> 'none' }",
+            "null",
+            "\"2026/12\"",
+        ),
+        (
+            "match 'prod-web' { ~g/prod-*/ -> 'prod', _ -> 'other' }",
+            "null",
+            "\"prod\"",
+        ),
+        (
+            "match { a: 1, b: 2, c: 3 } { { a: x, ...rest } -> [x, rest], _ -> [] }",
+            "null",
+            "[1,{\"b\":2,\"c\":3}]",
+        ),
+        (
+            "match [1,2,3,4] { [h, ...rest] if h > 0 -> { h, n: count(rest) }, _ -> null }",
+            "null",
+            "{\"h\":1,\"n\":3}",
+        ),
+        // `or`-patterns with shared bindings & guards
+        (
+            "[for c in input { yield match c { 200 or 201 or 204 -> 'ok', 404 or 410 -> 'gone', _ -> 'other' } }]",
+            "[200,201,204,404,410,500]",
+            "[\"ok\",\"ok\",\"ok\",\"gone\",\"gone\",\"other\"]",
+        ),
+        (
+            "[for x in input { yield match x { { kind: 'a', val: v } or { kind: 'b', num: v } if v > 5 -> v, _ -> 0 } }]",
+            r#"[{"kind":"a","val":10},{"kind":"b","num":3},{"kind":"b","num":9}]"#,
+            "[10,0,9]",
+        ),
+        // Explicit `absent` pattern; `_` does NOT match `absent`!
+        (
+            "match input.missing { absent -> 'm', _ -> 'p' }",
+            r#"{"a":1}"#,
+            "\"m\"",
+        ),
+        (
+            "match input.a { absent or null -> 'empty', _ -> 'val' }",
+            r#"{"a":null}"#,
+            "\"empty\"",
+        ),
+        (
+            "match input { { host: h, tls: absent } -> h, _ -> 'has-tls' }",
+            r#"{"host":"a"}"#,
+            "\"a\"",
+        ),
+    ]);
     expect_runtime_err("match input.missing { _ -> 'x' }", r#"{"a":1}"#, "absent");
 
     // Regex fragment composition `%{frag:name:type}`
-    expect_one(
-        "let word = ~r/[^\\s]+/; match input { ~r/^%{word:n:int}$/ -> n + 1, _ -> 0 }",
-        "\"42\"",
-        "43",
-    );
-    expect_one(
-        "let word = ~r/[^\\s]+/; match input { ~r/^%{word:n:int}$/ -> n + 1, _ -> 0 }",
-        "\"abc\"",
-        "0",
-    );
-    expect_one(
-        "let tok = ~r/[^\\s]+/; match input { ~r/^%{tok:ms:float}s$/ -> ms * 1000, _ -> -1 }",
-        "\"0.25s\"",
-        "250",
-    );
-    expect_one(
-        "let oct = ~r/\\d+/; let ver = ~r/%{oct}\\.%{oct}/; let tag = ~r/^v%{ver:version}$/; regex_capture('v12.34', tag)",
-        "null",
-        r#"{"version":"12.34"}"#,
-    );
-    expect_one(
-        "let word = ~r/\\w+/; regex_replace_all('a 12 b 34', ~r/%{word:n:int}/, '#')",
-        "null",
-        "\"a # b #\"",
-    );
+    expect_one_cases(&[
+        (
+            "let word = ~r/[^\\s]+/; match input { ~r/^%{word:n:int}$/ -> n + 1, _ -> 0 }",
+            "\"42\"",
+            "43",
+        ),
+        (
+            "let word = ~r/[^\\s]+/; match input { ~r/^%{word:n:int}$/ -> n + 1, _ -> 0 }",
+            "\"abc\"",
+            "0",
+        ),
+        (
+            "let tok = ~r/[^\\s]+/; match input { ~r/^%{tok:ms:float}s$/ -> ms * 1000, _ -> -1 }",
+            "\"0.25s\"",
+            "250",
+        ),
+        (
+            "let oct = ~r/\\d+/; let ver = ~r/%{oct}\\.%{oct}/; let tag = ~r/^v%{ver:version}$/; regex_capture('v12.34', tag)",
+            "null",
+            r#"{"version":"12.34"}"#,
+        ),
+        (
+            "let word = ~r/\\w+/; regex_replace_all('a 12 b 34', ~r/%{word:n:int}/, '#')",
+            "null",
+            "\"a # b #\"",
+        ),
+    ]);
 }
 
 #[test]
@@ -1078,13 +1110,15 @@ fn closed_shapes_typo_suggestions_and_runtime_validation() {
         r#"[{"id":1,"amount":10},{"id":2,"amount":2.5}]"#,
         "[10,2.5]",
     );
-    expect_runtime_err(
-        "shape Order { id: int, amount: float } input: [Order]; input",
-        r#"[{"id":1,"amount":"bad"}]"#,
-        "/0/amount",
-    );
-    expect_runtime_err("let x: int = '42'; x", "null", "");
-    expect_runtime_err("def f(x: int) = x; f(input)", "\"1\"", "");
+    expect_runtime_err_cases(&[
+        (
+            "shape Order { id: int, amount: float } input: [Order]; input",
+            r#"[{"id":1,"amount":"bad"}]"#,
+            "/0/amount",
+        ),
+        ("let x: int = '42'; x", "null", ""),
+        ("def f(x: int) = x; f(input)", "\"1\"", ""),
+    ]);
     expect_one(
         "def f(x: int?, y: any) = [x, y]; f(null, absent ?? 2)",
         "null",
@@ -1104,35 +1138,36 @@ fn closed_shapes_typo_suggestions_and_runtime_validation() {
 
 #[test]
 fn closures_and_forward_mutual_recursive_defs() {
-    // Closures capturing outer lexical bindings + higher-order defs
-    expect_one(
-        "let k = 10; let add_k = (x) -> x + k; add_k(5)",
-        "null",
-        "15",
-    );
-    expect_one(
-        "def apply2(f, a, b) = f(a, b); apply2((x, y) -> x * y + 1, 3, 4)",
-        "null",
-        "13",
-    );
-    expect_one(
-        "let factor = 3; let scale = (n) -> n * factor; [for x in [1, 2, 3] { yield scale(x) }]",
-        "null",
-        "[3,6,9]",
-    );
-
-    // Recursive `def` (factorial + fibonacci)
-    expect_one(
-        "def fact(n) = if n <= 1 then 1 else n * fact(n - 1); fact(6)",
-        "null",
-        "720",
-    );
-    // Forward + mutual recursion (even/odd)
-    expect_one(
-        "def is_even(n) = if n == 0 then true else is_odd(n - 1); def is_odd(n) = if n == 0 then false else is_even(n - 1); [is_even(6), is_odd(6), is_odd(7)]",
-        "null",
-        "[true,false,true]",
-    );
+    expect_one_cases(&[
+        // Closures capturing outer lexical bindings + higher-order defs
+        (
+            "let k = 10; let add_k = (x) -> x + k; add_k(5)",
+            "null",
+            "15",
+        ),
+        (
+            "def apply2(f, a, b) = f(a, b); apply2((x, y) -> x * y + 1, 3, 4)",
+            "null",
+            "13",
+        ),
+        (
+            "let factor = 3; let scale = (n) -> n * factor; [for x in [1, 2, 3] { yield scale(x) }]",
+            "null",
+            "[3,6,9]",
+        ),
+        // Recursive `def` (factorial + fibonacci)
+        (
+            "def fact(n) = if n <= 1 then 1 else n * fact(n - 1); fact(6)",
+            "null",
+            "720",
+        ),
+        // Forward + mutual recursion (even/odd)
+        (
+            "def is_even(n) = if n == 0 then true else is_odd(n - 1); def is_odd(n) = if n == 0 then false else is_even(n - 1); [is_even(6), is_odd(6), is_odd(7)]",
+            "null",
+            "[true,false,true]",
+        ),
+    ]);
 
     // Bounded call depth catches runaway recursion cleanly (no stack overflow!)
     let opts = SqRunOptions {
@@ -1282,59 +1317,61 @@ import "std/net" as net;
     );
 
     // 22 data-wrangling builtins + from_members/members
-    expect_one("cumsum([1, 2, 3, 4])", "null", "[1,3,6,10]");
-    expect_one("cummin([5, 3, 4, 1, 2])", "null", "[5,3,3,1,1]");
-    expect_one("cummax([1, 4, 2, 5, 3])", "null", "[1,4,4,5,5]");
-    expect_one("deltas([10, 13, 12, 20])", "null", "[3,-1,8]");
-    expect_one("moving_avg([1, 2, 3, 4, 5], 3)", "null", "[2,3,4]");
-    expect_one("pct_change([100, 150, 75])", "null", "[0.5,-0.5]");
-    expect_one("windows([1, 2, 3, 4], 2)", "null", "[[1,2],[2,3],[3,4]]");
-    expect_one(
-        "fill_forward([null, 1, null, 2, null])",
-        "null",
-        "[null,1,1,2,2]",
-    );
-    expect_one(
-        "fill_backward([null, 1, null, 2, null])",
-        "null",
-        "[1,1,2,2,null]",
-    );
-    expect_one(
-        r#"pivot([{"id":1,"k":"x","v":5},{"id":2,"k":"y","v":6}], ['id'], 'k', 'v')"#,
-        "null",
-        r#"[{"id":1,"x":5,"y":null},{"id":2,"x":null,"y":6}]"#,
-    );
-    expect_one(
-        r#"melt([{"id":1,"x":5}], ['id'])"#,
-        "null",
-        r#"[{"id":1,"variable":"x","value":5}]"#,
-    );
-    expect_one(
-        r#"unnest({"id":1,"tags":["a","b"]}, 'tags')"#,
-        "null",
-        r#"[{"id":1,"tags":"a"},{"id":1,"tags":"b"}]"#,
-    );
-    expect_one(
-        r#"unsparsify([{"a":1},{"b":2}])"#,
-        "null",
-        r#"[{"a":1,"b":null},{"a":null,"b":2}]"#,
-    );
-    expect_one(
-        r#"merge_patch({"a":1,"b":{"c":2,"d":3}}, {"b":{"c":9,"d":null},"e":4})"#,
-        "null",
-        r#"{"a":1,"b":{"c":9},"e":4}"#,
-    );
-    expect_one(
-        r#"prune({"a":1,"b":null,"c":[],"d":{},"f":[1,null,{},[]]})"#,
-        "null",
-        r#"{"a":1,"f":[1]}"#,
-    );
-    expect_one("dedup([3, 1, 2, 1, 3, 4])", "null", "[3,1,2,4]");
-    expect_one(
-        "from_members([for { key, value } in members(input) { yield { key: upper(key), value: value * 10 } }])",
-        r#"{"b":1,"a":2}"#,
-        r#"{"B":10,"A":20}"#,
-    );
+    expect_one_cases(&[
+        ("cumsum([1, 2, 3, 4])", "null", "[1,3,6,10]"),
+        ("cummin([5, 3, 4, 1, 2])", "null", "[5,3,3,1,1]"),
+        ("cummax([1, 4, 2, 5, 3])", "null", "[1,4,4,5,5]"),
+        ("deltas([10, 13, 12, 20])", "null", "[3,-1,8]"),
+        ("moving_avg([1, 2, 3, 4, 5], 3)", "null", "[2,3,4]"),
+        ("pct_change([100, 150, 75])", "null", "[0.5,-0.5]"),
+        ("windows([1, 2, 3, 4], 2)", "null", "[[1,2],[2,3],[3,4]]"),
+        (
+            "fill_forward([null, 1, null, 2, null])",
+            "null",
+            "[null,1,1,2,2]",
+        ),
+        (
+            "fill_backward([null, 1, null, 2, null])",
+            "null",
+            "[1,1,2,2,null]",
+        ),
+        (
+            r#"pivot([{"id":1,"k":"x","v":5},{"id":2,"k":"y","v":6}], ['id'], 'k', 'v')"#,
+            "null",
+            r#"[{"id":1,"x":5,"y":null},{"id":2,"x":null,"y":6}]"#,
+        ),
+        (
+            r#"melt([{"id":1,"x":5}], ['id'])"#,
+            "null",
+            r#"[{"id":1,"variable":"x","value":5}]"#,
+        ),
+        (
+            r#"unnest({"id":1,"tags":["a","b"]}, 'tags')"#,
+            "null",
+            r#"[{"id":1,"tags":"a"},{"id":1,"tags":"b"}]"#,
+        ),
+        (
+            r#"unsparsify([{"a":1},{"b":2}])"#,
+            "null",
+            r#"[{"a":1,"b":null},{"a":null,"b":2}]"#,
+        ),
+        (
+            r#"merge_patch({"a":1,"b":{"c":2,"d":3}}, {"b":{"c":9,"d":null},"e":4})"#,
+            "null",
+            r#"{"a":1,"b":{"c":9},"e":4}"#,
+        ),
+        (
+            r#"prune({"a":1,"b":null,"c":[],"d":{},"f":[1,null,{},[]]})"#,
+            "null",
+            r#"{"a":1,"f":[1]}"#,
+        ),
+        ("dedup([3, 1, 2, 1, 3, 4])", "null", "[3,1,2,4]"),
+        (
+            "from_members([for { key, value } in members(input) { yield { key: upper(key), value: value * 10 } }])",
+            r#"{"b":1,"a":2}"#,
+            r#"{"B":10,"A":20}"#,
+        ),
+    ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1575,8 +1612,9 @@ fn bidirectional_embeds_relational_plan_and_budgets() {
         assert_eq!(scalar_to_json(&jq_out.values[0]), "22");
     }
     {
-        let (schema, batch) =
-            make_i64_table_batch(&[("id", vec![1, 2, 3]), ("amt", vec![10, 25, 5])]);
+        let schema =
+            TableSchema::from_pairs([("id", LogicalType::Int64), ("amt", LogicalType::Int64)]);
+        let batch = OwnedBatch::dense(vec![col_i64(vec![1, 2, 3]), col_i64(vec![10, 25, 5])], 3, 0);
         let eng =
             QueryEngine::new().with_primary(Arc::new(BatchTableSource::new(schema, vec![batch])));
 
@@ -2358,21 +2396,23 @@ fn fast_json_check_surgical_update_and_line_tape_builtins() {
     }
 
     // 8. Shared `date_part` units, `to_string(date)`, iterative `deep_merge`, and `\x1f`-safe object patterns.
-    expect_one(
-        "let d = to_date('2026-07-04'); [to_string(d), date_part(d, 'weekday'), date_part(d, 'doy'), date_part(d, 'quarter')]",
-        "null",
-        r#"["2026-07-04",6,185,3]"#,
-    );
-    expect_one(
-        "deep_merge({ a: { b: 1, c: 2 } }, { a: { c: 9, d: 3 } })",
-        "null",
-        r#"{"a":{"b":1,"c":9,"d":3}}"#,
-    );
-    expect_one(
-        "match input { { \"a\\u001fb\": x, c: y } -> [x, y], _ -> null }",
-        r#"{"a\u001fb":10,"c":20}"#,
-        "[10,20]",
-    );
+    expect_one_cases(&[
+        (
+            "let d = to_date('2026-07-04'); [to_string(d), date_part(d, 'weekday'), date_part(d, 'doy'), date_part(d, 'quarter')]",
+            "null",
+            r#"["2026-07-04",6,185,3]"#,
+        ),
+        (
+            "deep_merge({ a: { b: 1, c: 2 } }, { a: { c: 9, d: 3 } })",
+            "null",
+            r#"{"a":{"b":1,"c":9,"d":3}}"#,
+        ),
+        (
+            "match input { { \"a\\u001fb\": x, c: y } -> [x, y], _ -> null }",
+            r#"{"a\u001fb":10,"c":20}"#,
+            "[10,20]",
+        ),
+    ]);
 }
 
 #[test]

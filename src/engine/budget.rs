@@ -451,29 +451,33 @@ impl MemoryReservation {
         Ok(())
     }
 
-    /// Releases `bytes` (clamped to `self.used()`) back to the shared [`BudgetPool`].
-    #[inline]
-    pub fn release(&self, bytes: usize) {
+    #[inline(always)]
+    fn drain_used_and_slack(&self, bytes: usize) -> Option<(usize, usize)> {
         if bytes == 0 {
-            return;
+            return None;
         }
         #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
-        let Ok(prev) = self
+        let prev = self
             .used
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
                 (cur > 0).then_some(cur.saturating_sub(bytes))
             })
-        else {
-            return;
-        };
-        let actual = bytes.min(prev);
+            .ok()?;
         let slack = if prev <= bytes {
             self.slack.swap(0, Ordering::AcqRel)
         } else {
             0
         };
-        self.pool
-            .release_raw(actual.saturating_add(slack), self.spillable);
+        Some((bytes.min(prev), slack))
+    }
+
+    /// Releases `bytes` (clamped to `self.used()`) back to the shared [`BudgetPool`].
+    #[inline]
+    pub fn release(&self, bytes: usize) {
+        if let Some((actual, slack)) = self.drain_used_and_slack(bytes) {
+            self.pool
+                .release_raw(actual.saturating_add(slack), self.spillable);
+        }
     }
 
     /// Returns `true` when `self` can atomically transfer tracked usage into `dst` (same
@@ -488,23 +492,14 @@ impl MemoryReservation {
     #[inline]
     pub(crate) fn transfer_to(&self, bytes: usize, dst: &Self) {
         debug_assert!(self.can_transfer_to(dst));
-        if bytes == 0 || core::ptr::eq(self, dst) {
+        if core::ptr::eq(self, dst) {
             return;
         }
-        #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
-        let Ok(prev) = self
-            .used
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
-                (cur > 0).then_some(cur.saturating_sub(bytes))
-            })
-        else {
-            return;
-        };
-        let actual = bytes.min(prev);
-        dst.used.fetch_add(actual, Ordering::AcqRel);
-        if prev <= bytes {
-            let slack = self.slack.swap(0, Ordering::AcqRel);
-            self.pool.release_raw(slack, self.spillable);
+        if let Some((actual, slack)) = self.drain_used_and_slack(bytes) {
+            dst.used.fetch_add(actual, Ordering::AcqRel);
+            if slack > 0 {
+                self.pool.release_raw(slack, self.spillable);
+            }
         }
     }
 

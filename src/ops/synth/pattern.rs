@@ -189,63 +189,44 @@ impl Parser {
                 }
                 return Ok(PatNode::CharClass(chars));
             }
-            let (start, is_shorthand) = if c == '\\' {
-                match self.next_ch() {
-                    Some('d') => {
-                        chars.extend('0'..='9');
-                        ('\0', true)
+            let start = if c == '\\' {
+                match self.parse_class_escape("trailing backslash in character class")? {
+                    Ok(ch) => ch,
+                    Err(sh) => {
+                        match sh {
+                            'd' => chars.extend('0'..='9'),
+                            'w' => {
+                                chars.extend('a'..='z');
+                                chars.extend('A'..='Z');
+                                chars.extend('0'..='9');
+                                chars.push('_');
+                            }
+                            _ => chars.push(' '),
+                        }
+                        if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
+                            return Err(String::from(
+                                "shorthand class cannot start a character range",
+                            ));
+                        }
+                        continue;
                     }
-                    Some('w') => {
-                        chars.extend('a'..='z');
-                        chars.extend('A'..='Z');
-                        chars.extend('0'..='9');
-                        chars.push('_');
-                        ('\0', true)
-                    }
-                    Some('s') => {
-                        chars.push(' ');
-                        ('\0', true)
-                    }
-                    Some('n') => ('\n', false),
-                    Some('r') => ('\r', false),
-                    Some('t') => ('\t', false),
-                    Some(e) if e.is_ascii_alphabetic() || e.is_ascii_digit() => {
-                        return Err(String::from("unsupported escape inside character class"));
-                    }
-                    Some(e) => (e, false),
-                    None => return Err(String::from("trailing backslash in character class")),
                 }
             } else {
-                (c, false)
+                c
             };
-            if is_shorthand {
-                if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
-                    return Err(String::from(
-                        "shorthand class cannot start a character range",
-                    ));
-                }
-                continue;
-            }
             if self.peek() == Some('-') && self.chars.get(self.pos + 1) != Some(&']') {
                 self.pos += 1;
                 let Some(end_raw) = self.next_ch() else {
                     return Err(String::from("unclosed character range"));
                 };
                 let end = if end_raw == '\\' {
-                    match self.next_ch() {
-                        Some('n') => '\n',
-                        Some('r') => '\r',
-                        Some('t') => '\t',
-                        Some('s' | 'd' | 'w') => {
+                    match self.parse_class_escape("trailing backslash in range")? {
+                        Ok(ch) => ch,
+                        Err(_) => {
                             return Err(String::from(
                                 "shorthand class cannot end a character range",
                             ));
                         }
-                        Some(e) if e.is_ascii_alphabetic() || e.is_ascii_digit() => {
-                            return Err(String::from("unsupported escape inside character class"));
-                        }
-                        Some(e) => e,
-                        None => return Err(String::from("trailing backslash in range")),
                     }
                 } else {
                     end_raw
@@ -269,30 +250,33 @@ impl Parser {
         Err(String::from("unclosed '[' in pattern"))
     }
 
+    fn parse_class_escape(&mut self, eof_err: &str) -> Result<Result<char, char>, String> {
+        match self.next_ch() {
+            Some(s @ ('d' | 'w' | 's')) => Ok(Err(s)),
+            Some('n') => Ok(Ok('\n')),
+            Some('r') => Ok(Ok('\r')),
+            Some('t') => Ok(Ok('\t')),
+            Some(e) if e.is_ascii_alphabetic() || e.is_ascii_digit() => {
+                Err(String::from("unsupported escape inside character class"))
+            }
+            Some(e) => Ok(Ok(e)),
+            None => Err(String::from(eof_err)),
+        }
+    }
+
     fn parse_quantifier(&mut self, atom: PatNode) -> Result<PatNode, String> {
         match self.peek() {
-            Some('?') => {
+            Some(ch @ ('?' | '*' | '+')) => {
                 self.pos += 1;
+                let (min, max) = match ch {
+                    '?' => (0, 1),
+                    '*' => (0, 4),
+                    _ => (1, 4),
+                };
                 Ok(PatNode::Repeat {
                     node: alloc::boxed::Box::new(atom),
-                    min: 0,
-                    max: 1,
-                })
-            }
-            Some('*') => {
-                self.pos += 1;
-                Ok(PatNode::Repeat {
-                    node: alloc::boxed::Box::new(atom),
-                    min: 0,
-                    max: 4,
-                })
-            }
-            Some('+') => {
-                self.pos += 1;
-                Ok(PatNode::Repeat {
-                    node: alloc::boxed::Box::new(atom),
-                    min: 1,
-                    max: 4,
+                    min,
+                    max,
                 })
             }
             Some('{') => {
