@@ -337,7 +337,7 @@ Comments start with `#` to end of line; `;` between rules is optional.
 Inside `--peg` (or an inline `~peg{...}`), transform captured fields inside `{ ... }` or chain post-match embeds after the rule:
 
 ```text
-line <- { ip: [0-9.]+, ' ', status: [0-9]+ :int, ' ', body: .* ~jq{.user} } ~jq{ select(.status >= 500) }
+line <- { ip: [0-9.]+, ' ', status: [0-9]+ :int, ' ', body: .* ~jq{fromjson | .user} } ~jq{ select(.status >= 500) }
 ```
 
 With `-R --peg`, a trailing `~sql{ ... }` aggregates across all matched lines (`SELECT status, COUNT(*) AS n FROM input GROUP BY status`).

@@ -41,6 +41,8 @@ pub use crate::model::format::Duplicates;
 pub enum ColSpec {
     /// Fixed signed 64-bit integer column.
     Int64,
+    /// Fixed unsigned 64-bit integer column.
+    UInt64,
     /// Fixed IEEE-754 64-bit float column.
     Float64,
     /// Fixed boolean column.
@@ -75,13 +77,14 @@ impl ColSpec {
     const fn is_fixed_encoded(self) -> bool {
         matches!(
             self,
-            Self::Date32 | Self::Timestamp64 { .. } | Self::Decimal128 { .. }
+            Self::UInt64 | Self::Date32 | Self::Timestamp64 { .. } | Self::Decimal128 { .. }
         )
     }
 
     const fn initial_type(self) -> LogicalType {
         match self {
             Self::Int64 | Self::AdaptiveNumeric => LogicalType::Int64,
+            Self::UInt64 => LogicalType::UInt64,
             Self::Float64 => LogicalType::Float64,
             Self::Bool => LogicalType::Bool,
             Self::Utf8 => LogicalType::Utf8,
@@ -695,6 +698,7 @@ macro_rules! for_proj_col {
         match &mut $col.data {
             ColumnData::FlatI32($n) => $on_num,
             ColumnData::FlatI64($n) => $on_num,
+            ColumnData::FlatU64($n) => $on_num,
             ColumnData::FlatI128($n) => $on_num,
             ColumnData::FlatBool($n) => $on_num,
             ColumnData::FlatF64($f) => $on_f64,
@@ -885,14 +889,19 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
         flags: u16,
     ) -> DecodedScalar {
         let bytes = match (spec, kind) {
-            (ColSpec::Decimal128 { .. }, NodeKind::Number) => Some(raw),
-            (_, NodeKind::String) => {
-                Self::decode_maybe_unescaped(raw, flags, &mut self.state.unesc_scratch)
-            }
+            (ColSpec::UInt64 | ColSpec::Decimal128 { .. }, NodeKind::Number) => Some(raw),
+            (
+                ColSpec::Date32 | ColSpec::Timestamp64 { .. } | ColSpec::Decimal128 { .. },
+                NodeKind::String,
+            ) => Self::decode_maybe_unescaped(raw, flags, &mut self.state.unesc_scratch),
             _ => None,
         };
         bytes
             .and_then(|b| match spec {
+                ColSpec::UInt64 => core::str::from_utf8(b)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(i128::from),
                 ColSpec::Date32 => parse_date32_ymd(b).map(i128::from),
                 ColSpec::Timestamp64 { unit, tz_id } => {
                     parse_timestamp64_iso8601(b, unit, tz_id != 0).map(i128::from)
@@ -1032,6 +1041,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
                 match &mut col.data {
                     ColumnData::FlatI32(v) => v[r] = n as i32,
                     ColumnData::FlatI64(v) => v[r] = n as i64,
+                    ColumnData::FlatU64(v) => v[r] = n as u64,
                     ColumnData::FlatI128(v) => v[r] = n,
                     _ => {}
                 }
@@ -1588,6 +1598,11 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
                 return DecodedScalar::Null;
             }
             match (this.plan.leaf_specs[slot], kind) {
+                (ColSpec::UInt64, NodeKind::Uint) => DecodedScalar::FixedInt(i128::from(payload)),
+                (ColSpec::UInt64, NodeKind::Int) => u64::try_from(payload as i64)
+                    .map_or(DecodedScalar::Outlier, |u| {
+                        DecodedScalar::FixedInt(i128::from(u))
+                    }),
                 (ColSpec::Date32, NodeKind::Date32) => {
                     DecodedScalar::FixedInt(i128::from(payload as i32))
                 }

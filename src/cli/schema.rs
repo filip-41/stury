@@ -835,7 +835,7 @@ fn validate_sql_json_array_rows(
                 }
             }
         } else {
-            for (rule_id, ip, sp, message) in report_issues(&rep) {
+            for (rule_id, ip, sp, message, _, _) in report_issues(&rep) {
                 let det = ValidationDetail {
                     rule_id,
                     instance_path: if ip.is_empty() {
@@ -857,6 +857,8 @@ fn validate_sql_json_array_rows(
 struct FailRow {
     file: String,
     record: Option<u64>,
+    line: Option<usize>,
+    col: Option<usize>,
     rule: String,
     instance_path: String,
     schema_path: String,
@@ -1292,6 +1294,8 @@ fn push_syntax(file: &str, message: String, out: &mut Vec<FailRow>) {
     out.push(FailRow {
         file: file.into(),
         record: None,
+        line: None,
+        col: None,
         rule: "syntax".into(),
         instance_path: String::new(),
         schema_path: "#".into(),
@@ -1299,37 +1303,51 @@ fn push_syntax(file: &str, message: String, out: &mut Vec<FailRow>) {
     });
 }
 
-fn report_issues(rep: &ValidationReport) -> Vec<(&'static str, &str, &str, String)> {
+type ReportIssue<'a> = (
+    &'static str,
+    &'a str,
+    &'a str,
+    String,
+    Option<usize>,
+    Option<usize>,
+);
+
+fn report_issues(rep: &ValidationReport) -> Vec<ReportIssue<'_>> {
     if rep.valid {
         return Vec::new();
     }
     if rep.details.is_empty() {
-        return vec![("validation", "", "", "validation failed".into())];
+        return vec![("validation", "", "", "validation failed".into(), None, None)];
     }
     rep.details
         .iter()
         .enumerate()
         .map(|(i, d)| {
-            let msg = rep
-                .result
-                .findings
-                .get(i)
-                .map_or_else(|| d.rule_id.to_owned(), |f| f.message.clone());
+            let finding = rep.result.findings.get(i);
+            let msg = finding.map_or_else(|| d.rule_id.to_owned(), |f| f.message.clone());
+            let (line, col) = finding
+                .and_then(|f| f.loc.as_ref())
+                .map_or((None, None), |l| (l.line, l.column));
             (
                 d.rule_id,
                 d.instance_path.as_str(),
                 d.schema_path.as_str(),
                 msg,
+                line,
+                col,
             )
         })
         .collect()
 }
 
 fn push_fails(file: &str, rec: Option<u64>, rep: &ValidationReport, out: &mut Vec<FailRow>) {
-    for (rule, ip, sp, message) in report_issues(rep) {
+    for (rule, ip, sp, message, line, col) in report_issues(rep) {
+        let eff_line = rec.map_or(line, |r| Some(r as usize));
         out.push(FailRow {
             file: file.into(),
             record: rec,
+            line: eff_line,
+            col,
             rule: rule.into(),
             instance_path: ip.into(),
             schema_path: sp.into(),
@@ -1353,7 +1371,7 @@ fn quarantine_report_with_extra(
     let issues = report_issues(r);
     let mut probs: Vec<QuarantineProblem<'_>> = issues
         .iter()
-        .map(|(code, ptr, _, msg)| QuarantineProblem {
+        .map(|(code, ptr, _, msg, _, _)| QuarantineProblem {
             pointer: ptr,
             code,
             message: msg,
@@ -1381,6 +1399,8 @@ fn push_key_viols(file: &str, rec: Option<u64>, viols: &[DdlKeyViolation], out: 
         out.push(FailRow {
             file: file.into(),
             record: rec,
+            line: None,
+            col: None,
             rule: det.rule_id.into(),
             instance_path: det.instance_path.clone(),
             schema_path: det.schema_path.clone(),
@@ -1516,10 +1536,12 @@ fn run_check_schema_with_cancel(
                     if rep.cancelled {
                         return Err(cancel::cancelled_error());
                     }
-                    for (rule, ip, sp, message) in report_issues(&rep) {
+                    for (rule, ip, sp, message, line, col) in report_issues(&rep) {
                         fails.push(FailRow {
                             file: nm.clone(),
                             record: first_ptr_index(ip).map(|i| (i + 1) as u64),
+                            line,
+                            col,
                             rule: rule.into(),
                             instance_path: ip.into(),
                             schema_path: sp.into(),
@@ -1686,6 +1708,8 @@ fn run_check_schema_with_cancel(
                                         fails.push(FailRow {
                                             file: nm.clone(),
                                             record: Some(row_1based),
+                                            line: None,
+                                            col: None,
                                             rule: det.rule_id.into(),
                                             instance_path: det.instance_path,
                                             schema_path: det.schema_path,
@@ -1730,6 +1754,8 @@ fn run_check_schema_with_cancel(
                         fails.push(FailRow {
                             file: nm,
                             record: (idx > 0).then_some(idx + 1),
+                            line: None,
+                            col: None,
                             rule: rule_id.into(),
                             instance_path: String::new(),
                             schema_path: "#".into(),
@@ -1761,7 +1787,10 @@ fn run_check_schema_with_cancel(
                 CiFinding {
                     pointer: r.instance_path.clone(),
                     record_id: r.record,
-                    line: r.record.map_or(0, |rec| rec as usize),
+                    line: r
+                        .line
+                        .unwrap_or_else(|| r.record.map_or(0, |rec| rec as usize)),
+                    col: r.col.unwrap_or(0),
                     ..CiFinding::error(format!("schema.{}", r.rule), &r.file, &r.message)
                 }
             };

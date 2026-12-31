@@ -137,6 +137,42 @@ impl<'a> Parser<'a> {
                 match op_kind {
                     InfixOp::Bin(op) => ExprKind::Binary(op, Box::new(lhs), rhs),
                     InfixOp::Concat => ExprKind::Concat(Box::new(lhs), rhs),
+                    InfixOp::Pow => ExprKind::Call {
+                        name: String::from("pow"),
+                        args: vec![lhs, *rhs],
+                        star: false,
+                        distinct: false,
+                        null_treatment: NullTreatment::RespectNulls,
+                        filter: None,
+                        over: None,
+                    },
+                    InfixOp::IntDiv => ExprKind::Call {
+                        name: String::from("__int_div"),
+                        args: vec![lhs, *rhs],
+                        star: false,
+                        distinct: false,
+                        null_treatment: NullTreatment::RespectNulls,
+                        filter: None,
+                        over: None,
+                    },
+                    InfixOp::JsonExtract => ExprKind::Call {
+                        name: String::from("json_extract"),
+                        args: vec![lhs, *rhs],
+                        star: false,
+                        distinct: false,
+                        null_treatment: NullTreatment::RespectNulls,
+                        filter: None,
+                        over: None,
+                    },
+                    InfixOp::JsonExtractStr => ExprKind::Call {
+                        name: String::from("json_extract_string"),
+                        args: vec![lhs, *rhs],
+                        star: false,
+                        distinct: false,
+                        null_treatment: NullTreatment::RespectNulls,
+                        filter: None,
+                        over: None,
+                    },
                 },
             );
         }
@@ -154,6 +190,10 @@ impl<'a> Parser<'a> {
             Tok::Minus => (50, 51, InfixOp::Bin(Sub)),
             Tok::Star => (60, 61, InfixOp::Bin(Mul)),
             Tok::BinOp(op @ (Div | Mod)) => (60, 61, InfixOp::Bin(*op)),
+            Tok::IntDiv => (60, 61, InfixOp::IntDiv),
+            Tok::Arrow1 => (62, 63, InfixOp::JsonExtract),
+            Tok::Arrow2 => (62, 63, InfixOp::JsonExtractStr),
+            Tok::Caret => (65, 65, InfixOp::Pow),
             _ => return None,
         })
     }
@@ -210,6 +250,27 @@ impl<'a> Parser<'a> {
                 Ok((field, Box::new(p.parse_expr(0)?)))
             })?;
             return Ok(expr(off, ExprKind::Extract(field, arg)));
+        }
+        if self.is_kw("position") && self.peek(1).kind == Tok::LParen {
+            self.bump();
+            let (needle, hay) = self.in_parens(|p| {
+                let needle = p.parse_expr(31)?;
+                p.expect_kw("in")?;
+                let hay = p.parse_expr(0)?;
+                Ok((needle, hay))
+            })?;
+            return Ok(expr(
+                off,
+                ExprKind::Call {
+                    name: String::from("instr"),
+                    args: vec![hay, needle],
+                    star: false,
+                    distinct: false,
+                    null_treatment: NullTreatment::RespectNulls,
+                    filter: None,
+                    over: None,
+                },
+            ));
         }
         if self.eat_kw("interval") {
             return Ok(expr(off, ExprKind::Interval(self.parse_interval_lit()?)));
@@ -536,4 +597,8 @@ impl<'a> Parser<'a> {
 enum InfixOp {
     Bin(BinaryOp),
     Concat,
+    Pow,
+    IntDiv,
+    JsonExtract,
+    JsonExtractStr,
 }

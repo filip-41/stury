@@ -276,12 +276,18 @@ impl<'a> ValueView<'a> {
             Self::Float64(_) => LogicalType::Float64,
             Self::Utf8(_) => LogicalType::Utf8,
             Self::Binary(_) => LogicalType::Binary,
-            Self::List(items) => LogicalType::List(Box::new(
-                items
-                    .iter()
-                    .find(|x| !x.is_null_or_absent())
-                    .map_or(LogicalType::Null, ScalarValue::logical_type),
-            )),
+            Self::List(items) => {
+                let mut elem = LogicalType::Null;
+                for x in items {
+                    if !x.is_null_or_absent() {
+                        elem = crate::model::columnar::widen_logical_type(&elem, &x.logical_type());
+                        if elem == LogicalType::Variant {
+                            break;
+                        }
+                    }
+                }
+                LogicalType::List(Box::new(elem))
+            }
             Self::Struct(fields) => LogicalType::Struct(
                 fields
                     .iter()

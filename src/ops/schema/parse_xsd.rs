@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::borrow::ToOwned;
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::String;
@@ -601,6 +602,47 @@ impl XsdCompiler<'_> {
         let nillable = elem.attr("nillable") == Some("true");
         let fixed_val = elem.attr("fixed").map(|s| self.doc.intern(s));
         let idx = to_u32(self.doc.xsd_elems.len(), "xsd_elems overflow")?;
+        let mut id_constraints = Vec::new();
+        for ch in &elem.children {
+            if ch.ns != XSD_NS {
+                continue;
+            }
+            let kind = match ch.local.as_str() {
+                "key" => super::ir::XsdIdKind::Key,
+                "unique" => super::ir::XsdIdKind::Unique,
+                "keyref" => super::ir::XsdIdKind::KeyRef,
+                _ => continue,
+            };
+            let name = ch.attr("name").unwrap_or("").to_owned();
+            let refer = ch
+                .attr("refer")
+                .map(|r| r.rsplit_once(':').map_or(r, |(_, loc)| loc).to_owned());
+            let selector = ch
+                .xsd_child("selector")
+                .and_then(|s| s.attr("xpath"))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let fields: Vec<String> = ch
+                .children
+                .iter()
+                .filter(|f| f.ns == XSD_NS && f.local == "field")
+                .filter_map(|f| f.attr("xpath"))
+                .map(|s| s.trim().to_owned())
+                .collect();
+            if !selector.is_empty() && !fields.is_empty() {
+                id_constraints.push(super::ir::XsdIdConstraint {
+                    kind,
+                    name,
+                    refer,
+                    selector,
+                    fields,
+                });
+            }
+        }
+        if !id_constraints.is_empty() {
+            self.doc.xsd_id_constraints.insert(idx, id_constraints);
+        }
         self.doc.xsd_elems.push(XsdElemSpec {
             qname,
             default_type,

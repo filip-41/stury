@@ -1,9 +1,9 @@
 # Benchmarks
 
-All M5 Max measurements below were produced directly by the tracked [`bench/`](../bench/README.md) harness (`stury-bench`) on `0.7.0`, with output parity verified across every multi-tool case (on warmup for CLI cases).
+All M5 Max measurements below were produced directly by the tracked [`bench/`](../bench/README.md) harness (`stury-bench`) on `0.7.1`, with output parity verified across every multi-tool case (on warmup for CLI cases).
 
 - **Platform:** Apple M5 Max (`macos` / `aarch64` / `arm64-neon`), 18 logical CPUs
-- **Build:** `cargo build --release --bin stury` and `cargo build --release --manifest-path bench/Cargo.toml` (`lto = "fat"`, `codegen-units = 1`; release archives add PGO)
+- **Build:** `cargo build --profile release-cli --bin stury` and `cargo build --release --manifest-path bench/Cargo.toml` (`lto = "fat"`, `codegen-units = 1`; release archives add PGO, not used here)
 - **Methodology:**
   - CLI runs spawn fresh processes in interleaved rounds (parity verified on warmup, timed with `Stdio::null()`), measuring per-child `Peak RSS` via `wait4`. Note that most CLI inputs outside the 500k tabular fixtures are small (< 1 MB), so CLI startup latency (~1.5–2 ms for `stury` vs ~14–40 ms for heavier peers) contributes significantly on small files; see the steady-state `50k -> 500k` delta table and `2M–10M` scaling table below.
   - Library runs measure in-process wall time plus retired instructions (`Insns/iter`) via macOS `proc_pid_rusage(..., RUSAGE_INFO_V4)` (or Linux `perf_event_open` where permitted). For small round counts (`n < 20`), the empirical 95th-percentile index equals the sample maximum (`Max`).
@@ -22,7 +22,7 @@ All M5 Max measurements below were produced directly by the tracked [`bench/`](.
 
 ## CLI scorecard
 
-Every CLI benchmark spawns fresh child processes in interleaved rounds (3 rounds per case), measures median / min / max wall time and exact per-child peak RSS, and checks canonical output parity against `stury` on warmup (`100%` `ok` across all 31 CLI cases).
+Every CLI benchmark spawns fresh child processes in interleaved rounds (1 warmup + 5 timed rounds by default; `--rounds N` configurable), measures median / min / max wall time and exact per-child peak RSS, and checks canonical output parity against `stury` on warmup (`100%` `ok` across all 31 CLI cases).
 
 ## Suite: `cli_json`
 

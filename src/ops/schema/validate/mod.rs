@@ -15,6 +15,8 @@
 #![forbid(unsafe_code)]
 
 use alloc::borrow::Cow;
+#[cfg(feature = "fmt-xml")]
+use alloc::borrow::ToOwned;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -351,6 +353,16 @@ impl Diag {
         self.err(rule, nid, span, msg);
     }
     fn err(&mut self, rule: &'static str, nid: SchemaNodeId, span: Span, msg: &str) {
+        self.err_at(rule, nid, span, None, msg);
+    }
+    fn err_at(
+        &mut self,
+        rule: &'static str,
+        nid: SchemaNodeId,
+        span: Span,
+        lc: Option<(usize, usize)>,
+        msg: &str,
+    ) {
         if self.silent {
             self.silent_failed = true;
             return;
@@ -362,8 +374,8 @@ impl Diag {
         let loc = span.map(|(o, length)| SqLoc {
             offset: self.base_offset.saturating_add(o),
             length,
-            line: None,
-            column: None,
+            line: lc.map(|(l, _)| l),
+            column: lc.map(|(_, c)| c),
             format: Some(String::from(self.fmt)),
             file: None,
         });
@@ -2989,7 +3001,12 @@ impl TapeVal<'_, '_> {
     }
     fn fail(&mut self, rule: &'static str, sid: Id, idx: usize, msg: &str) -> bool {
         let sp = self.span(idx);
-        self.diag.err(rule, sid, sp, msg);
+        let lc = sp.and_then(|(off, _)| {
+            let src = self.tape.src();
+            (!src.is_empty() && off <= src.len())
+                .then(|| crate::model::offset_to_line_col(src, off))
+        });
+        self.diag.err_at(rule, sid, sp, lc, msg);
         false
     }
     fn check(&mut self, f: impl FnOnce(&mut ScalarCtx<'_>)) -> bool {
@@ -3104,7 +3121,16 @@ impl TapeVal<'_, '_> {
             };
         }
         match n.kind {
-            NodeKind::True | NodeKind::OpaqueCheck => true,
+            NodeKind::True => true,
+            NodeKind::OpaqueCheck => {
+                if let Some(expr) = self.doc.sym(super::ir::SymbolId(n.payload_a))
+                    && tn.kind() == Some(TapeKind::Object)
+                    && let Some(false) = eval_sql_check_tape(expr, self.tape, i)
+                {
+                    return self.fail("check", sid, i, "SQL CHECK constraint violated");
+                }
+                true
+            }
             NodeKind::False => self.fail("false", sid, i, "rejected by `false`"),
             NodeKind::StaticRef => self.eval_ref(
                 (n.payload_b != u32::MAX).then_some(n.payload_b),
@@ -3663,8 +3689,75 @@ impl TapeVal<'_, '_> {
             if !self.diag.at_limit() {
                 ok &= self.eval0(sp.default_type, idx, d + 1);
             }
+            if !self.diag.at_limit()
+                && let Some(id_cs) = self.doc.xsd_id_constraints.get(&ei)
+            {
+                ok &= self.eval_xsd_id_constraints(sid, id_cs, idx);
+            }
         }
         self.diag.pop();
+        ok
+    }
+    fn eval_xsd_id_constraints(
+        &mut self,
+        sid: Id,
+        constraints: &[super::ir::XsdIdConstraint],
+        scope_idx: usize,
+    ) -> bool {
+        use super::ir::XsdIdKind;
+        use alloc::collections::BTreeSet;
+        let mut ok = true;
+        let mut key_sets: BTreeMap<&str, BTreeSet<Vec<String>>> = BTreeMap::new();
+        for pass in 0..2 {
+            for ic in constraints {
+                let is_ref = ic.kind == XsdIdKind::KeyRef;
+                if (pass == 0) == is_ref {
+                    continue;
+                }
+                let selected = xsd_select_nodes(self.tape, scope_idx, &ic.selector);
+                let mut seen: BTreeSet<Vec<String>> = BTreeSet::new();
+                for node_idx in selected {
+                    let mut tuple = Vec::with_capacity(ic.fields.len());
+                    let mut missing = false;
+                    for fpath in &ic.fields {
+                        match xsd_eval_field(self.tape, node_idx, fpath) {
+                            Some(v) => tuple.push(v),
+                            None => {
+                                missing = true;
+                                break;
+                            }
+                        }
+                    }
+                    if missing {
+                        if ic.kind == XsdIdKind::Key {
+                            ok &= self.fail("xsd-key", sid, node_idx, "missing xs:key field value");
+                        }
+                        continue;
+                    }
+                    if is_ref {
+                        let ref_name = ic.refer.as_deref().unwrap_or("");
+                        if !key_sets.get(ref_name).is_some_and(|ks| ks.contains(&tuple)) {
+                            ok &= self.fail(
+                                "xsd-keyref",
+                                sid,
+                                node_idx,
+                                "xs:keyref value does not match any referenced key",
+                            );
+                        }
+                    } else if !seen.insert(tuple) {
+                        let rule = if ic.kind == XsdIdKind::Key {
+                            "xsd-key"
+                        } else {
+                            "xsd-unique"
+                        };
+                        ok &= self.fail(rule, sid, node_idx, "duplicate XSD identity key value");
+                    }
+                }
+                if !is_ref && !ic.name.is_empty() {
+                    key_sets.insert(ic.name.as_str(), seen);
+                }
+            }
+        }
         ok
     }
     fn eval_xsd_attrs(
@@ -5313,6 +5406,27 @@ fn validate_batch_impl(
         {
             ctx.fast_obj(osid, obj, &cols, sc);
             if !ctx.diag.cancelled && !ctx.diag.at_limit() {
+                // Also evaluate any sibling SQL DDL CHECK constraints attached to root AllOf.
+                if let Some(rn) = doc.node(root_id)
+                    && rn.kind == NodeKind::AllOf
+                {
+                    let ids = doc.node_list(*rn);
+                    for &cid in ids {
+                        let csid = doc.deref_static(cid);
+                        if let Some(cn) = doc.node(csid)
+                            && cn.kind == NodeKind::OpaqueCheck
+                            && let Some(expr) = doc.sym(super::ir::SymbolId(cn.payload_a))
+                        {
+                            ctx.for_rows(|s, row| {
+                                if let Some(false) = eval_sql_check_batch(expr, &cols, row) {
+                                    s.diag.err_row(row, None, "check", csid);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            if !ctx.diag.cancelled && !ctx.diag.at_limit() {
                 ctx.stats.rows_validated = batch.len();
             }
             return ctx.diag.finish(ctx.tier, ctx.stats);
@@ -5345,6 +5459,646 @@ fn validate_batch_impl(
     }
     ctx.diag
         .finish(doc.max_tier().max(ExecTier::Tier2TapeVec), ctx.stats)
+}
+
+#[cfg(feature = "schema-tools")]
+pub(crate) fn validate_tape_node_bool(doc: &Doc, sid: Id, tape: &TreeTape<'_>) -> bool {
+    let opts = ValidateOptions {
+        fail_fast: true,
+        max_errors: 1,
+        ..ValidateOptions::default()
+    };
+    let mut sc = ValidateScratch::default();
+    validate_tape_node(doc, sid, tape, 0, &opts, &mut sc, 0, "", None).valid
+}
+
+#[cfg(feature = "fmt-xml")]
+fn xsd_local_name(qname: &str) -> &str {
+    qname.rsplit_once(':').map_or(qname, |(_, l)| l)
+}
+
+#[cfg(feature = "fmt-xml")]
+fn xsd_select_nodes(tape: &TreeTape<'_>, scope_idx: usize, xpath: &str) -> Vec<usize> {
+    use alloc::collections::BTreeSet;
+    const MAX_XSD_SCAN_STEPS: usize = 200_000;
+    let mut out = Vec::new();
+    let mut seen_out = BTreeSet::new();
+    let mut steps = 0usize;
+    for alt in xpath.split('|') {
+        let path = alt.trim();
+        let mut nodes = vec![scope_idx];
+        let mut rest = path;
+        let mut deep = false;
+        while !rest.is_empty() && steps < MAX_XSD_SCAN_STEPS {
+            if let Some(r) = rest.strip_prefix(".//") {
+                deep = true;
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("//") {
+                deep = true;
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("./") {
+                deep = false;
+                rest = r;
+            } else if rest == "." {
+                break;
+            } else {
+                let (seg, next_rest) = match rest.find('/') {
+                    Some(p) => (&rest[..p], &rest[p + 1..]),
+                    None => (rest, ""),
+                };
+                let target = xsd_local_name(seg.trim());
+                let mut next = Vec::new();
+                let mut seen_step = BTreeSet::new();
+                for &n in &nodes {
+                    if steps >= MAX_XSD_SCAN_STEPS {
+                        break;
+                    }
+                    if deep {
+                        let mut stack = vec![n];
+                        while let Some(cur) = stack.pop() {
+                            steps += 1;
+                            if steps >= MAX_XSD_SCAN_STEPS {
+                                break;
+                            }
+                            if cur != n {
+                                let loc = xsd_local_name(tape_str(tape, cur + 1));
+                                if (target == "*" || loc == target) && seen_step.insert(cur) {
+                                    next.push(cur);
+                                }
+                            }
+                            let (end, first) = xml_elem_bounds(tape, cur);
+                            let mut children = Vec::new();
+                            let mut c = first;
+                            while c < end {
+                                steps += 1;
+                                if steps >= MAX_XSD_SCAN_STEPS {
+                                    break;
+                                }
+                                if tape.nodes()[c].kind() == Some(TapeKind::Element) {
+                                    children.push(c);
+                                }
+                                c = tape.next_sibling(c);
+                            }
+                            for &ch in children.iter().rev() {
+                                stack.push(ch);
+                            }
+                        }
+                    } else {
+                        let (end, first) = xml_elem_bounds(tape, n);
+                        let mut c = first;
+                        while c < end {
+                            steps += 1;
+                            if steps >= MAX_XSD_SCAN_STEPS {
+                                break;
+                            }
+                            if tape.nodes()[c].kind() == Some(TapeKind::Element) {
+                                let loc = xsd_local_name(tape_str(tape, c + 1));
+                                if (target == "*" || loc == target) && seen_step.insert(c) {
+                                    next.push(c);
+                                }
+                            }
+                            c = tape.next_sibling(c);
+                        }
+                    }
+                }
+                nodes = next;
+                deep = false;
+                if let Some(r) = next_rest.strip_prefix('/') {
+                    deep = true;
+                    rest = r;
+                } else {
+                    rest = next_rest;
+                }
+            }
+        }
+        for n in nodes {
+            if seen_out.insert(n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(feature = "fmt-xml")]
+fn xsd_eval_field(tape: &TreeTape<'_>, node_idx: usize, field_xpath: &str) -> Option<String> {
+    for alt in field_xpath.split('|') {
+        let f = alt.trim();
+        let f = f.strip_prefix("./").unwrap_or(f);
+        if f == "." {
+            return Some(xsd_elem_text(tape, node_idx).trim().to_owned());
+        }
+        if let Some(attr_name) = f.strip_prefix('@') {
+            let target = xsd_local_name(attr_name);
+            let (end, first) = xml_elem_bounds(tape, node_idx);
+            let mut found = None;
+            xml_for_each_attr(tape, node_idx, end, first, |ki, vi| {
+                if found.is_none() && xsd_local_name(tape_str(tape, ki)) == target {
+                    found = Some(tape_str(tape, vi).trim().to_owned());
+                }
+            });
+            if found.is_some() {
+                return found;
+            }
+            continue;
+        }
+        if let Some((elem_part, attr_part)) = f.rsplit_once("/@") {
+            let eff_elem = if elem_part.ends_with('/') {
+                format!("{elem_part}/*")
+            } else {
+                elem_part.to_owned()
+            };
+            let hits = xsd_select_nodes(tape, node_idx, &eff_elem);
+            for h in hits {
+                if let Some(v) = xsd_eval_field(tape, h, &format!("@{attr_part}")) {
+                    return Some(v);
+                }
+            }
+            continue;
+        }
+        let hits = xsd_select_nodes(tape, node_idx, f);
+        if let Some(&h) = hits.first() {
+            return Some(xsd_elem_text(tape, h).trim().to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(feature = "fmt-xml")]
+fn xsd_elem_text(tape: &TreeTape<'_>, idx: usize) -> String {
+    let (end, first) = xml_elem_bounds(tape, idx);
+    let mut out = String::new();
+    let mut c = first;
+    while c < end {
+        if tape.nodes()[c].kind() == Some(TapeKind::Text) {
+            out.push_str(tape_str(tape, c));
+        }
+        c = tape.next_sibling(c);
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+enum SqlChkVal {
+    Null,
+    Bool(bool),
+    Int(i128),
+    Float(f64),
+    Str(String),
+}
+
+fn eval_sql_check_tape(expr: &str, tape: &TreeTape<'_>, obj_idx: usize) -> Option<bool> {
+    eval_sql_check_with(expr, &|col_name| {
+        let nodes = tape.nodes();
+        let end = obj_idx + nodes[obj_idx].n() as usize;
+        let mut c = obj_idx + 1;
+        let mut scratch = Vec::new();
+        let mut found: Option<Option<SqlChkVal>> = None;
+        while c < end {
+            let vi = tape.next_sibling(c);
+            if vi >= end {
+                break;
+            }
+            let k_cow =
+                crate::model::write::decode_tape_str(tape, c, &mut scratch).unwrap_or_default();
+            if k_cow.eq_ignore_ascii_case(col_name) {
+                let vn = nodes[vi];
+                found = Some(match vn.kind()? {
+                    TapeKind::Null => Some(SqlChkVal::Null),
+                    TapeKind::True => Some(SqlChkVal::Bool(true)),
+                    TapeKind::False => Some(SqlChkVal::Bool(false)),
+                    TapeKind::Int => Some(SqlChkVal::Int(i128::from(vn.lo() as i64))),
+                    TapeKind::Uint => Some(SqlChkVal::Int(i128::from(vn.lo()))),
+                    TapeKind::Float => Some(SqlChkVal::Float(f64::from_bits(vn.lo()))),
+                    TapeKind::Number => {
+                        let raw = tape
+                            .raw_bytes(vn)
+                            .and_then(|b| core::str::from_utf8(b).ok())
+                            .unwrap_or("");
+                        if let Ok(iv) = raw.parse::<i128>() {
+                            Some(SqlChkVal::Int(iv))
+                        } else if let Ok(fv) = raw.parse::<f64>() {
+                            Some(SqlChkVal::Float(fv))
+                        } else {
+                            Some(SqlChkVal::Null)
+                        }
+                    }
+                    TapeKind::String => Some(SqlChkVal::Str(
+                        crate::model::write::decode_tape_str(tape, vi, &mut scratch)
+                            .unwrap_or_default(),
+                    )),
+                    _ => None,
+                });
+            }
+            c = tape.next_sibling(vi);
+        }
+        found.unwrap_or(Some(SqlChkVal::Null))
+    })
+}
+
+#[cfg(feature = "__columnar")]
+fn eval_sql_check_batch(expr: &str, cols: &[(Cow<'_, str>, &Col<'_>)], row: usize) -> Option<bool> {
+    eval_sql_check_with(expr, &|col_name| {
+        let Some((_, col)) = cols.iter().find(|(n, _)| n.eq_ignore_ascii_case(col_name)) else {
+            return Some(SqlChkVal::Null);
+        };
+        if col.is_absent(row) || !col.is_valid(row) {
+            return Some(SqlChkVal::Null);
+        }
+        match col.slice_row_typed_scalar(row) {
+            crate::model::columnar::ScalarValue::Null => Some(SqlChkVal::Null),
+            crate::model::columnar::ScalarValue::Bool(b) => Some(SqlChkVal::Bool(b)),
+            crate::model::columnar::ScalarValue::Int32(x) => Some(SqlChkVal::Int(i128::from(x))),
+            crate::model::columnar::ScalarValue::Int64(x) => Some(SqlChkVal::Int(i128::from(x))),
+            crate::model::columnar::ScalarValue::UInt64(x) => Some(SqlChkVal::Int(i128::from(x))),
+            crate::model::columnar::ScalarValue::Int128(x) => Some(SqlChkVal::Int(x)),
+            crate::model::columnar::ScalarValue::Float64(x) => Some(SqlChkVal::Float(x)),
+            crate::model::columnar::ScalarValue::Decimal128 { value, scale, .. } => {
+                if scale == 0 {
+                    Some(SqlChkVal::Int(value))
+                } else {
+                    Some(SqlChkVal::Float(
+                        (value as f64) / libm::pow(10.0, f64::from(scale)),
+                    ))
+                }
+            }
+            crate::model::columnar::ScalarValue::Utf8(s) => Some(SqlChkVal::Str(s)),
+            _ => None,
+        }
+    })
+}
+
+const MAX_SQL_CHK_DEPTH: usize = 64;
+
+struct SqlChkParser<'a> {
+    src: &'a str,
+    s: &'a [u8],
+    i: usize,
+    depth: usize,
+    lookup: &'a dyn Fn(&str) -> Option<SqlChkVal>,
+}
+
+impl<'a> SqlChkParser<'a> {
+    fn ws(&mut self) {
+        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        self.ws();
+        let rem = &self.s[self.i..];
+        if rem.len() >= kw.len()
+            && rem[..kw.len()].eq_ignore_ascii_case(kw.as_bytes())
+            && !rem
+                .get(kw.len())
+                .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+        {
+            self.i += kw.len();
+            true
+        } else {
+            false
+        }
+    }
+    fn eat_op(&mut self, op: &[u8]) -> bool {
+        self.ws();
+        if self.s[self.i..].starts_with(op) {
+            self.i += op.len();
+            true
+        } else {
+            false
+        }
+    }
+    fn parse_or(&mut self) -> Option<SqlChkVal> {
+        if self.depth >= MAX_SQL_CHK_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let res = (|| {
+            let mut lhs = self.parse_and()?;
+            while self.eat_kw("OR") {
+                let rhs = self.parse_and()?;
+                lhs = match (lhs, rhs) {
+                    (SqlChkVal::Bool(true), _) | (_, SqlChkVal::Bool(true)) => {
+                        SqlChkVal::Bool(true)
+                    }
+                    (SqlChkVal::Bool(false), SqlChkVal::Bool(false)) => SqlChkVal::Bool(false),
+                    _ => SqlChkVal::Null,
+                };
+            }
+            Some(lhs)
+        })();
+        self.depth -= 1;
+        res
+    }
+    fn parse_and(&mut self) -> Option<SqlChkVal> {
+        let mut lhs = self.parse_not()?;
+        while self.eat_kw("AND") {
+            let rhs = self.parse_not()?;
+            lhs = match (lhs, rhs) {
+                (SqlChkVal::Bool(false), _) | (_, SqlChkVal::Bool(false)) => SqlChkVal::Bool(false),
+                (SqlChkVal::Bool(true), SqlChkVal::Bool(true)) => SqlChkVal::Bool(true),
+                _ => SqlChkVal::Null,
+            };
+        }
+        Some(lhs)
+    }
+    fn parse_not(&mut self) -> Option<SqlChkVal> {
+        if self.depth >= MAX_SQL_CHK_DEPTH {
+            return None;
+        }
+        if self.eat_kw("NOT") {
+            self.depth += 1;
+            let inner = self.parse_not();
+            self.depth -= 1;
+            return Some(match inner? {
+                SqlChkVal::Bool(b) => SqlChkVal::Bool(!b),
+                SqlChkVal::Null => SqlChkVal::Null,
+                _ => return None,
+            });
+        }
+        self.parse_cmp()
+    }
+    fn parse_cmp(&mut self) -> Option<SqlChkVal> {
+        let lhs = self.parse_add()?;
+        if self.eat_kw("IS") {
+            let neg = self.eat_kw("NOT");
+            if self.eat_kw("NULL") {
+                let is_null = matches!(lhs, SqlChkVal::Null);
+                return Some(SqlChkVal::Bool(if neg { !is_null } else { is_null }));
+            }
+            return None;
+        }
+        let op = if self.eat_op(b"<=") {
+            "<="
+        } else if self.eat_op(b">=") {
+            ">="
+        } else if self.eat_op(b"<>") || self.eat_op(b"!=") {
+            "!="
+        } else if self.eat_op(b"=") {
+            "="
+        } else if self.eat_op(b"<") {
+            "<"
+        } else if self.eat_op(b">") {
+            ">"
+        } else {
+            return Some(lhs);
+        };
+        let rhs = self.parse_add()?;
+        let res = match (lhs, rhs) {
+            (SqlChkVal::Null, _) | (_, SqlChkVal::Null) => return Some(SqlChkVal::Null),
+            (SqlChkVal::Int(a), SqlChkVal::Int(b)) => match op {
+                "=" => a == b,
+                "!=" => a != b,
+                "<" => a < b,
+                "<=" => a <= b,
+                ">" => a > b,
+                ">=" => a >= b,
+                _ => return None,
+            },
+            (SqlChkVal::Float(a), SqlChkVal::Float(b)) => Self::cmp_f64(op, a, b)?,
+            (SqlChkVal::Int(a), SqlChkVal::Float(b)) => Self::cmp_f64(op, a as f64, b)?,
+            (SqlChkVal::Float(a), SqlChkVal::Int(b)) => Self::cmp_f64(op, a, b as f64)?,
+            (SqlChkVal::Str(a), SqlChkVal::Str(b)) => match op {
+                "=" => a == b,
+                "!=" => a != b,
+                "<" => a < b,
+                "<=" => a <= b,
+                ">" => a > b,
+                ">=" => a >= b,
+                _ => return None,
+            },
+            (SqlChkVal::Bool(a), SqlChkVal::Bool(b)) => match op {
+                "=" => a == b,
+                "!=" => a != b,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(SqlChkVal::Bool(res))
+    }
+    fn cmp_f64(op: &str, a: f64, b: f64) -> Option<bool> {
+        Some(match op {
+            "=" => a == b,
+            "!=" => a != b,
+            "<" => a < b,
+            "<=" => a <= b,
+            ">" => a > b,
+            ">=" => a >= b,
+            _ => return None,
+        })
+    }
+    fn parse_add(&mut self) -> Option<SqlChkVal> {
+        let mut lhs = self.parse_mul()?;
+        loop {
+            let op = if self.eat_op(b"+") {
+                b'+'
+            } else if self.eat_op(b"-") {
+                b'-'
+            } else {
+                break;
+            };
+            let rhs = self.parse_mul()?;
+            lhs = match (lhs, rhs) {
+                (SqlChkVal::Null, _) | (_, SqlChkVal::Null) => SqlChkVal::Null,
+                (SqlChkVal::Int(a), SqlChkVal::Int(b)) => SqlChkVal::Int(if op == b'+' {
+                    a.checked_add(b)?
+                } else {
+                    a.checked_sub(b)?
+                }),
+                (SqlChkVal::Float(a), SqlChkVal::Float(b)) => {
+                    SqlChkVal::Float(if op == b'+' { a + b } else { a - b })
+                }
+                (SqlChkVal::Int(a), SqlChkVal::Float(b)) => SqlChkVal::Float(if op == b'+' {
+                    a as f64 + b
+                } else {
+                    a as f64 - b
+                }),
+                (SqlChkVal::Float(a), SqlChkVal::Int(b)) => SqlChkVal::Float(if op == b'+' {
+                    a + b as f64
+                } else {
+                    a - b as f64
+                }),
+                _ => return None,
+            };
+        }
+        Some(lhs)
+    }
+    fn parse_mul(&mut self) -> Option<SqlChkVal> {
+        let mut lhs = self.parse_atom()?;
+        loop {
+            let op = if self.eat_op(b"*") {
+                b'*'
+            } else if self.eat_op(b"/") {
+                b'/'
+            } else if self.eat_op(b"%") {
+                b'%'
+            } else {
+                break;
+            };
+            let rhs = self.parse_atom()?;
+            lhs = match (lhs, rhs) {
+                (SqlChkVal::Null, _) | (_, SqlChkVal::Null) => SqlChkVal::Null,
+                (SqlChkVal::Int(a), SqlChkVal::Int(b)) => match op {
+                    b'*' => SqlChkVal::Int(a.checked_mul(b)?),
+                    b'/' if b != 0 => SqlChkVal::Int(a.checked_div(b)?),
+                    b'%' if b != 0 => SqlChkVal::Int(a.checked_rem(b)?),
+                    _ => return None,
+                },
+                (SqlChkVal::Float(a), SqlChkVal::Float(b)) => Self::mul_f64(op, a, b)?,
+                (SqlChkVal::Int(a), SqlChkVal::Float(b)) => Self::mul_f64(op, a as f64, b)?,
+                (SqlChkVal::Float(a), SqlChkVal::Int(b)) => Self::mul_f64(op, a, b as f64)?,
+                _ => return None,
+            };
+        }
+        Some(lhs)
+    }
+    fn mul_f64(op: u8, a: f64, b: f64) -> Option<SqlChkVal> {
+        Some(SqlChkVal::Float(match op {
+            b'*' => a * b,
+            b'/' if b != 0.0 => a / b,
+            b'%' if b != 0.0 => a % b,
+            _ => return None,
+        }))
+    }
+    fn parse_atom(&mut self) -> Option<SqlChkVal> {
+        if self.depth >= MAX_SQL_CHK_DEPTH {
+            return None;
+        }
+        self.ws();
+        if self.i >= self.s.len() {
+            return None;
+        }
+        if self.eat_op(b"(") {
+            let v = self.parse_or()?;
+            if !self.eat_op(b")") {
+                return None;
+            }
+            return Some(v);
+        }
+        if self.eat_op(b"-") {
+            self.depth += 1;
+            let inner = self.parse_atom();
+            self.depth -= 1;
+            return match inner? {
+                SqlChkVal::Int(n) => Some(SqlChkVal::Int(n.checked_neg()?)),
+                SqlChkVal::Float(n) => Some(SqlChkVal::Float(-n)),
+                SqlChkVal::Null => Some(SqlChkVal::Null),
+                _ => None,
+            };
+        }
+        if self.eat_kw("TRUE") {
+            return Some(SqlChkVal::Bool(true));
+        }
+        if self.eat_kw("FALSE") {
+            return Some(SqlChkVal::Bool(false));
+        }
+        if self.eat_kw("NULL") {
+            return Some(SqlChkVal::Null);
+        }
+        let b = self.s[self.i];
+        if b == b'\'' {
+            self.i += 1;
+            let mut out = String::new();
+            let mut seg_start = self.i;
+            while self.i < self.s.len() {
+                if self.s[self.i] == b'\'' {
+                    out.push_str(&self.src[seg_start..self.i]);
+                    if self.s.get(self.i + 1) == Some(&b'\'') {
+                        out.push('\'');
+                        self.i += 2;
+                        seg_start = self.i;
+                        continue;
+                    }
+                    self.i += 1;
+                    return Some(SqlChkVal::Str(out));
+                }
+                self.i += 1;
+            }
+            return None;
+        }
+        if b.is_ascii_digit() {
+            let start = self.i;
+            let mut is_float = false;
+            while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                self.i += 1;
+            }
+            if self.s.get(self.i) == Some(&b'.') {
+                is_float = true;
+                self.i += 1;
+                while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+            }
+            if matches!(self.s.get(self.i), Some(b'e' | b'E')) {
+                is_float = true;
+                self.i += 1;
+                if matches!(self.s.get(self.i), Some(b'+' | b'-')) {
+                    self.i += 1;
+                }
+                let exp_start = self.i;
+                while self.i < self.s.len() && self.s[self.i].is_ascii_digit() {
+                    self.i += 1;
+                }
+                if self.i == exp_start {
+                    return None;
+                }
+            }
+            let num_s = &self.src[start..self.i];
+            if !is_float && let Ok(iv) = num_s.parse::<i128>() {
+                return Some(SqlChkVal::Int(iv));
+            }
+            return num_s.parse::<f64>().ok().map(SqlChkVal::Float);
+        }
+        if b == b'"' || b == b'`' {
+            let q = b;
+            self.i += 1;
+            let start = self.i;
+            while self.i < self.s.len() && self.s[self.i] != q {
+                self.i += 1;
+            }
+            if self.i >= self.s.len() {
+                return None;
+            }
+            let name = &self.src[start..self.i];
+            self.i += 1;
+            return (self.lookup)(name);
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = self.i;
+            while self.i < self.s.len()
+                && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
+            {
+                self.i += 1;
+            }
+            let name = &self.src[start..self.i];
+            self.ws();
+            if self.s.get(self.i) == Some(&b'(') {
+                return None; // Unsupported function call -> stay opaque.
+            }
+            return (self.lookup)(name);
+        }
+        None
+    }
+}
+
+fn eval_sql_check_with(expr: &str, lookup: &dyn Fn(&str) -> Option<SqlChkVal>) -> Option<bool> {
+    let mut p = SqlChkParser {
+        src: expr,
+        s: expr.as_bytes(),
+        i: 0,
+        depth: 0,
+        lookup,
+    };
+    let val = p.parse_or()?;
+    p.ws();
+    if p.i != p.s.len() {
+        return None;
+    }
+    match val {
+        SqlChkVal::Bool(b) => Some(b),
+        SqlChkVal::Null => Some(true), // SQL CHECK passes on UNKNOWN/NULL
+        _ => None,
+    }
 }
 
 #[cfg(test)]

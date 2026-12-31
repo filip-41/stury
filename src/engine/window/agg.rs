@@ -310,6 +310,27 @@ pub(super) fn eval_op_on_partition(
                 ColumnData::FlatF64(vals),
             ))
         }
+        WindowOp::Ntile(buckets) => {
+            if buckets == 0 {
+                return Err(EngineError::InvalidPlan(
+                    "NTILE argument must be a positive integer",
+                ));
+            }
+            let base = n / buckets;
+            let rem = n % buckets;
+            let big_total = rem.saturating_mul(base + 1);
+            let vals = (0..n)
+                .map(|i| {
+                    let b = if i < big_total {
+                        i / (base + 1) + 1
+                    } else {
+                        rem + (i - big_total) / base + 1
+                    };
+                    b as i64
+                })
+                .collect();
+            i64_col(vals)
+        }
         WindowOp::Lag {
             col,
             offset,

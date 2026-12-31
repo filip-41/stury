@@ -759,7 +759,9 @@ pub(crate) fn parse_custom_doc_scalar(
             parse_xml_tape_with_options(raw, &xml_read_opts(o)).map_err(|e| E::rt_at(nm, e))?;
         return Ok(Some(apply_dups_to_scalar(tape.to_scalar(0), o.dups, nm)?));
     }
-    if matches!(fmt, F::Xlsx | F::Ods) && has_sheet_read_opts(o) {
+    if matches!(fmt, F::Xlsx | F::Ods)
+        && (o.no_header || o.sheet.is_some() || o.eval_formulas || has_sheet_read_opts(o))
+    {
         let r = SheetReader::open(raw).map_err(|e| E::rt_at(nm, e))?;
         let tape = r
             .to_tree_tape(&sheet_read_opts(o, Some(&r)))
@@ -1500,8 +1502,16 @@ pub(crate) fn make_query_options(o: &CliOptions) -> QueryOptions {
         qo.sql.max_depth = d.min(stury::lang::sql::MAX_SQL_DEPTH);
     }
     if let Some(m) = o.max_memory {
+        #[cfg(not(target_family = "wasm"))]
+        let spill_io: Option<Arc<dyn stury::host::SpillIo>> =
+            Some(Arc::new(stury::host::TempSpillIo::in_temp_dir(
+                (m as u64).saturating_mul(16).max(512 * 1024 * 1024),
+            )));
+        #[cfg(target_family = "wasm")]
+        let spill_io = qo.engine.spill_io;
         qo.engine = EngineConfig {
             memory_limit: m,
+            spill_io,
             ..qo.engine
         };
     }

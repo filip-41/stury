@@ -71,9 +71,11 @@ pub(crate) fn window_output_schema(
     };
     for op in &spec.funcs {
         let ty = match *op {
-            WindowOp::RowNumber | WindowOp::Rank | WindowOp::DenseRank | WindowOp::CountStar => {
-                LogicalType::Int64
-            }
+            WindowOp::RowNumber
+            | WindowOp::Rank
+            | WindowOp::DenseRank
+            | WindowOp::Ntile(_)
+            | WindowOp::CountStar => LogicalType::Int64,
             WindowOp::PercentRank | WindowOp::CumeDist => LogicalType::Float64,
             WindowOp::Count(c) => {
                 check_col(c, n)?;
@@ -165,6 +167,7 @@ pub(super) fn needs_full_partition_ops(funcs: &[WindowOp]) -> bool {
                 | WindowOp::DenseRank
                 | WindowOp::PercentRank
                 | WindowOp::CumeDist
+                | WindowOp::Ntile(_)
                 | WindowOp::Lag {
                     null_treatment: NullTreatment::IgnoreNulls,
                     ..

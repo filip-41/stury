@@ -385,7 +385,7 @@ impl<'a> Lexer<'a> {
             self.src,
             self.i + 3,
             is_re,
-            is_re,
+            true,
             true,
             None,
         )

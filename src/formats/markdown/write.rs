@@ -1052,13 +1052,7 @@ impl<'a, 'w> MarkupSerializer<'a, 'w> {
                     self.out.len() != before || self.bytes_written != bw
                 } else {
                     let mut content = String::new();
-                    self.render_inlines_into(
-                        ev.children_start,
-                        ev.end,
-                        depth + 1,
-                        false,
-                        &mut content,
-                    );
+                    self.render_inlines_into(idx, ev.end, depth + 1, false, &mut content);
                     let trimmed = content.trim();
                     if trimmed.is_empty() {
                         return false;

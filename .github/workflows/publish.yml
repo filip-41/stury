@@ -148,6 +148,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           packages-dir: dist-wheels/
+          skip-existing: true
 
   npm:
     if: github.event_name == 'release' || inputs.tag != ''
@@ -180,7 +181,7 @@ jobs:
           fi
           (cd dist-npm && sha256sum -c "${tgz}.sha256")
           echo "ver=${ver}" >> "$GITHUB_OUTPUT"
-          echo "tgz=dist-npm/${tgz}" >> "$GITHUB_OUTPUT"
+          echo "tgz=./dist-npm/${tgz}" >> "$GITHUB_OUTPUT"
       - name: Dry-run publish @stury/wasm
         if: env.DRY_RUN == 'true'
         run: |

@@ -381,7 +381,15 @@ pub(crate) fn run_pipeline(o: &CliOptions, cfg: Option<&ProjectConfig>) -> Res {
 
     // 4. Execute in-process under a single shared BudgetPool + CancelToken.
     let limit = spec.max_memory.unwrap_or(DEFAULT_PIPELINE_MEMORY_BYTES);
-    let budget = Arc::new(BudgetPool::new(limit, None));
+    #[cfg(not(target_family = "wasm"))]
+    let spill_io: Option<Arc<dyn stury::host::SpillIo>> = spec.max_memory.map(|m| {
+        Arc::new(stury::host::TempSpillIo::in_temp_dir(
+            (m as u64).saturating_mul(16).max(512 * 1024 * 1024),
+        )) as Arc<dyn stury::host::SpillIo>
+    });
+    #[cfg(target_family = "wasm")]
+    let spill_io = None;
+    let budget = Arc::new(BudgetPool::new(limit, spill_io));
     let ex = LazyExecutor::new(o.threads);
     let clock = MonotonicClock::new();
 

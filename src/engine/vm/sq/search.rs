@@ -353,7 +353,11 @@ fn regex_replace_typed(
 
 #[inline]
 fn glob_matches(pat: &str, text: &str) -> bool {
-    crate::model::glob::match_glob(pat, text, crate::model::glob::GlobOptions::FLAT)
+    const SQ_GLOB: crate::model::glob::GlobOptions = crate::model::glob::GlobOptions {
+        escape: crate::model::glob::GlobEscape::Backslash,
+        ..crate::model::glob::GlobOptions::FLAT
+    };
+    crate::model::glob::match_glob(pat, text, SQ_GLOB)
 }
 
 pub(super) fn match_pattern_spec(
@@ -853,16 +857,54 @@ fn search_text_slice(
     };
     match spec.kind {
         SqPatternKind::Glob => {
-            let ok = if o.ignore_case {
-                glob_matches(
-                    &spec.source.to_ascii_lowercase(),
-                    &text.to_ascii_lowercase(),
-                )
+            use alloc::borrow::Cow;
+            let pat_s: Cow<'_, str> = if o.ignore_case {
+                Cow::Owned(spec.source.to_ascii_lowercase())
             } else {
-                glob_matches(&spec.source, text)
+                Cow::Borrowed(&spec.source)
             };
-            if ok && can_more(hits) {
-                push_hit(None, 0, text.len(), None, st, hits)?;
+            let mut matched_token = false;
+            if !pat_s.is_empty()
+                && !pat_s.chars().any(char::is_whitespace)
+                && text.chars().any(char::is_whitespace)
+            {
+                let mut i = 0usize;
+                let bytes = text.as_bytes();
+                while i < bytes.len() && can_more(hits) {
+                    while i < bytes.len()
+                        && text[i..].chars().next().is_some_and(char::is_whitespace)
+                    {
+                        i += text[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    let start = i;
+                    while i < bytes.len()
+                        && text[i..].chars().next().is_some_and(|c| !c.is_whitespace())
+                    {
+                        i += text[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    if start < i {
+                        limits.check_work(work, "search work budget exceeded")?;
+                        let tok: Cow<'_, str> = if o.ignore_case {
+                            Cow::Owned(text[start..i].to_ascii_lowercase())
+                        } else {
+                            Cow::Borrowed(&text[start..i])
+                        };
+                        if glob_matches(&pat_s, &tok) {
+                            matched_token = true;
+                            push_hit(None, start, i, None, st, hits)?;
+                        }
+                    }
+                }
+            }
+            if !matched_token && can_more(hits) {
+                let hay_s: Cow<'_, str> = if o.ignore_case {
+                    Cow::Owned(text.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(text)
+                };
+                if glob_matches(&pat_s, &hay_s) {
+                    push_hit(None, 0, text.len(), None, st, hits)?;
+                }
             }
         }
         SqPatternKind::Regex => {

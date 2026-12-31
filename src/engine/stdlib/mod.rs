@@ -93,6 +93,7 @@ const BUILTIN_ARITY: [(u8, u8); BuiltinId::COUNT] = [
     (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1), (1, 1),
     (2, 2), (2, 2), (1, 1), (1, 255), (1, 255), (0, 255), (2, 2),
     (2, 3), (3, 4), (2, 4), (2, 3), (2, 3), (4, 4),
+    (1, 1), (0, 255), (2, 2), (2, 2), (1, 1), (1, 3), (2, 2), (2, 2), (1, 1), (1, 1),
 ];
 
 #[inline]
@@ -131,7 +132,501 @@ fn eval_strict_view(
     if builtin == BuiltinId::Under {
         return eval_under_view(args);
     }
+    if let Some(v) = try_eval_list_json_codec_view(builtin, args, dialect)? {
+        return Ok(v);
+    }
     Ok(math::eval_view(builtin, args, dialect)?)
+}
+
+fn try_eval_list_json_codec_view(
+    builtin: BuiltinId,
+    args: &[ValueView<'_>],
+    dialect: EvalDialect,
+) -> Result<Option<ScalarValue>, ViewErr> {
+    use BuiltinId as B;
+    Ok(Some(match builtin {
+        B::Encode => ScalarValue::Binary(view_req_str(args[0])?.as_bytes().to_vec()),
+        B::Decode => {
+            let b = view_req_bytes(args[0])?;
+            let s = core::str::from_utf8(b).map_err(|_| EvalErrorCode::InvalidCast)?;
+            ScalarValue::Utf8(String::from(s))
+        }
+        B::ListValue => ScalarValue::List(args.iter().map(|&v| v.to_owned_scalar()).collect()),
+        B::ListContains => {
+            let items = view_to_list_items(args[0])?;
+            let target = unbox_view(args[1]);
+            let key = SortKey::asc(0);
+            let cm = dialect.cmp_mode();
+            let found = items.iter().any(|el| {
+                let ev = unbox_view(el.as_view());
+                !ev.is_null_or_absent()
+                    && !target.is_null_or_absent()
+                    && cmp_value_views(ev, target, &key, cm) == core::cmp::Ordering::Equal
+            });
+            ScalarValue::Bool(found)
+        }
+        B::ListExtract => {
+            let items = view_to_list_items(args[0])?;
+            let idx = view_req_i64(args[1])?;
+            let pos = if idx > 0 {
+                usize::try_from(idx - 1).ok()
+            } else if idx < 0 {
+                let back = usize::try_from(idx.unsigned_abs()).ok();
+                back.and_then(|b| items.len().checked_sub(b))
+            } else {
+                None
+            };
+            pos.and_then(|i| items.get(i).cloned())
+                .unwrap_or(ScalarValue::Null)
+        }
+        B::ListSort => {
+            let mut items = view_to_list_items(args[0])?;
+            let key = SortKey::asc(0);
+            let cm = dialect.cmp_mode();
+            items.sort_by(|a, b| {
+                cmp_value_views(unbox_view(a.as_view()), unbox_view(b.as_view()), &key, cm)
+            });
+            ScalarValue::List(items)
+        }
+        B::RangeList => {
+            const MAX_RANGE: usize = 1_000_000;
+            let (start, stop, step) = match args.len() {
+                1 => (0i64, view_req_i64(args[0])?, 1i64),
+                2 => (view_req_i64(args[0])?, view_req_i64(args[1])?, 1i64),
+                3 => (
+                    view_req_i64(args[0])?,
+                    view_req_i64(args[1])?,
+                    view_req_i64(args[2])?,
+                ),
+                _ => return Err(ViewErr::Code(EvalErrorCode::TypeMismatch)),
+            };
+            if step == 0 {
+                return Err(ViewErr::Code(EvalErrorCode::InvalidCast));
+            }
+            let mut out = Vec::new();
+            let mut cur = start;
+            while (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+                if out.len() >= MAX_RANGE {
+                    return Err(ViewErr::Oom);
+                }
+                out.push(ScalarValue::Int64(cur));
+                match cur.checked_add(step) {
+                    Some(next) => cur = next,
+                    None => break,
+                }
+            }
+            ScalarValue::List(out)
+        }
+        B::JsonExtract | B::JsonExtractStr => {
+            let path = view_req_str(args[1])?;
+            let root = view_to_json_scalar(args[0])?;
+            let extracted = extract_json_path(&root, path);
+            if builtin == B::JsonExtractStr {
+                match extracted {
+                    ScalarValue::Null | ScalarValue::Absent => ScalarValue::Null,
+                    ScalarValue::Utf8(s) => ScalarValue::Utf8(s),
+                    other => ScalarValue::Utf8(scalar_to_compact_json(&other)),
+                }
+            } else {
+                extracted
+            }
+        }
+        _ => return Ok(None),
+    }))
+}
+
+fn view_to_list_items(v: ValueView<'_>) -> Result<Vec<ScalarValue>, EvalErrorCode> {
+    match unbox_view(v) {
+        ValueView::List(xs) => Ok(xs.to_vec()),
+        ValueView::Variant(b) => {
+            if let Some((meta, val)) = decode_variant_framed(b)
+                && let Some(VariantRef::Array(a)) = VariantRef::decode(meta, val)
+            {
+                Ok((0..a.len())
+                    .filter_map(|i| a.get(i).map(variant_ref_to_scalar))
+                    .collect())
+            } else {
+                Err(EvalErrorCode::TypeMismatch)
+            }
+        }
+        _ => Err(EvalErrorCode::TypeMismatch),
+    }
+}
+
+fn variant_ref_to_scalar(vr: VariantRef<'_>) -> ScalarValue {
+    match vr {
+        VariantRef::Null => ScalarValue::Null,
+        VariantRef::Bool(b) => ScalarValue::Bool(b),
+        VariantRef::Int8(i) => ScalarValue::Int64(i64::from(i)),
+        VariantRef::Int16(i) => ScalarValue::Int64(i64::from(i)),
+        VariantRef::Int32(i) => ScalarValue::Int64(i64::from(i)),
+        VariantRef::Int64(i) => ScalarValue::Int64(i),
+        VariantRef::Float64(f) => ScalarValue::Float64(f),
+        VariantRef::Decimal4 { value, scale } => ScalarValue::Decimal128 {
+            value: i128::from(value),
+            scale,
+            precision: 9,
+        },
+        VariantRef::Decimal8 { value, scale } => ScalarValue::Decimal128 {
+            value: i128::from(value),
+            scale,
+            precision: 18,
+        },
+        VariantRef::Decimal16 { value, scale } => ScalarValue::Decimal128 {
+            value,
+            scale,
+            precision: 38,
+        },
+        VariantRef::Str(s) => ScalarValue::Utf8(String::from_utf8_lossy(s).into_owned()),
+        VariantRef::Binary(b) => ScalarValue::Binary(b.to_vec()),
+        VariantRef::Date32(d) => ScalarValue::Date32(d),
+        VariantRef::Timestamp64 { ticks, unit, tz_id } => {
+            ScalarValue::Timestamp64 { ticks, unit, tz_id }
+        }
+        VariantRef::Array(a) => ScalarValue::List(
+            (0..a.len())
+                .filter_map(|i| a.get(i).map(variant_ref_to_scalar))
+                .collect(),
+        ),
+        VariantRef::Object(o) => ScalarValue::Struct(
+            (0..o.len())
+                .filter_map(|i| {
+                    o.get_at(i).map(|(k, v)| {
+                        (
+                            Box::<str>::from(String::from_utf8_lossy(k).into_owned()),
+                            variant_ref_to_scalar(v),
+                        )
+                    })
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn view_to_json_scalar(v: ValueView<'_>) -> Result<ScalarValue, EvalErrorCode> {
+    match unbox_view(v) {
+        ValueView::Utf8(b) => {
+            let s = core::str::from_utf8(b).map_err(|_| EvalErrorCode::InvalidCast)?;
+            parse_mini_json(s).ok_or(EvalErrorCode::InvalidCast)
+        }
+        ValueView::Variant(b) => decode_variant_framed(b)
+            .and_then(|(meta, val)| VariantRef::decode(meta, val))
+            .map(variant_ref_to_scalar)
+            .ok_or(EvalErrorCode::InvalidCast),
+        other => Ok(other.to_owned_scalar()),
+    }
+}
+
+fn extract_json_path(root: &ScalarValue, raw_path: &str) -> ScalarValue {
+    let mut cur = root;
+    let p = raw_path.trim();
+    let p = p.strip_prefix('$').unwrap_or(p);
+    let mut i = 0usize;
+    let bytes = p.as_bytes();
+    if p.is_empty() {
+        return cur.clone();
+    }
+    if !p.starts_with('.') && !p.starts_with('[') {
+        // Direct field name (`doc -> 'a'`) or integer index (`doc -> '0'`).
+        return step_json_key(cur, p).cloned().unwrap_or(ScalarValue::Null);
+    }
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'.' && bytes[i] != b'[' {
+                i += 1;
+            }
+            let key = &p[start..i];
+            match step_json_key(cur, key) {
+                Some(next) => cur = next,
+                None => return ScalarValue::Null,
+            }
+        } else if bytes[i] == b'[' {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b'"' | b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let key = &p[start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b']' {
+                    i += 1;
+                }
+                match step_json_key(cur, key) {
+                    Some(next) => cur = next,
+                    None => return ScalarValue::Null,
+                }
+            } else {
+                let start = i;
+                while i < bytes.len() && bytes[i] != b']' {
+                    i += 1;
+                }
+                let idx_s = p[start..i].trim();
+                if i < bytes.len() {
+                    i += 1;
+                }
+                let Ok(idx) = idx_s.parse::<usize>() else {
+                    return ScalarValue::Null;
+                };
+                match cur {
+                    ScalarValue::List(xs) => match xs.get(idx) {
+                        Some(next) => cur = next,
+                        None => return ScalarValue::Null,
+                    },
+                    _ => return ScalarValue::Null,
+                }
+            }
+        } else {
+            return ScalarValue::Null;
+        }
+    }
+    cur.clone()
+}
+
+fn step_json_key<'a>(cur: &'a ScalarValue, key: &str) -> Option<&'a ScalarValue> {
+    match cur {
+        ScalarValue::Struct(fields) => fields
+            .iter()
+            .find(|(k, _)| k.as_ref() == key)
+            .map(|(_, v)| v),
+        ScalarValue::List(xs) => key.parse::<usize>().ok().and_then(|i| xs.get(i)),
+        _ => None,
+    }
+}
+
+fn scalar_to_compact_json(v: &ScalarValue) -> String {
+    let mut out = String::new();
+    crate::model::write::format_scalar_json(v, &mut out);
+    out
+}
+
+fn parse_mini_json(src: &str) -> Option<ScalarValue> {
+    struct P<'a> {
+        s: &'a str,
+        b: &'a [u8],
+        i: usize,
+        depth: usize,
+    }
+    impl<'a> P<'a> {
+        fn ws(&mut self) {
+            while self.i < self.b.len() && self.b[self.i].is_ascii_whitespace() {
+                self.i += 1;
+            }
+        }
+        fn parse_hex4(&mut self) -> Option<u32> {
+            let end = self.i.checked_add(4)?;
+            let hex = self.s.get(self.i..end)?;
+            if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            let code = u32::from_str_radix(hex, 16).ok()?;
+            self.i = end;
+            Some(code)
+        }
+        fn parse_str(&mut self) -> Option<String> {
+            if self.b.get(self.i) != Some(&b'"') {
+                return None;
+            }
+            self.i += 1;
+            let mut out = String::new();
+            let mut seg = self.i;
+            while self.i < self.b.len() {
+                let c = self.b[self.i];
+                if c == b'"' {
+                    out.push_str(&self.s[seg..self.i]);
+                    self.i += 1;
+                    return Some(out);
+                }
+                if c < 0x20 {
+                    return None;
+                }
+                if c == b'\\' {
+                    out.push_str(&self.s[seg..self.i]);
+                    self.i += 1;
+                    let esc = *self.b.get(self.i)?;
+                    self.i += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.b.get(self.i..self.i + 2) != Some(b"\\u") {
+                                    return None;
+                                }
+                                self.i += 2;
+                                let low = self.parse_hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return None;
+                                }
+                                let cp = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                out.push(char::from_u32(cp)?);
+                            } else {
+                                out.push(char::from_u32(code)?);
+                            }
+                        }
+                        _ => return None,
+                    }
+                    seg = self.i;
+                } else {
+                    self.i += 1;
+                }
+            }
+            None
+        }
+        fn parse_val(&mut self) -> Option<ScalarValue> {
+            self.ws();
+            if self.depth > 128 {
+                return None;
+            }
+            match *self.b.get(self.i)? {
+                b'"' => Some(ScalarValue::Utf8(self.parse_str()?)),
+                b'{' => {
+                    self.i += 1;
+                    self.depth += 1;
+                    let mut fields = Vec::new();
+                    self.ws();
+                    if self.b.get(self.i) == Some(&b'}') {
+                        self.i += 1;
+                        self.depth -= 1;
+                        return Some(ScalarValue::Struct(fields));
+                    }
+                    loop {
+                        self.ws();
+                        let k = self.parse_str()?;
+                        self.ws();
+                        if self.b.get(self.i) != Some(&b':') {
+                            return None;
+                        }
+                        self.i += 1;
+                        let v = self.parse_val()?;
+                        fields.push((Box::<str>::from(k), v));
+                        self.ws();
+                        match self.b.get(self.i) {
+                            Some(&b',') => self.i += 1,
+                            Some(&b'}') => {
+                                self.i += 1;
+                                self.depth -= 1;
+                                return Some(ScalarValue::Struct(fields));
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                b'[' => {
+                    self.i += 1;
+                    self.depth += 1;
+                    let mut items = Vec::new();
+                    self.ws();
+                    if self.b.get(self.i) == Some(&b']') {
+                        self.i += 1;
+                        self.depth -= 1;
+                        return Some(ScalarValue::List(items));
+                    }
+                    loop {
+                        items.push(self.parse_val()?);
+                        self.ws();
+                        match self.b.get(self.i) {
+                            Some(&b',') => self.i += 1,
+                            Some(&b']') => {
+                                self.i += 1;
+                                self.depth -= 1;
+                                return Some(ScalarValue::List(items));
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                b't' if self.b[self.i..].starts_with(b"true") => {
+                    self.i += 4;
+                    Some(ScalarValue::Bool(true))
+                }
+                b'f' if self.b[self.i..].starts_with(b"false") => {
+                    self.i += 5;
+                    Some(ScalarValue::Bool(false))
+                }
+                b'n' if self.b[self.i..].starts_with(b"null") => {
+                    self.i += 4;
+                    Some(ScalarValue::Null)
+                }
+                b'-' | b'0'..=b'9' => {
+                    let start = self.i;
+                    if self.b[self.i] == b'-' {
+                        self.i += 1;
+                    }
+                    let dig_start = self.i;
+                    while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                        self.i += 1;
+                    }
+                    if self.i == dig_start || (self.i - dig_start > 1 && self.b[dig_start] == b'0')
+                    {
+                        return None;
+                    }
+                    let mut is_float = false;
+                    if self.b.get(self.i) == Some(&b'.') {
+                        is_float = true;
+                        self.i += 1;
+                        let frac_start = self.i;
+                        while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                            self.i += 1;
+                        }
+                        if self.i == frac_start {
+                            return None;
+                        }
+                    }
+                    if matches!(self.b.get(self.i), Some(b'e' | b'E')) {
+                        is_float = true;
+                        self.i += 1;
+                        if matches!(self.b.get(self.i), Some(b'+' | b'-')) {
+                            self.i += 1;
+                        }
+                        let exp_start = self.i;
+                        while self.i < self.b.len() && self.b[self.i].is_ascii_digit() {
+                            self.i += 1;
+                        }
+                        if self.i == exp_start {
+                            return None;
+                        }
+                    }
+                    let s = &self.s[start..self.i];
+                    if !is_float {
+                        if let Ok(v) = s.parse::<i64>() {
+                            return Some(ScalarValue::Int64(v));
+                        }
+                        if let Ok(v) = s.parse::<u64>() {
+                            return Some(ScalarValue::UInt64(v));
+                        }
+                    }
+                    s.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .map(ScalarValue::Float64)
+                }
+                _ => None,
+            }
+        }
+    }
+    let mut p = P {
+        s: src,
+        b: src.as_bytes(),
+        i: 0,
+        depth: 0,
+    };
+    let val = p.parse_val()?;
+    p.ws();
+    (p.i == p.b.len()).then_some(val)
 }
 
 fn view_req_int_bound(v: ValueView<'_>) -> Result<i128, ViewErr> {
@@ -171,6 +666,11 @@ pub(crate) fn eval_scalar_builtin_view(
         B::NullIf => return Ok(eval_nullif_view(args[0], args[1], dialect)),
         B::TypeOf => return Ok(ScalarValue::Utf8(String::from(typeof_view(args[0])))),
         B::Concat | B::ConcatWs => return string::eval_concat_view(builtin, args),
+        B::ListValue => {
+            return Ok(ScalarValue::List(
+                args.iter().map(|&v| v.to_owned_scalar()).collect(),
+            ));
+        }
         _ => {}
     }
     let check_args = if has_interval_arg(builtin, args.len(), intervals) {
@@ -222,6 +722,14 @@ pub(crate) fn dispatch_builtin(
         }
         B::StrLen => string::eval_len_mode(args, ctx, policy, false),
         B::OctetLen => string::eval_len_mode(args, ctx, policy, true),
+        B::GraphemeLen => string::eval_grapheme_len(args, ctx, policy),
+        B::ListValue
+        | B::ListContains
+        | B::ListExtract
+        | B::ListSort
+        | B::RangeList
+        | B::JsonExtract
+        | B::JsonExtractStr => eval_nested_builtin(builtin, args, ctx, policy),
         B::StartsWith => string::eval_str_binary_pred(args, ctx, policy, |s, t| s.starts_with(t)),
         B::EndsWith => string::eval_str_binary_pred(args, ctx, policy, |s, t| s.ends_with(t)),
         B::Contains => string::eval_str_binary_pred(args, ctx, policy, |s, t| s.contains(t)),
@@ -239,6 +747,83 @@ pub(crate) fn dispatch_builtin(
         B::TimeBucket => datetime::eval_time_bucket(args, ctx, policy),
         _ => eval_columnar_from_view(builtin, args, ctx, policy),
     }
+}
+
+fn eval_nested_builtin(
+    builtin: BuiltinId,
+    args: &[ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    use BuiltinId as B;
+    let len = ctx.row_count;
+    let out_ty = match builtin {
+        B::ListValue => {
+            let elem = args.iter().fold(LogicalType::Null, |a, c| {
+                crate::ir::unify_logical_types(&a, c.logical_type.unwrap_dict())
+            });
+            LogicalType::List(Box::new(if elem == LogicalType::Null {
+                LogicalType::Variant
+            } else {
+                elem
+            }))
+        }
+        B::ListContains => LogicalType::Bool,
+        B::ListExtract => match args[0].logical_type.unwrap_dict() {
+            LogicalType::List(inner) => (**inner).clone(),
+            _ => LogicalType::Variant,
+        },
+        B::ListSort => match args[0].logical_type.unwrap_dict() {
+            t @ LogicalType::List(_) => t.clone(),
+            _ => LogicalType::List(Box::new(LogicalType::Variant)),
+        },
+        B::RangeList => LogicalType::List(Box::new(LogicalType::Int64)),
+        B::JsonExtract => LogicalType::Variant,
+        B::JsonExtractStr => LogicalType::Utf8,
+        _ => LogicalType::Variant,
+    };
+    let mut rows = Vec::with_capacity(len);
+    let mut row_scalars = Vec::with_capacity(args.len());
+    let (mut val_bm, mut abs_bm) = (None, None);
+    for row in 0..len {
+        if builtin == B::ListValue {
+            let mut had_err = false;
+            for ai in 0..args.len() {
+                if let Some(code) = ctx.arg_errors.get(ai).and_then(|m| m.code_at(row)) {
+                    policy.record(row, code)?;
+                    had_err = true;
+                    break;
+                }
+            }
+            if had_err {
+                rows.push(ScalarValue::Null);
+                continue;
+            }
+        } else if !check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
+            let is_abs = abs_bm.as_ref().is_some_and(|bm| bm.is_valid(row));
+            rows.push(if is_abs {
+                ScalarValue::Absent
+            } else {
+                ScalarValue::Null
+            });
+            continue;
+        }
+        row_scalars.clear();
+        for c in args {
+            row_scalars.push(c.slice_row_scalar(row));
+        }
+        let row_views: Vec<ValueView<'_>> = row_scalars.iter().map(ScalarValue::as_view).collect();
+        match try_eval_list_json_codec_view(builtin, &row_views, ctx.dialect) {
+            Ok(Some(v)) => rows.push(v),
+            Ok(None) => rows.push(ScalarValue::Null),
+            Err(ViewErr::Oom) => return Err(EngineError::OutOfMemory),
+            Err(ViewErr::Code(code)) => {
+                policy.record(row, code)?;
+                rows.push(ScalarValue::Null);
+            }
+        }
+    }
+    scalars_to_column(out_ty, &rows)
 }
 
 fn eval_columnar_from_view(

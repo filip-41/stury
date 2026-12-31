@@ -1362,14 +1362,14 @@ fn merge_keyed_array_index_shifts_with_theirs_and_markers() {
         panic!("expected DeleteModify conflict");
     };
     assert_eq!(del_c.len(), 1);
-    assert_eq!(del_c[0].path, "/items/-");
+    assert_eq!(del_c[0].path, "/items/1");
     let del_text = core::str::from_utf8(&del_out).unwrap();
     assert!(
         del_text.contains(r#"{"id":1,"v":1}"#),
         "row 0 must stay untouched: {del_text}"
     );
     assert!(
-        del_text.contains("<<<<<<< ours (/items/-)"),
+        del_text.contains("<<<<<<< ours (/items/1)"),
         "unplaced marker must be appended: {del_text}"
     );
 }
@@ -2847,7 +2847,7 @@ fn diff_scalars_enforces_max_depth_and_deep_merge_cst_survives_1mib_stack() {
                     ("/0/v".into(), ConflictKind::ModifyModify),
                     ("/1".into(), ConflictKind::DeleteModify),
                     ("/2".into(), ConflictKind::AddAdd),
-                    ("/-".into(), ConflictKind::DeleteModify),
+                    ("/2".into(), ConflictKind::DeleteModify),
                 ]
             );
         })

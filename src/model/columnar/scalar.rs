@@ -598,6 +598,18 @@ pub fn widen_logical_type(cur: &LogicalType, next: &LogicalType) -> LogicalType 
         {
             D38
         }
+        (L::List(ea), L::List(eb)) => L::List(alloc::boxed::Box::new(widen_logical_type(ea, eb))),
+        (L::Struct(fa), L::Struct(fb)) => {
+            let mut merged: Vec<(alloc::boxed::Box<str>, L)> = fa.to_vec();
+            for (k, vty) in fb.iter() {
+                if let Some((_, existing)) = merged.iter_mut().find(|(ek, _)| ek == k) {
+                    *existing = widen_logical_type(existing, vty);
+                } else {
+                    merged.push((k.clone(), vty.clone()));
+                }
+            }
+            L::Struct(alloc::sync::Arc::from(merged))
+        }
         _ => L::Variant,
     }
 }
@@ -607,33 +619,55 @@ pub fn widen_logical_type(cur: &LogicalType, next: &LogicalType) -> LogicalType 
 pub fn coerce_scalar_to_type(ty: &LogicalType, val: ScalarValue) -> ScalarValue {
     use LogicalType as L;
     use ScalarValue as S;
-    if let (L::Float64, S::Decimal128 { value, scale, .. }) = (ty, &val) {
-        return S::Float64(crate::model::decimal::decimal_to_f64(*value, *scale));
-    }
-    let iv = match val {
-        S::Int32(n) => Some(i128::from(n)),
-        S::Int64(n) => Some(i128::from(n)),
-        S::UInt64(n) => Some(i128::from(n)),
-        S::Decimal128 {
-            value, scale: 0, ..
-        } => Some(value),
-        _ => None,
-    };
-    match (ty, iv) {
-        (L::Int64, Some(n)) if matches!(val, S::Int32(_)) => S::Int64(n as i64),
-        (L::Float64, Some(n)) => S::Float64(n as f64),
-        (
-            &L::Decimal {
-                precision,
-                scale: 0,
-            },
-            Some(value),
-        ) => S::Decimal128 {
-            value,
-            precision,
-            scale: 0,
-        },
-        _ => val,
+    match (ty, val) {
+        (L::List(elem_ty), S::List(xs)) => S::List(
+            xs.into_iter()
+                .map(|el| coerce_scalar_to_type(elem_ty, el))
+                .collect(),
+        ),
+        (L::Struct(fields), S::Struct(pairs)) => {
+            let out = pairs
+                .into_iter()
+                .map(|(k, v)| {
+                    let target = fields
+                        .iter()
+                        .find(|(fk, _)| fk == &k)
+                        .map_or(&L::Variant, |(_, ft)| ft);
+                    (k, coerce_scalar_to_type(target, v))
+                })
+                .collect();
+            S::Struct(out)
+        }
+        (L::Float64, S::Decimal128 { value, scale, .. }) => {
+            S::Float64(crate::model::decimal::decimal_to_f64(value, scale))
+        }
+        (_, val) => {
+            let iv = match val {
+                S::Int32(n) => Some(i128::from(n)),
+                S::Int64(n) => Some(i128::from(n)),
+                S::UInt64(n) => Some(i128::from(n)),
+                S::Decimal128 {
+                    value, scale: 0, ..
+                } => Some(value),
+                _ => None,
+            };
+            match (ty, iv) {
+                (L::Int64, Some(n)) if matches!(val, S::Int32(_)) => S::Int64(n as i64),
+                (L::Float64, Some(n)) => S::Float64(n as f64),
+                (
+                    &L::Decimal {
+                        precision,
+                        scale: 0,
+                    },
+                    Some(value),
+                ) => S::Decimal128 {
+                    value,
+                    precision,
+                    scale: 0,
+                },
+                _ => val,
+            }
+        }
     }
 }
 

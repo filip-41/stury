@@ -105,6 +105,7 @@ impl Default for CodegenOptions {
 struct CodegenIr {
     root: CodegenType,
     decls: Vec<CodegenDecl>,
+    proto_package: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CodegenField {
@@ -112,6 +113,7 @@ struct CodegenField {
     ty: CodegenType,
     required: bool,
     description: Option<String>,
+    field_num: Option<u32>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CodegenVariant {
@@ -228,6 +230,7 @@ fn lower(doc: &SchemaDoc, opts: &CodegenOptions) -> Res<CodegenIr> {
     let mut ir = CodegenIr {
         root,
         decls: lo.decls,
+        proto_package: doc.proto_package.clone(),
     };
     deduplicate_decls(&mut ir, &lo.explicit_names);
     mark_recursive_cycles_tarjan(&mut ir);
@@ -392,9 +395,15 @@ impl Lowerer<'_> {
                 (None, None) => Ok(T::Any),
             },
             Constraint::XsdElement(el) => self.lower_child(el.default_type, &eff),
-            Constraint::XsdSimple(xs) => xs.facets.map_or(Ok(lower_type_mask(ST::STRING)), |f| {
-                self.lower_child(f, &eff)
-            }),
+            Constraint::XsdComplex(cx) => self.lower_xsd_complex(id, cx, &eff, exp),
+            Constraint::XsdSimple(xs) => xs.facets.map_or(
+                Ok(lower_type_mask(if node.types.is_empty() {
+                    ST::STRING
+                } else {
+                    node.types
+                })),
+                |f| self.lower_child(f, &eff),
+            ),
             _ => Ok(T::Any),
         };
         self.active.remove(&id);
@@ -417,12 +426,82 @@ impl Lowerer<'_> {
         self.memo.insert(id, ty.clone());
         Ok(ty)
     }
+    fn lower_xsd_complex(
+        &mut self,
+        id: SchemaNodeId,
+        cx: &super::ir::XsdComplexSpec,
+        hint: &str,
+        exp: bool,
+    ) -> Res<CodegenType> {
+        use super::ir::XsdContentModel;
+        let name = self.bind(id, hint, exp);
+        let mut fields = Vec::new();
+        let mut seen = BTreeSet::new();
+        for attr in &cx.attrs {
+            if let Some((_, loc)) = self.doc.qname(attr.qname) {
+                let wire = format!("@{loc}");
+                if seen.insert(wire.clone()) {
+                    let ty =
+                        self.lower_child(attr.ty, &format!("{name}{}", to_pascal_case(loc)))?;
+                    fields.push(CodegenField {
+                        wire_name: wire,
+                        ty,
+                        required: attr.use_kind == super::ir::XsdAttrUseKind::Required,
+                        description: None,
+                        field_num: None,
+                    });
+                }
+            }
+        }
+        match cx.content_kind {
+            XsdContentModel::Simple => {
+                let inner_id = SchemaNodeId(cx.content_target);
+                let ty = self.lower_child(inner_id, &format!("{name}Text"))?;
+                if fields.is_empty() {
+                    self.node_names.remove(&id);
+                    return Ok(ty);
+                }
+                fields.push(CodegenField {
+                    wire_name: String::from("#text"),
+                    ty,
+                    required: true,
+                    description: None,
+                    field_num: None,
+                });
+            }
+            XsdContentModel::ElementOnly | XsdContentModel::Mixed => {
+                for (loc, en, req, repeated) in xsd_complex_child_elems(self.doc, cx) {
+                    if seen.insert(loc.clone()) {
+                        let child_ty =
+                            self.lower_child(en, &format!("{name}{}", to_pascal_case(&loc)))?;
+                        let ty = if repeated {
+                            T::Array(Box::new(child_ty))
+                        } else {
+                            child_ty
+                        };
+                        fields.push(CodegenField {
+                            wire_name: loc,
+                            ty,
+                            required: req,
+                            description: self.meta_desc(en),
+                            field_num: None,
+                        });
+                    }
+                }
+            }
+            XsdContentModel::Empty => {}
+        }
+        self.push_struct(name.clone(), fields, None, id);
+        Ok(named(name))
+    }
+
     fn mk_field(
         &mut self,
         owner: &str,
         k: String,
         sid: SchemaNodeId,
         required: bool,
+        field_num: Option<u32>,
     ) -> Res<CodegenField> {
         let ty = self.lower_child(sid, &format!("{owner}{}", to_pascal_case(&k)))?;
         Ok(CodegenField {
@@ -430,6 +509,7 @@ impl Lowerer<'_> {
             ty,
             required,
             description: self.meta_desc(sid),
+            field_num,
         })
     }
     fn push_struct(
@@ -449,6 +529,7 @@ impl Lowerer<'_> {
     }
     fn lower_obj_fields(
         &mut self,
+        obj_id: SchemaNodeId,
         spec: &ObjectSpec,
         owner: &str,
         skip: Option<&str>,
@@ -457,13 +538,28 @@ impl Lowerer<'_> {
         let mut sorted: Vec<_> = spec
             .props
             .iter()
-            .filter_map(|p| self.doc.sym(p.name).map(|k| (k, p)))
-            .filter(|&(k, _)| skip != Some(k))
+            .filter_map(|p| {
+                self.doc.sym(p.name).map(|k| {
+                    (
+                        k,
+                        p,
+                        self.doc.proto_field_numbers.get(&(obj_id, p.name)).copied(),
+                    )
+                })
+            })
+            .filter(|&(k, _, _)| skip != Some(k))
             .collect();
-        crate::model::sort_by_cold(&mut sorted, &mut |a, b| a.0.cmp(b.0));
+        let all_numbered = !sorted.is_empty() && sorted.iter().all(|(_, _, n)| n.is_some());
+        if all_numbered {
+            crate::model::sort_by_cold(&mut sorted, &mut |a, b| {
+                a.2.cmp(&b.2).then_with(|| a.0.cmp(b.0))
+            });
+        } else {
+            crate::model::sort_by_cold(&mut sorted, &mut |a, b| a.0.cmp(b.0));
+        }
         let mut fields = Vec::with_capacity(sorted.len());
-        for (k, p) in sorted {
-            fields.push(self.mk_field(owner, k.into(), p.schema, req.contains(&p.name))?);
+        for (k, p, fnum) in sorted {
+            fields.push(self.mk_field(owner, k.into(), p.schema, req.contains(&p.name), fnum)?);
         }
         let add = match spec.additional_props {
             Some(aid) if !is_false(self.doc, aid) => {
@@ -493,7 +589,7 @@ impl Lowerer<'_> {
             return Ok(wrap_null(mask, T::Map(Box::new(v))));
         }
         let name = self.bind(id, hint, exp);
-        let (fields, additional) = self.lower_obj_fields(spec, &name, None)?;
+        let (fields, additional) = self.lower_obj_fields(id, spec, &name, None)?;
         self.push_struct(name.clone(), fields, additional, id);
         Ok(wrap_null(mask, named(name)))
     }
@@ -573,9 +669,10 @@ impl Lowerer<'_> {
                     ty: T::Any,
                     required: req,
                     description: None,
+                    field_num: None,
                 });
             } else {
-                fields.push(self.mk_field(&name, k, sid, req)?);
+                fields.push(self.mk_field(&name, k, sid, req, None)?);
             }
         }
         let additional = if !add_false && let Some(aid) = add_props {
@@ -631,9 +728,11 @@ impl Lowerer<'_> {
                 let tv = tag_vals[i].clone();
                 let vn = unique_name(&variant_name_from_tag(&tag_vals[i], i), &mut used_v);
                 let pn = self.reserve(&format!("{name}{vn}"), false);
-                if let Constraint::Object(spec) = self.doc.constraint(self.doc.deref(bid, true)) {
+                let bid_d = self.doc.deref(bid, true);
+                if let Constraint::Object(spec) = self.doc.constraint(bid_d) {
                     self.d += 1;
-                    let (fields, add) = self.lower_obj_fields(spec, &pn, Some(&tag_field))?;
+                    let (fields, add) =
+                        self.lower_obj_fields(bid_d, spec, &pn, Some(&tag_field))?;
                     self.d -= 1;
                     self.push_struct(pn.clone(), fields, add, bid);
                 }
@@ -994,6 +1093,7 @@ fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
     if sr && ir_uses_never(ir) {
         let _ = writeln!(body, "\n{drv}pub enum Never {{}}");
     }
+    let mut needs_req_nullable = false;
     let cyclic_aliases = find_cyclic_aliases(ir);
     for decl in &ir.decls {
         body.push('\n');
@@ -1015,6 +1115,12 @@ fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
                         let _ = writeln!(
                             body,
                             "{ind}#[serde(default, skip_serializing_if = \"Option::is_none\")]"
+                        );
+                    } else if sr && f.required && matches!(f.ty, T::Nullable(_)) {
+                        needs_req_nullable = true;
+                        let _ = writeln!(
+                            body,
+                            "{ind}#[serde(deserialize_with = \"deserialize_required_nullable\")]"
                         );
                     }
                     let base = rust_type(&f.ty, sr);
@@ -1102,6 +1208,11 @@ fn emit_rust(ir: &CodegenIr, opts: &CodegenOptions) -> String {
     }
     if sr {
         out.push_str("use serde::{Deserialize, Serialize};\n");
+    }
+    if needs_req_nullable {
+        out.push_str(
+            "\nfn deserialize_required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>\nwhere\n    D: serde::Deserializer<'de>,\n    T: Deserialize<'de>,\n{\n    Option::<T>::deserialize(deserializer)\n}\n",
+        );
     }
     if out.is_empty() {
         body.trim_start_matches('\n').into()
@@ -2100,11 +2211,122 @@ impl JsonSchemaEmitter<'_> {
                 &mut o,
                 &[("if", Some(cond)), ("then", then_id), ("else", else_id)],
             )?,
+            Constraint::XsdElement(el) => {
+                return self.emit_obj(el.default_type);
+            }
+            Constraint::XsdSimple(xs) => {
+                if let Some(f) = xs.facets {
+                    return self.emit_obj(f);
+                }
+                ins_ty(
+                    &mut o,
+                    if node.types.is_empty() {
+                        ST::STRING
+                    } else {
+                        node.types
+                    },
+                );
+            }
+            Constraint::XsdComplex(cx) => {
+                use super::ir::{XsdAttrUseKind, XsdContentModel};
+                ins_ty(&mut o, ST::OBJECT);
+                let mut props = JMap::new();
+                let mut req = Vec::new();
+                for attr in &cx.attrs {
+                    if let Some((_, loc)) = self.doc.qname(attr.qname) {
+                        let k = format!("@{loc}");
+                        if attr.use_kind == XsdAttrUseKind::Required {
+                            req.push(k.clone());
+                        }
+                        props.insert(k, self.emit_node(attr.ty, d + 2)?);
+                    }
+                }
+                match cx.content_kind {
+                    XsdContentModel::Simple => {
+                        let inner_id = SchemaNodeId(cx.content_target);
+                        if props.is_empty() {
+                            return self.emit_obj(inner_id);
+                        }
+                        req.push(String::from("#text"));
+                        props.insert(String::from("#text"), self.emit_node(inner_id, d + 2)?);
+                    }
+                    XsdContentModel::ElementOnly | XsdContentModel::Mixed => {
+                        let mut seen = BTreeSet::new();
+                        for (loc, en, is_req, repeated) in xsd_complex_child_elems(self.doc, cx) {
+                            if !seen.insert(loc.clone()) {
+                                continue;
+                            }
+                            let sub = self.emit_node(en, d + if repeated { 3 } else { 2 })?;
+                            let ty_s = if repeated {
+                                let mut arr = JObj(JMap::new());
+                                arr.s("type", qstr("array"));
+                                arr.s("items", sub);
+                                arr.fmt(self.ind, d + 2)
+                            } else {
+                                sub
+                            };
+                            if is_req {
+                                req.push(loc.clone());
+                            }
+                            props.insert(loc, ty_s);
+                        }
+                    }
+                    XsdContentModel::Empty => {}
+                }
+                if !props.is_empty() {
+                    o.s("properties", fmt_jobj(&props, self.ind, d + 1));
+                }
+                if !req.is_empty() {
+                    let rs: Vec<String> = req.iter().map(|s| qstr(s)).collect();
+                    o.s("required", fmt_jseq('[', ']', &rs, self.ind, d + 1));
+                }
+            }
             _ => {}
         }
         Ok(o)
     }
 }
+fn xsd_complex_child_elems(
+    doc: &SchemaDoc,
+    cx: &super::ir::XsdComplexSpec,
+) -> Vec<(String, SchemaNodeId, bool, bool)> {
+    use super::ir::GlushkovMatch;
+    let Some(auto) = doc.automata.get(cx.content_target as usize) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, SchemaNodeId, bool, bool)> = Vec::new();
+    if auto.is_all_group {
+        for &(qn, en, min_c, max_c) in &auto.all_items {
+            if let Some((_, loc)) = doc.qname(qn) {
+                out.push((String::from(loc), en, min_c > 0, max_c != Some(1)));
+            }
+        }
+    } else {
+        for tr in &auto.transitions {
+            if let GlushkovMatch::Element { qname, elem_node } = tr.matcher
+                && let Some((_, loc)) = doc.qname(qname)
+                && !out.iter().any(|(n, _, _, _)| n == loc)
+            {
+                let repeated = auto.transitions.iter().any(|t2| {
+                    t2.from_pos == tr.to_pos
+                        && matches!(t2.matcher, GlushkovMatch::Element { qname: q2, .. } if q2 == qname)
+                }) || tr.counter_ops.iter().any(|&(ci, _)| {
+                    auto.counters
+                        .get(ci as usize)
+                        .is_some_and(|b| b.max != Some(1))
+                });
+                let req = !auto.nullable
+                    && tr
+                        .counter_ops
+                        .iter()
+                        .all(|&(ci, _)| auto.counters.get(ci as usize).is_none_or(|b| b.min > 0));
+                out.push((String::from(loc), elem_node, req, repeated));
+            }
+        }
+    }
+    out
+}
+
 fn insert_type_kw(obj: &mut JMap, mask: ST, ind: &str, lvl: usize) {
     if mask.is_empty() || mask.contains(ST::ANY_JSON) {
         return;
@@ -2381,12 +2603,15 @@ fn proto_singular_type(ty: &CodegenType) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_proto_field_line(
     out: &mut String,
     ind: &str,
     fname: &str,
     ty: &CodegenType,
     required: bool,
+    explicit_num: Option<u32>,
+    used_tags: &mut BTreeSet<u32>,
     tag: &mut u32,
 ) {
     let inner = match ty {
@@ -2394,7 +2619,17 @@ fn emit_proto_field_line(
         other => other,
     };
     let is_opt = !required || matches!(ty, T::Nullable(_));
-    let num = next_proto_tag(tag);
+    let num = if let Some(n) = explicit_num {
+        used_tags.insert(n);
+        n
+    } else {
+        loop {
+            let cand = next_proto_tag(tag);
+            if used_tags.insert(cand) {
+                break cand;
+            }
+        }
+    };
     match inner {
         T::Array(elem) => {
             let et = proto_singular_type(elem);
@@ -2459,6 +2694,9 @@ fn order_proto_decls<'a>(ir: &'a CodegenIr) -> Vec<&'a CodegenDecl> {
 fn emit_proto(ir: &CodegenIr, opts: &CodegenOptions) -> String {
     let ind = &opts.indent;
     let mut out = String::from("syntax = \"proto3\";\n");
+    if let Some(pkg) = ir.proto_package.as_deref().filter(|s| !s.is_empty()) {
+        let _ = writeln!(out, "\npackage {pkg};");
+    }
     let ordered = order_proto_decls(ir);
     let direct_root_name = match &ir.root {
         T::Named { name, .. } => Some(name.as_str()),
@@ -2481,8 +2719,18 @@ fn emit_proto(ir: &CodegenIr, opts: &CodegenOptions) -> String {
         };
         let rname = unique_name(&base_rname, &mut used_names);
         let _ = writeln!(out, "\nmessage {rname} {{");
+        let mut used_tags = BTreeSet::new();
         let mut tag = 1u32;
-        emit_proto_field_line(&mut out, ind, "value", &ir.root, true, &mut tag);
+        emit_proto_field_line(
+            &mut out,
+            ind,
+            "value",
+            &ir.root,
+            true,
+            None,
+            &mut used_tags,
+            &mut tag,
+        );
         out.push_str("}\n");
     }
     let mut used_enum_vals = BTreeSet::new();
@@ -2498,6 +2746,8 @@ fn emit_proto(ir: &CodegenIr, opts: &CodegenOptions) -> String {
             } => {
                 let _ = writeln!(out, "message {name} {{");
                 let mut used = BTreeSet::new();
+                let mut used_tags: BTreeSet<u32> =
+                    fields.iter().filter_map(|f| f.field_num).collect();
                 let mut tag = 1u32;
                 for f in fields {
                     emit_doc(&mut out, "//", f.description.as_deref(), ind);
@@ -2505,12 +2755,26 @@ fn emit_proto(ir: &CodegenIr, opts: &CodegenOptions) -> String {
                         &sanitize_ascii_ident(&f.wire_name, "field", "f_", false),
                         &mut used,
                     );
-                    emit_proto_field_line(&mut out, ind, &fname, &f.ty, f.required, &mut tag);
+                    emit_proto_field_line(
+                        &mut out,
+                        ind,
+                        &fname,
+                        &f.ty,
+                        f.required,
+                        f.field_num,
+                        &mut used_tags,
+                        &mut tag,
+                    );
                 }
                 if let Some(add) = additional {
                     let fname = unique_name("extra", &mut used);
                     let vt = proto_singular_type(add);
-                    let num = next_proto_tag(&mut tag);
+                    let num = loop {
+                        let cand = next_proto_tag(&mut tag);
+                        if used_tags.insert(cand) {
+                            break cand;
+                        }
+                    };
                     let _ = writeln!(out, "{ind}map<string, {vt}> {fname} = {num};");
                 }
                 out.push_str("}\n");
@@ -2551,8 +2815,18 @@ fn emit_proto(ir: &CodegenIr, opts: &CodegenOptions) -> String {
             }
             D::Alias { name, target, .. } => {
                 let _ = writeln!(out, "message {name} {{");
+                let mut used_tags = BTreeSet::new();
                 let mut tag = 1u32;
-                emit_proto_field_line(&mut out, ind, "value", target, true, &mut tag);
+                emit_proto_field_line(
+                    &mut out,
+                    ind,
+                    "value",
+                    target,
+                    true,
+                    None,
+                    &mut used_tags,
+                    &mut tag,
+                );
                 out.push_str("}\n");
             }
         }
@@ -3420,9 +3694,11 @@ mod tests {
             ty,
             required: true,
             description: None,
+            field_num: None,
         };
         let ir = CodegenIr {
             root: named("Holder".into()),
+            proto_package: None,
             decls: vec![
                 D::Struct {
                     name: "Holder".into(),
@@ -3470,6 +3746,7 @@ mod tests {
         assert!(tu::proto_doc(&ir_proto).compiled);
 
         let tuple_ir = CodegenIr {
+            proto_package: None,
             root: T::Tuple(vec![named("Alpha".into()), named("Beta".into())]),
             decls: vec![
                 D::Struct {

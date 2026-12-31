@@ -147,7 +147,16 @@ impl<'a> Binder<'a> {
                             ));
                         }
                         Err(e) if e.message.starts_with("ambiguous") => return Err(e),
-                        Err(_) => {}
+                        Err(e) => {
+                            let is_known_table =
+                                scope.cols.iter().any(|c| c.matches_table(&parts[0].0))
+                                    || self.outer_scopes.iter().any(|(os, _)| {
+                                        os.cols.iter().any(|c| c.matches_table(&parts[0].0))
+                                    });
+                            if is_known_table && !scope.has_col(&parts[0].0) {
+                                return Err(e);
+                            }
+                        }
                     }
                 }
                 let (base_id, _) =
@@ -206,6 +215,21 @@ impl<'a> Binder<'a> {
                 }
                 let (l, lty) = self.bind_expr(lhs, scope)?;
                 let (r, rty) = self.bind_expr(rhs, scope)?;
+                if *op == BinaryOp::Sub
+                    && lty.unwrap_dict() == &LogicalType::Date32
+                    && rty.unwrap_dict() == &LogicalType::Date32
+                {
+                    let unit = self
+                        .plan
+                        .exprs_mut()
+                        .lit_expr(ScalarValue::Utf8(String::from("day")));
+                    return Ok((
+                        self.plan
+                            .exprs_mut()
+                            .call(BuiltinId::DateDiff, &[unit, r, l]),
+                        LogicalType::Int64,
+                    ));
+                }
                 if op.to_cmp_op().is_some()
                     || matches!(
                         op,
@@ -331,6 +355,84 @@ impl<'a> Binder<'a> {
                 ))
             }
             ExprKind::Call { name, args, .. } => {
+                if name == "__int_div" && args.len() == 2 {
+                    let (l, lty) = self.bind_expr(&args[0], scope)?;
+                    let (r, rty) = self.bind_expr(&args[1], scope)?;
+                    let is_int = |t: &LogicalType| {
+                        matches!(
+                            t.unwrap_dict(),
+                            LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64
+                        )
+                    };
+                    if is_int(&lty) && is_int(&rty) {
+                        return Ok((
+                            self.plan.exprs_mut().binary(BinaryOp::Div, l, r),
+                            unify_types(&lty, &rty),
+                        ));
+                    }
+                    let div = self.plan.exprs_mut().binary(BinaryOp::Div, l, r);
+                    let tr = self.plan.exprs_mut().call(BuiltinId::Trunc, &[div]);
+                    return Ok((
+                        self.plan.exprs_mut().cast(tr, LogicalType::Int64),
+                        LogicalType::Int64,
+                    ));
+                }
+                if name.eq_ignore_ascii_case("if") {
+                    if args.len() != 3 {
+                        return Err(sem(
+                            expr.offset,
+                            "SQL function 'if' requires 3 arguments (cond, then_val, else_val)",
+                        ));
+                    }
+                    let (cond, _) = self.bind_expr(&args[0], scope)?;
+                    let (t_id, t_ty) = self.bind_expr(&args[1], scope)?;
+                    let (e_id, e_ty) = self.bind_expr(&args[2], scope)?;
+                    let res_ty = unify_types(&t_ty, &e_ty);
+                    return Ok((
+                        self.plan.exprs_mut().case_expr(&[(cond, t_id)], Some(e_id)),
+                        res_ty,
+                    ));
+                }
+                if args.len() == 1 {
+                    let part = if name.eq_ignore_ascii_case("year") {
+                        Some("year")
+                    } else if name.eq_ignore_ascii_case("month") {
+                        Some("month")
+                    } else if name.eq_ignore_ascii_case("day") {
+                        Some("day")
+                    } else {
+                        None
+                    };
+                    if let Some(p) = part {
+                        let flit = self
+                            .plan
+                            .exprs_mut()
+                            .lit_expr(ScalarValue::Utf8(String::from(p)));
+                        let (a, _) = self.bind_expr(&args[0], scope)?;
+                        return Ok((
+                            self.plan.exprs_mut().call(BuiltinId::Extract, &[flit, a]),
+                            LogicalType::Int64,
+                        ));
+                    }
+                    let fmt = if name.eq_ignore_ascii_case("dayname") {
+                        Some("%A")
+                    } else if name.eq_ignore_ascii_case("monthname") {
+                        Some("%B")
+                    } else {
+                        None
+                    };
+                    if let Some(f) = fmt {
+                        let flit = self
+                            .plan
+                            .exprs_mut()
+                            .lit_expr(ScalarValue::Utf8(String::from(f)));
+                        let (a, _) = self.bind_expr(&args[0], scope)?;
+                        return Ok((
+                            self.plan.exprs_mut().call(BuiltinId::Strftime, &[a, flit]),
+                            LogicalType::Utf8,
+                        ));
+                    }
+                }
                 let bi = BuiltinId::from_name(name).ok_or_else(|| {
                     let msg = if name.eq_ignore_ascii_case("unnest") {
                         format!(

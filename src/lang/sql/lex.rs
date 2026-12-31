@@ -56,6 +56,10 @@ pub(crate) enum Tok {
     Plus,
     Minus,
     Star,
+    Caret,
+    IntDiv,
+    Arrow1,
+    Arrow2,
     Concat,
     DoubleColon,
     BinOp(LexBinOp),
@@ -158,11 +162,29 @@ fn tokenize_inner(src: &str, ddl: bool, _max_depth: usize) -> Result<Vec<Token>,
         } else if !ddl && b == b'$' {
             i += 1;
             let pstart = i;
-            scan_while(bytes, &mut i, is_ident_cont);
-            if i == pstart {
-                Tok::Ident(String::from("$"))
+            if bytes.get(i).is_some_and(|&c| is_ident_start(c)) {
+                i += 1;
+                scan_while(bytes, &mut i, is_ident_cont);
+            }
+            if bytes.get(i) == Some(&b'$') {
+                // Dollar-quoted string literal: `$$...$$` or `$tag$...$tag$`.
+                i += 1;
+                let delim = &src[start..i];
+                let body_start = i;
+                let Some(rel) = src[body_start..].find(delim) else {
+                    return Err(syn(start, "unterminated dollar-quoted string literal"));
+                };
+                let body = String::from(&src[body_start..body_start + rel]);
+                i = body_start + rel + delim.len();
+                Tok::Str(body)
             } else {
-                Tok::Param(String::from(&src[pstart..i]))
+                // Positional/named `$param` (including `$1`, `$foo`).
+                scan_while(bytes, &mut i, is_ident_cont);
+                if i == pstart {
+                    Tok::Ident(String::from("$"))
+                } else {
+                    Tok::Param(String::from(&src[pstart..i]))
+                }
             }
         } else {
             #[cfg(feature = "query-core")]
@@ -201,6 +223,9 @@ fn tokenize_inner(src: &str, ddl: bool, _max_depth: usize) -> Result<Vec<Token>,
             let (tok, step) = match (b, next) {
                 (b'|', b'|') => (Tok::Concat, 2),
                 (b':', b':') => (Tok::DoubleColon, 2),
+                (b'-', b'>') if bytes.get(i + 2) == Some(&b'>') => (Tok::Arrow2, 3),
+                (b'-', b'>') => (Tok::Arrow1, 2),
+                (b'/', b'/') => (Tok::IntDiv, 2),
                 (b'!', b'=') | (b'<', b'>') => (Tok::BinOp(LexBinOp::Ne), 2),
                 (b'<', b'=') => (Tok::BinOp(LexBinOp::Le), 2),
                 (b'>', b'=') => (Tok::BinOp(LexBinOp::Ge), 2),
@@ -215,6 +240,7 @@ fn tokenize_inner(src: &str, ddl: bool, _max_depth: usize) -> Result<Vec<Token>,
                 (b'+', _) => (Tok::Plus, 1),
                 (b'-', _) => (Tok::Minus, 1),
                 (b'*', _) => (Tok::Star, 1),
+                (b'^', _) => (Tok::Caret, 1),
                 (b'/', _) => (Tok::BinOp(LexBinOp::Div), 1),
                 (b'%', _) => (Tok::BinOp(LexBinOp::Mod), 1),
                 (b'=', _) => (Tok::BinOp(LexBinOp::Eq), 1),

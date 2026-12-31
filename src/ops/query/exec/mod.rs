@@ -44,7 +44,7 @@ use super::{
     make_collect_sink, rows_to_batch, single_col_batch,
 };
 
-const MAX_RECURSIVE_ITERS: usize = 10_000;
+const MAX_RECURSIVE_ITERS: usize = 1_000_000;
 const GRACE_PARTITIONS: usize = 16;
 
 type EvalOut = (Vec<String>, Vec<LogicalType>, Vec<OwnedBatch>);

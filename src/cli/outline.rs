@@ -39,7 +39,7 @@ pub(crate) fn build_outline_options(
         budget_bytes,
         budget_tokens,
         max_depth,
-        sample_values: sample_values.unwrap_or(3),
+        sample_values: sample_values.unwrap_or(0),
         max_sample_rows: DEFAULT_MAX_SAMPLE_ROWS,
         max_preview_bytes: 48,
         path_style: path_style.unwrap_or(PathStyle::Jq),

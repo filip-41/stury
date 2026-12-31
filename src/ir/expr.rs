@@ -226,6 +226,21 @@ macro_rules! define_builtins {
                     Self::Coalesce | Self::IfNull | Self::Greatest | Self::Least => {
                         arg_types.iter().fold(T::Null, |a, t| unify_logical_types(&a, t))
                     }
+                    Self::ListValue => {
+                        let elem = arg_types
+                            .iter()
+                            .fold(T::Null, |a, t| unify_logical_types(&a, t));
+                        T::List(Box::new(if elem == T::Null { T::Variant } else { elem }))
+                    }
+                    Self::ListExtract => match at(0) {
+                        Some(T::List(inner)) => (**inner).clone(),
+                        _ => T::Variant,
+                    },
+                    Self::ListSort => match at(0) {
+                        Some(t @ T::List(_)) => t.clone(),
+                        _ => T::List(Box::new(T::Variant)),
+                    },
+                    Self::RangeList => T::List(Box::new(T::Int64)),
                     _ => T::Float64,
                 }
             }
@@ -238,8 +253,8 @@ macro_rules! define_builtins {
 }
 
 define_builtins! {
-    /// Character length for UTF-8 strings or byte length for binary columns (`Int64`).
-    StrLen = 0 => Int64 : ["length", "char_length", "character_length", "strlen"],
+    /// Character length for UTF-8 strings, byte length for binary, or element count for lists (`Int64`).
+    StrLen = 0 => Int64 : ["length", "char_length", "character_length", "strlen", "len", "array_length", "list_length"],
     /// Unicode lowercase conversion for UTF-8 strings (`Utf8`).
     Lower = 1 => Utf8 : ["lower", "lcase"],
     /// Unicode uppercase conversion for UTF-8 strings (`Utf8`).
@@ -263,7 +278,7 @@ define_builtins! {
     /// Split string by delimiter and return 1-based part (`split_part(s, delim, idx)`) (`Utf8`).
     SplitPart = 11 => Utf8 : ["split_part"],
     /// Split string by delimiter into a list of strings (`string_split(s, delim)`) (`List(Utf8)`).
-    StringSplit = 12 => ListUtf8 : ["string_split", "str_split"],
+    StringSplit = 12 => ListUtf8 : ["string_split", "str_split", "split"],
     /// Concatenate arguments skipping nulls (`concat(a, b, ...)`) (`Utf8`).
     Concat = 13 => Utf8 : ["concat"],
     /// Concatenate non-null arguments with separator (`concat_ws(sep, a, b, ...)`) (`Utf8`).
@@ -444,6 +459,26 @@ define_builtins! {
     TimeBucket = 101 => None : ["time_bucket"],
     /// Nested-set strict containment check (`under(pre, post, anc_pre, anc_post)`) (`Bool`).
     Under = 102 => Bool : ["under"],
+    /// Extended Unicode grapheme cluster count (`grapheme_length(s)`) (`Int64`).
+    GraphemeLen = 103 => Int64 : ["grapheme_length"],
+    /// Construct a list from variadic arguments (`list_value(a, b, ...)`).
+    ListValue = 104 => None : ["list_value"],
+    /// Check list membership (`list_contains(list, elem)`) (`Bool`).
+    ListContains = 105 => Bool : ["list_contains", "array_contains"],
+    /// Extract 1-based (or negative from end) list element (`list_extract(list, idx)`).
+    ListExtract = 106 => None : ["list_extract", "list_element", "array_extract"],
+    /// Sort list elements in ascending order (`list_sort(list)`).
+    ListSort = 107 => None : ["list_sort", "array_sort"],
+    /// Generate an integer sequence list (`range(stop)` or `range(start, stop[, step])`) (`List(Int64)`).
+    RangeList = 108 => None : ["range"],
+    /// Extract a nested JSON/Variant value by path (`json_extract(doc, path)` / `->`) (`Variant`).
+    JsonExtract = 109 => Variant : ["json_extract"],
+    /// Extract a nested JSON/Variant value as string (`json_extract_string(doc, path)` / `->>`) (`Utf8`).
+    JsonExtractStr = 110 => Utf8 : ["json_extract_string"],
+    /// Encode a UTF-8 string into raw bytes (`encode(s)`) (`Binary`).
+    Encode = 111 => Binary : ["encode"],
+    /// Decode raw UTF-8 bytes into a string (`decode(b)`) (`Utf8`).
+    Decode = 112 => Utf8 : ["decode"],
 }
 
 /// Binary operator for arithmetic, comparison, and boolean logic.

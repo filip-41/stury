@@ -621,6 +621,7 @@ impl<'a> AnchorTimeline<'a> {
 fn ysv_byte_len(v: &YSV<'_>) -> usize {
     match v {
         YSV::Null | YSV::Bool(_) | YSV::NonFinite(_) => 0,
+        YSV::Bytes(b) => b.len(),
         YSV::Int(b, _) | YSV::Float(b) | YSV::String(b) => b.len(),
     }
 }
@@ -1116,6 +1117,7 @@ impl<'a, B: YamlBackend<'a>, S: DemandSink> Projector<'a, B, S> {
                     .on_typed_scalar(self.regs, f.to_bits(), 0, NK::Float, role, 0);
                 self.check_act(act)
             }
+            YSV::Bytes(bytes) => self.emit_atom(false, sc.off, &bytes, NK::Bytes, role, 0),
             YSV::String(bytes) => {
                 let slice = bytes.as_ref();
                 let fl = if slice.is_ascii() {
@@ -3330,6 +3332,12 @@ impl<'a, 'f> DirectTapeSink<'a, 'f> {
                     0,
                 );
                 self.check_act(act)
+            }
+            YSV::Bytes(bytes) => {
+                if need_key {
+                    return self.bail_fallback();
+                }
+                self.emit_arena(&bytes, NK::Bytes, role, 0)
             }
             YSV::String(bytes) => {
                 if need_key {

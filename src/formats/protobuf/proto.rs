@@ -594,8 +594,13 @@ impl SchemaBuilder<'_> {
                     saw_syntax = true;
                     lex.next()?;
                     lex.expect_sym(b'=')?;
-                    let _ = lex.expect_string()?;
-                    syntax = ProtoSyntax::Proto3;
+                    let ed = lex.expect_string()?;
+                    syntax = match ed.as_str() {
+                        "2023" | "2024" => ProtoSyntax::Proto3,
+                        other => {
+                            return Err(lex.err(format!("unsupported proto edition '{other}'")));
+                        }
+                    };
                     lex.expect_sym(b';')?;
                 }
                 Some("package") => {

@@ -354,9 +354,15 @@ impl<'a> ProtoLowerer<'a> {
 
         let mut props = Vec::with_capacity(msg.fields.len());
         let mut required = Vec::new();
+        if self.doc.proto_package.is_none() && !self.proto.package.is_empty() {
+            self.doc.proto_package = Some(self.proto.package.clone());
+        }
         for f in &msg.fields {
             let fname_sym = self.doc.intern(&f.name);
             let fnode = self.lower_field(f, depth + 1)?;
+            self.doc
+                .proto_field_numbers
+                .insert((slot, fname_sym), f.number);
             props.push(PropEntry {
                 name: fname_sym,
                 schema: fnode,

@@ -433,8 +433,9 @@ impl DiffResult {
 fn default_convert_read_options(from: FormatId, to: FormatId, opts: &WriteOptions) -> ReadOptions {
     let (fc, tc) = (from.caps(), to.caps());
     ReadOptions {
-        preserve_facts: !fc.native_facts.is_empty()
-            && (opts.facts_policy == FactsPolicy::Refuse || !tc.native_facts.is_empty()),
+        preserve_facts: opts.show_tags
+            || (!fc.native_facts.is_empty()
+                && (opts.facts_policy == FactsPolicy::Refuse || !tc.native_facts.is_empty())),
         ..Default::default()
     }
 }
@@ -731,7 +732,20 @@ fn convert_with_read_options_report_inner(
                     "target format does not support multiple documents",
                 ));
             }
-            let pre_drop = crate::model::write::present_facts(t, eff_fa) - tc.native_facts;
+            let mut pre_drop = crate::model::write::present_facts(t, eff_fa) - tc.native_facts;
+            if opts.show_tags
+                && matches!(
+                    to,
+                    FormatId::Json
+                        | FormatId::Jsonc
+                        | FormatId::Json5
+                        | FormatId::Ndjson
+                        | FormatId::Rfc7464
+                )
+            {
+                pre_drop =
+                    pre_drop - (FactMask::YAML_TAG | FactMask::CBOR_TAG | FactMask::MSGPACK_EXT);
+            }
             record_dropped_facts(to, opts.facts_policy, pre_drop, &mut dropped_total)?;
             let rep = if wrap_json {
                 let mut doc_buf = Vec::new();

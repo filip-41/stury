@@ -1300,7 +1300,7 @@ impl FormatWriter for TextprotoWriter {
         value: &crate::model::columnar::ScalarValue,
         out: &mut dyn ByteWrite,
     ) -> Result<WriteReport, WriteError> {
-        let tape = crate::model::write::scalar_to_tape(value, false)?;
+        let tape = crate::model::write::scalar_to_tape(value, true)?;
         self.write_tree(&tape, None, out)
     }
 }

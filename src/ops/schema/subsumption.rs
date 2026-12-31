@@ -798,6 +798,11 @@ impl<'a> Engine<'a> {
             });
             rds.push((rd, fin));
         }
+        if rds.is_empty() {
+            return ld
+                .pick_witness(bit)
+                .map_or_else(unsup, |w| ce(fmt_num(w, bit), "", "type"));
+        }
         if rds.iter().any(|(rd, f)| f.is_none() && ld.is_subset_of(rd)) {
             return V::Yes;
         }

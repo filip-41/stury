@@ -386,30 +386,84 @@ fn run_db_import(o: &CliOptions) -> Res {
     let src = load_table(file_path, o.from, o)?;
     let (src_schema, rt) = (src.table_schema(), db_err(db_dir));
     let (rows_imported, commit_seq, created_table) = with_db_rw(db_dir, false, |db| {
-        let (created_table, target_def, col_order, mut tx) = if let Some(def) = db.table_def(table)
-        {
+        let (created_table, target_def, col_order) = if let Some(def) = db.table_def(table) {
             let order = prepare_existing_import(&src_schema, &def, &o.keys, o.no_header)?;
-            (false, def, order, db.begin_write().map_err(&rt)?)
+            (false, def, order)
         } else {
             let (cols, pk_cols) = infer_columns_and_pk(&src_schema, &o.keys)?;
-            let mut tx = db.begin_write().map_err(&rt)?;
-            let tid = tx
-                .create_table(table, cols.clone(), pk_cols.clone())
-                .map_err(&rt)?;
             let order = (0..cols.len()).collect();
             (
                 true,
                 TableDef {
-                    table_id: tid,
+                    table_id: 0,
                     name: table.clone(),
                     columns: cols,
                     pk_cols,
                 },
                 order,
-                tx,
             )
         };
+        let coerce_row = |batch: &VectorBatch<'_>, phys: usize| -> Result<Vec<ScalarValue>, E> {
+            let mut row = Vec::with_capacity(col_order.len());
+            for (di, &si) in col_order.iter().enumerate() {
+                let mut val = batch.columns[si].slice_row_typed_scalar(phys);
+                if matches!(
+                    target_def.columns[di].logical_type.unwrap_dict(),
+                    LogicalType::Decimal { .. }
+                ) && let Some(n) = match val {
+                    ScalarValue::Int32(x) => Some(i128::from(x)),
+                    ScalarValue::Int64(x) => Some(i128::from(x)),
+                    ScalarValue::UInt64(x) => Some(i128::from(x)),
+                    ScalarValue::Int128(x) => Some(x),
+                    _ => None,
+                } {
+                    val = ScalarValue::Decimal128 {
+                        value: n,
+                        precision: 38,
+                        scale: 0,
+                    };
+                }
+                row.push(
+                    coerce_scalar_to_col(val, &target_def.columns[di], true)
+                        .map_err(db_err(db_dir))?,
+                );
+            }
+            for &pk_i in &target_def.pk_cols {
+                if matches!(row.get(pk_i), None | Some(ScalarValue::Null)) {
+                    return Err(E::rt_at(db_dir, "primary key column cannot be null"));
+                }
+            }
+            Ok(row)
+        };
         let ex = LazyExecutor::new(o.threads);
+        // Atomic validation pre-pass: verify every batch/row parses and satisfies column
+        // coercion & primary-key constraints before creating the table or committing any chunk.
+        {
+            let ms_chk = src
+                .open_source(None, &[], None, None, ex.select(None), cancel::token())
+                .map_err(|e| map_engine_err(file_path, e))?;
+            let (mut cursor, mut batch) = (
+                ms_chk.new_cursor(),
+                VectorBatch::new_with_schema(ms_chk.schema(), 0),
+            );
+            while cursor
+                .next_batch(&mut batch, cancel::token())
+                .map_err(|e| map_source_err(file_path, e))?
+            {
+                for r in 0..batch.len() {
+                    let _ = coerce_row(&batch, batch_phys(&batch, r))?;
+                }
+            }
+        }
+        let mut tx = db.begin_write().map_err(&rt)?;
+        if created_table {
+            tx.create_table(
+                table,
+                target_def.columns.clone(),
+                target_def.pk_cols.clone(),
+            )
+            .map_err(&rt)?;
+        }
         let ms = src
             .open_source(None, &[], None, None, ex.select(None), cancel::token())
             .map_err(|e| map_engine_err(file_path, e))?;
@@ -423,31 +477,7 @@ fn run_db_import(o: &CliOptions) -> Res {
             .map_err(|e| map_source_err(file_path, e))?
         {
             for r in 0..batch.len() {
-                let phys = batch_phys(&batch, r);
-                let mut row = Vec::with_capacity(col_order.len());
-                for (di, &si) in col_order.iter().enumerate() {
-                    let mut val = batch.columns[si].slice_row_typed_scalar(phys);
-                    if matches!(
-                        target_def.columns[di].logical_type.unwrap_dict(),
-                        LogicalType::Decimal { .. }
-                    ) && let Some(n) = match val {
-                        ScalarValue::Int32(x) => Some(i128::from(x)),
-                        ScalarValue::Int64(x) => Some(i128::from(x)),
-                        ScalarValue::UInt64(x) => Some(i128::from(x)),
-                        ScalarValue::Int128(x) => Some(x),
-                        _ => None,
-                    } {
-                        val = ScalarValue::Decimal128 {
-                            value: n,
-                            precision: 38,
-                            scale: 0,
-                        };
-                    }
-                    row.push(
-                        coerce_scalar_to_col(val, &target_def.columns[di], true)
-                            .map_err(db_err(db_dir))?,
-                    );
-                }
+                let row = coerce_row(&batch, batch_phys(&batch, r))?;
                 let est = estimate_row_bytes(&row);
                 if chunk_rows > 0
                     && (chunk_rows >= IMPORT_CHUNK_MAX_ROWS

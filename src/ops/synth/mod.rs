@@ -440,12 +440,72 @@ impl SchemaSynth<'_> {
                 self.consume_ref()?;
                 self.emit_node(target, depth + 1)?;
             }
-            Constraint::AnyOf(ids) | Constraint::OneOf(ids) => {
+            Constraint::AnyOf(ids) => {
                 if ids.is_empty() {
                     self.out.extend_from_slice(b"null");
                 } else {
                     let idx = (self.rng.next_word() as usize) % ids.len();
                     self.emit_node(ids[idx], depth + 1)?;
+                }
+            }
+            Constraint::OneOf(ids) => {
+                if ids.is_empty() {
+                    self.out.extend_from_slice(b"null");
+                } else if ids.len() == 1 {
+                    self.emit_node(ids[0], depth + 1)?;
+                } else {
+                    let start = (self.rng.next_word() as usize) % ids.len();
+                    let mut chosen: Option<(Vec<u8>, u64)> = None;
+                    let mut fallback: Option<(Vec<u8>, u64)> = None;
+                    'outer: for attempt in 0..16usize {
+                        let pick = (start + attempt) % ids.len();
+                        let mut cand = Vec::new();
+                        let mut cand_fb = 0u64;
+                        let mut sub_refs = self.refs_left;
+                        {
+                            let mut sub = SchemaSynth {
+                                doc: self.doc,
+                                rng: self.rng,
+                                limits: self.limits,
+                                fallback_pattern: self.fallback_pattern,
+                                out: &mut cand,
+                                refs_left: sub_refs,
+                                pattern_fallbacks: &mut cand_fb,
+                            };
+                            let res = sub.emit_node(ids[pick], depth + 1);
+                            sub_refs = sub.refs_left;
+                            if res.is_err() {
+                                self.refs_left = sub_refs;
+                                continue;
+                            }
+                        }
+                        self.refs_left = sub_refs;
+                        if let Ok(tape) = crate::formats::json::build(&cand) {
+                            let mut matched = 0usize;
+                            for &bid in ids {
+                                if crate::ops::schema::validate_tape_node_bool(self.doc, bid, &tape)
+                                {
+                                    matched += 1;
+                                    if matched > 1 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if matched == 1 {
+                                chosen = Some((cand, cand_fb));
+                                break 'outer;
+                            }
+                        }
+                        if fallback.is_none() {
+                            fallback = Some((cand, cand_fb));
+                        }
+                    }
+                    if let Some((bytes, fb)) = chosen.or(fallback) {
+                        *self.pattern_fallbacks = self.pattern_fallbacks.saturating_add(fb);
+                        self.out.extend_from_slice(&bytes);
+                    } else {
+                        self.emit_node(ids[start], depth + 1)?;
+                    }
                 }
             }
             Constraint::AllOf(ids) => {
@@ -491,14 +551,62 @@ impl SchemaSynth<'_> {
                     }
                     let li = libm::ceil(lo) as i64;
                     let hi_i = libm::floor(hi).max(libm::ceil(lo)) as i64;
-                    let span = (i128::from(hi_i) - i128::from(li)).max(0) as u64;
-                    let val = if span == u64::MAX {
-                        li
+                    let val = if let Some(m) = spec
+                        .multiple_of
+                        .map(|d| d.to_f64_lossy())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    {
+                        let k_lo = libm::ceil((li as f64) / m) as i64;
+                        let k_hi = libm::floor((hi_i as f64) / m) as i64;
+                        if k_hi >= k_lo {
+                            let kspan = (i128::from(k_hi) - i128::from(k_lo)).max(0) as u64;
+                            let k = if kspan == u64::MAX {
+                                k_lo
+                            } else {
+                                k_lo.wrapping_add((self.rng.next_word() % (kspan + 1)) as i64)
+                            };
+                            libm::round((k as f64) * m) as i64
+                        } else {
+                            li
+                        }
                     } else {
-                        li.wrapping_add((self.rng.next_word() % (span + 1)) as i64)
+                        let span = (i128::from(hi_i) - i128::from(li)).max(0) as u64;
+                        if span == u64::MAX {
+                            li
+                        } else {
+                            li.wrapping_add((self.rng.next_word() % (span + 1)) as i64)
+                        }
                     };
                     self.out.extend_from_slice(format!("{val}").as_bytes());
                 } else {
+                    if let Some(md) = spec.multiple_of
+                        && md.mantissa > 0
+                    {
+                        let m = md.to_f64_lossy();
+                        if m.is_finite() && m > 0.0 {
+                            let mut k_lo = libm::ceil(orig_lo / m);
+                            if spec.min_exclusive && k_lo * m <= orig_lo {
+                                k_lo += 1.0;
+                            }
+                            let mut k_hi = libm::floor(orig_hi / m);
+                            if spec.max_exclusive && k_hi * m >= orig_hi {
+                                k_hi -= 1.0;
+                            }
+                            if k_hi >= k_lo && k_lo.is_finite() && k_hi.is_finite() {
+                                let kspan = (k_hi - k_lo) as u64;
+                                let k = (k_lo as i128).saturating_add(
+                                    (self.rng.next_word() % (kspan.saturating_add(1))) as i128,
+                                );
+                                if let Some(scaled) = k.checked_mul(md.mantissa)
+                                    && let Some(exact) =
+                                        crate::ops::schema::Decimal128::new(scaled, md.scale)
+                                {
+                                    self.out.extend_from_slice(format!("{exact}").as_bytes());
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
                     let span = orig_hi - orig_lo;
                     if span > 0.0 && span.is_finite() {
                         let eps = span * 0.01;
@@ -526,43 +634,76 @@ impl SchemaSynth<'_> {
                 }
             }
             Constraint::String(spec) => {
+                let min_l = (spec.min_len_chars as usize).min(self.limits.max_string_len);
+                let max_l = spec
+                    .max_len_chars
+                    .map_or(self.limits.max_string_len, |m| m as usize)
+                    .min(self.limits.max_string_len)
+                    .max(min_l);
+                let compiled_re = spec
+                    .regex_id
+                    .and_then(|rid| self.doc.regex_specs.get(rid as usize))
+                    .and_then(|pat| {
+                        regex_automata::nfa::thompson::pikevm::PikeVM::new(&pat.raw).ok()
+                    });
+                let mut re_cache = compiled_re.as_ref().map(|vm| vm.create_cache());
+                let mut pat_matches = |s: &str| -> bool {
+                    let clen = s.chars().count();
+                    if clen < min_l || clen > max_l {
+                        return false;
+                    }
+                    if let (Some(vm), Some(cache)) = (compiled_re.as_ref(), re_cache.as_mut()) {
+                        return vm.is_match(cache, s);
+                    }
+                    true
+                };
                 if let Some(fmt_id) = spec.format
                     && let Some(fmt) = StringFormat::from_u16(fmt_id)
-                    && let Some(s) = gen_format_string(fmt, self.rng)
                 {
-                    push_json_str(self.out, &s);
-                    return Ok(());
+                    for _ in 0..8 {
+                        if let Some(s) = gen_format_string(fmt, self.rng)
+                            && pat_matches(&s)
+                        {
+                            push_json_str(self.out, &s);
+                            return Ok(());
+                        }
+                    }
                 }
                 if let Some(rid) = spec.regex_id
                     && let Some(pat) = self.doc.regex_specs.get(rid as usize)
                 {
-                    match generate_pattern(
-                        &pat.raw,
-                        self.rng,
-                        self.limits.max_pattern_steps,
-                        self.limits.max_string_len,
-                    ) {
-                        Ok(s) => {
-                            push_json_str(self.out, &s);
-                            return Ok(());
-                        }
-                        Err(msg) => {
-                            if let Some(fb) = self.fallback_pattern {
-                                *self.pattern_fallbacks = self.pattern_fallbacks.saturating_add(1);
-                                push_json_str(self.out, fb);
-                                return Ok(());
+                    for _ in 0..8 {
+                        match generate_pattern(
+                            &pat.raw,
+                            self.rng,
+                            self.limits.max_pattern_steps,
+                            self.limits.max_string_len,
+                        ) {
+                            Ok(s) => {
+                                let clen = s.chars().count();
+                                if clen >= min_l && clen <= max_l {
+                                    push_json_str(self.out, &s);
+                                    return Ok(());
+                                }
                             }
-                            return Err(SynthError::UnsupportedPattern(msg));
+                            Err(msg) => {
+                                if let Some(fb) = self.fallback_pattern {
+                                    *self.pattern_fallbacks =
+                                        self.pattern_fallbacks.saturating_add(1);
+                                    push_json_str(self.out, fb);
+                                    return Ok(());
+                                }
+                                return Err(SynthError::UnsupportedPattern(msg));
+                            }
                         }
                     }
                 }
-                let min_l = (spec.min_len_chars as usize).min(self.limits.max_string_len);
-                let max_l = spec
+                let eff_max = spec
                     .max_len_chars
                     .map_or(min_l.max(12), |m| m as usize)
                     .min(self.limits.max_string_len)
                     .max(min_l);
-                let s = gen_ascii_str(self.rng, min_l, max_l);
+                let s = gen_ascii_str(self.rng, min_l, eff_max);
                 push_json_str(self.out, &s);
             }
             Constraint::Array(arr) => {

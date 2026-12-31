@@ -245,6 +245,13 @@ fn opt_pos_usize(v: &SV, key: &str) -> Result<Option<usize>, OpError> {
         _ => None,
     })
 }
+fn opt_usize(v: &SV, key: &str) -> Result<Option<usize>, OpError> {
+    opt_field(v, key, "a non-negative integer", |x| match x {
+        SV::Int64(n) if *n >= 0 => usize::try_from(*n).ok(),
+        SV::UInt64(n) => usize::try_from(*n).ok(),
+        _ => None,
+    })
+}
 fn s_u64(v: &SV, key: &str) -> Result<Option<u64>, OpError> {
     opt_field(v, key, "a non-negative integer", |x| match x {
         SV::UInt64(n) => Some(*n),
@@ -1373,7 +1380,7 @@ impl ServerState {
             budget_bytes,
             budget_tokens,
             opt_pos_usize(p, "max_depth")?.or(self.opts.max_depth),
-            opt_pos_usize(p, "sample_values")?,
+            opt_usize(p, "sample_values")?,
             path_style,
             want_json,
         );

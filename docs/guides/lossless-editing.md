@@ -34,7 +34,7 @@ Lossless syntax-tree editing works on text, config, and markup formats:
 | --- | --- |
 | JSON family | `json`, `jsonc`, `json5` |
 | Config files | `yaml`, `toml`, `hcl`, `ini`, `dotenv`, `properties`, `lua`, `textproto` |
-| Markup | `xml`, `html` |
+| Markup | `xml`, `html`, `markdown` |
 
 In addition, `stury edit` and `stury patch` support direct writeback on Excel (`.xlsx`, `.xlsm`) and OpenDocument (`.ods`) spreadsheets, keeping untouched sheets, styles, and formulas intact.
 

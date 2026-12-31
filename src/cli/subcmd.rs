@@ -241,7 +241,71 @@ fn stream_table_to_batch<W: ByteWrite + Send + 'static>(
     qg: Option<&mut QuarantineGuard>,
 ) -> Result<Option<RunExit>, E> {
     let (nm, len) = (src.name().to_owned(), src.byte_len());
+    let (src, ndjson_fallback_src) =
+        if in_f == F::Ndjson && matches!(out_f, F::Parquet | F::Orc | F::Avro) {
+            match src {
+                InputSource::Random {
+                    len,
+                    reader,
+                    name,
+                    compression,
+                    sniff,
+                } => (
+                    InputSource::Random {
+                        len,
+                        reader: Arc::clone(&reader),
+                        name: name.clone(),
+                        compression,
+                        sniff,
+                    },
+                    Some(InputSource::Random {
+                        len,
+                        reader,
+                        name,
+                        compression,
+                        sniff: None,
+                    }),
+                ),
+                other => {
+                    let b = other.read_all_bounded(o.max_memory)?;
+                    let ra: Arc<dyn stury::host::ReadAt> = Arc::new(OwnedReadAt::from_vec(b));
+                    (
+                        InputSource::Random {
+                            len: ra.len(),
+                            reader: Arc::clone(&ra),
+                            name: nm.clone(),
+                            compression: stury::formats::detect::CompressionKind::None,
+                            sniff: None,
+                        },
+                        Some(InputSource::Random {
+                            len: ra.len(),
+                            reader: ra,
+                            name: nm.clone(),
+                            compression: stury::formats::detect::CompressionKind::None,
+                            sniff: None,
+                        }),
+                    )
+                }
+            }
+        } else {
+            (src, None)
+        };
     let tbl = table_source_from_input(src, in_f, o, qg)?;
+    if let Some(fb_src) = ndjson_fallback_src
+        && tbl.table_schema().columns.iter().any(|c| {
+            matches!(
+                c.logical_type.unwrap_dict(),
+                stury::model::columnar::LogicalType::Variant
+            )
+        })
+    {
+        let raw = fb_src.read_all_bounded(o.max_memory)?;
+        let ro = read_opts_from_cli(o)?;
+        let docs = parse_docs_with_dups(&raw, in_f, &nm, &ro, o.dups)?;
+        let mut w = dst.0.lock().unwrap_or_else(|e| e.into_inner());
+        write_scalars_as_table(out_f, wo, docs, o, &mut *w).map_err(|e| E::rt_at(&nm, e))?;
+        return Ok(None);
+    }
     let exec = ex.select(len);
     let ms = tbl
         .open_source(None, &[], None, None, exec, cancel::token())
@@ -312,10 +376,13 @@ fn format_one(
                 || o.header.is_some()
                 || o.quote.is_some()
                 || o.all_strings
-                || o.comment.is_some()))
-        || (matches!(in_f, F::Xlsx | F::Ods)
-            && !o.all_sheets
-            && (o.no_header || o.sheet.is_some() || o.eval_formulas || has_sheet_read_opts(o)));
+                || o.comment.is_some()));
+    let sheet_to_batch = matches!(in_f, F::Xlsx | F::Ods)
+        && !o.all_sheets
+        && tf.contains(C::WRITE_BATCH)
+        && (is_batch_only(out_f) || matches!(out_f, F::Ndjson | F::Rfc7464));
+    let sheet_read_opts = matches!(in_f, F::Xlsx | F::Ods)
+        && (o.no_header || o.sheet.is_some() || o.eval_formulas || has_sheet_read_opts(o));
     let need_custom_tree = o.dups != CliDupsPolicy::Default
         || !o.redact.is_empty()
         || (out_f == F::Xml && o.xml_root.is_some())
@@ -324,7 +391,7 @@ fn format_one(
         || (in_f == F::Xml && has_xml_opts(o))
         || (in_f == F::Protobuf && o.proto_file.is_some())
         || (out_f == F::Protobuf && o.proto_file.is_some())
-        || (matches!(in_f, F::Xlsx | F::Ods) && has_sheet_read_opts(o))
+        || (sheet_read_opts && !sheet_to_batch)
         || (matches!(out_f, F::Xlsx | F::Ods) && has_sheet_write_opts(o));
     let table_to_batch = ff.contains(C::READ_TABLE)
         && tf.contains(C::WRITE_BATCH)
@@ -332,6 +399,7 @@ fn format_one(
         && !need_custom_tree
         && (!(ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE))
             || (in_f == F::Ndjson && is_batch_only(out_f))
+            || sheet_to_batch
             || md_table_view);
 
     if table_to_batch {
@@ -378,7 +446,7 @@ fn format_one(
             if is_batch_only(out_f) {
                 write_scalars_as_table(out_f, wo, docs, o, &mut out).map_err(|e| at(&e))?;
             } else {
-                let mut w = super::out::make_cli_tree_writer_with_ro(out_f, wo, o, &ro)?;
+                let mut w = super::out::make_cli_tree_writer_for_input(out_f, in_f, wo, o, &ro)?;
                 for d in &docs {
                     w.write_scalar(d, &mut out).map_err(|e| at(&e))?;
                 }
@@ -394,9 +462,11 @@ fn format_one(
         }
         let (fc, tc) = (in_f.caps(), out_f.caps());
         let mut ro = read_opts_from_cli(o)?;
-        ro.preserve_facts = o.facts_policy != FP::Drop
-            && !fc.native_facts.is_empty()
-            && (matches!(o.facts_policy, FP::Strict | FP::Warn) || !tc.native_facts.is_empty());
+        ro.preserve_facts = o.show_tags
+            || (o.facts_policy != FP::Drop
+                && !fc.native_facts.is_empty()
+                && (matches!(o.facts_policy, FP::Strict | FP::Warn)
+                    || !tc.native_facts.is_empty()));
         let (out, dropped) = stury::convert_with_read_options_report(&raw, in_f, out_f, &ro, &wo)
             .map_err(|e| {
             if o.facts_policy == FP::Strict && e.message().contains("semantic facts") {
@@ -1366,11 +1436,32 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
     }
     if fmt.caps().flags.contains(C::READ_TREE | C::WRITE_TREE) {
         let ro = read_opts_from_cli(o)?;
-        let (vb, vo, vt) = (
-            parse_dv(&base, fmt, pb, &ro)?,
-            parse_dv(&ours, fmt, po, &ro)?,
-            parse_dv(&theirs, fmt, pt, &ro)?,
-        );
+        let (vb, vo, vt, multi) = if fmt.caps().flags.contains(C::MULTI_DOC) {
+            let mut db = parse_multi_dv(&base, fmt, pb, &ro)?;
+            let mut do_ = parse_multi_dv(&ours, fmt, po, &ro)?;
+            let mut dt = parse_multi_dv(&theirs, fmt, pt, &ro)?;
+            let is_multi = matches!(fmt, F::Ndjson | F::Rfc7464)
+                || db.len() != 1
+                || do_.len() != 1
+                || dt.len() != 1;
+            if is_multi {
+                (
+                    DiffValue::Array(db),
+                    DiffValue::Array(do_),
+                    DiffValue::Array(dt),
+                    true,
+                )
+            } else {
+                (db.remove(0), do_.remove(0), dt.remove(0), false)
+            }
+        } else {
+            (
+                parse_dv(&base, fmt, pb, &ro)?,
+                parse_dv(&ours, fmt, po, &ro)?,
+                parse_dv(&theirs, fmt, pt, &ro)?,
+                false,
+            )
+        };
         let (m, cs) = merge_values(&vb, &vo, &vt, &mopts).map_err(E::rt)?;
         if !cs.is_empty() {
             log_cs(&cs);
@@ -1378,9 +1469,16 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         }
         let mut buf = Vec::new();
         let mut w = make_cli_tree_writer_with_ro(fmt, build_write_options_for(o, fmt), o, &ro)?;
-        w.write_scalar(&m.to_scalar(), &mut buf)
-            .and_then(|_| w.finish(&mut buf))
-            .map_err(E::rt)?;
+        if multi && let DiffValue::Array(ref items) = m {
+            for item in items {
+                w.write_scalar(&item.to_scalar(), &mut buf).map_err(E::rt)?;
+            }
+            w.finish(&mut buf).map_err(E::rt)?;
+        } else {
+            w.write_scalar(&m.to_scalar(), &mut buf)
+                .and_then(|_| w.finish(&mut buf))
+                .map_err(E::rt)?;
+        }
         return Ok(emit_merged(&mut out, &buf)?.unwrap_or(RunExit::Code(EXIT_OK)));
     }
     Err(E::usage(format!(

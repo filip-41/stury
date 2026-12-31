@@ -14,6 +14,8 @@ mod pool;
 #[cfg(feature = "std")]
 #[allow(unused_imports)]
 pub(crate) use io::OsStoreFile;
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+pub use io::TempSpillIo;
 pub use io::{
     ByteRead, ByteWrite, Clock, IoError, NoopClock, OwnedReadAt, ReadAt, ReadAtByteRead, Rng,
     SliceReadAt, SplitMix64, StoreFile, StoreLock, StoreVfs, WriteAt, WriteAtByteWrite,

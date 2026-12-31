@@ -722,6 +722,8 @@ pub enum WindowOp {
     PercentRank,
     /// Cumulative distribution `peer_end / n` (`CUME_DIST()`).
     CumeDist,
+    /// Equi-depth bucket number `1..=buckets` within each partition (`NTILE(buckets)`).
+    Ntile(usize),
     /// Value from `offset` rows preceding the current row (`LAG(col, offset, default)`).
     Lag {
         /// Zero-based source column index.

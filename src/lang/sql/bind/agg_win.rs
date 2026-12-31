@@ -19,14 +19,14 @@ use super::{AliasedExpr, Binder, BoundCol, Scope, expand_order_by_all, sem, unbo
 
 pub(super) const AGG_NAMES: &str = "\
 count sum avg mean min max approx_count_distinct approx_distinct \
-approx_quantile approx_percentile approx_quantile_rel grouping \
-string_agg array_agg list arg_min arg_max any_value \
+approx_quantile approx_percentile approx_quantile_rel grouping grouping_id \
+string_agg group_concat array_agg list arg_min arg_max any_value \
 bool_and every bool_or bit_and bit_or bit_xor \
 stddev stddev_samp stddev_pop var_samp variance var_pop \
 median quantile_cont quantile_disc";
 
 pub(super) const ARG_WIN_FNS: &str =
-    "count avg mean sum min max first_value last_value nth_value lag lead";
+    "count avg mean sum min max first_value last_value nth_value lag lead ntile";
 pub(super) const RANK_WIN_FNS: &str = "row_number rank dense_rank percent_rank cume_dist";
 const FRAMED_AGG_WIN_FNS: &str = "count avg mean sum min max";
 
@@ -289,14 +289,17 @@ fn build_group_exprs(
     items: &[AliasedExpr],
 ) -> Result<(Vec<GroupExpr>, Vec<Vec<usize>>), SqlError> {
     let (mut ge, mut gsets, mut plain_prefix) = (Vec::new(), Vec::<Vec<usize>>::new(), Vec::new());
+    let is_in_col = |n: &str| in_scope.has_col(n);
     let mut add_ge = |e: &SqlExpr| -> usize {
+        let expanded: SqlExpr;
         let resolved = if let ExprKind::Lit(ScalarValue::Int64(ord)) = e.kind
             && let Ok(ord_u) = usize::try_from(ord)
             && (1..=items.len()).contains(&ord_u)
         {
             &items[ord_u - 1].0
         } else {
-            e
+            expanded = expand_select_aliases(e, items, &is_in_col);
+            &expanded
         };
         if let Some(pos) = find_group(&ge, resolved, in_scope) {
             return pos;
@@ -435,7 +438,7 @@ impl<'a> Binder<'a> {
             unreachable!()
         };
         let (lname, offset) = (name.to_ascii_lowercase(), call_expr.offset);
-        if lname == "grouping" {
+        if matches!(lname.as_str(), "grouping" | "grouping_id") {
             let (mut mask, mut arr, mut len, mut fits) = (0u64, [0u8; 22], 0usize, true);
             for arg in args {
                 if let Some(gpos) = find_group(group_exprs, arg, in_scope) {
@@ -510,12 +513,25 @@ impl<'a> Binder<'a> {
             };
             return Ok((op, val_ty.unwrap_dict().clone()));
         }
-        if lname == "string_agg" {
-            check_fixed(2, "2 arguments (val, sep)", "string_agg")?;
-            let ((val_eid, val_ty), (sep_eid, sep_ty)) = (
-                self.bind_expr(&args[0], in_scope)?,
-                self.bind_expr(&args[1], in_scope)?,
-            );
+        if matches!(lname.as_str(), "string_agg" | "group_concat") {
+            reject_distinct(*distinct, offset, &lname)?;
+            if *star || args.is_empty() || args.len() > 2 {
+                return Err(sem(
+                    offset,
+                    format!("aggregate '{lname}' requires 1 or 2 arguments (val[, sep])"),
+                ));
+            }
+            let (val_eid, val_ty) = self.bind_expr(&args[0], in_scope)?;
+            let (sep_eid, sep_ty) = if let Some(s) = args.get(1) {
+                self.bind_expr(s, in_scope)?
+            } else {
+                (
+                    self.plan
+                        .exprs_mut()
+                        .lit_expr(ScalarValue::Utf8(String::from(","))),
+                    LogicalType::Utf8,
+                )
+            };
             let eff = self.wrap_filtered_expr(filter.as_deref(), val_eid, in_scope)?;
             let col = push_agg_input(pre_exprs, pre_cols, "_agg_in", ai, eff, val_ty);
             let sep = push_agg_input(pre_exprs, pre_cols, "_agg_sep", ai, sep_eid, sep_ty);
@@ -1048,6 +1064,22 @@ impl<'a> Binder<'a> {
                 return Ok((WindowOp::Count(col), LogicalType::Int64));
             }
             return Ok((WindowOp::CountStar, LogicalType::Int64));
+        }
+        if lname == "ntile" {
+            if *star || args.len() != 1 {
+                return Err(sem(offset, "window function 'ntile' requires 1 argument"));
+            }
+            let n = expect_win_i64(&args[0], "ntile", "bucket count")?;
+            if n <= 0 {
+                return Err(sem(
+                    args[0].offset,
+                    "window function 'ntile' bucket count must be positive",
+                ));
+            }
+            return Ok((
+                WindowOp::Ntile(usize::try_from(n).unwrap_or(usize::MAX)),
+                LogicalType::Int64,
+            ));
         }
         if !ARG_WIN_FNS.split(' ').any(|f| f == lname) {
             return Err(sem(offset, format!("unsupported window function '{name}'")));

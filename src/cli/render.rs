@@ -398,7 +398,11 @@ pub(crate) fn write_scalars_as_table(
         return Ok(());
     }
     let (names, mut trows) = project_scalar_rows(&rows, wo.sort_keys, false);
-    let tys = infer_scalar_column_types(&mut trows, names.len());
+    let allow_nested = matches!(
+        fmt,
+        FormatId::Parquet | FormatId::Orc | FormatId::Avro | FormatId::ArrowIpc
+    );
+    let tys = infer_scalar_column_types(&mut trows, names.len(), allow_nested);
     let sh = TableSchema::from_pairs(names.iter().cloned().zip(tys.iter().cloned()));
     let bs = BatchTableSource::from_rows(sh, &trows)
         .map_err(|_| WriteError::UnsupportedValue("materialize rows failed"))?
@@ -414,22 +418,41 @@ pub(crate) fn write_scalars_as_table(
     Ok(())
 }
 
-fn infer_scalar_column_types(trows: &mut [Vec<ScalarValue>], ncols: usize) -> Vec<LogicalType> {
+fn finalize_inferred_type(ty: LogicalType) -> LogicalType {
+    match ty {
+        LogicalType::Null => LogicalType::Utf8,
+        LogicalType::List(inner) => LogicalType::List(Box::new(finalize_inferred_type(*inner))),
+        LogicalType::Struct(fields) if fields.is_empty() => LogicalType::Variant,
+        LogicalType::Struct(fields) => LogicalType::Struct(
+            fields
+                .iter()
+                .map(|(k, v)| (k.clone(), finalize_inferred_type(v.clone())))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn infer_scalar_column_types(
+    trows: &mut [Vec<ScalarValue>],
+    ncols: usize,
+    allow_nested: bool,
+) -> Vec<LogicalType> {
     use stury::model::columnar::{coerce_scalar_to_type, widen_logical_type};
     let mut tys = vec![LogicalType::Null; ncols];
     for row in trows.iter() {
         for (ty, val) in tys.iter_mut().zip(row) {
             let vty = match val.logical_type() {
-                LogicalType::List(_) | LogicalType::Struct(_) => LogicalType::Variant,
+                LogicalType::List(_) | LogicalType::Struct(_) if !allow_nested => {
+                    LogicalType::Variant
+                }
                 other => other,
             };
             *ty = widen_logical_type(ty, &vty);
         }
     }
     for ty in &mut tys {
-        if *ty == LogicalType::Null {
-            *ty = LogicalType::Utf8;
-        }
+        *ty = finalize_inferred_type(core::mem::replace(ty, LogicalType::Null));
     }
     for row in trows.iter_mut() {
         for (val, ty) in row.iter_mut().zip(&tys) {

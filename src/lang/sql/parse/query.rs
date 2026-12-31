@@ -186,7 +186,28 @@ impl<'a> Parser<'a> {
             return Ok((self.in_parens(Self::parse_stmt)?, true));
         }
         let stmt = if self.eat_kw("values") {
-            Stmt::Values(self.parse_comma_list(Self::parse_expr_parens_list)?)
+            let off = self.offset();
+            let rows = self.parse_comma_list(Self::parse_expr_parens_list)?;
+            let tail = self.parse_order_limit()?;
+            if !tail.order_by.is_empty()
+                || tail.order_by_all.is_some()
+                || tail.limit.is_some()
+                || tail.offset != 0
+            {
+                Stmt::Select(Box::new(SelectStmt {
+                    items: vec![SelectItem::wildcard(None)],
+                    from: Some(TableRef::Factor {
+                        kind: TableFactor::Values(rows),
+                        alias: Some(String::from("_values")),
+                        col_aliases: Vec::new(),
+                        offset: off,
+                    }),
+                    order_limit: tail,
+                    ..SelectStmt::default()
+                }))
+            } else {
+                Stmt::Values(rows)
+            }
         } else if self.is_kw("pivot") {
             Stmt::Pivot(Box::new(self.parse_pivot()?))
         } else if self.is_kw("unpivot") {

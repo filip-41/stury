@@ -1311,6 +1311,7 @@ impl PegEngine {
                 }
                 E::Raw(I::FailTwice) => {
                     let _ = sc.pop_restore(bch, &mut pos, &mut rule, &mut sup);
+                    tr.fail_at(sup, pos, rule, || String::from("<not>"));
                     fail = true;
                 }
                 E::Raw(I::Fail) => fail = true,

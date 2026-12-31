@@ -813,6 +813,180 @@ impl fmt::Debug for MemSpillIo {
     }
 }
 
+/// OS temporary-file [`SpillIo`] implementation backed by lock-free positional I/O (`pread`/`pwrite`
+/// on Unix, `seek_read`/`seek_write` on Windows), strict byte-cap accounting, and RAII cleanup.
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+pub struct TempSpillIo {
+    dir: std::path::PathBuf,
+    budget: Arc<SpillByteBudget>,
+    next_id: AtomicU64,
+}
+
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+impl fmt::Debug for TempSpillIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TempSpillIo")
+            .field("dir", &self.dir)
+            .field("max_spill_bytes", &self.budget.max_spill_bytes)
+            .field("used_bytes", &self.budget.used())
+            .finish()
+    }
+}
+
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+impl TempSpillIo {
+    /// Creates a disk-backed spill manager storing temporary files inside `dir` with a hard
+    /// `max_spill_bytes` byte ceiling across all live spill files.
+    #[must_use]
+    pub fn new(dir: impl Into<std::path::PathBuf>, max_spill_bytes: u64) -> Self {
+        Self {
+            dir: dir.into(),
+            budget: Arc::new(SpillByteBudget::new(max_spill_bytes)),
+            next_id: AtomicU64::new(0),
+        }
+    }
+
+    /// Creates a disk-backed spill manager using [`std::env::temp_dir()`].
+    #[must_use]
+    pub fn in_temp_dir(max_spill_bytes: u64) -> Self {
+        Self::new(std::env::temp_dir(), max_spill_bytes)
+    }
+}
+
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+struct TempSpillFile {
+    file: Option<PosFile>,
+    path: Option<std::path::PathBuf>,
+    len: AtomicU64,
+    budget: Arc<SpillByteBudget>,
+}
+
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+impl Drop for TempSpillFile {
+    fn drop(&mut self) {
+        self.budget.release(self.len.swap(0, Ordering::AcqRel));
+        // Drop the OS handle BEFORE removing the file so Windows unlinks cleanly.
+        drop(self.file.take());
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+impl SpillFile for TempSpillFile {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), IoError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(IoError::SpillLimitExceeded)?;
+        let cur = self.len.load(Ordering::Acquire);
+        let pre_need = end.saturating_sub(cur);
+        if pre_need > 0 {
+            self.budget.try_charge(pre_need)?;
+        }
+        let res = self
+            .file
+            .as_ref()
+            .ok_or(IoError::Other)?
+            .write_all_at(offset, data);
+        if let Err(e) = res {
+            if pre_need > 0 {
+                self.budget.release(pre_need);
+            }
+            return Err(e);
+        }
+        let mut cur = self.len.load(Ordering::Acquire);
+        while end > cur {
+            let need = end - cur;
+            match self
+                .len
+                .compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    if pre_need > need {
+                        self.budget.release(pre_need - need);
+                    }
+                    return Ok(());
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+        if pre_need > 0 {
+            self.budget.release(pre_need);
+        }
+        Ok(())
+    }
+
+    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
+        let end = offset
+            .checked_add(dst.len() as u64)
+            .ok_or(IoError::UnexpectedEof)?;
+        if end > self.len.load(Ordering::Acquire) {
+            return Err(IoError::UnexpectedEof);
+        }
+        self.file
+            .as_ref()
+            .ok_or(IoError::Other)?
+            .read_exact_at(offset, dst)
+    }
+
+    fn len(&self) -> u64 {
+        self.len.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+impl SpillIo for TempSpillIo {
+    fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError> {
+        let pid = std::process::id();
+        let mut last_err = IoError::Other;
+        for _ in 0..64 {
+            let seq = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let salt = os_seed() & 0xFFFF_FFFF;
+            let path = self
+                .dir
+                .join(alloc::format!("stury-spill-{pid}-{seq}-{salt:08x}.tmp"));
+            let mut oo = std::fs::OpenOptions::new();
+            oo.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                oo.mode(0o600);
+            }
+            match oo.open(&path) {
+                Ok(f) => {
+                    #[cfg(unix)]
+                    let keep_path = {
+                        let _ = std::fs::remove_file(&path);
+                        None
+                    };
+                    #[cfg(not(unix))]
+                    let keep_path = Some(path);
+                    return Ok(Box::new(TempSpillFile {
+                        file: Some(PosFile::new(f)),
+                        path: keep_path,
+                        len: AtomicU64::new(0),
+                        budget: Arc::clone(&self.budget),
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = IoError::from(e);
+                    continue;
+                }
+                Err(e) => return Err(IoError::from(e)),
+            }
+        }
+        Err(last_err)
+    }
+
+    fn spill_bytes(&self) -> u64 {
+        self.budget.used()
+    }
+}
+
 impl MemSpillIo {
     /// Creates a new in-memory spill store capped at `max_spill_bytes`.
     #[must_use]

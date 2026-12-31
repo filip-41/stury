@@ -571,12 +571,40 @@ fn write_fixed(ty: &ArrowType, sv: ScalarValue, out: &mut Vec<u8>) {
         ArrowType::Decimal128 { .. } => 16,
         _ => 8,
     };
+    let sv = match sv {
+        ScalarValue::Variant(ref raw) => crate::model::columnar::decode_variant_framed(raw)
+            .and_then(|(m, v)| crate::model::columnar::VariantRef::decode(m, v))
+            .and_then(|vr| vr.as_value_view())
+            .map_or(ScalarValue::Null, |vv| vv.to_owned_scalar()),
+        other => other,
+    };
     let bits: u128 = match (ty, sv) {
+        (ArrowType::Float32, ScalarValue::Float64(x)) => u128::from((x as f32).to_bits()),
+        (ArrowType::Float32, ScalarValue::Int32(x)) => u128::from((x as f32).to_bits()),
+        (ArrowType::Float32, ScalarValue::Int64(x)) => u128::from((x as f32).to_bits()),
+        (ArrowType::Float32, ScalarValue::UInt64(x)) => u128::from((x as f32).to_bits()),
+        (ArrowType::Float32, ScalarValue::Decimal128 { value, scale, .. }) => {
+            u128::from((crate::model::decimal::decimal_to_f64(value, scale) as f32).to_bits())
+        }
+        (ArrowType::Float64, ScalarValue::Float64(x)) => u128::from(x.to_bits()),
+        (ArrowType::Float64, ScalarValue::Int32(x)) => u128::from(f64::from(x).to_bits()),
+        (ArrowType::Float64, ScalarValue::Int64(x)) => u128::from((x as f64).to_bits()),
+        (ArrowType::Float64, ScalarValue::UInt64(x)) => u128::from((x as f64).to_bits()),
+        (ArrowType::Float64, ScalarValue::Decimal128 { value, scale, .. }) => {
+            u128::from(crate::model::decimal::decimal_to_f64(value, scale).to_bits())
+        }
+        (ArrowType::UInt64, ScalarValue::Float64(x)) if x >= 0.0 && x.is_finite() => {
+            u128::from(x as u64)
+        }
+        (
+            ArrowType::UInt64,
+            ScalarValue::Decimal128 {
+                value: x, scale: 0, ..
+            },
+        ) if x >= 0 && x <= i128::from(u64::MAX) => x as u128,
         (_, ScalarValue::Int32(x) | ScalarValue::Date32(x)) => (x as i64) as u128,
         (_, ScalarValue::Int64(x) | ScalarValue::Timestamp64 { ticks: x, .. }) => x as u128,
         (_, ScalarValue::UInt64(x)) => u128::from(x),
-        (ArrowType::Float32, ScalarValue::Float64(x)) => u128::from((x as f32).to_bits()),
-        (ArrowType::Float64, ScalarValue::Float64(x)) => u128::from(x.to_bits()),
         (_, ScalarValue::Decimal128 { value: x, .. } | ScalarValue::Int128(x)) => x as u128,
         _ => 0,
     };

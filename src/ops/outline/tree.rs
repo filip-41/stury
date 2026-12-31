@@ -640,7 +640,11 @@ pub fn outline_tape(format: &str, tape: &TreeTape<'_>, opts: &OutlineOptions) ->
                 });
             }
             _ => {
-                let preview = scalar_preview(tape, item.idx, opts.max_preview_bytes, &mut scratch);
+                let preview = if opts.sample_values > 0 {
+                    scalar_preview(tape, item.idx, opts.max_preview_bytes, &mut scratch)
+                } else {
+                    None
+                };
                 entries.push(OutlineEntry {
                     path: item.path,
                     depth: item.depth,

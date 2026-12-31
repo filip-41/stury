@@ -803,16 +803,13 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
             idx.saturating_add(nodes[idx].n() as usize).min(nodes.len()),
         );
         while cur < end {
-            if nodes[cur].kind() == Some(NodeKind::Element) {
+            if nodes[cur].kind() == Some(NodeKind::Element)
+                || (nodes[cur].kind() == Some(NodeKind::String)
+                    && nodes[cur].role() == Some(NodeRole::Key))
+            {
                 return true;
             }
-            cur = if nodes[cur].kind() == Some(NodeKind::String)
-                && nodes[cur].role() == Some(NodeRole::Key)
-            {
-                cur + 2
-            } else {
-                self.tape.next_sibling(cur)
-            };
+            cur = self.tape.next_sibling(cur);
         }
         false
     }
@@ -854,10 +851,12 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
             Err(text) => return self.sink.emit_string(&text, flow, false, indent, None),
             Ok(f) => f,
         };
-        if !fields
-            .iter()
-            .any(|f| matches!(f, MarkupField::Child(..) | MarkupField::Children(..)))
-        {
+        if !fields.iter().any(|f| {
+            matches!(
+                f,
+                MarkupField::Attr { .. } | MarkupField::Child(..) | MarkupField::Children(..)
+            )
+        }) {
             let text = fields
                 .into_iter()
                 .find_map(|f| match f {
@@ -875,8 +874,8 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
         let mut emitted = false;
         for field in fields {
             let key: &[u8] = match &field {
-                MarkupField::Attr { .. } => continue,
-                MarkupField::Text(t) if !is_doc || t.is_empty() => continue,
+                MarkupField::Attr { key, .. } => key.as_bytes(),
+                MarkupField::Text(t) if t.is_empty() => continue,
                 MarkupField::Text(_) => b"#text",
                 MarkupField::Child(tag, _) | MarkupField::Children(tag, _) => tag,
             };
@@ -886,6 +885,11 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
             emitted = true;
             self.sink.emit_key_str(key, flow, indent)?;
             match field {
+                MarkupField::Attr { raw, .. } => {
+                    self.sink.push_bytes(b": ")?;
+                    let ti = if flow { indent } else { child_ind };
+                    self.sink.emit_string(raw, flow, false, ti, None)?;
+                }
                 MarkupField::Text(text) => {
                     self.sink.push_bytes(b": ")?;
                     let ti = if flow { indent } else { child_ind };
@@ -915,7 +919,6 @@ impl<'a, 'b, 'c, 'd> TapeEmitter<'a, 'b, 'c, 'd> {
                         self.sink.push_byte(b']')?;
                     }
                 }
-                MarkupField::Attr { .. } => unreachable!(),
             }
         }
         if flow {

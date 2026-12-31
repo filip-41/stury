@@ -466,7 +466,7 @@ pub(crate) fn make_cli_tree_writer(
         .then(|| super::input::read_opts_from_cli(o))
         .transpose()
         .map_err(|_| WriteError::BadOption("invalid --proto schema bundle"))?;
-    make_cli_tree_writer_with_ro_inner(fmt, wo, o, ro.as_ref())
+    make_cli_tree_writer_with_ro_inner(fmt, wo, o, ro.as_ref(), o.from == Some(FormatId::Textproto))
         .map_err(|_| WriteError::BadOption("invalid --proto schema or missing --proto-message"))
 }
 
@@ -478,7 +478,17 @@ pub(crate) fn make_cli_tree_writer_with_ro(
     o: &CliOptions,
     ro: &stury::ReadOptions,
 ) -> Result<Box<dyn FormatWriter>, super::diag::CliError> {
-    make_cli_tree_writer_with_ro_inner(fmt, wo, o, Some(ro))
+    make_cli_tree_writer_with_ro_inner(fmt, wo, o, Some(ro), o.from == Some(FormatId::Textproto))
+}
+
+pub(crate) fn make_cli_tree_writer_for_input(
+    fmt: FormatId,
+    in_f: FormatId,
+    wo: WriteOptions,
+    o: &CliOptions,
+    ro: &stury::ReadOptions,
+) -> Result<Box<dyn FormatWriter>, super::diag::CliError> {
+    make_cli_tree_writer_with_ro_inner(fmt, wo, o, Some(ro), in_f == FormatId::Textproto)
 }
 
 fn make_cli_tree_writer_with_ro_inner(
@@ -486,6 +496,7 @@ fn make_cli_tree_writer_with_ro_inner(
     wo: WriteOptions,
     o: &CliOptions,
     ro: Option<&stury::ReadOptions>,
+    raw_proto_bytes: bool,
 ) -> Result<Box<dyn FormatWriter>, super::diag::CliError> {
     use super::diag::CliError as E;
     if fmt == FormatId::Json && o.canonical_jcs {
@@ -540,9 +551,12 @@ fn make_cli_tree_writer_with_ro_inner(
             .message
             .clone()
             .ok_or_else(|| E::usage("stury: --proto requires --proto-message <NAME>"))?;
-        return Ok(Box::new(
-            stury::formats::protobuf::ProtobufWriter::with_schema((*schema).clone(), msg, wo),
-        ));
+        let mut pw =
+            stury::formats::protobuf::ProtobufWriter::with_schema((*schema).clone(), msg, wo);
+        if raw_proto_bytes {
+            pw = pw.with_raw_string_bytes(true);
+        }
+        return Ok(Box::new(pw));
     }
     make_tree_writer(fmt, wo).map_err(|err| E::usage(format!("stury: {err}")))
 }

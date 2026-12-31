@@ -1503,6 +1503,7 @@ pub(crate) struct DynRefSpec {
 #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
 mod xsd_types {
     use super::{QNameId, SchemaNodeId, SymbolId, WhiteSpaceMode};
+    use alloc::string::String;
     use alloc::vec::Vec;
     #[derive(Copy, Clone, PartialEq, Eq, Hash, Default, Debug)]
     #[repr(u8)]
@@ -1574,6 +1575,23 @@ mod xsd_types {
         Simple = 1,
         ElementOnly = 2,
         Mixed = 3,
+    }
+
+    #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+    #[repr(u8)]
+    pub(crate) enum XsdIdKind {
+        Key = 0,
+        Unique = 1,
+        KeyRef = 2,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug)]
+    pub(crate) struct XsdIdConstraint {
+        pub(crate) kind: XsdIdKind,
+        pub(crate) name: String,
+        pub(crate) refer: Option<String>,
+        pub(crate) selector: String,
+        pub(crate) fields: Vec<String>,
     }
 
     #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1743,12 +1761,18 @@ pub struct SchemaDoc {
     pub(crate) xsd_elems: Vec<XsdElemSpec>,
     pub(crate) xsd_complex: Vec<XsdComplexSpec>,
     pub(crate) xsd_simple: Vec<XsdSimpleSpec>,
+    #[allow(dead_code)]
+    pub(crate) xsd_id_constraints: BTreeMap<u32, Vec<XsdIdConstraint>>,
     #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
     pub(crate) automata: Vec<CountingAutomaton>,
     pub(crate) regex_specs: Vec<NormalizedPattern>,
     pub(crate) compiled_nums: Vec<CompiledNum>,
     pub(crate) compiled_objs: Vec<CompiledObj>,
     pub(crate) ddl_keys: Vec<(bool, Vec<String>)>,
+    #[allow(dead_code)]
+    pub(crate) proto_package: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) proto_field_numbers: BTreeMap<(SchemaNodeId, SymbolId), u32>,
     /// `true` once [`Self::compile`] has completed sorting, fusion, SCC tiering, and regex build.
     #[doc(hidden)]
     pub compiled: bool,
@@ -1816,7 +1840,7 @@ impl SchemaDoc {
             id
         })
     }
-    #[cfg(any(test, feature = "fmt-xml"))]
+    #[cfg(any(test, feature = "fmt-xml", feature = "schema-tools"))]
     #[must_use]
     pub(crate) fn qname(&self, id: QNameId) -> Option<(&str, &str)> {
         let (ns, loc) = *self.qnames.get((!id.is_none()).then_some(id.0 as usize)?)?;

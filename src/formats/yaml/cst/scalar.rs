@@ -73,6 +73,7 @@ pub(crate) enum YamlScalarValue<'a> {
     Int(Cow<'a, [u8]>, YamlNumStyle),
     Float(Cow<'a, [u8]>),
     NonFinite(f64),
+    Bytes(Vec<u8>),
     String(Cow<'a, [u8]>),
 }
 
@@ -99,6 +100,7 @@ impl<'a> ResolvedKey<'a> {
                 Self::Float(Cow::Borrowed(b"-inf"))
             }
             YamlScalarValue::NonFinite(_) => Self::Float(Cow::Borrowed(b"inf")),
+            YamlScalarValue::Bytes(b) => Self::String(Cow::Owned(b.clone())),
             YamlScalarValue::String(s) => Self::String(s.clone()),
         }
     }
@@ -638,6 +640,11 @@ pub(crate) fn resolve_yaml_scalar_with_schema<'a>(
             },
             YamlSchema::Failsafe => unreachable!(),
         },
+        "!!binary" | "tag:yaml.org,2002:binary" => {
+            crate::model::write::decode_base64_bytes(&decoded, true)
+                .map(YamlScalarValue::Bytes)
+                .ok_or(EE::SyntaxError)
+        }
         _ => Ok(YamlScalarValue::String(decoded)),
     }
 }

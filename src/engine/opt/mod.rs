@@ -569,6 +569,7 @@ fn win_s(op: &WindowOp, ns: &[String]) -> String {
         W::DenseRank => return "DENSE_RANK()".into(),
         W::PercentRank => return "PERCENT_RANK()".into(),
         W::CumeDist => return "CUME_DIST()".into(),
+        W::Ntile(n) => return format!("NTILE({n})"),
         W::CountStar => return "COUNT(*)".into(),
         W::Lag { col: c, offset, .. } => return format!("LAG({}, {offset})", col(ns, c)),
         W::Lead { col: c, offset, .. } => return format!("LEAD({}, {offset})", col(ns, c)),

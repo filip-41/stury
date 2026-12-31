@@ -3577,8 +3577,12 @@ fn window_sum_type_filter_distinct_lag_nth_and_diagnostics() {
             "constant expression",
         ),
         (
-            "SELECT ntile() OVER (ORDER BY id) FROM t",
+            "SELECT foo_win() OVER (ORDER BY id) FROM t",
             "unsupported window function",
+        ),
+        (
+            "SELECT ntile() OVER (ORDER BY id) FROM t",
+            "requires 1 argument",
         ),
         (
             "SELECT sum(x) OVER (ORDER BY id RANGE BETWEEN 1.5 PRECEDING AND 0.5 FOLLOWING) FROM t",

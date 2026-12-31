@@ -516,8 +516,10 @@ fn yaml_test_suite_conformance() {
     // Official yaml-test-suite conformance (402 cases: 308 valid, 94 error):
     //   valid_parse    = 308 / 308 (100.0%, including lossless CST round-trip + zero-CST parity)
     //   error_rejected =  94 /  94 (100.0%, across CST+all-doc projection, zero-CST, and validate)
-    //   json_match     = 253 / 256 (98.8% strict `Scalar::eq` on single-doc `in.json`)
-    // The 3 strict `in.json` mismatches are non-parser YAML-1.2-vs-JSON-model / EOF quirks:
+    //   json_match     = 252 / 256 (98.4% strict `Scalar::eq` on single-doc `in.json`)
+    // The 4 strict `in.json` mismatches are non-parser YAML-1.2-vs-JSON-model / EOF quirks:
+    //   - `565N`: `!!binary` now decodes base64 to `ScalarValue::Binary` (preserving raw bytes
+    //     across CBOR/MsgPack roundtrips), whereas `in.json` stores the unstripped base64 string.
     //   - `RR7F`: `in.json` orders keys as `{"d": 23, "a": 4.2}` vs `in.yaml` order `a`, `d`.
     //   - `UGM3`: YAML Core Schema resolves `450.00`/`2392.00` as `Float64`, while `in.json`
     //     spells them as integer literals `450`/`2392` (`Int64` in JSON tape).
@@ -532,12 +534,13 @@ fn yaml_test_suite_conformance() {
     );
     assert_eq!(json_total, 256);
     assert_eq!(
-        json_match, 253,
+        json_match, 252,
         "yaml-test-suite JSON match mismatch: {json_match}/{json_total} (mismatches={json_mismatches:?})"
     );
     assert_eq!(
         json_mismatches,
         vec![
+            String::from("565N"),
             String::from("L24T/01"),
             String::from("RR7F"),
             String::from("UGM3"),

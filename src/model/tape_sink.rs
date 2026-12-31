@@ -279,7 +279,7 @@ impl<'src> TapeSink<'src> {
 
     /// Appends `bytes` into `self.tape.arena` once and returns its `u32` byte offset for reuse
     /// via [`Self::on_arena_span`], or `None` on overflow / OOM.
-    #[cfg(feature = "fmt-markdown")]
+    #[cfg(any(feature = "fmt-markdown", feature = "fmt-protobuf"))]
     #[inline]
     pub(crate) fn intern_arena_bytes(&mut self, bytes: &[u8]) -> Option<u32> {
         if bytes.len() > MAX_SCALAR_LEN {
@@ -304,7 +304,7 @@ impl<'src> TapeSink<'src> {
 
     /// Emits a scalar referencing an already-interned byte range `arena_off..arena_off + len`
     /// in `self.tape.arena` without re-copying bytes.
-    #[cfg(feature = "fmt-markdown")]
+    #[cfg(any(feature = "fmt-markdown", feature = "fmt-protobuf"))]
     #[inline(always)]
     pub(crate) fn on_arena_span(
         &mut self,

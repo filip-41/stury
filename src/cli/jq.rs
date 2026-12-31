@@ -2679,7 +2679,35 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
             let ro = read_opts_from_cli(&eff)?;
             let bypass_cst =
                 (f == F::Dotenv && eff.expand_env) || (f == F::Toml && eff.toml_spec == Some(0));
-            if uses_facts && !bypass_cst && f.caps().flags.contains(C::HAS_CST) {
+            let enforce_facts = matches!(
+                eff.facts_policy,
+                super::args::CliFactsPolicy::Strict | super::args::CliFactsPolicy::Warn
+            ) && !f.caps().native_facts.is_empty();
+            let check_query_facts = |tape: &stury::model::TreeTape<'_>,
+                                     facts: Option<&stury::model::facts::TreeFacts>|
+             -> Result<(), E> {
+                if uses_facts || !enforce_facts {
+                    return Ok(());
+                }
+                let dropped = stury::model::write::present_facts(tape, facts);
+                if dropped.is_empty() {
+                    return Ok(());
+                }
+                if eff.facts_policy == super::args::CliFactsPolicy::Strict {
+                    return Err(E::rt_at(
+                        ctx.0,
+                        format!("--facts-policy strict: query dropped semantic facts: {dropped}"),
+                    )
+                    .with_hint("pass --facts-policy drop to allow dropping unsupported facts"));
+                }
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "stury: warning: {}: query dropped semantic facts: {dropped}",
+                    ctx.0
+                );
+                Ok(())
+            };
+            if (uses_facts || enforce_facts) && !bypass_cst && f.caps().flags.contains(C::HAS_CST) {
                 if eff.max_depth.is_some() || eff.max_nodes.is_some() {
                     for_each_doc(raw, f, ctx.0, &ro, |_| Ok(None))?;
                 }
@@ -2705,6 +2733,7 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
                             )
                             .map_err(|e| E::rt_at(ctx.0, e))?;
                         check_tape_node_cap(ctx.0, eff.max_nodes, &tape)?;
+                        check_query_facts(&tape, facts.as_ref())?;
                         if let Some(ex) = r.run_one_tape_with_facts(
                             src,
                             &tape,
@@ -2720,6 +2749,15 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
                 let (tape, facts, _) = session.project_tape().map_err(|e| E::rt_at(ctx.0, e))?;
                 check_tape_node_cap(ctx.0, eff.max_nodes, &tape)?;
                 check_tape_dups(&tape, eff.dups, ctx.0)?;
+                check_query_facts(&tape, facts.as_ref())?;
+                if !uses_facts
+                    && matches!(
+                        tape.nodes().first().and_then(|n| n.kind()),
+                        Some(stury::model::NodeKind::Document | stury::model::NodeKind::Element)
+                    )
+                {
+                    return r.run_one_markup_tape(&tape, Some(DocCtx(ctx.0, ctx.1, 1)), &mut out);
+                }
                 return r.run_one_tape_with_facts(
                     src,
                     &tape,
@@ -2730,6 +2768,7 @@ pub(crate) fn run_jq(o: &CliOptions, project_cfg: Option<&ProjectConfig>) -> Res
             }
             for_each_doc(raw, f, ctx.0, &ro, |t| {
                 idx += 1;
+                check_query_facts(t, None)?;
                 if !uses_facts
                     && matches!(
                         t.nodes().first().and_then(|n| n.kind()),

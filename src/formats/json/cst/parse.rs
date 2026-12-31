@@ -231,7 +231,7 @@ fn scan_trivia(
 ) -> Result<usize, EE> {
     out.clear();
     if i == 0 && dialect == JsonDialect::Jsonc && b.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        out.push(TriviaPiece::new(TrK::Space, false, 0, 3)?);
+        out.push(TriviaPiece::new(TrK::Other, false, 0, 3)?);
         i = 3;
     }
     while i < b.len() {
@@ -278,7 +278,12 @@ fn scan_trivia(
                 if w == 0 {
                     break;
                 }
-                out.push(TriviaPiece::new(TrK::Space, false, i, w)?);
+                let k = if w == 3 && b[i..].starts_with(&[0xEF, 0xBB, 0xBF]) {
+                    TrK::Other
+                } else {
+                    TrK::Space
+                };
+                out.push(TriviaPiece::new(k, false, i, w)?);
                 i += w;
             }
             _ => break,

@@ -697,6 +697,67 @@ pub(crate) fn encode_base64_std_sink<S: AsciiSink>(input: &[u8], out: &mut S) {
     }
 }
 
+/// Decodes RFC 4648 standard or URL-safe Base64 (with optional padding and optional ASCII
+/// whitespace when `allow_ws` is true).
+#[allow(dead_code)]
+pub(crate) fn decode_base64_bytes(input: &[u8], allow_ws: bool) -> Option<Vec<u8>> {
+    #[inline]
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let (mut buf, mut n, mut pad_count) = (0u32, 0u8, 0u8);
+    for &b in input {
+        if allow_ws && b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            if n < 2 || pad_count >= 2 {
+                return None;
+            }
+            pad_count += 1;
+            continue;
+        }
+        if pad_count > 0 {
+            return None;
+        }
+        let v = val(b)?;
+        buf = (buf << 6) | u32::from(v);
+        n += 1;
+        if n == 4 {
+            out.push((buf >> 16) as u8);
+            out.push((buf >> 8) as u8);
+            out.push(buf as u8);
+            buf = 0;
+            n = 0;
+        }
+    }
+    if pad_count > 0 && n + pad_count != 4 {
+        return None;
+    }
+    match n {
+        0 => Some(out),
+        1 => None,
+        2 => {
+            out.push((buf >> 4) as u8);
+            Some(out)
+        }
+        3 => {
+            out.push((buf >> 10) as u8);
+            out.push((buf >> 2) as u8);
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
 /// Shared HTML escaper (`&`, optionally `"` / `<`/`>` and U+00A0 -> `&nbsp;`).
 #[allow(dead_code)]
 pub(crate) fn escape_html(
@@ -1360,7 +1421,7 @@ pub(crate) fn scalar_to_tape(
                 V::List(_) | V::Struct(_) => return Ok(false),
                 _ => {
                     return Err(WriteError::UnsupportedValue(
-                        "unsupported scalar value for HTML writer",
+                        "unsupported scalar value for tape conversion",
                     ));
                 }
             }
@@ -1724,7 +1785,8 @@ pub(crate) fn emit_comments_with(
 /// Computes the exact [`FactMask`] of semantic facts present across `tape` and optional `facts`.
 #[must_use]
 #[allow(dead_code)]
-pub(crate) fn present_facts(tape: &TreeTape<'_>, facts: Option<&TreeFacts>) -> FactMask {
+#[doc(hidden)]
+pub fn present_facts(tape: &TreeTape<'_>, facts: Option<&TreeFacts>) -> FactMask {
     let mut mask = facts.map_or(FactMask::NONE, TreeFacts::mask);
     if tape.ns_scopes().is_some_and(|ns| !ns.is_empty()) {
         mask.insert(FactMask::XML_NAMESPACE);

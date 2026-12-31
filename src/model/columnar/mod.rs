@@ -708,10 +708,7 @@ pub(crate) fn col_spec_for_logical_type(ty: &LogicalType, adaptive_ints: bool) -
                 ColSpec::Int64
             }
         }
-        L::UInt64 if !adaptive_ints => ColSpec::Decimal128 {
-            precision: 20,
-            scale: 0,
-        },
+        L::UInt64 => ColSpec::UInt64,
         &L::Decimal { precision, scale } if !adaptive_ints => {
             ColSpec::Decimal128 { precision, scale }
         }

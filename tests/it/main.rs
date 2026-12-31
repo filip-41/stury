@@ -47,6 +47,9 @@ mod cli_lsp;
 #[cfg(feature = "cli")]
 mod cli_merge_git;
 
+#[cfg(feature = "cli")]
+mod cli_end_to_end;
+
 #[cfg(all(feature = "fmt-config", feature = "fmt-json"))]
 mod config_kv_lua_conformance;
 

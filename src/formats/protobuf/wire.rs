@@ -1822,6 +1822,16 @@ pub fn encode_wire_typed_with_options(
     msg_name: &str,
     opts: ProtobufOptions,
 ) -> Result<Vec<u8>, ProtobufError> {
+    encode_wire_typed_inner(tape, schema, msg_name, opts, false)
+}
+
+fn encode_wire_typed_inner(
+    tape: &TreeTape<'_>,
+    schema: &ProtoSchema,
+    msg_name: &str,
+    opts: ProtobufOptions,
+    raw_string_bytes: bool,
+) -> Result<Vec<u8>, ProtobufError> {
     let msg_idx = schema
         .find_message(msg_name)
         .ok_or_else(|| ProtobufError::UnknownMessage(msg_name.to_string()))?;
@@ -1834,6 +1844,7 @@ pub fn encode_wire_typed_with_options(
         schema,
         msg_idx,
         opts,
+        raw_string_bytes,
         &mut out,
         &mut scratch,
         &mut buf_pool,
@@ -1905,6 +1916,12 @@ fn read_tape_i64(tape: &TreeTape<'_>, idx: usize) -> Result<i64, ProtobufError> 
             s.parse::<i64>()
                 .map_err(|_| ProtobufError::EncodeError(format!("cannot parse '{s}' as i64")))
         }
+        Some(NodeKind::String) => {
+            let mut scratch = Vec::new();
+            let s = read_tape_str(tape, idx, &mut scratch)?;
+            s.parse::<i64>()
+                .map_err(|_| ProtobufError::EncodeError(format!("cannot parse '{s}' as i64")))
+        }
         _ => Err(ProtobufError::EncodeError("expected integer value".into())),
     }
 }
@@ -1920,6 +1937,12 @@ fn read_tape_u64(tape: &TreeTape<'_>, idx: usize) -> Result<u64, ProtobufError> 
                 .raw_bytes(n)
                 .and_then(|b| core::str::from_utf8(b).ok())
                 .ok_or_else(|| ProtobufError::EncodeError("invalid number node".into()))?;
+            s.parse::<u64>()
+                .map_err(|_| ProtobufError::EncodeError(format!("cannot parse '{s}' as u64")))
+        }
+        Some(NodeKind::String) => {
+            let mut scratch = Vec::new();
+            let s = read_tape_str(tape, idx, &mut scratch)?;
             s.parse::<u64>()
                 .map_err(|_| ProtobufError::EncodeError(format!("cannot parse '{s}' as u64")))
         }
@@ -2012,6 +2035,7 @@ fn encode_tape_msg(
     schema: &ProtoSchema,
     msg_idx: usize,
     opts: ProtobufOptions,
+    raw_string_bytes: bool,
     out: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
     buf_pool: &mut Vec<Vec<u8>>,
@@ -2102,7 +2126,18 @@ fn encode_tape_msg(
                         seen_overflow.push(field.number);
                     }
                 }
-                encode_tape_field(tape, vi, field, schema, opts, out, scratch, buf_pool, depth)?;
+                encode_tape_field(
+                    tape,
+                    vi,
+                    field,
+                    schema,
+                    opts,
+                    raw_string_bytes,
+                    out,
+                    scratch,
+                    buf_pool,
+                    depth,
+                )?;
             }
             Err(num) => {
                 if nodes[vi].kind() == Some(NodeKind::Array) {
@@ -2148,6 +2183,7 @@ fn encode_tape_field(
     field: &ProtoField,
     schema: &ProtoSchema,
     opts: ProtobufOptions,
+    raw_string_bytes: bool,
     out: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
     buf_pool: &mut Vec<Vec<u8>>,
@@ -2186,6 +2222,7 @@ fn encode_tape_field(
                 val_ty,
                 schema,
                 opts,
+                raw_string_bytes,
                 &mut entry_buf,
                 scratch,
                 buf_pool,
@@ -2223,6 +2260,7 @@ fn encode_tape_field(
                     &field.ty,
                     schema,
                     opts,
+                    raw_string_bytes,
                     out,
                     scratch,
                     buf_pool,
@@ -2247,6 +2285,7 @@ fn encode_tape_field(
         &field.ty,
         schema,
         opts,
+        raw_string_bytes,
         out,
         scratch,
         buf_pool,
@@ -2373,6 +2412,7 @@ fn encode_single_typed_value(
     ty: &ProtoFieldType,
     schema: &ProtoSchema,
     opts: ProtobufOptions,
+    raw_string_bytes: bool,
     out: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
     buf_pool: &mut Vec<Vec<u8>>,
@@ -2394,7 +2434,15 @@ fn encode_single_typed_value(
                 }
                 Some(NodeKind::String) => {
                     let s = read_tape_str(tape, vi, scratch)?;
-                    write_len_bytes(s.as_bytes(), opts, out)?;
+                    if raw_string_bytes {
+                        write_len_bytes(s.as_bytes(), opts, out)?;
+                    } else {
+                        let dec = crate::model::write::decode_base64_bytes(s.as_bytes(), false)
+                            .ok_or_else(|| {
+                                ProtobufError::EncodeError("invalid base64 for bytes field".into())
+                            })?;
+                        write_len_bytes(&dec, opts, out)?;
+                    }
                 }
                 _ => {
                     return Err(ProtobufError::EncodeError(
@@ -2420,6 +2468,7 @@ fn encode_single_typed_value(
                     schema,
                     *sub_idx,
                     opts,
+                    raw_string_bytes,
                     out,
                     scratch,
                     buf_pool,
@@ -2434,6 +2483,7 @@ fn encode_single_typed_value(
                     schema,
                     *sub_idx,
                     opts,
+                    raw_string_bytes,
                     &mut sub_buf,
                     scratch,
                     buf_pool,
@@ -2637,6 +2687,7 @@ fn encode_schemaless_val(
 pub struct ProtobufWriter {
     schema: Option<(ProtoSchema, String)>,
     opts: ProtobufOptions,
+    raw_string_bytes: bool,
 }
 
 impl ProtobufWriter {
@@ -2646,6 +2697,7 @@ impl ProtobufWriter {
         Self {
             schema: None,
             opts: ProtobufOptions::default(),
+            raw_string_bytes: false,
         }
     }
 
@@ -2655,7 +2707,16 @@ impl ProtobufWriter {
         Self {
             schema: Some((schema, msg_name)),
             opts: ProtobufOptions::default(),
+            raw_string_bytes: false,
         }
+    }
+
+    /// Treat `NodeKind::String` payloads on `bytes` fields as raw UTF-8 bytes (for Textproto).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_raw_string_bytes(mut self, raw: bool) -> Self {
+        self.raw_string_bytes = raw;
+        self
     }
 }
 
@@ -2673,7 +2734,7 @@ impl FormatWriter for ProtobufWriter {
     ) -> Result<WriteReport, WriteError> {
         let encoded = match &self.schema {
             Some((schema, msg_name)) => {
-                encode_wire_typed_with_options(tape, schema, msg_name, self.opts)
+                encode_wire_typed_inner(tape, schema, msg_name, self.opts, self.raw_string_bytes)
             }
             None => encode_wire_schemaless_with_options(tape, self.opts),
         }
@@ -2714,7 +2775,7 @@ impl FormatWriter for ProtobufWriter {
         value: &crate::model::columnar::ScalarValue,
         out: &mut dyn ByteWrite,
     ) -> Result<WriteReport, WriteError> {
-        let tape = crate::model::write::scalar_to_tape(value, false)?;
+        let tape = crate::model::write::scalar_to_tape(value, true)?;
         self.write_tree(&tape, None, out)
     }
 }

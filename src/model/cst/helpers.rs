@@ -1021,6 +1021,7 @@ mod config {
     use crate::model::write::{WriteOptions, write_f64_json_bytes, write_i64_bytes};
     use alloc::{borrow::Cow, string::String};
 
+    #[allow(unused_imports)]
     pub(crate) use crate::model::write::{
         collect_tape_members, decode_tape_key, decode_tape_str, finish_buf_write,
         format_kv_tape_scalar, tape_style_of,

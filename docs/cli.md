@@ -22,7 +22,8 @@ stury check --sq [OPTIONS] FILTER [FILE...]
 stury schema infer [INPUT...] [--dialect json-schema|sql-ddl] [--two-pass] [--table NAME] [--name NAME] [--out PATH]
 stury schema impact <OLD> <NEW> [--mode backward|forward|full] [--format text|json] [--out PATH]
 stury schema migrate <OLD> <NEW> [--table NAME] [--format text|json] [--out PATH]
-stury schema codegen <SCHEMA> --target rust|ts|typescript|python|sql|json-schema [--name NAME] [--table NAME] [--serde|--no-serde] [--python-style dataclass|typeddict] [--out PATH]
+stury schema codegen <SCHEMA> --target rust|ts|typescript|python|sql|json-schema|proto|avro [--name NAME] [--table NAME] [--serde|--no-serde] [--python-style dataclass|typeddict] [--out PATH]
+stury schema convert <SCHEMA> --to json-schema|sql-ddl|proto|avro [--name NAME] [--table NAME] [--out PATH]
 
 stury fmt [OPTIONS] [FILE...]
 stury edit [OPTIONS] [FILTER] [FILE...]
@@ -149,7 +150,7 @@ stury inspect --table warehouse.parquet
 
 #### `edit`, `rewrite` & `patch`
 
-- `stury edit [OPTIONS] FILTER [FILE...]` applies byte-preserving edits across all CST formats (JSON, JSONC, JSON5, YAML, TOML, XML, HTML5, HCL, INI, dotenv, `.properties`, Lua, Textproto) and cell-level writeback on `.xlsx`/`.xlsm`/`.ods` spreadsheets (using A1 cell paths such as `.A1 = 42` or `.Sheet2.B2 = "=SUM(A1:A5)"`). See the [Lossless editing guide](guides/lossless-editing.md).
+- `stury edit [OPTIONS] FILTER [FILE...]` applies byte-preserving edits across all CST formats (JSON, JSONC, JSON5, YAML, TOML, XML, HTML5, Markdown, HCL, INI, dotenv, `.properties`, Lua, Textproto) and cell-level writeback on `.xlsx`/`.xlsm`/`.ods` spreadsheets (using A1 cell paths such as `.A1 = 42` or `.Sheet2.B2 = "=SUM(A1:A5)"`). See the [Lossless editing guide](guides/lossless-editing.md).
   - **Language auto-detection (`--sq` vs `--jq`):** If `--sq` or `--jq` is passed explicitly, that grammar is used. Otherwise, if `-f`/`--from-file` has a `.sq` extension, `sq` is selected. For inline scripts without an explicit language flag, scripts whose trimmed text starts with `.`, `[`, `del(`, `add(`, or `rename(` (or is empty) use the `jq`/JSON-Patch edit grammar; all other scripts (such as `set ...`, `insert ...`, `drop ...`, `update { ... }`) are parsed as `sq` update scripts.
   - `jq`/JSON-Patch edit grammar supports `.a.b = <json>`, quoted keys and negative array indices (e.g. `."a.b"[-1] = 1`), `add(.a.b; <json>)`, `del(.a.b)`, `rename(.a.b; "new")`, inline RFC 6902 JSON Patch arrays (`[{"op":...}]`), and `|` pipelines (e.g. `.a = 1 | del(.b)`).
   - `sq` update mode (`--sq`, `-f script.sq`, or auto-detected) executes `sq` `update { ... }` blocks (or unwrapped `set` / `insert` / `drop` / `rename` statements).
@@ -227,7 +228,7 @@ All query languages (`sq`, `jq`, `sql`, `jsonpath`, `xpath`, `css`, `peg`) can e
   - `jq`: piped (`expr | ~lang{...}`), targeted (`~lang(expr){...}`), or with trailing bindings (`~sql{...}({"k": 1})`).
   - `sql`: table-valued `FROM ~lang[(SELECT ...)]{...}`, standalone scalar `SELECT ~lang{...}`, or per-row scalar `SELECT ~jq(col){.a} FROM t`.
   - `jsonpath` / `xpath` / `css`: trailing chained embeds (`$.html ~css{script text{}} ~jq{.port}`, `a.story text{} ~sq{upper(input)}`), plus inline filter/expression embeds in JSONPath and XPath (`$.items[? ~jq(@){.a + .b} == 5]`, `//item[~peg(text()){ c <- [0-9]+ }]`).
-  - `peg`: field-level transforms inside `{ ... }` (`user: .* ~jq{.user.name}`) and top-level post-match embeds (`line <- { ... } ~jq{ select(.status >= 500) }`, or `-R --peg` with `~sql{ ... }` aggregating across lines).
+  - `peg`: field-level transforms inside `{ ... }` (`user: .* ~jq{fromjson | .user.name}`) and top-level post-match embeds (`line <- { ... } ~jq{ select(.status >= 500) }`, or `-R --peg` with `~sql{ ... }` aggregating across lines).
 
 ```sq
 let names = ~jsonpath(input){$.items[*].name}
@@ -252,7 +253,7 @@ When `--from` is omitted, `stury` detects the format from the file extension (af
 | YAML | `yaml`, `yml` | `.yaml`, `.yml` | Tree (multi-doc) | Tree/Batch | Yes | YAML 1.2 (multi-doc, anchors/aliases, tags, comments; `--yaml-schema`/`--out-yaml-schema`). |
 | TOML | `toml`, `toml:1.1`, `toml1.1`, `toml:1.0`, `toml1.0` | `.toml` | Tree | Tree | Yes | TOML 1.1 default; pass `--from toml:1.0` for strict TOML 1.0. |
 | HCL | `hcl`, `hcl2`, `tf`, `tfvars` | `.hcl`, `.tf`, `.tfvars` | Tree | Tree | Yes | HCL2 / Terraform configuration files. |
-| XML | `xml` | `.xml` | Markup | Tree/Batch | Yes | XML 1.0/1.1 with namespaces, comments, `--dtd`, `--xml-arrays`, `--xml-mixed`, `--with-attrs`, and sandboxed `--xinclude`. |
+| XML | `xml` | `.xml` | Markup | Tree/Batch | Yes | XML 1.0 (accepts 1.1 declaration) with namespaces, comments, `--dtd`, `--xml-arrays`, `--xml-mixed`, `--with-attrs`, and sandboxed `--xinclude`. |
 | HTML | `html`, `htm`, `html5` | `.html`, `.htm` | Markup | Tree | Yes | HTML5 parser, lossless CST editor (`HtmlEditor`), and streaming `stury rewrite --html`. |
 | INI | `ini`, `cfg` | `.ini`, `.cfg` | Tree | Tree | Yes | INI sections & key-value pairs. |
 | Dotenv | `dotenv`, `env` | `.env`, `.env.*` | Tree | Tree | Yes | `.env` key-value files (`--expand-env` expands `$VAR` / `${VAR}`). |
@@ -269,10 +270,10 @@ When `--from` is omitted, `stury` detects the format from the file extension (af
 | Apache Arrow IPC | `arrow`, `arrow-ipc`, `arrow:file`, `arrow:stream`, `arrows`, `ipc`, `feather` | `.arrow`, `.ipc`, `.feather`, `.arrows` | Stream/Parallel Table | Batch | No | Full Arrow IPC types; file (`--to arrow`) or stream (`--to arrow:stream`). |
 | Apache Avro OCF | `avro`, `avro-ocf` | `.avro` | Stream Table | Batch | No | Avro 1.11.1 OCF (`null`/`deflate`/`snappy`/`zstandard`; recursive records, aliases, and `duration` unsupported). |
 | Native `.sty` *(experimental)* | `sty`, `styf` | `.sty`, `.styf` | Parallel Table | Batch | No | Experimental `STYF v1.0` single-file columnar binary container (see [Native Formats](native.md) and [STABILITY.md](../STABILITY.md)). |
-| SQLite 3 | `sqlite`, `sqlite3`, `sqlite-db`, `db` | `.sqlite`, `.sqlite3`, `.db` | Tree/Table | — | No | Pure-Rust read-only SQLite 3 reader (`--sheet NAME` selects table; virtual tables unsupported, generated cols read as `NULL`). |
+| SQLite 3 | `sqlite`, `sqlite3`, `sqlite-db`, `db` | `.sqlite`, `.sqlite3`, `.db` | Tree/Table | Single-table | No | Pure-Rust SQLite 3 B-tree reader (`--sheet NAME` selects table; virtual tables unsupported, generated cols read as `NULL`) and single-table writer (`--to sqlite`). |
 | Excel (XLSX) | `xlsx`, `xlsm`, `excel` | `.xlsx`, `.xlsm` | Tree/Table | Batch | No | Office Open XML workbook (`--sheet`, `--eval-formulas`). |
 | OpenDocument (ODS) | `ods`, `odf`, `opendocument` | `.ods` | Tree/Table | Batch | No | OpenDocument Spreadsheet (`--sheet`, `--eval-formulas`). |
-| Markdown | `markdown`, `md` | `.md`, `.markdown` | Markup Tree / Table | Tree/Batch | No | CommonMark / GFM markup tree (default `max_nodes = 1M`, raw `<frontmatter lang="...">`), tabular views (`--md-view sections\|tables\|code\|links`), or GFM pipe table on tabular/JSON outputs (`--max-width`). |
+| Markdown | `markdown`, `md` | `.md`, `.markdown` | Markup Tree / Table | Tree/Batch | Yes | CommonMark / GFM markup tree (default `max_nodes = 1M`, raw `<frontmatter lang="...">`), lossless CST edit, tabular views (`--md-view sections\|tables\|code\|links\|frontmatter\|tasks\|blocks`), or GFM pipe table on tabular/JSON outputs (`--max-width`). |
 | Aligned table | `table` (`--to` only, or `--table`) | — | — | Display | — | Aligned terminal table (Unicode/ASCII box borders, CJK/emoji widths, `COLUMNS`/`--max-width` clamping, right-aligned numbers, dimmed `null`). |
 | Raw output | `raw` (`--to` only) | — | — | Scalar | — | Unquoted raw scalar strings (compact JSON for non-strings). |
 

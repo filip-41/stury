@@ -32,11 +32,138 @@ fn utf8_char_len(b: &[u8]) -> usize {
     }
 }
 
+/// Returns `true` when `c` extends the preceding Unicode grapheme cluster (UAX #29 `Extend` /
+/// `SpacingMark` / Emoji Modifiers / Variation Selectors / Tag characters).
+#[inline]
+const fn is_grapheme_extend(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x0300..=0x036F   // Combining Diacritical Marks
+        | 0x0483..=0x0489 // Cyrillic combining
+        | 0x0591..=0x05BD | 0x05BF | 0x05C1..=0x05C2 | 0x05C4..=0x05C5 | 0x05C7 // Hebrew
+        | 0x0610..=0x061A | 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06DC | 0x06DF..=0x06E4 | 0x06E7..=0x06E8 | 0x06EA..=0x06ED // Arabic
+        | 0x0711 | 0x0730..=0x074A | 0x07A6..=0x07B0 | 0x07EB..=0x07F3 | 0x07FD
+        | 0x0900..=0x0903 | 0x093A..=0x094F | 0x0951..=0x0957 | 0x0962..=0x0963 // Devanagari
+        | 0x0981..=0x0983 | 0x09BC | 0x09BE..=0x09C4 | 0x09C7..=0x09C8 | 0x09CB..=0x09CD | 0x09D7 | 0x09E2..=0x09E3
+        | 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E // Thai
+        | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
+        | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
+        | 0x200C          // ZWNJ
+        | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols (incl. U+20E3 keycap)
+        | 0xFE00..=0xFE0F // Variation Selectors
+        | 0xFE20..=0xFE2F // Combining Half Marks
+        | 0xFF9E..=0xFF9F // Halfwidth voiced sound marks
+        | 0x1F3FB..=0x1F3FF // Emoji Fitzpatrick skin-tone modifiers
+        | 0xE0020..=0xE007F // Tag characters (subdivision flags)
+        | 0xE0100..=0xE01EF // Variation Selectors Supplement
+    )
+}
+
+#[inline]
+const fn is_regional_indicator(c: char) -> bool {
+    matches!(c as u32, 0x1F1E6..=0x1F1FF)
+}
+
+#[inline]
+const fn is_hangul_l(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x115F | 0xA960..=0xA97C)
+}
+
+#[inline]
+const fn is_hangul_v(c: char) -> bool {
+    matches!(c as u32, 0x1160..=0x11A7 | 0xD7B0..=0xD7C6)
+}
+
+#[inline]
+const fn is_hangul_t(c: char) -> bool {
+    matches!(c as u32, 0x11A8..=0x11FF | 0xD7CB..=0xD7FB)
+}
+
+#[inline]
+#[allow(clippy::manual_is_multiple_of)]
+const fn is_hangul_lv(c: char) -> bool {
+    let u = c as u32;
+    u >= 0xAC00 && u <= 0xD7A3 && (u - 0xAC00) % 28 == 0
+}
+
+#[inline]
+#[allow(clippy::manual_is_multiple_of)]
+const fn is_hangul_lvt(c: char) -> bool {
+    let u = c as u32;
+    u >= 0xAC00 && u <= 0xD7A3 && (u - 0xAC00) % 28 != 0
+}
+
+/// Counts UAX #29 extended grapheme clusters in a UTF-8 byte slice.
+pub(crate) fn utf8_grapheme_len(b: &[u8]) -> usize {
+    if b.is_ascii() {
+        let mut count = b.len();
+        for w in b.windows(2) {
+            if w == b"\r\n" {
+                count -= 1;
+            }
+        }
+        return count;
+    }
+    let Ok(s) = core::str::from_utf8(b) else {
+        return b.len();
+    };
+    let mut count = 0usize;
+    let mut prev: Option<char> = None;
+    let mut ri_odd = false;
+    for c in s.chars() {
+        let join = match prev {
+            None => false,
+            Some('\r') if c == '\n' => true,
+            Some('\r' | '\n') => false,
+            _ if c == '\r' || c == '\n' => false,
+            Some('\u{200D}') => true, // ZWJ joins following emoji/character (GB11)
+            Some(_) if c == '\u{200D}' || is_grapheme_extend(c) => true, // GB9 / GB9a
+            Some(_) if is_regional_indicator(c) && ri_odd => true, // GB12 / GB13
+            Some(p)
+                if is_hangul_l(p)
+                    && (is_hangul_l(c)
+                        || is_hangul_v(c)
+                        || is_hangul_lv(c)
+                        || is_hangul_lvt(c)) =>
+            {
+                true
+            }
+            Some(p)
+                if (is_hangul_lv(p) || is_hangul_v(p)) && (is_hangul_v(c) || is_hangul_t(c)) =>
+            {
+                true
+            }
+            Some(p) if (is_hangul_lvt(p) || is_hangul_t(p)) && is_hangul_t(c) => true,
+            _ => false,
+        };
+        if !join {
+            count += 1;
+            ri_odd = is_regional_indicator(c);
+        } else if is_regional_indicator(c) {
+            ri_odd = false;
+        }
+        prev = Some(c);
+    }
+    count
+}
+
 #[inline]
 fn str_len_view(v: ValueView<'_>, byte_len: bool) -> Result<i64, EvalErrorCode> {
     match unbox_view(v) {
         ValueView::Utf8(b) => Ok(if byte_len { b.len() } else { utf8_char_len(b) } as i64),
         ValueView::Binary(b) => Ok(b.len() as i64),
+        ValueView::List(xs) if !byte_len => Ok(xs.len() as i64),
+        ValueView::Variant(b) if !byte_len => {
+            if let Some((meta, val)) = crate::model::columnar::decode_variant_framed(b)
+                && let Some(crate::model::columnar::VariantRef::Array(a)) =
+                    crate::model::columnar::VariantRef::decode(meta, val)
+            {
+                Ok(a.len() as i64)
+            } else {
+                Err(EvalErrorCode::TypeMismatch)
+            }
+        }
         _ => Err(EvalErrorCode::TypeMismatch),
     }
 }
@@ -91,6 +218,10 @@ pub(super) fn try_eval_view(
     use BuiltinId as B;
     Ok(Some(match b {
         B::StrLen | B::OctetLen => ScalarValue::Int64(str_len_view(args[0], b == B::OctetLen)?),
+        B::GraphemeLen => match unbox_view(args[0]) {
+            ValueView::Utf8(b) => ScalarValue::Int64(utf8_grapheme_len(b) as i64),
+            _ => return Err(ViewErr::Code(EvalErrorCode::TypeMismatch)),
+        },
         B::Lower => ScalarValue::Utf8(view_req_str(args[0])?.to_lowercase()),
         B::Upper => ScalarValue::Utf8(view_req_str(args[0])?.to_uppercase()),
         B::Reverse => ScalarValue::Utf8(view_req_str(args[0])?.chars().rev().collect()),
@@ -349,12 +480,73 @@ pub(super) fn try_eval_view(
     }))
 }
 
+pub(super) fn eval_grapheme_len(
+    a: &[ColumnVector<'_>],
+    c: &EvalContext<'_>,
+    p: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    if c.arg_errors.is_empty()
+        && a[0].is_fast_all_valid()
+        && let ColumnData::StringView { views, buffers } = &a[0].data
+    {
+        let bufs = buffers.as_slice();
+        let out: Vec<i64> = views
+            .iter()
+            .map(|v| utf8_grapheme_len(v.as_bytes(bufs)) as i64)
+            .collect();
+        return Ok(ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(out),
+        ));
+    }
+    eval_view_flat_rows(
+        a,
+        c,
+        p,
+        LogicalType::Int64,
+        ColumnData::FlatI64,
+        |v| match unbox_view(v[0]) {
+            ValueView::Utf8(b) => Ok(utf8_grapheme_len(b) as i64),
+            _ => Err(EvalErrorCode::TypeMismatch),
+        },
+    )
+}
+
 pub(super) fn eval_len_mode(
     a: &[ColumnVector<'_>],
     c: &EvalContext<'_>,
     p: &mut ErrorPolicy<'_>,
     byte_len: bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
+    if !byte_len && matches!(a[0].logical_type.unwrap_dict(), LogicalType::List(_)) {
+        let len = c.row_count;
+        let mut out = Vec::with_capacity(len);
+        let (mut val_bm, mut abs_bm) = (None, None);
+        for row in 0..len {
+            if !check_args_valid(a, c, row, p, &mut val_bm, &mut abs_bm)? {
+                out.push(0);
+                continue;
+            }
+            match a[0].slice_row_scalar(row) {
+                ScalarValue::List(xs) => out.push(xs.len() as i64),
+                ScalarValue::Null => {
+                    mark_null(&mut val_bm, len, row);
+                    out.push(0);
+                }
+                _ => {
+                    p.record(row, EvalErrorCode::TypeMismatch)?;
+                    mark_null(&mut val_bm, len, row);
+                    out.push(0);
+                }
+            }
+        }
+        return Ok(ColumnVector::with_validity_and_absent(
+            LogicalType::Int64,
+            ColumnData::FlatI64(out),
+            val_bm,
+            abs_bm,
+        ));
+    }
     let as_bytes = byte_len || matches!(a[0].logical_type, LogicalType::Binary);
     if c.arg_errors.is_empty()
         && a[0].is_fast_all_valid()

@@ -332,10 +332,21 @@ pub(crate) fn compute_fingerprint(f: &CiFinding) -> String {
     } else {
         &f.detail_key
     };
+    let stable_schema_path = if f.schema_path.starts_with("#node/") {
+        ""
+    } else {
+        f.schema_path.as_str()
+    };
     let mut h = Sha256::new();
-    for (i, part) in [f.code.as_str(), &f.file, &f.pointer, &f.schema_path, detail]
-        .into_iter()
-        .enumerate()
+    for (i, part) in [
+        f.code.as_str(),
+        &f.file,
+        &f.pointer,
+        stable_schema_path,
+        detail,
+    ]
+    .into_iter()
+    .enumerate()
     {
         if i > 0 {
             h.update(&[0]);

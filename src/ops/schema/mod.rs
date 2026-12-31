@@ -98,6 +98,8 @@ pub use parse_xsd::parse_xsd_schema;
 pub use subsumption::{
     Counterexample, SubsumptionOptions, SubsumptionVerdict, UnknownReason, is_subschema,
 };
+#[cfg(feature = "schema-tools")]
+pub(crate) use validate::validate_tape_node_bool;
 pub use validate::{
     ValidateOptions, ValidateScratch, ValidationDetail, ValidationReport, ValidationStats,
     validate_json_bytes, validate_json_bytes_with_cancel, validate_tape, validate_tape_with_cancel,

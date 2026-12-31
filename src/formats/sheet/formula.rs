@@ -834,6 +834,7 @@ struct Rect {
 enum EvalErr {
     Cell(CellValue),
     FuelExhausted,
+    UnsupportedFn,
 }
 
 #[inline]
@@ -1031,6 +1032,7 @@ pub fn eval_expr(expr: &Expr, wb: &WorkbookData, sheet_idx: usize) -> CellValue 
     match eval_expr_ctx(expr, &mut ctx) {
         Ok(v) | Err(EvalErr::Cell(v)) => v,
         Err(EvalErr::FuelExhausted) => err("#NUM!"),
+        Err(EvalErr::UnsupportedFn) => err("#NAME?"),
     }
 }
 
@@ -1070,7 +1072,7 @@ fn eval_expr_ctx(expr: &Expr, ctx: &mut EvalCtx<'_, '_>) -> Result<CellValue, Ev
                 };
                 match eval_function(name, args, &mut child_ctx) {
                     Ok(v) | Err(EvalErr::Cell(v)) => v,
-                    Err(EvalErr::FuelExhausted) => return Err(EvalErr::FuelExhausted),
+                    Err(e @ (EvalErr::FuelExhausted | EvalErr::UnsupportedFn)) => return Err(e),
                 }
             }
         };
@@ -1531,7 +1533,7 @@ fn eval_function(
         "MATCH" => eval_match(args, ctx),
         "SUMIF" => eval_sumif(args, ctx),
         "COUNTIF" => eval_countif(args, ctx),
-        _ => Err(EvalErr::Cell(err("#NAME?"))),
+        _ => Err(EvalErr::UnsupportedFn),
     }
 }
 
@@ -1961,7 +1963,7 @@ pub fn recalculate_workbook(
     while let Some(node) = ready.pop_front() {
         evaluated.insert(node);
         let new_val = match nodes[&node].0.as_ref() {
-            None => err("#VALUE!"),
+            None => Some(err("#VALUE!")),
             Some(a) => {
                 let mut ctx = EvalCtx {
                     wb,
@@ -1970,7 +1972,14 @@ pub fn recalculate_workbook(
                     fuel: &mut fuel,
                 };
                 match eval_expr_ctx(a, &mut ctx) {
-                    Ok(v) | Err(EvalErr::Cell(v)) => v,
+                    Ok(v) | Err(EvalErr::Cell(v)) => Some(v),
+                    Err(EvalErr::UnsupportedFn) => {
+                        let has_cache = wb.sheets[node.0]
+                            .cells
+                            .get(&node.1)
+                            .is_some_and(|c| !matches!(c.value, CellValue::Empty));
+                        if has_cache { None } else { Some(err("#NAME?")) }
+                    }
                     Err(EvalErr::FuelExhausted) => {
                         return Err(SheetError::LimitExceeded(
                             "formula evaluation step limit exceeded",
@@ -1979,12 +1988,14 @@ pub fn recalculate_workbook(
                 }
             }
         };
-        wb.sheets[node.0]
-            .cells
-            .entry(node.1)
-            .and_modify(|c| c.value = new_val.clone())
-            .or_insert_with(|| CellData::value(new_val));
-        report.updated.push(node);
+        if let Some(new_val) = new_val {
+            wb.sheets[node.0]
+                .cells
+                .entry(node.1)
+                .and_modify(|c| c.value = new_val.clone())
+                .or_insert_with(|| CellData::value(new_val));
+            report.updated.push(node);
+        }
         for &nxt in sub_rev.get(&node).into_iter().flatten() {
             if let Some(d) = in_deg.get_mut(&nxt) {
                 *d = d.saturating_sub(1);

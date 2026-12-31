@@ -328,6 +328,20 @@ pub fn merge_cst(
         &mut guards,
     )?;
 
+    if opts
+        .edit_options
+        .target_format
+        .is_none_or(|tf| tf == format)
+        && !opts.edit_options.reflow
+    {
+        if ours == theirs || base == theirs {
+            return Ok(MergeResult::Clean(ours.to_vec()));
+        }
+        if base == ours {
+            return Ok(MergeResult::Clean(theirs.to_vec()));
+        }
+    }
+
     let strategy = opts.effective_strategy();
     let mut plan = MergePlan::new(opts);
     plan.merge_node("", Some(&base_v), Some(&ours_v), Some(&theirs_v), 0)?;
@@ -384,7 +398,24 @@ pub fn merge_cst(
         max_nodes: opts.max_nodes,
         max_depth: opts.max_depth,
     };
+    let track_comments = opts.array_key.is_none()
+        && !matches!(format, FormatId::Xml | FormatId::Html)
+        && format
+            .caps()
+            .native_facts
+            .contains(crate::model::facts::FactMask::COMMENT);
+    let comment_triples = if track_comments {
+        let bc = collect_session_comments(&mut base_s, &base_v, opts.max_depth);
+        let oc = collect_session_comments(&mut ours_s, &ours_v, opts.max_depth);
+        let tc = collect_session_comments(&mut theirs_s, &theirs_v, opts.max_depth);
+        Some((bc, oc, tc))
+    } else {
+        None
+    };
     apply_patch_to_session_with_options(&mut ours_s, &ops, &popts)?;
+    if let Some((bc, oc, tc)) = comment_triples {
+        reconcile_theirs_comments(&mut ours_s, &bc, &oc, &tc, &unresolved, &ops);
+    }
 
     let mut commit_opts = opts.edit_options;
     commit_opts.edit_anchors &= !check_guards;
@@ -690,6 +721,25 @@ impl<'a> MergePlan<'a> {
             .is_none()
             .then(|| make_transition_op(path, ours, theirs))
             .flatten();
+        self.push_conflict_with_op(
+            path,
+            kind,
+            [base, ours, theirs],
+            message,
+            theirs_op,
+            theirs_rem,
+        );
+    }
+
+    fn push_conflict_with_op(
+        &mut self,
+        path: &str,
+        kind: ConflictKind,
+        [base, ours, theirs]: [Option<&DiffValue>; 3],
+        message: String,
+        theirs_op: Option<DiffOp>,
+        theirs_rem: Option<(Vec<String>, usize)>,
+    ) {
         self.conflicts.push((
             MergeConflict {
                 path: path.into(),
@@ -773,13 +823,18 @@ impl<'a> MergePlan<'a> {
                         let tv = &t.theirs[t_idx];
                         if let Some(bi) = find(bm_ref, tk, th) {
                             if !tv.semantically_eq(&t.base[bi]) {
-                                self.push_conflict(
-                                    &join_pointer(&path, "-"),
+                                let cpath = join_pointer(&path, fmt_usize(bi, &mut ibuf));
+                                self.push_conflict_with_op(
+                                    &cpath,
                                     ConflictKind::DeleteModify,
                                     [Some(&t.base[bi]), None, Some(tv)],
                                     format!(
                                         "ours deleted keyed item in {path:?} while theirs modified it"
                                     ),
+                                    Some(DiffOp::Add {
+                                        path: join_pointer(&path, "-"),
+                                        value: tv.clone(),
+                                    }),
                                     None,
                                 );
                             }
@@ -1142,6 +1197,30 @@ fn render_conflict_markers(
         } else {
             Vec::new()
         };
+        if placed.is_none()
+            && !cross_spec
+            && c.ours.is_none()
+            && opts.array_key.is_some()
+            && effective_fmt == FormatId::Yaml
+            && let Some(parent_ptr) = parent_pointer(&c.path)
+            && let Some((_, pe)) =
+                locate_conflict_line_range(ours_s, src, edits, &mut ours_offsets, &parent_ptr)
+        {
+            let indent = detect_yaml_seq_item_indent(src, pe);
+            if base_sl.is_empty()
+                && opts.diff3
+                && let Some(bv) = &c.base
+            {
+                base_sl = format_yaml_seq_item(bv, &indent);
+            }
+            if theirs_sl.is_empty()
+                && let Some(tv) = &c.theirs
+            {
+                theirs_sl = format_yaml_seq_item(tv, &indent);
+            }
+            placed_items.push((pe, pe, c, base_sl, theirs_sl));
+            continue;
+        }
         if c.ours.is_none()
             && opts.diff3
             && c.base.is_some()
@@ -1236,6 +1315,222 @@ fn locate_conflict_line_range(
             .map_or(src.len(), |r| e + r + 1)
     };
     Some((ls, le))
+}
+
+fn parent_pointer(ptr: &str) -> Option<String> {
+    let segs = decode_pointer(ptr).ok()?;
+    if segs.is_empty() {
+        return None;
+    }
+    Some(encode_pointer(&segs[..segs.len() - 1]))
+}
+
+fn detect_yaml_seq_item_indent(src: &[u8], container_end: usize) -> Vec<u8> {
+    let before = &src[..container_end.min(src.len())];
+    let trimmed = before.strip_suffix(b"\n").unwrap_or(before);
+    let line_start = trimmed
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |i| i + 1);
+    let last_line = &trimmed[line_start..];
+    let ws_len = last_line.iter().take_while(|&&b| b == b' ').count();
+    if last_line[ws_len..].starts_with(b"- ") || last_line[ws_len..] == *b"-" {
+        return vec![b' '; ws_len];
+    }
+    // Walk up lines inside the container to find an existing `- ` item indent.
+    for line in trimmed.split(|&b| b == b'\n').rev().take(32) {
+        let w = line.iter().take_while(|&&b| b == b' ').count();
+        if line[w..].starts_with(b"- ") {
+            return vec![b' '; w];
+        }
+    }
+    vec![b' '; ws_len.saturating_add(2)]
+}
+
+fn format_yaml_seq_item(v: &DiffValue, indent: &[u8]) -> Vec<u8> {
+    let raw = format_conflict_value(v, FormatId::Yaml);
+    let body = raw.strip_suffix(b"\n").unwrap_or(&raw);
+    let mut out = Vec::with_capacity(body.len() + indent.len() * 4 + 4);
+    for (i, line) in body.split(|&b| b == b'\n').enumerate() {
+        out.extend_from_slice(indent);
+        if i == 0 {
+            out.extend_from_slice(b"- ");
+        } else {
+            out.extend_from_slice(b"  ");
+        }
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    out
+}
+
+type CommentMap = BTreeMap<String, (Option<String>, Option<String>)>;
+
+fn strip_comment_delim(raw: &[u8]) -> Option<String> {
+    let s = core::str::from_utf8(raw)
+        .ok()?
+        .trim_end_matches(['\r', '\n']);
+    let body = if let Some(rest) = s.strip_prefix("//") {
+        rest.strip_prefix(' ').unwrap_or(rest)
+    } else if let Some(rest) = s.strip_prefix('#') {
+        rest.strip_prefix(' ').unwrap_or(rest)
+    } else if let Some(rest) = s.strip_prefix(';').or_else(|| s.strip_prefix("--")) {
+        rest.strip_prefix(' ').unwrap_or(rest)
+    } else if let Some(rest) = s.strip_prefix("/*").and_then(|r| r.strip_suffix("*/")) {
+        rest.trim()
+    } else {
+        return None;
+    };
+    Some(String::from(body))
+}
+
+fn extract_node_comments(
+    tree: &CstTree,
+    cur: crate::model::cst::NodeId,
+) -> (Option<String>, Option<String>) {
+    use crate::model::cst::trivia::{classify_inline_trailing, classify_item_leading};
+    let p = tree.parent_of(cur);
+    let target = if !p.is_none() && tree.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item) {
+        p
+    } else {
+        cur
+    };
+    let head = tree.first_token(target).and_then(|ft| {
+        let lead = tree.leading_trivia(ft);
+        let sp = classify_item_leading(lead);
+        if !sp.has_attached_comment {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for piece in &lead[sp.detached_end..] {
+            if piece.kind().is_comment()
+                && let Some(text) = strip_comment_delim(tree.trivia_bytes(*piece))
+            {
+                lines.push(text);
+            }
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    });
+    let inline = tree.last_token(target).and_then(|lt| {
+        let trail = tree.trailing_trivia(lt);
+        let sp = classify_inline_trailing(trail);
+        let ci = sp.inline_comment_start?;
+        strip_comment_delim(tree.trivia_bytes(trail[ci]))
+    });
+    (head, inline)
+}
+
+fn collect_session_comments(
+    session: &mut EditSession,
+    val: &DiffValue,
+    max_depth: usize,
+) -> CommentMap {
+    let mut map = CommentMap::new();
+    let mut stack: Vec<(String, &DiffValue, usize)> = vec![(String::new(), val, 0)];
+    while let Some((path, v, depth)) = stack.pop() {
+        if depth > max_depth {
+            continue;
+        }
+        if !path.is_empty()
+            && let Ok(segs) = decode_pointer(&path)
+            && let Ok((_, nid)) = resolve_cst_steps(session, &segs, &path)
+        {
+            let c = extract_node_comments(session.tree(), nid);
+            if c.0.is_some() || c.1.is_some() {
+                map.insert(path.clone(), c);
+            }
+        }
+        match v {
+            DiffValue::Object(entries) => {
+                for (k, cv) in entries {
+                    let mut np = path.clone();
+                    push_seg(&mut np, k);
+                    stack.push((np, cv, depth + 1));
+                }
+            }
+            DiffValue::Array(items) => {
+                let mut ibuf = [0u8; 20];
+                for (i, cv) in items.iter().enumerate() {
+                    let mut np = path.clone();
+                    push_seg(&mut np, fmt_usize(i, &mut ibuf));
+                    stack.push((np, cv, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+fn reconcile_theirs_comments(
+    ours_s: &mut EditSession,
+    base_c: &CommentMap,
+    ours_c: &CommentMap,
+    theirs_c: &CommentMap,
+    unresolved: &[MergeConflict],
+    ops: &[DiffOp],
+) {
+    use crate::model::cst::driver::FactEdit;
+    use crate::ops::edit::EditTarget;
+    let conflict_paths: BTreeSet<&str> = unresolved.iter().map(|c| c.path.as_str()).collect();
+    // Skip reconciling comments under arrays whose element indices shifted via Add/Remove/Move.
+    let shifted_arrays: BTreeSet<&str> = ops
+        .iter()
+        .filter_map(|op| match op {
+            DiffOp::Add { path, .. } | DiffOp::Remove { path } | DiffOp::Move { path, .. } => {
+                let (parent, tail) = path.rsplit_once('/')?;
+                (tail == "-" || tail.bytes().all(|b| b.is_ascii_digit())).then_some(parent)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
+    all_paths.extend(base_c.keys().map(String::as_str));
+    all_paths.extend(ours_c.keys().map(String::as_str));
+    all_paths.extend(theirs_c.keys().map(String::as_str));
+    for path in all_paths {
+        if conflict_paths.contains(path)
+            || shifted_arrays
+                .iter()
+                .any(|arr| path.starts_with(arr) && path.as_bytes().get(arr.len()) == Some(&b'/'))
+        {
+            continue;
+        }
+        let (bh, bi) = base_c
+            .get(path)
+            .map_or((None, None), |(h, i)| (h.as_deref(), i.as_deref()));
+        let (oh, oi) = ours_c
+            .get(path)
+            .map_or((None, None), |(h, i)| (h.as_deref(), i.as_deref()));
+        let (th, ti) = theirs_c
+            .get(path)
+            .map_or((None, None), |(h, i)| (h.as_deref(), i.as_deref()));
+        let target_cid = |s: &mut EditSession| -> Option<crate::model::cst::ChildId> {
+            let segs = decode_pointer(path).ok()?;
+            let (_, nid) = resolve_cst_steps(s, &segs, path).ok()?;
+            crate::model::cst::ChildId::node(nid).ok()
+        };
+        if oh == bh
+            && let Some(txt) = th
+            && th != bh
+            && let Some(cid) = target_cid(ours_s)
+        {
+            let _ = ours_s.set_fact(
+                EditTarget::Node(cid),
+                FactEdit::HeadComment(String::from(txt)),
+            );
+        }
+        if oi == bi
+            && let Some(txt) = ti
+            && ti != bi
+            && let Some(cid) = target_cid(ours_s)
+        {
+            let _ = ours_s.set_fact(
+                EditTarget::Node(cid),
+                FactEdit::InlineComment(String::from(txt)),
+            );
+        }
+    }
 }
 
 fn format_conflict_value(v: &DiffValue, format: FormatId) -> Vec<u8> {

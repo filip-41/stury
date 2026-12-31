@@ -260,7 +260,7 @@ All built-in formats support validation, parsing, writing, inspection, and cross
 | HCL | `hcl` | Lossless | HCL2 blocks, attributes, heredocs, templates |
 | XML | `xml` (1.0) | Lossless | Iterative stack-safe parser, namespaces, `--dtd`, sandboxed `--xinclude` |
 | HTML | `html` (HTML5) | Lossless + streaming | CSS/XPath queries, `stury edit`, and streaming `stury rewrite --html` |
-| Markdown | `markdown` (`md`) | Rewrite | CommonMark / GFM markup tree, raw frontmatter, style facts, GFM table output |
+| Markdown | `markdown` (`md`) | Lossless | CommonMark / GFM markup tree, raw frontmatter, lossless CST editing, style facts, GFM table output |
 | Spreadsheets | `xlsx`, `ods` | Cell writeback | CLI `stury edit`/`patch` and Rust `patch_workbook`, formula evaluation |
 | CBOR | `cbor` | Rewrite | Deterministic writer, semantic tags, multi-doc |
 | MessagePack | `msgpack` | Rewrite | Ext and timestamp types, multi-doc |
@@ -275,7 +275,7 @@ All built-in formats support validation, parsing, writing, inspection, and cross
 
 `stury` skips work a command does not need: validation allocates no DOM, selective queries prune Parquet RowGroups, `.sty` stripes, and unused JSON keys before decoding, columnar pipelines process vectorized batches across cores, and `stury edit` copies untouched byte ranges directly.
 
-Representative highlights from [`bench/`](bench/README.md) (`Apple M5 Max`, `aarch64`; output parity verified across multi-tool cases):
+Representative highlights from [`bench/`](bench/README.md) (`Apple M5 Max`, `aarch64`; output parity verified across multi-tool cases; small 1–3 MB CLI fixtures include warm-cache process startup alongside compute — see the 500k and scaling sections in [docs/benchmarks.md](docs/benchmarks.md) for steady-state throughput):
 
 | Workload | `stury` | Peer tools / crates | Speedup |
 | --- | ---: | --- | ---: |
