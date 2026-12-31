@@ -1370,17 +1370,13 @@ fn strip_comment_delim(raw: &[u8]) -> Option<String> {
     let s = core::str::from_utf8(raw)
         .ok()?
         .trim_end_matches(['\r', '\n']);
-    let body = if let Some(rest) = s.strip_prefix("//") {
-        rest.strip_prefix(' ').unwrap_or(rest)
-    } else if let Some(rest) = s.strip_prefix('#') {
-        rest.strip_prefix(' ').unwrap_or(rest)
-    } else if let Some(rest) = s.strip_prefix(';').or_else(|| s.strip_prefix("--")) {
-        rest.strip_prefix(' ').unwrap_or(rest)
-    } else if let Some(rest) = s.strip_prefix("/*").and_then(|r| r.strip_suffix("*/")) {
-        rest.trim()
-    } else {
-        return None;
-    };
+    let body = s
+        .strip_prefix("//")
+        .or_else(|| s.strip_prefix('#'))
+        .or_else(|| s.strip_prefix(';'))
+        .or_else(|| s.strip_prefix("--"))
+        .map(|rest| rest.strip_prefix(' ').unwrap_or(rest))
+        .or_else(|| s.strip_prefix("/*")?.strip_suffix("*/").map(str::trim))?;
     Some(String::from(body))
 }
 
